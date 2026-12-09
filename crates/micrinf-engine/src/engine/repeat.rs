@@ -6,7 +6,10 @@
 //!
 //! **DRY penalty.** Before each step: for every earlier position j of the response whose token equals the last one,
 //! n = the length of the longest common suffix of the response up to j and the whole response (j's token included);
-//! the token after j would extend a repeat of n tokens. If n >= `allowed_len`, that token gets
+//! the token after j would extend a repeat of n tokens. Only a loop counts: the repeat must reach back to j's
+//! occurrence (n >= the distance from j to the last token, at most [`MAX_DRY_PERIOD`]), so the text is periodic.
+//! Copying earlier text once ("assert f('abc') == 'abc'", restating a name) is free; "X Y X Y X" is not. If
+//! n >= `allowed_len`, that token gets
 //! `multiplier * base^(n - allowed_len)` (at most [`MAX_PENALTY`]; the largest n per token counts) subtracted from its
 //! logit. A one-token loop "X X X" is penalized from its fourth X on (allowed_len 2), longer patterns once they repeat
 //! for more than 2 tokens. At most [`MAX_ENTRIES`] tokens per row (the largest penalties) go to the GPU.
@@ -17,7 +20,8 @@
 //!   made of markdown emphasis and punctuation ("** **", "**big** --- **big**", "ldb; ldb;"), and with `*` as a
 //!   breaker they would never match.
 //! - **Exempt** (never penalized): breaker tokens, whitespace-only tokens, table-rule tokens (only `|`, `-`, `:`
-//!   and whitespace: "|---", " --- |"), and every token while the text is inside a fenced or inline code span
+//!   and whitespace: "|---", " --- |"), literal tokens (only digits, `()[]{},.'"+-` and whitespace: data such as
+//!   "[(4, 1), (4, 1)]" or "[0, 0, 0]" repeats on purpose), and every token while the text is inside a fenced or inline code span
 //!   (engine/script.rs's code state) or a tool call (`<tool_call>` .. `</tool_call>`): code and tool arguments repeat
 //!   on purpose.
 //! - **Response only**: the history starts empty for every response and again after `</think>` (the answer restates
@@ -25,7 +29,8 @@
 //!
 //! **Loop stop.** The generation ends (end reason "loop") when the response ends in a pattern of 1..=16 tokens
 //! repeated `loop_stop` times in a row (4x inside code or a tool call: lookup tables), whose text has at least 4
-//! non-whitespace characters and is not a table rule or a run of one punctuation character ("====="). Off in
+//! non-whitespace characters and is not a table rule or a run of one punctuation character ("====="); a pattern of
+//! literal tokens only needs 4x as many repeats, as in code. Off in
 //! constrained generations (a JSON array such as `[true, true, ...]` repeats on purpose).
 //!
 //! MTP: verify row m is conditioned on the drafts d1..dm; its list is computed from the history plus those drafts
@@ -86,6 +91,8 @@ pub const MAX_PENALTY: f32 = 30.0;
 pub const MAX_ENTRIES: usize = 16;
 /// Longest loop-stop period in tokens.
 pub const MAX_PERIOD: usize = 16;
+/// Longest DRY loop period in tokens: an earlier occurrence further back is not a loop.
+pub const MAX_DRY_PERIOD: usize = 64;
 
 /// What the guard needs of a token's text.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -96,6 +103,8 @@ pub(crate) struct Class {
     exempt: bool,
     /// only `|`, `-`, `:` and whitespace (or whitespace only)
     rule: bool,
+    /// only digits, `()[]{},.'"+-` and whitespace (or whitespace only)
+    literal: bool,
     /// non-whitespace characters (UTF-8 lead bytes)
     chars: u32,
     /// the text is one ASCII punctuation character repeated (no whitespace)
@@ -111,14 +120,16 @@ impl Class {
             );
         let ws = |c: &u8| c.is_ascii_whitespace();
         let rule = b.iter().all(|c| ws(c) || matches!(c, b'|' | b'-' | b':'));
+        let literal = b.iter().all(|c| ws(c) || c.is_ascii_digit() || b"()[]{},.'\"+-".contains(c));
         let run = match b.first() {
             Some(&c) if c.is_ascii_punctuation() && b.iter().all(|&x| x == c) => Some(c),
             _ => None,
         };
         Class {
             brk: special || b.contains(&b'\n') || b.contains(&b'|'),
-            exempt: rule,
+            exempt: rule || literal,
             rule,
+            literal,
             chars: b.iter().filter(|c| !ws(c) && !(0x80..0xC0).contains(*c)).count() as u32,
             run,
         }
@@ -221,18 +232,21 @@ impl History {
         let cls = |i: usize| if i < h { self.cls[i] } else { dcls[i - h] };
         let last = at(n - 1);
         // longest match first: the suffix after the last breaker, and no longer than the clamped penalty needs
-        let cap = r.cap().min(n - brk);
+        let cap = r.cap();
         let allowed = r.allowed_len.max(1) as usize;
         let mut best: Vec<(u32, usize)> = Vec::new();
         let earlier = self.occ.get(&last).map(|v| &v[..]).unwrap_or(&[]).iter().map(|&j| j as usize);
         let in_drafts = (h..n).filter(|&j| at(j) == last);
-        for j in earlier.chain(in_drafts).filter(|&j| j + 1 < n) {
+        for j in earlier.chain(in_drafts).filter(|&j| j + 1 < n && n - 1 - j <= MAX_DRY_PERIOD) {
+            // a loop: the match covers the distance d back to j (the text repeats with period d)
+            let d = n - 1 - j;
+            let lim = cap.max(d).min(n - brk);
             let mut len = 1;
-            while len < cap && len <= j && at(j - len) == at(n - 1 - len) {
+            while len < lim && len <= j && at(j - len) == at(n - 1 - len) {
                 len += 1;
             }
             let c = cls(j + 1);
-            if len < allowed || c.exempt || c.brk {
+            if len < d || len < allowed || c.exempt || c.brk {
                 continue;
             }
             let t = at(j + 1);
@@ -257,8 +271,11 @@ impl History {
         let reps = reps as usize * if self.text.exempt() { 4 } else { 1 };
         let n = self.toks.len();
         'p: for p in 1..=MAX_PERIOD {
+            // data ("[0, 0, 0, ...]"): 4x as many
+            let lit = n >= p && self.cls[n - p..].iter().all(|c| c.literal);
+            let reps = if lit && !self.text.exempt() { reps * 4 } else { reps };
             if n < p * reps {
-                break;
+                continue;
             }
             for i in n - p * (reps - 1)..n {
                 if self.toks[i] != self.toks[i - p] {
@@ -344,31 +361,29 @@ mod tests {
     #[test]
     fn multi_token_patterns() {
         let mut w = W::new();
-        w.push(&["mod", "-", "1", "mod", "-"]);
-        // "mod -" repeats (2 tokens): "1" would make it 3
-        assert_eq!(w.pen(&ON), vec![("1".to_string(), 0.8)]);
-        w.push(&["1", "mod", "-"]);
-        // the suffix "1 mod -" (and longer: "mod - 1 mod -") matched: n = 5
-        assert!((w.pen_of("1") - 0.8 * 1.75f32.powi(3)).abs() < 1e-5);
+        w.push(&["mod", "_x", "ab", "mod", "_x"]);
+        assert!(w.pen(&ON).is_empty(), "\"mod _x\" again, not yet a loop (2 tokens back to a period of 3)");
+        w.push(&["ab", "mod", "_x"]);
+        // "mod _x ab mod _x ab mod _x": the suffix "mod _x ab mod _x" (n = 5) repeats with period 3
+        assert!((w.pen_of("ab") - 0.8 * 1.75f32.powi(3)).abs() < 1e-5);
         let mut w = W::new();
         w.push(&["**", "big", "**", " ---", " **", "big", "**", " ---", " **", "big"]);
         assert!(w.pen_of("**") > 1.0);
-        // largest match per token, several candidates: the history "a b c ... a b" penalizes c; "x a b" also d
+        // repeats that are not loops are free: "a b" again after other text
         let mut w = W::new();
         w.push(&["a", "b", "c", "x", "a", "b", "d", "a", "b"]);
-        assert_eq!(w.pen(&ON), vec![("c".to_string(), 0.8), ("d".to_string(), 0.8)]);
-        w.push(&["c"]);
-        // "a b c" now 3 long, after it came "x"
-        assert_eq!(w.pen(&ON), vec![("x".to_string(), 0.8 * 1.75)]);
+        assert!(w.pen(&ON).is_empty());
+        let mut w = W::new();
+        w.push(&["a", "b", "a", "b", "a"]);
+        assert_eq!(w.pen(&ON), vec![("b".to_string(), 0.8 * 1.75)]);
     }
 
     #[test]
     fn breakers_reset_the_match() {
         let mut w = W::new();
         w.push(&["- ", "**", "이름", "**", ":\n", "- ", "**"]);
-        // "- **" after the newline: matched 2 tokens before the newline in the history; the match stops at the
-        // breaker but the earlier "- **" (before it) is fine: "이름" gets 0.8
-        assert_eq!(w.pen(&ON), vec![("이름".to_string(), 0.8)]);
+        // "- **" again on the next line: the structure of a list, not a loop
+        assert!(w.pen(&ON).is_empty());
         let mut w = W::new();
         w.push(&["a", "b", "c", "\n", "c"]);
         // only "c" since the newline: 1 token, free
@@ -378,7 +393,10 @@ mod tests {
         // table cells repeat their structure: no match across a pipe (only the 2 tokens of this cell count)
         let mut w = W::new();
         w.push(&["|", " 약", " 2", "시간", " |", " 약", " 2", "시간", " |", " 약", " 2"]);
-        assert_eq!(w.pen(&ON), vec![("시간".to_string(), 0.8)], "table cells");
+        assert!(w.pen(&ON).is_empty(), "table cells");
+        let mut w = W::new();
+        w.push(&["|", " 약", " 약", " 약", " 약"]);
+        assert_eq!(w.pen(&ON), vec![(" 약".to_string(), 0.8 * 1.75)], "a loop inside a cell");
         let mut w = W::new();
         w.push(&["x", "y", "\n", "x", "y"]);
         assert!(w.pen(&ON).is_empty(), "a newline is never penalized");
@@ -397,6 +415,15 @@ mod tests {
         w.push(&["a", " ", "a", " ", "a"]);
         assert!(w.pen(&ON).is_empty(), "whitespace only");
         let mut w = W::new();
+        w.push(&["[(", "4", ",", " 1", "),", " (", "4", ",", " 1", "),", " (", "4"]);
+        assert!(w.pen(&ON).is_empty(), "literal data");
+        let mut w = W::new();
+        w.push(&["assert", " f", "('", "abc", "')", " ==", " '", "abc"]);
+        assert!(w.pen(&ON).is_empty(), "a copy");
+        let mut w = W::new();
+        w.push(&["The", " name", " is", " Kim", ".", " The", " name", " is"]);
+        assert!(w.pen(&ON).is_empty(), "a restated phrase");
+        let mut w = W::new();
         w.push(&["```", "rust", "\n", "x", "=", "x", "=", "x"]);
         assert!(w.pen(&ON).is_empty(), "fenced code");
         w.push(&["\n", "```", "\n", "x", "=", "x", "=", "x"]);
@@ -407,14 +434,14 @@ mod tests {
         let mut w = W::new();
         w.push(&["<tool_call>", "<", "parameter", "=", "x", "<", "parameter", "="]);
         assert!(w.pen(&ON).is_empty(), "tool call");
-        w.push(&["</tool_call>", "<", "parameter", "="]);
+        w.push(&["</tool_call>", " ab", " ab", " ab"]);
         assert!(!w.pen(&ON).is_empty(), "after the tool call");
     }
 
     #[test]
     fn think_end_starts_fresh_and_off_is_empty() {
         let mut w = W::new();
-        w.push(&["a", "b", "c", "a", "b"]);
+        w.push(&["a", "b", "a", "b", "a"]);
         assert!(!w.pen(&ON).is_empty());
         assert!(w.pen(&Repeat { multiplier: 0.0, ..ON }).is_empty());
         w.push(&["</think>", "a", "b"]);
@@ -442,17 +469,24 @@ mod tests {
     }
 
     #[test]
-    fn at_most_max_entries() {
+    fn far_occurrences_are_not_loops() {
         let mut w = W::new();
-        // "p q" followed by 30 different tokens, then "p q": 30 candidates
+        // "p q" followed by 30 different tokens, then "p q": no loop
         for i in 0..30 {
             let x = format!("t{i}");
             w.push(&["p", "q", &x]);
         }
         w.push(&["p", "q"]);
-        let p = w.pen(&ON);
-        assert_eq!(p.len(), MAX_ENTRIES);
-        assert!(p.windows(2).all(|x| x[0].1 >= x[1].1));
+        assert!(w.pen(&ON).is_empty());
+        // a period longer than MAX_DRY_PERIOD: not a loop
+        let words: Vec<String> = (0..MAX_DRY_PERIOD + 1).map(|i| format!("w{i}")).collect();
+        let ws: Vec<&str> = words.iter().map(|x| x.as_str()).collect();
+        let mut w = W::new();
+        w.push(&ws).push(&ws).push(&ws[..3]);
+        assert!(w.pen(&ON).is_empty());
+        let mut w = W::new();
+        w.push(&ws[1..]).push(&ws[1..]).push(&ws[1..4]);
+        assert_eq!(w.pen(&ON).len(), 1, "period MAX_DRY_PERIOD");
     }
 
     #[test]
@@ -465,9 +499,17 @@ mod tests {
         w.push(&[" Beijing"]);
         assert_eq!(w.h.looped(8), Some(1));
         assert_eq!(w.h.looped(0), None, "off");
-        // "11 11 11": a 2-character pattern counts with period 2 (4 characters) after 16 tokens
+        // "ab ab ab": a 2-character pattern counts with period 2 (4 characters) after 16 tokens
         let mut w = W::new();
         for _ in 0..15 {
+            w.push(&[" ab"]);
+        }
+        assert_eq!(w.h.looped(8), None);
+        w.push(&[" ab"]);
+        assert_eq!(w.h.looped(8), Some(2));
+        // data ("11 11 11"): 4x
+        let mut w = W::new();
+        for _ in 0..63 {
             w.push(&[" 11"]);
         }
         assert_eq!(w.h.looped(8), None);

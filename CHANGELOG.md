@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-12-10
+
+- **Repetition guard fixed:** it penalized any repeat in an answer, so answers that copy earlier text (such as
+  `assert f('abc') == 'abc'`) or repeat values (`[(4, 1), (4, 1)]`) were bent. It now acts only on loops, and
+  numbers and brackets are exempt. CRUXEval-O (800 problems, temperature 0, thinking off) went from 57.4 % to
+  about 66 %.
+
 ## 0.1.0 - 2026-12-09
 
 First public release.

@@ -1204,11 +1204,17 @@ mod tests {
         s
     }
 
+    thread_local! {
+        /// logit bonus of repeating the last token (the DRY test raises it: loops become likely)
+        static SELF_BONUS: std::cell::Cell<f32> = const { std::cell::Cell::new(1.5) };
+    }
+
     fn toy_logits(last: u32) -> [f32; V] {
         let mut l = [0f32; V];
+        let bonus = SELF_BONUS.with(|b| b.get());
         for (t, x) in l.iter_mut().enumerate() {
             // a peaked, last-token dependent distribution: repeats are likely without a penalty
-            *x = ((t as u32 * 7 + last * 3) % 5) as f32 * 0.9 + if t as u32 == last { 1.5 } else { 0.0 };
+            *x = ((t as u32 * 7 + last * 3) % 5) as f32 * 0.9 + if t as u32 == last { bonus } else { 0.0 };
         }
         l
     }
@@ -1651,6 +1657,8 @@ mod tests {
     /// k = 1..3; the toy's peaked, last-token dependent logits repeat short patterns, which the penalty makes rarer.
     #[test]
     fn mtp_with_dry_penalty_matches_plain() {
+        // the DRY penalty only acts on loops ("X X X"): make them likely
+        SELF_BONUS.with(|b| b.set(3.0));
         let trials = 200_000;
         let strong = Repeat { multiplier: 1.5, base: 2.0, allowed_len: 1, loop_stop: 0 };
         let dflt = Repeat { multiplier: 0.8, base: 1.75, allowed_len: 2, loop_stop: 8 };

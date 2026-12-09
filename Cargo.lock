@@ -2068,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-stream",

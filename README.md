@@ -22,9 +22,9 @@
 ### 왜 Micrinf인가요?
 
 - **가볍고 빠름:** Rust + Metal로 만든 최소 기능 런타임 · Apple M5 Mac 32 GB에서 메모리 약 22 GB
-  - 초당 약 50토큰 · 약 5초 만에 시작
+  - 초당 약 50토큰(오래 쓰면 발열로 약 30~35) · 약 5초 만에 시작
 - **한국어·영어·코드 최적화:** 이 기준으로 직접 계층형 양자화 · 언어 섞임 방지
-  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (원본 67.8 / 81.2)\*
+  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (생각 끔(비추론) 기준, 원본 67.8 / 81.2)\*
 - **긴 대화:** 기본 64K · 길어지면 자동 요약, 또는 재시작 없이 문맥 늘리기 (32 GB Mac 최대 약 240K)
 - **채팅과 개발 도구:** 앱으로 바로 채팅하거나, 클릭 한 번으로 Claude Code·Zed의 로컬 AI로
 
@@ -90,7 +90,7 @@
 <details>
 <summary><b>성능과 상세 정보</b></summary>
 
-M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30), 읽기 약 1,100 tok/s, 시작 4–8초.
+M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30~35), 읽기 약 1,100 tok/s, 시작 4–8초.
 
 | 정확도 (생각 끔, 같은 문항) | 원본 BF16 | **Micrinf** |
 |---|---|---|
@@ -98,7 +98,13 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 | MMLU-Pro (영어 지식) | 81.2 % | **81.0 %** |
 | IFEval (지시 따르기) | 79.0 % | **77.6 %** |
 
-- \* 정확도는 같은 모델의 이전 빌드(expert 모두 4비트 이상)에서 측정했습니다. 지금 모델과 원본의 차이(KL)는 한국어 0.048 · 영어 0.029 · 코드 0.012입니다.
+| CRUXEval-O (코드 실행 결과 예측, 800문항, temp 0, 생각 끔) | 원본 BF16 | **Micrinf** |
+|---|---|---|
+| 답 최대 128토큰 | 61.75 % | **60.75 %** |
+| 답 최대 256토큰 | — | **66.75 %** |
+
+- CRUXEval-O는 지금 모델로 측정했습니다(공식 프롬프트, 엔진 기본값 켬, 원본 BF16은 vLLM). Micrinf는 답 전에 풀이를 쓰는 경우가 많아 128토큰에서 잘리는 답이 84개(원본 4개)이고, 256토큰이면 대부분 끝까지 답합니다.
+- \* KMMLU-Pro·MMLU-Pro·IFEval은 같은 모델의 이전 빌드(expert 모두 4비트 이상)에서 측정했습니다. 지금 모델과 원본의 차이(KL)는 한국어 0.048 · 영어 0.029 · 코드 0.012입니다.
 - 더 긴 문맥은 메모리가 큰 Mac에서 가능합니다(추정): 256K는 36 GB, 512K는 48 GB, 1M은 64 GB 이상.
 
 </details>
@@ -113,9 +119,9 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 ### Why Micrinf?
 
 - **Light and fast:** a minimal Rust + Metal runtime · about 22 GB of memory on a 32 GB Apple M5 Mac
-  - about 50 tokens/s · starts in about 5 s
+  - about 50 tokens/s (about 30–35 in long sessions, due to heat) · starts in about 5 s
 - **Tuned for Korean, English and code:** our own tiered quantization on that basis · no language mixing
-  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (original 67.8 / 81.2)\*
+  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (thinking off; original 67.8 / 81.2)\*
 - **Long chats:** 64K by default · summarized when long, or grow the context without a restart (up to about 240K on 32 GB)
 - **Chat and dev tools:** chat in the app, or one click to use it as the local AI of Claude Code and Zed
 
@@ -179,7 +185,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 <details>
 <summary><b>Performance and details</b></summary>
 
-On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s.
+On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s.
 
 | Accuracy (thinking off, same questions) | Original BF16 | **Micrinf** |
 |---|---|---|
@@ -187,7 +193,13 @@ On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30 in long sessions, 
 | MMLU-Pro (English knowledge) | 81.2 % | **81.0 %** |
 | IFEval (instruction following) | 79.0 % | **77.6 %** |
 
-- \* Accuracy was measured on an earlier build of the same model with all experts at 4 bits or more. The current model differs from the original (KL) by 0.048 for Korean, 0.029 for English and 0.012 for code.
+| CRUXEval-O (predicting code output, 800 problems, temperature 0, thinking off) | Original BF16 | **Micrinf** |
+|---|---|---|
+| Answers up to 128 tokens | 61.75 % | **60.75 %** |
+| Answers up to 256 tokens | — | **66.75 %** |
+
+- CRUXEval-O was measured on the current model (official prompt, engine defaults on; the original BF16 with vLLM). Micrinf often works through the code before answering, so 84 answers hit the 128-token limit (the original: 4); with 256 tokens most finish.
+- \* KMMLU-Pro, MMLU-Pro and IFEval were measured on an earlier build of the same model with all experts at 4 bits or more. The current model differs from the original (KL) by 0.048 for Korean, 0.029 for English and 0.012 for code.
 - Longer contexts need more memory (estimates): 256K needs 36 GB, 512K 48 GB, 1M 64 GB or more.
 
 </details>
