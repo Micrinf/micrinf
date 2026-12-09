@@ -1,0 +1,371 @@
+//! Presence penalty (OpenAI / vLLM semantics): every token id generated at least once in the current response
+//! (thinking + answer, not the prompt) has `P` subtracted from its logit before temperature / top-k / top-p and
+//! before the greedy pick.
+//!
+//! State: one GPU buffer of u32 words, written by the host between steps (the GPU is idle then):
+//!
+//! | words      | content                                                                                     |
+//! |------------|---------------------------------------------------------------------------------------------|
+//! | 0          | `P` (f32 bits); 0 = off: the kernels are then exactly the unpenalized ones                  |
+//! | 1 .. 8     | verify drafts: vocabulary-A index of the input of verify row 1 + e (u32::MAX = none)        |
+//! | 8 ..       | bitmap over vocabulary A (V bits = W = ceil(V / 32) words): tokens generated in this response |
+//! | 8 + W      | allowed-token mask on (constrained decoding, [`Engine::mask_set`]); 0 = off                 |
+//! | 9 + W ..   | bitmap over vocabulary A (W words): the tokens allowed at the next step                     |
+//! | 9 + 2W     | script-switch penalty `B` (f32 bits); 0 = off                                               |
+//! | 10 + 2W .. | 8 row flags: row m penalizes the Latin-initial tokens (engine/script.rs)                    |
+//! | 18 + 2W .. | bitmap over vocabulary A (W words): the Latin-initial tokens (static, from the tokenizer)    |
+//! | 18 + 3W    | banned tokens on ([`Engine::ban_set`]); 0 = off                                             |
+//! | 19 + 3W    | the once token: vocabulary-A index (u32::MAX = none)                                        |
+//! | 20 + 3W .. | 8 row flags: row m also bans the once token                                                 |
+//! | 28 + 3W .. | bitmap over vocabulary A (W words): the tokens banned in this response                      |
+//! | 28 + 4W    | DRY penalty on ([`Engine::repeat_reset`]); 0 = off                                          |
+//! | 29 + 4W .. | 8 row counts: DRY entries of row m (at most 16)                                             |
+//! | 37 + 4W .. | 8 rows x 16 entries (vocabulary-A index, amount as f32 bits): subtracted in row m (repeat.rs) |
+//!
+//! Row m of a pass sees the bitmap plus drafts 1..=m (a decode step is row 0: the bitmap only). The bitmap holds the
+//! emitted tokens only, so rejected drafts are never recorded.
+//!
+//! Where it applies (the two-stage lm_head, see `Engine::enc_lm` / `vlm`): `kPenTopk` ranks the 4-bit stage-1 scores
+//! after the penalty (approx - P for penalized entries), the exact INT8 rows are scattered over the candidates
+//! unchanged, and `kPenArgmax` subtracts P from every penalized entry of the final logits (exact or approximate) in
+//! place before the argmax. Since the same constant shift is applied to the coarse and the exact score of a token,
+//! the candidate set is the per-block top 64 of the penalized coarse scores, i.e. the two-stage head run on the
+//! penalized logit vector: the final top-k is what a full-vocabulary penalized top-k gives under the same condition
+//! as without a penalty (4-bit error below the gap between a block's k-th and 65th score), and every token of it
+//! carries its exact INT8 logit. Penalizing only the final logits would not: tokens that enter the top-k because
+//! penalized ones drop out (a block whose unpenalized top 64 is mostly penalized tokens) would not be candidates, and
+//! would be ranked and sampled with their 4-bit approximations (tests/penalty_kernels.rs builds such a case).
+//!
+//! The allowed-token mask works the same way: `kPenTopk` ranks a disallowed entry below every allowed one, so the
+//! stage-1 candidates are the per-block top 64 of the allowed entries (each with its exact INT8 logit after stage 2),
+//! and `kPenArgmax` sets every disallowed entry of the final logits to -inf before the argmax: neither the greedy
+//! pick nor the host's sampling (which reads these logits) can choose a disallowed token. The mask is written by the
+//! host before each step (decode steps only: constrained generations do not use MTP, see backend.rs).
+//!
+//! The script-switch penalty (engine/script.rs) is one more constant shift of the same kind: `B` is added to the
+//! shift of every Latin-initial entry of a row whose flag is set (both kernels: s = P if presence-penalized, + B if
+//! Latin; fp16(float(x) - s)), so the candidate argument above holds for it unchanged. The host sets the flag of row
+//! 0 from the text state after every emitted token, and before a verify pass the flag of row m from the state after
+//! the drafts 1..=m, so every row sees the flag plain decoding would see at that position.
+//!
+//! Banned tokens (special tokens a chat response must not contain, chosen by the server) are disallowed entries of
+//! the same kind as the mask's, in every step and every row: probability 0 in greedy and sampled decoding, with MTP
+//! too (a draft of a banned token has probability 0 in its verify row, so it is always rejected). The once token
+//! (`</think>`) is allowed until it is generated and banned after it: its row flags are set like the script-switch
+//! flags (row m: generated before the pass or among the drafts 1..=m).
+//!
+//! The DRY penalty (engine/repeat.rs) is a per-token constant of the same kind: row m subtracts the amount of each of
+//! its entries (s += D), computed by the host from the response plus the drafts 1..=m.
+use super::repeat::{History, Repeat, MAX_ENTRIES};
+use super::script::{latin_initial, Script};
+use super::*;
+
+/// words before the bitmap
+pub(crate) const HEAD: usize = 8;
+/// verify drafts that fit in the header
+pub(crate) const MAX_DRAFTS: usize = HEAD - 1;
+/// rows with a script-switch / once-token flag (rows past it: never penalized, never ban the once token)
+const FLAGS: usize = 8;
+
+pub(crate) struct Penalty {
+    pub(crate) buf: Buffer,
+    /// token id -> vocabulary-A index (-1: not in vocabulary A)
+    rev: Vec<i32>,
+    /// vocabulary-A index -> token id
+    vmap: Vec<i32>,
+    /// vocabulary-A index of EOS (allowed when a mask allows no vocabulary-A token)
+    eos: usize,
+    words: usize,
+    /// a penalty is set (bitmap words may be non-zero)
+    on: bool,
+    /// token id -> text bytes (None: no tokenizer given, the script-switch penalty stays off)
+    text: Option<TokenBytes>,
+    /// text state of the response while the script-switch penalty is on
+    script: Option<Script>,
+    /// vocabulary-A indices set in the ban bitmap
+    banned: Vec<usize>,
+    /// the once token (token id) and whether it was generated in this response
+    once: Option<u32>,
+    once_done: bool,
+    /// repetition guard of this response and its token history (None: off)
+    repeat: Repeat,
+    history: Option<History>,
+}
+
+impl Penalty {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        vocab_map: &[i32],
+        vocab: usize,
+        eos: i64,
+        text: Option<TokenBytes>,
+    ) -> Result<Penalty> {
+        let words = vocab_map.len().div_ceil(32);
+        let mut init = vec![0u32; HEAD + 4 * words + 5 + 3 * FLAGS + 2 * FLAGS * MAX_ENTRIES];
+        init[1..HEAD].fill(u32::MAX);
+        if let Some(tb) = &text {
+            let lat = &mut init[HEAD + 2 * words + 2 + FLAGS..];
+            for (i, &t) in vocab_map.iter().enumerate() {
+                if tb.0.get(t as usize).is_some_and(|b| latin_initial(b)) {
+                    lat[i / 32] |= 1 << (i % 32);
+                }
+            }
+        }
+        let mut rev = vec![-1i32; vocab.max(1)];
+        for (i, &t) in vocab_map.iter().enumerate() {
+            if t >= 0 && (t as usize) < rev.len() {
+                rev[t as usize] = i as i32;
+            }
+        }
+        let eos = vocab_map.iter().position(|&t| t as i64 == eos).unwrap_or(0);
+        Ok(Penalty {
+            buf: gpu.buffer_from(&init)?,
+            rev,
+            vmap: vocab_map.to_vec(),
+            eos,
+            words,
+            on: false,
+            text,
+            script: None,
+            banned: Vec::new(),
+            once: None,
+            once_done: false,
+            repeat: Repeat::default(),
+            history: None,
+        })
+    }
+
+    /// word of the DRY flag (then the row counts and the row entries)
+    fn dry_word(&self) -> usize {
+        self.ban_word() + 2 + FLAGS + self.words
+    }
+
+    /// DRY entries of a pass whose row m follows `drafts[..m]` (row 0: the response so far).
+    fn set_dry(&self, drafts: &[u32]) {
+        let Some(h) = self.history.as_ref().filter(|_| self.repeat.dry()) else { return };
+        let dw = self.dry_word();
+        let w = self.words();
+        let d: Vec<(u32, &[u8])> = drafts.iter().map(|&t| (t, self.bytes(t))).collect();
+        for m in 0..FLAGS {
+            // rows past the drafts see all of them (the same list)
+            if m <= d.len() {
+                let list = h.penalties(&self.repeat, &d[..m.min(d.len())]);
+                let e0 = dw + 1 + FLAGS + 2 * MAX_ENTRIES * m;
+                let mut n = 0;
+                for &(t, a) in &list {
+                    // a token outside vocabulary A is never produced: nothing to penalize
+                    if let Some(&i) = self.rev.get(t as usize).filter(|&&i| i >= 0) {
+                        w[e0 + 2 * n] = i as u32;
+                        w[e0 + 2 * n + 1] = a.to_bits();
+                        n += 1;
+                    }
+                }
+                w[dw + 1 + m] = n as u32;
+            } else {
+                w.copy_within(dw + 1 + m - 1..dw + 1 + m, dw + 1 + m);
+                let e = dw + 1 + FLAGS + 2 * MAX_ENTRIES * m;
+                w.copy_within(e - 2 * MAX_ENTRIES..e, e);
+            }
+        }
+    }
+
+    /// word of the ban flag (then the once token, its row flags and the ban bitmap)
+    fn ban_word(&self) -> usize {
+        HEAD + 3 * self.words + 2 + FLAGS
+    }
+
+    /// Once-token flags of a pass whose row m follows `drafts[..m]` (row 0: generated so far).
+    fn set_ban_flags(&self, drafts: &[u32]) {
+        let Some(o) = self.once else { return };
+        let f0 = self.ban_word() + 2;
+        for (m, w) in self.words()[f0..f0 + FLAGS].iter_mut().enumerate() {
+            *w = (self.once_done || drafts[..m.min(drafts.len())].contains(&o)) as u32;
+        }
+    }
+
+    /// word of the script-switch penalty B (then the row flags)
+    fn script_word(&self) -> usize {
+        HEAD + 2 * self.words + 1
+    }
+
+    fn bytes(&self, token: u32) -> &[u8] {
+        bytes(&self.text, token)
+    }
+
+    /// Row flags of a pass whose row m follows `drafts[..m]` (row 0: the text so far).
+    fn set_flags(&self, drafts: &[u32]) {
+        let Some(s) = &self.script else { return };
+        let f0 = self.script_word() + 1;
+        let flags: [bool; FLAGS] = s.row_flags(drafts.iter().map(|&d| self.bytes(d)));
+        for (w, f) in self.words()[f0..f0 + FLAGS].iter_mut().zip(flags) {
+            *w = f as u32;
+        }
+    }
+
+    /// The penalty words in the shared GPU buffer (interior mutability of GPU memory, as `Buffer::as_mut_slice`).
+    #[allow(clippy::mut_from_ref)]
+    fn words(&self) -> &mut [u32] {
+        // SAFETY: written only between GPU passes (synchronous decode / verify)
+        unsafe { self.buf.as_mut_slice::<u32>() }
+    }
+}
+
+fn bytes(text: &Option<TokenBytes>, token: u32) -> &[u8] {
+    text.as_ref().and_then(|t| t.0.get(token as usize)).map(|b| &b[..]).unwrap_or(&[])
+}
+
+impl Engine {
+    /// Starts a response with presence penalty `p` and script-switch penalty `b` (engine/script.rs; 0 = off, also
+    /// when the engine has no token texts): no token generated yet.
+    pub fn penalty_reset(&mut self, p: f32, b: f32) {
+        let p = if p.is_finite() { p } else { 0.0 };
+        let b = if b.is_finite() && self.pen.text.is_some() { b } else { 0.0 };
+        let pen = &mut self.pen;
+        let w = pen.words();
+        if pen.on {
+            w[HEAD..HEAD + pen.words].fill(0);
+        }
+        w[0] = p.to_bits();
+        w[1..HEAD].fill(u32::MAX);
+        let sw = pen.script_word();
+        w[sw] = b.to_bits();
+        w[sw + 1..sw + 1 + FLAGS].fill(0);
+        pen.on = p != 0.0;
+        pen.script = (b != 0.0).then(Script::default);
+    }
+
+    /// Records `token` as generated in this response (no effect when the penalty is off or the token is outside
+    /// vocabulary A, which the lm_head never produces), and in the text state of the script-switch penalty (the
+    /// flag of the next step).
+    pub fn penalty_add(&mut self, token: u32) {
+        let pen = &mut self.pen;
+        if let Some(h) = &mut pen.history {
+            h.push(token, bytes(&pen.text, token));
+            pen.set_dry(&[]);
+        }
+        if let Some(s) = &mut pen.script {
+            s.push(bytes(&pen.text, token));
+            pen.set_flags(&[]);
+        }
+        if pen.once == Some(token) && !pen.once_done {
+            // banned from now on: every row's flag, and the bitmap (so a mask that allows only it falls back to EOS)
+            pen.once_done = true;
+            pen.set_ban_flags(&[]);
+            let i = pen.rev[token as usize] as usize;
+            pen.words()[pen.ban_word() + 2 + FLAGS + i / 32] |= 1 << (i % 32);
+            pen.banned.push(i);
+        }
+        let pen = &self.pen;
+        if !pen.on {
+            return;
+        }
+        if let Some(&i) = pen.rev.get(token as usize) {
+            if i >= 0 {
+                let i = i as usize;
+                pen.words()[HEAD + i / 32] |= 1 << (i % 32);
+            }
+        }
+    }
+
+    /// Starts a response with the repetition guard `r` (engine/repeat.rs; off when the engine has no token texts):
+    /// the DRY penalty on its tokens and the history the loop stop ([`Engine::looped`]) checks.
+    pub fn repeat_reset(&mut self, r: Repeat) {
+        let pen = &mut self.pen;
+        let on = r.on() && pen.text.is_some();
+        pen.repeat = r;
+        pen.history = on.then(History::default);
+        let dw = pen.dry_word();
+        let w = pen.words();
+        w[dw] = (on && r.dry()) as u32;
+        w[dw + 1..dw + 1 + FLAGS].fill(0);
+    }
+
+    /// The loop stop: Some(description: the pattern's length and repeats, not its text, which is the user's) when the
+    /// response ends in a pattern repeated `Repeat::loop_stop` times (engine/repeat.rs).
+    pub fn looped(&self) -> Option<String> {
+        let pen = &self.pen;
+        let p = pen.history.as_ref()?.looped(pen.repeat.loop_stop)?;
+        Some(format!("{p}-token pattern repeated {} times", pen.repeat.loop_stop))
+    }
+
+    /// Starts a response whose tokens may not include `ids` (every step), nor `once` after it was generated
+    /// (probability 0, greedy and sampled; EOS is never banned). Empty and None: nothing banned (the kernels' previous
+    /// path).
+    pub fn ban_set(&mut self, ids: &[u32], once: Option<u32>) {
+        let pen = &mut self.pen;
+        let bw = pen.ban_word();
+        let idx = |t: u32| pen.rev.get(t as usize).copied().filter(|&i| i >= 0 && i as usize != pen.eos);
+        let once_i = once.and_then(idx);
+        let new: Vec<usize> = ids.iter().filter_map(|&t| idx(t)).map(|i| i as usize).collect();
+        let w = pen.words();
+        let map = &mut w[bw + 2 + FLAGS..];
+        for &i in &pen.banned {
+            map[i / 32] &= !(1 << (i % 32));
+        }
+        for &i in &new {
+            map[i / 32] |= 1 << (i % 32);
+        }
+        w[bw] = (!new.is_empty() || once_i.is_some()) as u32;
+        w[bw + 1] = once_i.map_or(u32::MAX, |i| i as u32);
+        w[bw + 2..bw + 2 + FLAGS].fill(0);
+        pen.banned = new;
+        pen.once = once_i.and(once);
+        pen.once_done = false;
+    }
+
+    /// Constrained decoding: only the token ids set in `allowed` (bit t % 32 of word t / 32) may be chosen by the next
+    /// step (greedy or sampled); `None`: any token. Converted here to a bitmap over vocabulary A (~0.07 ms); if it
+    /// allows no vocabulary-A token that is not banned ([`Engine::ban_set`]), EOS is allowed instead.
+    pub fn mask_set(&mut self, allowed: Option<&[u32]>) {
+        let pen = &self.pen;
+        let (base, n) = (HEAD + pen.words, pen.words);
+        let ban = pen.ban_word() + 2 + FLAGS;
+        let w = pen.words();
+        let Some(a) = allowed else {
+            w[base] = 0;
+            return;
+        };
+        let (head, tail) = w.split_at_mut(ban);
+        let m = &mut head[base + 1..base + 1 + n];
+        let mut any = 0;
+        for ((word, ids), &banned) in m.iter_mut().zip(pen.vmap.chunks(32)).zip(&tail[..n]) {
+            // branch-free (~70 µs for the whole vocabulary)
+            let mut bits = 0u32;
+            for (j, &t) in ids.iter().enumerate() {
+                let t = t as u32;
+                bits |= ((a.get(t as usize / 32).copied().unwrap_or(0) >> (t % 32)) & 1) << j;
+            }
+            *word = bits;
+            any |= bits & !banned;
+        }
+        if any == 0 {
+            m[pen.eos / 32] |= 1 << (pen.eos % 32);
+        }
+        w[base] = 1;
+    }
+
+    /// The presence penalty set by [`Engine::penalty_reset`].
+    pub fn penalty(&self) -> f32 {
+        f32::from_bits(self.pen.words()[0])
+    }
+
+    /// Verify drafts: row m of the next verify pass also penalizes `drafts[..m]` (the inputs of rows 1..=m), and its
+    /// script-switch flag is the one after them. Empty for verify passes over prompt tokens.
+    pub(crate) fn penalty_drafts(&mut self, drafts: &[u32]) {
+        let pen = &self.pen;
+        pen.set_flags(drafts);
+        pen.set_ban_flags(drafts);
+        pen.set_dry(drafts);
+        let w = pen.words();
+        w[1..HEAD].fill(u32::MAX);
+        if !pen.on {
+            return;
+        }
+        for (e, &d) in drafts.iter().take(MAX_DRAFTS).enumerate() {
+            w[1 + e] = match pen.rev.get(d as usize) {
+                Some(&i) if i >= 0 => i as u32,
+                _ => u32::MAX,
+            };
+        }
+    }
+}

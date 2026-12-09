@@ -1,0 +1,602 @@
+//! `micrinf download`: a model's Hugging Face repository into `<home>/models/<name>` over plain HTTPS. `--repo`
+//! takes one of the published models (`brand::MODELS`), the default model if not given.
+//!
+//! The file list comes from the Hugging Face API (`<endpoint>/api/models/<repo>/tree/main?recursive=1`, following
+//! `Link: rel="next"` pages); each file from `<endpoint>/<repo>/resolve/main/<path>`. Files are written to
+//! `<path>.part` and renamed when complete, so an interrupted download resumes with a Range request. Files over
+//! 256 MB are fetched in 64 MB ranges written at their offsets of a preallocated `.part`, the finished ranges listed
+//! in `<path>.part.ranges` for resuming; the `--jobs` connections are shared by these ranges and the smaller files
+//! (one request each). A complete file (same size) is skipped; a new download is checked against the size and, for
+//! LFS files, the SHA-256 the API gives. Free disk space is checked first. A token comes from `HF_TOKEN` or
+//! `$HF_HOME/token` (`~/.cache/huggingface/token`, what `hf auth login` writes); `HF_ENDPOINT` overrides
+//! `https://huggingface.co`.
+//! `--json` prints progress as JSON lines on stdout (for the Mac app).
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+
+use micrinf_server::brand;
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct DownloadArgs {
+    /// The model: one of the published models
+    #[arg(long, default_value = brand::MODEL_REPO, value_parser = known_repos())]
+    pub repo: String,
+    /// Target directory [default: ~/.micrinf/models/<repo name>, or $MICRINF_HOME/models/<repo name>]
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Connections at the same time: whole files, and 64 MB ranges of files over 256 MB
+    #[arg(long, default_value_t = 8)]
+    pub jobs: usize,
+    /// Range size in bytes; files over 4 ranges are fetched in ranges (for tests)
+    #[arg(long, default_value_t = 64 << 20, value_parser = clap::value_parser!(u64).range(1..), hide = true)]
+    pub range_size: u64,
+    /// Only these files (an exact path, or a directory prefix ending in /); repeatable
+    #[arg(long)]
+    pub include: Vec<String>,
+    /// Progress as JSON lines on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn known_repos() -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(
+        brand::MODELS.iter().map(|(repo, about)| clap::builder::PossibleValue::new(*repo).help(*about)),
+    )
+}
+
+/// `<home>/models/<repo name>`
+fn default_dir(repo: &str) -> PathBuf {
+    micrinf_server::daemon::home_dir().join("models").join(repo.rsplit('/').next().unwrap_or(repo))
+}
+
+struct RemoteFile {
+    path: String,
+    size: u64,
+    /// LFS files: the SHA-256 of the content
+    sha256: Option<String>,
+}
+
+fn endpoint() -> String {
+    std::env::var("HF_ENDPOINT").ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "https://huggingface.co".into())
+}
+
+/// `HF_TOKEN`, else the token file of the Hugging Face CLI.
+fn token() -> Option<String> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    env("HF_TOKEN").or_else(|| {
+        let hf_home = env("HF_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface")))?;
+        std::fs::read_to_string(hf_home.join("token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    })
+}
+
+/// Percent-encodes a repository path for a URL (keeps `/`).
+fn url_path(p: &str) -> String {
+    p.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+struct Hf {
+    client: reqwest::Client,
+    base: String,
+    token: Option<String>,
+    repo: String,
+}
+
+impl Hf {
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        let r = self.client.get(url);
+        match &self.token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<RemoteFile>> {
+        let mut url = format!("{}/api/models/{}/tree/main?recursive=1", self.base, self.repo);
+        let mut files = vec![];
+        loop {
+            let r = self.get(&url).send().await.with_context(|| format!("listing {}", self.repo))?;
+            match r.status().as_u16() {
+                200 => {}
+                401 | 403 | 404 => bail!(
+                    "{} is not accessible ({}): if it is private, set HF_TOKEN or log in with `hf auth login`",
+                    self.repo,
+                    r.status()
+                ),
+                _ => bail!("listing {}: {}", self.repo, r.status()),
+            }
+            let next = r.headers().get("link").and_then(|l| l.to_str().ok()).and_then(next_link);
+            let page: Vec<Value> = r.json().await.context("the file list")?;
+            for e in page.iter().filter(|e| e["type"] == "file") {
+                let path = e["path"].as_str().ok_or_else(|| anyhow!("file without a path"))?.to_string();
+                let size = e["size"].as_u64().ok_or_else(|| anyhow!("{path}: no size"))?;
+                files.push(RemoteFile { path, size, sha256: e["lfs"]["oid"].as_str().map(str::to_string) });
+            }
+            match next {
+                Some(n) => url = n,
+                None => return Ok(files),
+            }
+        }
+    }
+}
+
+/// The `rel="next"` URL of a Link header.
+fn next_link(h: &str) -> Option<String> {
+    h.split(',').find(|p| p.contains("rel=\"next\"")).and_then(|p| Some(p[p.find('<')? + 1..p.find('>')?].to_string()))
+}
+
+/// Free bytes on the file system of `dir` (or of its nearest existing ancestor).
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let p = dir.ancestors().find(|p| p.exists())?;
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: statvfs fills `s` for a NUL-terminated path
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize)
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_owned();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
+fn len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// `<file>.part.ranges`: the finished ranges of a ranged `.part`, a header line, then one range index per line.
+fn ranges_path(part: &Path) -> PathBuf {
+    let mut p = part.as_os_str().to_owned();
+    p.push(".ranges");
+    PathBuf::from(p)
+}
+
+fn ranges_header(size: u64, step: u64) -> String {
+    format!("micrinf-ranges {size} {step}")
+}
+
+/// Whether a file is fetched in ranges of `step` bytes.
+fn ranged(size: u64, step: u64) -> bool {
+    size > 4 * step
+}
+
+/// Bytes `start..end` of range `i`.
+fn span(i: usize, size: u64, step: u64) -> (u64, u64) {
+    (i as u64 * step, ((i as u64 + 1) * step).min(size))
+}
+
+/// The finished ranges of a ranged `.part`: those its `.ranges` list gives, or, without a list (a `.part` of a
+/// single-stream download, contiguous from 0), those its length covers. A list for another size or range size
+/// counts nothing as done.
+fn done_ranges(part: &Path, size: u64, step: u64) -> Vec<bool> {
+    let (n, have) = (size.div_ceil(step) as usize, len(part));
+    let fits = |i: usize| span(i, size, step).1 <= have;
+    let mut done = vec![false; n];
+    match std::fs::read_to_string(ranges_path(part)) {
+        Ok(list) => {
+            // whole lines only (an append cut short is not a range)
+            let mut lines = list.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n'));
+            if lines.next() == Some(ranges_header(size, step).as_str()) {
+                for i in lines.filter_map(|l| l.parse::<usize>().ok()).filter(|&i| i < n && fits(i)) {
+                    done[i] = true;
+                }
+            }
+        }
+        Err(_) => done.iter_mut().enumerate().for_each(|(i, d)| *d = fits(i)),
+    }
+    done
+}
+
+/// Bytes of a file already downloaded into its `.part`.
+fn have_bytes(part: &Path, size: u64, step: u64) -> u64 {
+    if !ranged(size, step) {
+        return len(part).min(size);
+    }
+    let done = done_ranges(part, size, step);
+    (0..done.len()).filter(|&i| done[i]).map(|i| span(i, size, step)).map(|(a, b)| b - a).sum()
+}
+
+struct Progress {
+    done: AtomicU64,
+    files_done: AtomicUsize,
+    json: bool,
+}
+
+impl Progress {
+    fn event(&self, v: Value) {
+        if self.json {
+            println!("{v}");
+        }
+    }
+}
+
+/// An HTTP status of a file download.
+#[derive(Debug)]
+struct HttpStatus(u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// A response body that ended before the requested range did.
+#[derive(Debug)]
+struct ShortBody;
+
+impl std::fmt::Display for ShortBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the response ended early")
+    }
+}
+
+impl std::error::Error for ShortBody {}
+
+/// Network errors, bodies that end early and HTTP 429 / 5xx are worth another attempt.
+fn retryable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some()
+        || e.downcast_ref::<ShortBody>().is_some()
+        || e.downcast_ref::<HttpStatus>().is_some_and(|s| s.0 == 429 || s.0 >= 500)
+}
+
+/// After a failed request: waits 2, 4, then 6 s if the error is worth retrying, else (or after 3 retries) returns it.
+async fn backoff(e: anyhow::Error, attempt: &mut u64, path: &str, prog: &Progress) -> Result<()> {
+    if *attempt >= 3 || !retryable(&e) {
+        return Err(e);
+    }
+    *attempt += 1;
+    prog.event(json!({"event": "retry", "path": path, "error": format!("{e:#}")}));
+    tokio::time::sleep(Duration::from_secs(2 * *attempt)).await;
+    Ok(())
+}
+
+/// Downloads one file (resuming its `.part`), checks it, renames it into place. Each request takes one of the
+/// `pool`'s connections; network errors and HTTP 429 / 5xx are retried.
+async fn fetch(hf: &Hf, dir: &Path, f: &RemoteFile, step: u64, pool: &Semaphore, prog: &Progress) -> Result<()> {
+    let dest = dir.join(&f.path);
+    let part = part_path(&dest);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let url = format!("{}/{}/resolve/main/{}", hf.base, hf.repo, url_path(&f.path));
+    if ranged(f.size, step) {
+        fetch_ranges(hf, &url, f, &part, step, pool, prog).await.with_context(|| f.path.clone())?;
+    } else {
+        let mut attempt = 0;
+        loop {
+            let r = {
+                let _conn = pool.acquire().await?;
+                fetch_rest(hf, &url, &part, len(&part).min(f.size), f.size, prog).await
+            };
+            match r {
+                Ok(()) => break,
+                Err(e) => backoff(e, &mut attempt, &f.path, prog).await.with_context(|| f.path.clone())?,
+            }
+        }
+    }
+    let got = len(&part);
+    if got != f.size {
+        bail!("{}: {got} bytes, expected {}", f.path, f.size);
+    }
+    if let Some(want) = &f.sha256 {
+        let p = part.clone();
+        let sum = tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut h = Sha256::new();
+            std::io::copy(&mut std::fs::File::open(&p)?, &mut h)?;
+            Ok(format!("{:x}", h.finalize()))
+        })
+        .await??;
+        if &sum != want {
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(ranges_path(&part));
+            bail!("{}: SHA-256 mismatch (got {sum}, expected {want}); the partial file was removed, run again", f.path);
+        }
+    }
+    // the list goes first: a full-length .part without one counts as complete, and is checked again
+    let _ = std::fs::remove_file(ranges_path(&part));
+    std::fs::rename(&part, &dest).with_context(|| format!("renaming {}", part.display()))?;
+    prog.files_done.fetch_add(1, Ordering::Relaxed);
+    prog.event(json!({"event": "file", "path": f.path, "size": f.size}));
+    Ok(())
+}
+
+/// Fetches the missing ranges of a large file at their offsets of its preallocated `.part`, each finished range
+/// added to the `.ranges` list. A range is retried (from where its last attempt stopped); one that keeps failing fails
+/// the file.
+async fn fetch_ranges(
+    hf: &Hf,
+    url: &str,
+    f: &RemoteFile,
+    part: &Path,
+    step: u64,
+    pool: &Semaphore,
+    prog: &Progress,
+) -> Result<()> {
+    let done = done_ranges(part, f.size, step);
+    // the list before the full length: a full-length .part without a list would count as complete
+    let list_path = ranges_path(part);
+    let mut list = ranges_header(f.size, step) + "\n";
+    for i in (0..done.len()).filter(|&i| done[i]) {
+        list += &format!("{i}\n");
+    }
+    std::fs::write(&list_path, list).with_context(|| format!("writing {}", list_path.display()))?;
+    let out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(part)?;
+    out.set_len(f.size)?;
+    let list = std::fs::OpenOptions::new().append(true).open(&list_path)?;
+    let (out, list) = (&out, &list);
+    let todo = (0..done.len()).filter(|&i| !done[i]).map(|i| async move {
+        let (start, end) = span(i, f.size, step);
+        let (mut at, mut attempt) = (start, 0);
+        loop {
+            let from = at;
+            let r = {
+                let _conn = pool.acquire().await?;
+                get_range(hf, url, out, &mut at, end, prog).await
+            };
+            match r {
+                Ok(()) => break,
+                Err(e) => {
+                    if at > from {
+                        attempt = 0; // it got somewhere: a fresh set of retries
+                    }
+                    let e = e.context(format!("bytes {start}-{}", end - 1));
+                    backoff(e, &mut attempt, &f.path, prog).await?;
+                }
+            }
+        }
+        // one short append per range (O_APPEND: lines of concurrent ranges do not mix)
+        let mut list = list;
+        list.write_all(format!("{i}\n").as_bytes())?;
+        anyhow::Ok(())
+    });
+    futures_util::future::try_join_all(todo).await?;
+    Ok(())
+}
+
+/// Writes bytes `*at..end` of `url` at their offsets in `out`, advancing `*at`. Redirects (to the CDN) are followed
+/// with the Range header kept.
+async fn get_range(hf: &Hf, url: &str, out: &std::fs::File, at: &mut u64, end: u64, prog: &Progress) -> Result<()> {
+    let r = hf.get(url).header("range", format!("bytes={}-{}", *at, end - 1)).send().await?;
+    match r.status().as_u16() {
+        206 => {}
+        200 => bail!("the server ignored the Range request"),
+        s => return Err(HttpStatus(s).into()),
+    }
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        if *at + chunk.len() as u64 > end {
+            bail!("the server sent more than the requested range");
+        }
+        // a positional write into the page cache: short enough to do on the runtime's thread
+        out.write_all_at(&chunk, *at)?;
+        *at += chunk.len() as u64;
+        prog.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+    if *at < end {
+        return Err(ShortBody.into());
+    }
+    Ok(())
+}
+
+/// Appends bytes `have..size` of `url` to `part` (from 0 if the server ignores the range).
+async fn fetch_rest(hf: &Hf, url: &str, part: &Path, have: u64, size: u64, prog: &Progress) -> Result<()> {
+    if have == size {
+        return Ok(());
+    }
+    let mut req = hf.get(url);
+    if have > 0 {
+        req = req.header("range", format!("bytes={have}-"));
+    }
+    let r = req.send().await?;
+    let append = match r.status().as_u16() {
+        206 => true,
+        200 => false,
+        s => return Err(HttpStatus(s).into()),
+    };
+    let mut out =
+        tokio::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(part).await?;
+    if !append {
+        // the server sent the whole file: count the bytes of the old .part as not done
+        prog.done.fetch_sub(have, Ordering::Relaxed);
+    }
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        out.write_all(&chunk).await?;
+        prog.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+    out.flush().await?;
+    Ok(())
+}
+
+pub fn run(a: DownloadArgs) -> Result<()> {
+    tokio::runtime::Runtime::new()?.block_on(download(a))
+}
+
+async fn download(a: DownloadArgs) -> Result<()> {
+    let dir = a.dir.clone().unwrap_or_else(|| default_dir(&a.repo));
+    let hf = Hf {
+        client: reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build()?,
+        base: endpoint(),
+        token: token(),
+        repo: a.repo.clone(),
+    };
+    let prog = Arc::new(Progress { done: AtomicU64::new(0), files_done: AtomicUsize::new(0), json: a.json });
+    let r = download_into(&hf, &dir, &a, &prog).await;
+    if let Err(e) = &r {
+        prog.event(json!({"event": "error", "message": format!("{e:#}")}));
+    }
+    r
+}
+
+async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progress>) -> Result<()> {
+    let wanted = |p: &str| {
+        a.include.is_empty() || a.include.iter().any(|i| p == i || (i.ends_with('/') && p.starts_with(i.as_str())))
+    };
+    let files: Vec<RemoteFile> = hf.list().await?.into_iter().filter(|f| wanted(&f.path)).collect();
+    if files.is_empty() {
+        bail!("no files to download");
+    }
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    // bytes already here: complete files, and the .part of the others
+    let (mut have, mut todo) = (0u64, vec![]);
+    for f in files {
+        let dest = dir.join(&f.path);
+        if len(&dest) == f.size && dest.is_file() {
+            have += f.size;
+        } else {
+            have += have_bytes(&part_path(&dest), f.size, a.range_size);
+            todo.push(f);
+        }
+    }
+    let need = total - have;
+    if let Some(free) = free_bytes(dir) {
+        let margin = 1 << 30;
+        if free < need + margin {
+            bail!(
+                "not enough disk space in {}: {:.1} GB needed (+1 GB margin), {:.1} GB free",
+                dir.display(),
+                gb(need),
+                gb(free)
+            );
+        }
+    }
+    let n_files = todo.len();
+    prog.done.store(have, Ordering::Relaxed);
+    prog.event(json!({"event": "start", "dir": dir, "files": n_files, "total": total, "have": have}));
+    if !prog.json {
+        println!("{} -> {}", hf.repo, dir.display());
+        println!("{n_files} files to download, {:.1} GB ({:.1} GB already here)", gb(need), gb(have));
+    }
+    let ticker = {
+        let prog = prog.clone();
+        tokio::spawn(async move {
+            let (t0, start) = (Instant::now(), prog.done.load(Ordering::Relaxed));
+            let every = Duration::from_secs(if prog.json { 1 } else { 5 });
+            loop {
+                tokio::time::sleep(every).await;
+                let done = prog.done.load(Ordering::Relaxed);
+                let rate = (done.saturating_sub(start)) as f64 / t0.elapsed().as_secs_f64();
+                let files_done = prog.files_done.load(Ordering::Relaxed);
+                prog.event(json!({"event": "progress", "done": done, "total": total, "bytes_per_s": rate as u64, "files_done": files_done, "files": n_files}));
+                if !prog.json {
+                    let eta = if rate > 0.0 {
+                        format!(" · {:.0} min left", (total - done.min(total)) as f64 / rate / 60.0)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {:.1} / {:.1} GB · {:.0} MB/s · {files_done}/{n_files} files{eta}",
+                        gb(done),
+                        gb(total),
+                        rate / 1e6
+                    );
+                }
+            }
+        })
+    };
+    // every file at once, each request waiting for one of the --jobs connections (in order: fair semaphore)
+    let pool = Semaphore::new(a.jobs.max(1));
+    let results =
+        futures_util::future::join_all(todo.iter().map(|f| fetch(hf, dir, f, a.range_size, &pool, prog))).await;
+    ticker.abort();
+    if let Some(e) = results.into_iter().find_map(|r| r.err()) {
+        return Err(e);
+    }
+    prog.event(json!({"event": "done", "dir": dir, "total": total}));
+    if !prog.json {
+        println!("done: {} ({:.1} GB)", dir.display(), gb(total));
+    }
+    if a.include.is_empty() {
+        let report = micrinf_server::model::check_model(dir);
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+        if !report.errors.is_empty() {
+            bail!("the downloaded model does not pass the checks:\n  {}", report.errors.join("\n  "));
+        }
+    }
+    Ok(())
+}
+
+fn gb(b: u64) -> f64 {
+    b as f64 / 1e9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(url_path("d4p-rows4/experts.bin"), "d4p-rows4/experts.bin");
+        assert_eq!(url_path("a b/ü.txt"), "a%20b/%C3%BC.txt");
+        let h = "<https://hf.co/api/x?cursor=abc>; rel=\"next\", <https://hf.co/api/x?p=0>; rel=\"prev\"";
+        assert_eq!(next_link(h).as_deref(), Some("https://hf.co/api/x?cursor=abc"));
+        assert_eq!(next_link("<https://x>; rel=\"prev\""), None);
+        assert_eq!(part_path(Path::new("/a/b.bin")), PathBuf::from("/a/b.bin.part"));
+        assert!(free_bytes(Path::new("/tmp/does/not/exist")).unwrap() > 0);
+    }
+
+    /// The finished ranges of a `.part`: from its list, else (a single-stream `.part`) from its length, rounded down
+    /// to a range boundary.
+    #[test]
+    fn ranges() {
+        let dir = std::env::temp_dir().join(format!("micrinf-ranges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("x.bin.part");
+        assert_eq!(ranges_path(&part), dir.join("x.bin.part.ranges"));
+        assert!(!ranged(400, 100) && ranged(401, 100));
+        assert_eq!(span(4, 450, 100), (400, 450));
+        assert_eq!(done_ranges(&part, 450, 100), [false; 5]);
+        std::fs::write(&part, vec![0u8; 250]).unwrap();
+        assert_eq!(done_ranges(&part, 450, 100), [true, true, false, false, false]);
+        assert_eq!(have_bytes(&part, 450, 100), 200);
+        assert_eq!(have_bytes(&part, 400, 100), 250); // not ranged: the length
+        std::fs::write(&part, vec![0u8; 450]).unwrap();
+        assert_eq!(done_ranges(&part, 450, 100), [true; 5]);
+        // a list: its ranges (an unfinished last line is ignored), none for another size or range size
+        std::fs::write(ranges_path(&part), format!("{}\n1\n4\n3\n2", ranges_header(450, 100))).unwrap();
+        assert_eq!(done_ranges(&part, 450, 100), [false, true, false, true, true]);
+        assert_eq!(have_bytes(&part, 450, 100), 250);
+        assert_eq!(done_ranges(&part, 450, 90), [false; 5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--repo` takes the published models only; the default folder is named after the repository.
+    #[test]
+    fn repo_choice() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct T {
+            #[command(flatten)]
+            a: DownloadArgs,
+        }
+        assert_eq!(T::parse_from(["t"]).a.repo, brand::MODEL_REPO);
+        let four = "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac";
+        assert_eq!(T::parse_from(["t", "--repo", four]).a.repo, four);
+        assert!(T::try_parse_from(["t", "--repo", "someone/other-model"]).is_err());
+        assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
+        assert_eq!(default_dir(four).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-4bit-Mac");
+    }
+}

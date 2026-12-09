@@ -1,0 +1,85 @@
+Micrinf
+Copyright 2026 The Micrinf Authors (see AUTHORS)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE). It was developed with assistance
+from Claude (Anthropic).
+
+--------------------------------------------------------------------------------------------------------------------
+Apple MLX (MIT License)
+--------------------------------------------------------------------------------------------------------------------
+
+Micrinf does not use MLX at run time, but its Metal kernels were developed against MLX
+(https://github.com/ml-explore/mlx) as the numerical reference, and some of them contain code from MLX:
+
+Included verbatim:
+  crates/micrinf-engine/kernels/nax.metal
+      the MLX steel NAX header (mlx/backend/metal/kernels/steel/gemm/nax.h of MLX 0.32, with its includes inlined)
+
+Ported from MLX kernels, keeping MLX's arithmetic order so that results are bit-identical (each file carries the
+MLX copyright and license notice below):
+  crates/micrinf-engine/kernels/deltanet.metal       Gated DeltaNet decode step (gated_delta_update semantics,
+                                                     utils.h log1p)
+  crates/micrinf-engine/kernels/lmhead.metal         INT8 rows in qmv_fast arithmetic order (quantized.h)
+  crates/micrinf-engine/kernels/engine_header.metal      unary functors (unary_ops.h), qmv_fast pieces (quantized.h),
+                                                     Hadamard radix (hadamard.h), GEMV tiles (gemv.h), rms_single_row
+  crates/micrinf-engine/kernels/qmv.metal            affine quantized matrix-vector product (quantized.h qmv_fast)
+  crates/micrinf-engine/kernels/gemv.metal           fp16 GEMV (gemv.h GEMVKernel), dot product order
+  crates/micrinf-engine/kernels/attn.metal           one-query attention (sdpa_vector.h), Hadamard transform, RoPE
+  crates/micrinf-engine/kernels/norm.metal           RMSNorm (rms_norm.metal), RoPE (rope.metal)
+  crates/micrinf-engine/kernels/misc.metal           affine quantize / dequantize (quantized.h), argmax order
+  crates/micrinf-engine/kernels/prefill_header.metal      NAX quantized matmul loop (quantized_nax.h
+                                                     qmm_t_nax_staged_impl), log1p (utils.h), steel attention NAX ops
+  crates/micrinf-engine/kernels/prefill_gemm.metal        INT8 GEMM on the NAX tiles (affine_qmm_t_nax)
+  crates/micrinf-engine/kernels/prefill_attn.metal        prefill attention (steel_attention_nax.h attention_nax_dsplit)
+  crates/micrinf-engine/kernels/prefill_gdn.metal         chunked gated delta rule (gated_delta_nax_ops.h,
+                                                     gated_delta_fused_nax)
+  crates/micrinf-engine/kernels/prefill_glue.metal        hadamard_n (hadamard.h), gemm_thin_nax
+                                                     (steel_gemm_thin_nax.h), softmax order
+  crates/micrinf-engine/kernels/mtp_header.metal          qmv_fast / gemv / unary pieces (copies for the MTP kernels)
+  crates/micrinf-engine/kernels/mtp_kernels.metal         MTP head kernels (RMSNorm, qmv_fast, gemv, RoPE, sdpa_vector,
+                                                     affine quantize / dequantize)
+  crates/micrinf-engine/kernels/verify.metal              multi-row qmv_fast / gemv for the speculative verify pass
+  crates/micrinf-engine/kernels/longctx_header.metal      Sigmoid functor, simdgroup MMA fragment layout (steel mma.h)
+
+The trellis expert kernels (kernels/trellis.metal) and the long-context kernels (kernels/longctx_prefill.metal)
+are Micrinf's own code; kGroupedNax2 and kLcPfScoreNax use the NAX tile types of nax.metal.
+
+MIT License
+
+Copyright © 2023 Apple Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------------------------------------------
+Trellis quantization
+--------------------------------------------------------------------------------------------------------------------
+
+The trellis (bitshift-trellis code) quantization of the routed expert weights, decoded on the fly by the expert
+kernels, follows the QTIP / QuIP# line of work ("QuIP#: Even Better LLM Quantization with Hadamard Incoherence and
+Lattice Codebooks", 2024; "QTIP: Quantization with Trellises and Incoherence Processing", 2024). No code from those
+projects is included.
+
+--------------------------------------------------------------------------------------------------------------------
+Model
+--------------------------------------------------------------------------------------------------------------------
+
+Micrinf runs Qwen4-35B-A3B (Qwen team, Alibaba Cloud; https://huggingface.co/Qwen/Qwen4-35B-A3B) in the quantized
+format published as Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac. The model weights are not part of this repository and
+are distributed under their own license. The test fixtures in crates/micrinf-server/tests/fixtures/model (the model's
+tokenizer, gzip-compressed, and its chat template) come from that model and are covered by the model's license.

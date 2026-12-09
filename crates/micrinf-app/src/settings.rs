@@ -1,0 +1,781 @@
+//! App settings (`~/.micrinf/app.json`, or `$MICRINF_APP_SETTINGS`; read from the older
+//! `~/Library/Application Support/Micrinf/settings.json` until the first save): validation,
+//! the `serve` options they turn into, and the memory estimate shown next to the context size.
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+/// The server's defaults (micrinf-server `brand.rs` / `cli/serve.rs`).
+pub const DEFAULT_CONTEXT: usize = 65536;
+pub const MAX_CONTEXT_LIMIT: usize = 1 << 20;
+/// Not 8080 (Zed takes a server on :8080 for llama.cpp); settings saved before carry 8080 and move to this.
+pub const DEFAULT_PORT: u16 = 8484;
+const OLD_DEFAULT_PORT: u16 = 8080;
+/// Bumped when a saved default changes meaning: 2 = the port default moved from 8080 to 8484.
+pub const SETTINGS_VERSION: u32 = 2;
+/// effort choices (sent as reasoning_effort none / low / high / xhigh)
+pub const EFFORTS: &[&str] = &["off", "low", "high", "xhigh"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Sampling {
+    /// "auto" (the model's defaults, chosen by the server per effort) or "manual"
+    pub mode: String,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub presence_penalty: f64,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Sampling { mode: "auto".into(), temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub model_dir: Option<String>,
+    pub max_context: usize,
+    pub effort: String,
+    pub sampling: Sampling,
+    pub max_tokens: u32,
+    /// "int8" or "f16"
+    pub kv_cache: String,
+    pub port: u16,
+    /// empty = no key
+    pub api_key: String,
+    /// on quit, for a server the app started: "ask", "keep" or "stop"
+    pub on_quit: String,
+    /// `micrinf start` in a terminal opens this app as a menu bar item only (read by the CLI too)
+    pub menubar_with_cli: bool,
+    /// summarize the conversation before a message that would take it over [`crate::chat::COMPACT_AT`] of the context
+    pub auto_compact: bool,
+    /// see SETTINGS_VERSION (files without it are older)
+    pub settings_version: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            model_dir: None,
+            max_context: DEFAULT_CONTEXT,
+            // thinking off is the recommended default (fastest); chats can switch per chat
+            effort: "off".into(),
+            sampling: Sampling::default(),
+            max_tokens: 32768,
+            kv_cache: "int8".into(),
+            port: DEFAULT_PORT,
+            api_key: String::new(),
+            on_quit: "ask".into(),
+            menubar_with_cli: true,
+            auto_compact: true,
+            settings_version: SETTINGS_VERSION,
+        }
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// `~/.micrinf/app.json` (or `$MICRINF_APP_SETTINGS`).
+pub fn path() -> PathBuf {
+    match std::env::var_os("MICRINF_APP_SETTINGS").filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => home().join(".micrinf/app.json"),
+    }
+}
+
+/// Where earlier versions kept the settings (read once if the new file does not exist yet).
+fn old_path() -> Option<PathBuf> {
+    std::env::var_os("MICRINF_APP_SETTINGS")
+        .is_none()
+        .then(|| home().join("Library/Application Support/Micrinf/settings.json"))
+}
+
+/// Unreadable or partly invalid files fall back to the defaults field by field.
+pub fn load() -> Settings {
+    let mut s = load_raw();
+    if !EFFORTS.contains(&s.effort.as_str()) {
+        s.effort = if s.effort == "medium" { "high".into() } else { "off".into() };
+        // older files had medium (= high)
+    }
+    s
+}
+
+fn saved_json() -> Option<Value> {
+    let text =
+        std::fs::read_to_string(path()).ok().or_else(|| old_path().and_then(|p| std::fs::read_to_string(p).ok()));
+    text.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+}
+
+fn load_raw() -> Settings {
+    saved_json().map(|v| from_json(&v)).unwrap_or_default()
+}
+
+/// The port the settings file holds as a choice: `None` when there is no file, the file has no port, or it holds
+/// the old default 8080 from before `settings_version` 2. The Settings page then shows the attached server's port.
+pub fn explicit_port() -> Option<u16> {
+    explicit_port_in(&saved_json()?)
+}
+
+fn explicit_port_in(v: &Value) -> Option<u16> {
+    let port = v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())?;
+    let old = v.get("settings_version").and_then(|n| n.as_u64()).unwrap_or(0) < 2 && port == OLD_DEFAULT_PORT;
+    (!old).then_some(port)
+}
+
+/// The settings in a saved file, brought up to date.
+fn from_json(v: &Value) -> Settings {
+    let mut s = parse_lenient(v);
+    // the old default port, saved before it changed: take the new default
+    if v.get("settings_version").and_then(|n| n.as_u64()).unwrap_or(0) < 2 && s.port == OLD_DEFAULT_PORT {
+        s.port = DEFAULT_PORT;
+    }
+    s.settings_version = SETTINGS_VERSION;
+    s
+}
+
+fn parse_lenient(v: &Value) -> Settings {
+    serde_json::from_value(v.clone()).unwrap_or_else(|_| {
+        // keep the fields that parse
+        let mut s = serde_json::to_value(Settings::default()).unwrap();
+        if let (Some(o), Some(d)) = (v.as_object(), s.as_object_mut()) {
+            for (k, val) in o {
+                let mut probe = d.clone();
+                probe.insert(k.clone(), val.clone());
+                if serde_json::from_value::<Settings>(Value::Object(probe)).is_ok() {
+                    d.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        serde_json::from_value(s).unwrap_or_default()
+    })
+}
+
+pub fn save(s: &Settings) -> std::io::Result<()> {
+    let p = path();
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(s).unwrap_or_default())?;
+    std::fs::rename(tmp, p)
+}
+
+pub fn update(f: impl FnOnce(&mut Settings)) {
+    let mut s = load();
+    f(&mut s);
+    let _ = save(&s);
+}
+
+/// Field errors (`(field, message)`), empty when the settings are valid.
+pub fn validate(s: &Settings) -> Vec<(String, String)> {
+    let mut e: Vec<(String, String)> = vec![];
+    let mut err = |f: &str, m: String| e.push((f.to_string(), m));
+    if let Some(d) = s.model_dir.as_deref().filter(|d| !d.is_empty()) {
+        if !Path::new(d).is_dir() {
+            err("model_dir", format!("{d} is not a folder"));
+        }
+    }
+    // the memory check is made when the size is chosen (live change or the next start), not here
+    if !(4096..=MAX_CONTEXT_LIMIT).contains(&s.max_context) {
+        err("max_context", format!("must be between 4096 and {MAX_CONTEXT_LIMIT} tokens"));
+    }
+    if !EFFORTS.contains(&s.effort.as_str()) {
+        err("effort", "must be off, low, high or xhigh".into());
+    }
+    let sm = &s.sampling;
+    if !["auto", "manual"].contains(&sm.mode.as_str()) {
+        err("sampling.mode", "must be auto or manual".into());
+    }
+    if sm.mode == "manual" {
+        if !(0.0..=2.0).contains(&sm.temperature) {
+            err("sampling.temperature", "must be between 0 and 2".into());
+        }
+        if !(sm.top_p > 0.0 && sm.top_p <= 1.0) {
+            err("sampling.top_p", "must be greater than 0 and at most 1".into());
+        }
+        if !(1..=1000).contains(&sm.top_k) {
+            err("sampling.top_k", "must be between 1 and 1000".into());
+        }
+        if !(0.0..=2.0).contains(&sm.presence_penalty) {
+            err("sampling.presence_penalty", "must be between 0 and 2".into());
+        }
+    }
+    if s.max_tokens == 0 || s.max_tokens as usize >= s.max_context {
+        err("max_tokens", "must be at least 1 and less than the context size".into());
+    }
+    if !["int8", "f16"].contains(&s.kv_cache.as_str()) {
+        err("kv_cache", "must be int8 or f16".into());
+    }
+    if s.port < 1024 {
+        err("port", "must be between 1024 and 65535".into());
+    }
+    if !s.api_key.is_empty() && !s.api_key.chars().all(|c| c.is_ascii_graphic()) {
+        err("api_key", "only printable ASCII without spaces".into());
+    }
+    if !["ask", "keep", "stop"].contains(&s.on_quit.as_str()) {
+        err("on_quit", "must be ask, keep or stop".into());
+    }
+    e
+}
+
+/// Settings that only take effect when the server (re)starts (the context size also changes live, see
+/// `daemon::set_context`).
+pub const RESTART_FIELDS: &[&str] = &["model_dir", "max_context", "kv_cache", "port", "api_key"];
+
+/// What a running server was started with, as far as the app knows.
+#[derive(Clone, Debug, Default)]
+pub struct Applied {
+    pub model_dir: Option<String>,
+    pub max_context: Option<usize>,
+    pub kv_cache: Option<String>,
+    pub port: Option<u16>,
+    pub api_key: Option<String>,
+}
+
+impl Applied {
+    /// The settings a server started now gets.
+    pub fn from_settings(s: &Settings, model: &Path) -> Applied {
+        Applied {
+            model_dir: Some(model.display().to_string()),
+            max_context: Some(s.max_context),
+            kv_cache: Some(s.kv_cache.clone()),
+            port: Some(s.port),
+            api_key: Some(s.api_key.clone()),
+        }
+    }
+
+    /// Restart fields whose setting differs from the running server (unknown values never differ).
+    pub fn differs(&self, s: &Settings) -> Vec<&'static str> {
+        let mut d = vec![];
+        let model = s.model_dir.clone().filter(|m| !m.is_empty());
+        if let (Some(a), Some(b)) = (&self.model_dir, &model) {
+            let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            if canon(a) != canon(b) {
+                d.push("model_dir");
+            }
+        }
+        if self.max_context.is_some_and(|c| c != s.max_context) {
+            d.push("max_context");
+        }
+        if self.kv_cache.as_ref().is_some_and(|k| *k != s.kv_cache) {
+            d.push("kv_cache");
+        }
+        if self.port.is_some_and(|p| p != s.port) {
+            d.push("port");
+        }
+        if self.api_key.as_ref().is_some_and(|k| *k != s.api_key) {
+            d.push("api_key");
+        }
+        d
+    }
+}
+
+/// `serve` options for the settings. MTP is always on from the app (the server's `--mtp 0` is left to experts);
+/// never `--skip-checks`.
+pub fn serve_args(s: &Settings) -> Vec<String> {
+    let mut a = vec![];
+    let mut push = |o: &str, v: String| {
+        a.push(o.to_string());
+        a.push(v);
+    };
+    push("--max-context", s.max_context.to_string());
+    push("--kv-cache", s.kv_cache.clone());
+    push("--port", s.port.to_string());
+    if !s.api_key.is_empty() {
+        push("--api-key", s.api_key.clone());
+    }
+    a
+}
+
+/// The request fields the settings add to every chat request.
+pub fn request_fields(s: &Settings) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("max_tokens".into(), json!(s.max_tokens));
+    if s.sampling.mode == "manual" {
+        let sm = &s.sampling;
+        m.insert("temperature".into(), json!(sm.temperature));
+        m.insert("top_p".into(), json!(sm.top_p));
+        m.insert("top_k".into(), json!(sm.top_k));
+        m.insert("presence_penalty".into(), json!(sm.presence_penalty));
+    }
+    m
+}
+
+/// Context sizes offered in Settings (64K, 128K, 256K, 512K, 1M), besides the largest for this Mac and a custom size.
+pub const CONTEXT_CHOICES: &[usize] = &[65536, 131072, 262144, 524288, 1 << 20];
+/// "Max for this Mac" in Settings is the largest size that fits, rounded down to a multiple of this.
+const MAC_MAX_STEP: u64 = 16384;
+/// GPU working set the server keeps free for other apps (micrinf-server `memory::GPU_MARGIN`).
+const GPU_MARGIN: u64 = 1_500_000_000;
+/// Physical memory the server keeps free for macOS and other apps (micrinf-server `memory::RAM_MARGIN`; it warns).
+const RAM_MARGIN: u64 = 6_000_000_000;
+/// A size that fits with less GPU memory than this to spare is "tight".
+const TIGHT_GPU: u64 = 1_000_000_000;
+/// Memory sizes Macs are sold with (GB), for "needs N GB or more".
+const MAC_MEMORY_GB: &[u64] = &[16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512];
+
+/// A context size typed by the user: a number of tokens with an optional K (1024) or M (1048576) suffix, e.g.
+/// "300K", "1M", "1.5M", "200000" (not range-checked).
+pub fn parse_context(text: &str) -> Option<usize> {
+    let t = text.trim().replace([',', '_', ' '], "");
+    let (num, unit) = match t.chars().last()?.to_ascii_uppercase() {
+        'K' => (&t[..t.len() - 1], 1024.0),
+        'M' => (&t[..t.len() - 1], 1048576.0),
+        _ => (t.as_str(), 1.0),
+    };
+    let n: f64 = num.parse().ok().filter(|n: &f64| n.is_finite() && *n >= 0.0)?;
+    Some((n * unit).round() as usize)
+}
+
+/// Weight sizes from the model folder (the published sizes of the model the folder is named after, else of the
+/// default model, when a file is missing), as micrinf-server `memory::Files` reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct Files {
+    experts: u64,
+    dense: u64,
+    lm4: u64,
+    mtp: u64,
+    ngram: u64,
+}
+
+impl Files {
+    pub fn read(model: Option<&Path>) -> Files {
+        let size =
+            |p: &str, dflt: u64| model.and_then(|m| std::fs::metadata(m.join(p)).ok()).map(|m| m.len()).unwrap_or(dflt);
+        let published = model.and_then(crate::daemon::known_model).unwrap_or(&crate::daemon::MODELS[0]);
+        Files {
+            experts: size("d4p-rows4/experts.bin", published.experts),
+            dense: size("dense-remote.safetensors", 3_277_197_792),
+            lm4: size("lm_head-q4.bin", 161_141_248),
+            mtp: size("mtp/mtp-int8.safetensors", 887_341_795),
+            ngram: size("ngram-tiers/resident.bin", 400_000_000) + size("ngram-tiers/resident-ids.npy", 12_500_128),
+        }
+    }
+
+    /// GPU bytes of the engine with MTP (micrinf-server `memory::estimate(..).gpu()`; KV bytes per token from
+    /// micrinf-engine `kv.rs`).
+    pub fn gpu(&self, context: usize, kv_cache: &str) -> u64 {
+        let kv: u64 = if kv_cache == "f16" { 25_728 } else { 15_168 };
+        let per_token = kv + 2048 + 1 + 8;
+        let cap = context.div_ceil(2048) * 2048;
+        self.experts + self.dense + self.lm4 + self.mtp + per_token * cap as u64
+    }
+
+    pub fn total(&self, context: usize, kv_cache: &str) -> u64 {
+        self.gpu(context, kv_cache) + self.ngram + 500_000_000
+    }
+
+    /// The server's memory check: the GPU part must fit in the working set minus the margin (`None`: unknown, so
+    /// not checked, as the server does without a Metal device).
+    pub fn fits(&self, context: usize, kv_cache: &str, working_set: Option<u64>) -> bool {
+        working_set.is_none_or(|ws| self.gpu(context, kv_cache) <= ws.saturating_sub(GPU_MARGIN))
+    }
+
+    /// Largest context (a multiple of 2048) that passes the check.
+    pub fn max_context(&self, kv_cache: &str, working_set: Option<u64>) -> Option<usize> {
+        let ws = working_set?;
+        let (mut lo, mut hi) = (0usize, MAX_CONTEXT_LIMIT / 2048);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.fits(mid * 2048, kv_cache, Some(ws)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Some(lo * 2048)
+    }
+}
+
+/// What this Mac offers: `MTLDevice.recommendedMaxWorkingSetSize` (what the server's check uses) and the physical
+/// memory (`hw.memsize`); `None` when unknown.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mac {
+    pub working_set: Option<u64>,
+    pub physical: Option<u64>,
+}
+
+impl Mac {
+    pub fn this() -> Mac {
+        Mac { working_set: working_set(), physical: physical_memory() }
+    }
+
+    fn physical_gb(&self) -> Option<u64> {
+        self.physical.map(|p| (p as f64 / (1u64 << 30) as f64).round() as u64)
+    }
+}
+
+/// One context size in Settings: its memory, the extra memory compared with the default, and whether it fits on this Mac
+/// (`tight`: it passes the check with little to spare; `needs_gb`: the smallest Mac memory it would fit in).
+pub fn context_option(context: usize, kv_cache: &str, files: &Files, mac: Mac) -> Value {
+    let gpu = files.gpu(context, kv_cache);
+    let total = files.total(context, kv_cache);
+    let fits = files.fits(context, kv_cache, mac.working_set);
+    let tight = fits
+        && (mac.working_set.is_some_and(|ws| gpu + TIGHT_GPU > ws.saturating_sub(GPU_MARGIN))
+            || mac.physical.is_some_and(|p| total > p.saturating_sub(RAM_MARGIN)));
+    // the working set grows with the memory (about 3/4 of it); scale this Mac's ratio
+    let needs_gb = (!fits).then(|| {
+        let ratio = match (mac.working_set, mac.physical) {
+            (Some(ws), Some(p)) if p > 0 => ws as f64 / p as f64,
+            _ => 0.75,
+        };
+        let mine = mac.physical_gb().unwrap_or(0);
+        MAC_MEMORY_GB.iter().copied().find(|g| *g > mine && ((g << 30) as f64 * ratio) as u64 >= gpu + GPU_MARGIN)
+    });
+    json!({
+        "context": context,
+        "total_bytes": total,
+        "extra_bytes": total as i64 - files.total(DEFAULT_CONTEXT, kv_cache) as i64,
+        "fits": fits,
+        "tight": tight,
+        "needs_gb": needs_gb.flatten(),
+    })
+}
+
+/// The context choices for Settings (and a custom size as typed, if any): each [`context_option`], the largest size
+/// that fits (and as "Max for this Mac", [`mac_max`]), and this Mac's memory.
+pub fn context_plan(kv_cache: &str, files: &Files, mac: Mac, custom: Option<&str>) -> Value {
+    let option = |c: usize| context_option(c, kv_cache, files, mac);
+    let (custom, custom_error) = match custom.map(str::trim).filter(|t| !t.is_empty()) {
+        None => (Value::Null, Value::Null),
+        Some(t) => match parse_context(t) {
+            Some(n) if (4096..=MAX_CONTEXT_LIMIT).contains(&n) => (option(n), Value::Null),
+            Some(_) => (Value::Null, json!("4K – 1M")),
+            None => (Value::Null, json!("e.g. 300K, 1M, 200000")),
+        },
+    };
+    let max_fits = files.max_context(kv_cache, mac.working_set);
+    json!({
+        "options": CONTEXT_CHOICES.iter().map(|c| option(*c)).collect::<Vec<_>>(),
+        "custom": custom,
+        "custom_error": custom_error,
+        "max_fits": max_fits,
+        "mac_max": mac_max(max_fits.map(|m| m as u64)),
+        "physical_gb": mac.physical_gb(),
+    })
+}
+
+/// The "Max for this Mac" choice: the largest size that fits, rounded down to a multiple of 16K (`None`: unknown).
+fn mac_max(max_fits: Option<u64>) -> Option<u64> {
+    max_fits.map(|m| m / MAC_MAX_STEP * MAC_MAX_STEP).filter(|m| *m > 0)
+}
+
+/// The running server's figures (`GET /engine/v1/context/plan`) in place of the app's for the sizes it lists: its own
+/// estimate, and whether a live change to the size fits (the peak while resizing, which the server checks), also for
+/// "Max for this Mac" (`max_context_fits`). The app's `needs_gb` stays for a size that fits neither way; `tight` also
+/// keeps the app's RAM check. Without a server the app's estimate stands, which is the server's start-up check
+/// (`max_context_fits_restart`).
+pub fn merge_server_plan(plan: &mut Value, server: &Value) {
+    let Some(cands) = server["candidates"].as_array() else { return };
+    let find = |n: u64| cands.iter().find(|c| c["max_context"].as_u64() == Some(n.div_ceil(2048) * 2048));
+    let base = find(DEFAULT_CONTEXT as u64).and_then(|c| c["total_bytes"].as_i64());
+    let available = server["available_bytes"].as_u64();
+    let apply = |o: &mut Value| {
+        let Some(c) = o["context"].as_u64().and_then(find) else { return };
+        if let (Some(t), Some(b)) = (c["total_bytes"].as_i64(), base) {
+            o["total_bytes"] = json!(t);
+            o["extra_bytes"] = json!(t - b);
+        }
+        let fits = c["fits"].as_bool().unwrap_or(true);
+        let peak = c["peak_bytes"].as_u64().unwrap_or(0);
+        let tight = o["tight"].as_bool().unwrap_or(false) || available.is_some_and(|a| peak + TIGHT_GPU > a);
+        o["tight"] = json!(fits && tight);
+        if fits {
+            o["needs_gb"] = Value::Null;
+        }
+        o["fits"] = json!(fits);
+    };
+    if let Some(opts) = plan["options"].as_array_mut() {
+        opts.iter_mut().for_each(apply);
+    }
+    if plan["custom"].is_object() {
+        apply(&mut plan["custom"]);
+    }
+    if let Some(m) = server["max_context_fits"].as_u64() {
+        plan["max_fits"] = json!(m);
+        plan["mac_max"] = json!(mac_max(Some(m)));
+    }
+    plan["source"] = json!("server");
+}
+
+/// Why the server would refuse this context at start-up (its memory check; it never gets `--skip-checks`), with
+/// the largest size that fits.
+pub fn context_refusal(context: usize, kv_cache: &str, files: &Files, ws: Option<u64>) -> Option<(String, usize)> {
+    if files.fits(context, kv_cache, ws) {
+        return None;
+    }
+    let max = files.max_context(kv_cache, ws).unwrap_or(0);
+    Some((format!("too large for this Mac's memory: at most {max} tokens with {kv_cache} KV"), max))
+}
+
+/// `MTLDevice.recommendedMaxWorkingSetSize` of this Mac (what the server's check uses), once.
+pub fn working_set() -> Option<u64> {
+    static WS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    use objc2_metal::MTLDevice;
+    *WS.get_or_init(|| objc2_metal::MTLCreateSystemDefaultDevice().map(|d| d.recommendedMaxWorkingSetSize()))
+}
+
+/// Memory estimate of the Metal engine for these settings (mirrors micrinf-server `src/memory.rs`), and the largest
+/// context that fits.
+pub fn estimate(s: &Settings, model: Option<&Path>) -> Value {
+    estimate_with(s, &Files::read(model), Mac::this())
+}
+
+fn estimate_with(s: &Settings, files: &Files, mac: Mac) -> Value {
+    json!({
+        "gpu_bytes": files.gpu(s.max_context, &s.kv_cache),
+        "total_bytes": files.total(s.max_context, &s.kv_cache),
+        "physical_bytes": mac.physical,
+        "working_set": mac.working_set,
+        "fits": files.fits(s.max_context, &s.kv_cache, mac.working_set),
+        "max_fits": files.max_context(&s.kv_cache, mac.working_set),
+    })
+}
+
+fn physical_memory() -> Option<u64> {
+    static MEM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEM.get_or_init(|| {
+        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_validate_and_args() {
+        let s = Settings::default();
+        assert!(validate(&s).is_empty(), "{:?}", validate(&s));
+        assert_eq!(serve_args(&s), ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484"]);
+        assert!(s.menubar_with_cli && s.auto_compact);
+        let s2 = Settings { api_key: "k".into(), ..s.clone() };
+        assert_eq!(
+            serve_args(&s2),
+            ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--api-key", "k"]
+        );
+    }
+
+    /// MTP is always on from the app: an older settings file with `"mtp": false` is read as on (the field is gone),
+    /// a server is never started with `--mtp 0`, and saving drops the field.
+    #[test]
+    fn mtp_is_always_on() {
+        let s = from_json(&json!({"mtp": false, "max_context": 262144, "auto_compact": false}));
+        assert_eq!(s.max_context, 262144, "the other fields are kept");
+        assert!(!s.auto_compact);
+        assert!(!serve_args(&s).iter().any(|a| a.contains("mtp")), "{:?}", serve_args(&s));
+        assert!(serde_json::to_value(&s).unwrap().get("mtp").is_none());
+        // the estimate includes the MTP head
+        let f = Files::read(None);
+        assert_eq!(f.gpu(131072, "int8") - f.gpu(0, "int8"), (15_168 + 2048 + 1 + 8) * 131072);
+        assert!(f.gpu(0, "int8") > f.experts + f.dense + f.lm4 + f.mtp - 1);
+        // a server that runs without MTP (started with --mtp 0 elsewhere) is not a restart difference
+        assert!(!RESTART_FIELDS.contains(&"mtp"));
+    }
+
+    #[test]
+    fn old_default_port_moves() {
+        let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+        // a file without a port (the older settings.json had only the model and effort)
+        assert_eq!(read(r#"{"model_dir": "/x", "effort": "off"}"#).port, 8484);
+        // an older file: 8080 was the default then
+        assert_eq!(read(r#"{"port": 8080, "max_context": 65536}"#).port, 8484);
+        assert_eq!(read(r#"{"port": 9000}"#).port, 9000);
+        // a current file keeps an explicit 8080
+        assert_eq!(read(r#"{"port": 8080, "settings_version": 2}"#).port, 8080);
+        assert!(!read(r#"{"menubar_with_cli": false}"#).menubar_with_cli);
+        assert_eq!(read(r#"{"port": 8080, "settings_version": 2}"#).settings_version, SETTINGS_VERSION);
+        // which ports were chosen (else the Settings page shows the attached server's)
+        let explicit = |text: &str| explicit_port_in(&serde_json::from_str(text).unwrap());
+        assert_eq!(explicit(r#"{"effort": "off"}"#), None);
+        assert_eq!(explicit(r#"{"port": 8080}"#), None);
+        assert_eq!(explicit(r#"{"port": 8080, "settings_version": 2}"#), Some(8080));
+        assert_eq!(explicit(r#"{"port": 9000}"#), Some(9000));
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let mut s = Settings::default();
+        s.max_context = 100;
+        s.sampling.mode = "manual".into();
+        s.sampling.top_p = 0.0;
+        s.port = 80;
+        s.api_key = "a b".into();
+        let fields: Vec<String> = validate(&s).into_iter().map(|(f, _)| f).collect();
+        for f in ["max_context", "sampling.top_p", "port", "api_key", "max_tokens"] {
+            assert!(fields.iter().any(|x| x == f), "{f} not in {fields:?}");
+        }
+    }
+
+    #[test]
+    fn restart_differences() {
+        let s = Settings::default();
+        let mut a = Applied::from_settings(&s, Path::new("/nonexistent/m"));
+        a.model_dir = None;
+        assert!(a.differs(&s).is_empty());
+        a.max_context = Some(131072);
+        a.port = Some(9000);
+        assert_eq!(a.differs(&s), ["max_context", "port"]);
+    }
+
+    /// a 32 GB M5 (recommendedMaxWorkingSetSize, micrinf-server memory.rs tests; hw.memsize)
+    const M5_32: Mac = Mac { working_set: Some(26_800_603_136), physical: Some(32 << 30) };
+
+    #[test]
+    fn published_model_limits() {
+        // the server's limit on a 32 GB M5 with INT8 KV and MTP (memory.rs: 253952; 8192 steps there)
+        let f = Files::read(None); // the published sizes
+        let with = f.max_context("int8", M5_32.working_set).unwrap();
+        assert!((253_952..253_952 + 8192).contains(&with), "{with}");
+        assert!(context_refusal(131072, "int8", &f, M5_32.working_set).is_none());
+        let (msg, max) = context_refusal(262144, "int8", &f, M5_32.working_set).unwrap();
+        assert_eq!(max, with);
+        assert!(msg.contains("too large"), "{msg}");
+        // unknown working set (no Metal device): not checked, as the server skips the check
+        assert!(context_refusal(1 << 20, "int8", &f, None).is_none());
+    }
+
+    /// The 4-bit model: its expert store (the other files and the 0.4 GB n-gram tier are the same), also before it is
+    /// downloaded.
+    #[test]
+    fn four_bit_model_estimate() {
+        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
+        let four = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-4bit-Mac")));
+        assert_eq!(three.experts, Files::read(None).experts);
+        assert_eq!(four.experts, 18_274_793_984);
+        assert_eq!((four.dense, four.ngram), (three.dense, three.ngram));
+        let s = Settings::default();
+        let gb = |f: &Files| f.total(s.max_context, &s.kv_cache) as f64 / 1e9;
+        assert!((gb(&four) - gb(&three) - 1.73).abs() < 0.01, "{} {}", gb(&three), gb(&four));
+        // the default (64K) and 128K still fit on a 32 GB M5
+        assert!(four.fits(s.max_context, &s.kv_cache, M5_32.working_set));
+        assert!(four.fits(131072, &s.kv_cache, M5_32.working_set));
+    }
+
+    #[test]
+    fn custom_context_parsing() {
+        assert_eq!(parse_context("300K"), Some(307_200));
+        assert_eq!(parse_context("300k"), Some(307_200));
+        assert_eq!(parse_context("1M"), Some(1 << 20));
+        assert_eq!(parse_context(" 1.5 M "), Some(1_572_864));
+        assert_eq!(parse_context("200000"), Some(200_000));
+        assert_eq!(parse_context("200,000"), Some(200_000));
+        assert_eq!(parse_context("256K"), Some(262_144));
+        for bad in ["", "K", "abc", "-5K", "1G", "12KM"] {
+            assert_eq!(parse_context(bad), None, "{bad}");
+        }
+    }
+
+    /// The Settings choices on a 32 GB M5 with the published model: the extra memory compared with the default (64K)
+    /// and the caution for the sizes that do not fit (README: 256K needs 36 GB, 512K 48 GB, 1M 64 GB), and the largest
+    /// for this Mac (240K); a custom size typed as text gets the same.
+    #[test]
+    fn context_plan_per_option() {
+        let f = Files::read(None);
+        let p = context_plan("int8", &f, M5_32, Some("300K"));
+        let o = p["options"].as_array().unwrap();
+        let ctx: Vec<u64> = o.iter().map(|x| x["context"].as_u64().unwrap()).collect();
+        assert_eq!(ctx, [65536, 131072, 262144, 524288, 1 << 20]);
+        let per_token = (15_168 + 2048 + 1 + 8) as i64;
+        let extra = |x: &Value| x["extra_bytes"].as_i64().unwrap();
+        assert_eq!(extra(&o[0]), 0);
+        assert_eq!(extra(&o[1]), per_token * 65536); // about 1.1 GB
+        assert_eq!(extra(&o[4]), per_token * ((1 << 20) - 65536)); // about 17.0 GB
+        let fit = |x: &Value| (x["fits"].as_bool().unwrap(), x["tight"].as_bool().unwrap(), x["needs_gb"].as_u64());
+        assert_eq!(fit(&o[0]), (true, false, None));
+        assert_eq!(fit(&o[1]), (true, false, None));
+        assert_eq!(fit(&o[2]), (false, false, Some(36)));
+        assert_eq!(fit(&o[3]), (false, false, Some(48)));
+        assert_eq!(fit(&o[4]), (false, false, Some(64)));
+        assert_eq!(p["physical_gb"], 32);
+        let max = p["max_fits"].as_u64().unwrap();
+        assert!((253_952..253_952 + 8192).contains(&max), "{max}");
+        // "Max for this Mac": rounded down to 16K
+        assert_eq!(p["mac_max"], 245_760);
+        assert!(context_plan("int8", &f, Mac::default(), None)["mac_max"].is_null());
+        // custom: parsed and estimated like the others
+        assert_eq!(p["custom"]["context"], 307_200);
+        assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
+        assert_eq!(context_plan("int8", &f, M5_32, Some("1M"))["custom"]["context"], 1 << 20);
+        let c = context_plan("int8", &f, M5_32, Some("180K"))["custom"].clone();
+        assert_eq!((c["context"].as_u64(), fit(&c)), (Some(184_320), (true, false, None)), "{c}");
+        // less than 1 GB of the GPU working set to spare: tight
+        let c = context_plan("int8", &f, M5_32, Some("200000"))["custom"].clone();
+        assert_eq!((c["context"].as_u64(), fit(&c)), (Some(200_000), (true, true, None)), "{c}");
+        // just below the largest size that fits: tight
+        let c = context_plan("int8", &f, M5_32, Some(&max.to_string()))["custom"].clone();
+        assert_eq!(fit(&c), (true, true, None));
+        // smaller than the default: less memory
+        assert!(extra(&context_plan("int8", &f, M5_32, Some("32K"))["custom"]) < 0);
+        // out of range or not a size
+        let p = context_plan("int8", &f, M5_32, Some("2M"));
+        assert!(p["custom"].is_null() && p["custom_error"].is_string());
+        assert!(context_plan("int8", &f, M5_32, Some("lots"))["custom_error"].is_string());
+        assert!(context_plan("int8", &f, M5_32, None)["custom"].is_null());
+        // a 64 GB Mac holds them all
+        let m64 = Mac { working_set: Some(51_539_607_552), physical: Some(64 << 30) };
+        let p = context_plan("int8", &f, m64, None);
+        assert!(p["options"].as_array().unwrap().iter().all(|x| x["fits"] == true), "{p}");
+    }
+
+    /// With a server running, its plan replaces the app's figures: here a live change to 256K fits (tight) and 512K
+    /// does not, though the app's start-up estimate says otherwise for 256K; "Max for this Mac" follows the server's.
+    #[test]
+    fn server_plan_replaces_the_estimate() {
+        let f = Files::read(None);
+        let mut p = context_plan("int8", &f, M5_32, Some("300K"));
+        let cand = |n: u64, total: u64, peak: u64, fits: bool| json!({"max_context": n, "total_bytes": total, "gpu_bytes": total - 900_000_000, "peak_bytes": peak, "fits": fits});
+        let server = json!({
+            "max_context": 131072, "kv_cache": "int8", "mtp": true, "available_bytes": 25_300_000_000u64,
+            "max_context_fits": 270336,
+            "candidates": [cand(65536, 22_900_000_000, 22_000_000_000, true),
+                           cand(131072, 24_000_000_000, 23_100_000_000, true), cand(262144, 25_800_000_000, 24_900_000_000, true),
+                           cand(524288, 30_000_000_000, 29_500_000_000, false), cand(1 << 20, 39_000_000_000, 38_500_000_000, false),
+                           cand(307200, 26_400_000_000, 25_500_000_000, false)],
+        });
+        merge_server_plan(&mut p, &server);
+        let o = p["options"].as_array().unwrap();
+        let fit = |x: &Value| (x["fits"].as_bool().unwrap(), x["tight"].as_bool().unwrap(), x["needs_gb"].as_u64());
+        assert_eq!(o[2]["extra_bytes"], 2_900_000_000i64);
+        assert_eq!(fit(&o[0]), (true, false, None));
+        assert_eq!(fit(&o[1]), (true, false, None));
+        assert_eq!(fit(&o[2]), (true, true, None));
+        assert_eq!(fit(&o[3]), (false, false, Some(48)));
+        assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
+        assert_eq!((p["max_fits"].as_u64(), p["source"].as_str()), (Some(270336), Some("server")));
+        assert_eq!(p["mac_max"], 262_144);
+        // an answer without candidates (another server) changes nothing
+        let mut q = context_plan("int8", &f, M5_32, None);
+        let before = q.clone();
+        merge_server_plan(&mut q, &json!({"error": "x"}));
+        assert_eq!(q, before);
+    }
+
+    #[test]
+    fn estimate_matches_server_calibration() {
+        // micrinf-server memory.rs: the larger build (experts 18.3 GB, n-gram tiers 2.5 GB) at 131072 tokens, f16
+        // KV, MTP on -> about 29.2 GB
+        let larger = Files {
+            experts: 18_274_793_984,
+            dense: 3_277_197_792,
+            lm4: 161_141_248,
+            mtp: 887_341_795,
+            ngram: 2_475_000_128,
+        };
+        let e = estimate_with(
+            &Settings { kv_cache: "f16".into(), max_context: 131072, ..Settings::default() },
+            &larger,
+            Mac::default(),
+        );
+        let gb = e["total_bytes"].as_u64().unwrap() as f64 / 1e9;
+        assert!((gb - 29.2).abs() < 0.2, "{gb}");
+    }
+}

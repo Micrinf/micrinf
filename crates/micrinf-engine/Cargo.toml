@@ -1,0 +1,17 @@
+[package]
+name = "micrinf-engine"
+description = "Qwen4-35B-A3B inference engine on raw Metal (objc2-metal) for Apple M5 and later"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
+
+[lints]
+workspace = true

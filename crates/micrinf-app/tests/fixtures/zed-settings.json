@@ -1,0 +1,173 @@
+// Zed settings
+//
+// For information on how to configure Zed, see the Zed
+// documentation: https://zed.dev/docs/configuring-zed
+//
+// To see all of Zed's default settings without changing your
+// custom settings, run `zed: open default settings` from the
+// command palette (cmd-shift-p / ctrl-shift-p)
+{
+  "diff_view_style": "unified",
+  "minimap": {
+    "show": "always"
+  },
+  "git": {
+    "git_gutter": "tracked_files"
+  },
+  "git_panel": {
+    "group_by": "staging",
+    "tree_view": true,
+    "dock": "right"
+  },
+  "base_keymap": "Zed",
+  "edit_predictions": {
+    "provider": "zed"
+  },
+  "autosave": {
+    "after_delay": {
+      "milliseconds": 1000
+    }
+  },
+  "agent": {
+    "default_model": {
+      "provider": "micrinf",
+      "model": "qwen4-35b-a3b",
+      "enable_thinking": false
+    },
+    "tool_permissions": {
+      "tools": {
+        "terminal": {
+          "always_allow": [
+            {
+              "pattern": "^grep\\b"
+            },
+            {
+              "pattern": "^pwd\\b"
+            },
+            {
+              "pattern": "^gofmt\\b"
+            },
+            {
+              "pattern": "^go\\s+test(\\s|$)"
+            },
+            {
+              "pattern": "^git\\b"
+            },
+            {
+              "pattern": "^perl\\b"
+            },
+            {
+              "pattern": "^sed\\b"
+            }
+          ]
+        }
+      }
+    },
+    "favorite_models": [],
+    "model_parameters": [],
+    "auto_compact": {
+      "threshold": "90%"
+    }
+  },
+  "ssh_connections": [
+    {
+      "host": "host-1.example",
+      "args": [],
+      "projects": [
+        {
+          "paths": [
+            "/home/user/project-1"
+          ]
+        },
+        {
+          "paths": [
+            "/home/user/project-2"
+          ]
+        },
+        {
+          "paths": [
+            "/home/user/project-3"
+          ]
+        }
+      ]
+    },
+    {
+      "host": "host-2.example",
+      "args": [],
+      "projects": [
+        {
+          "paths": [
+            "/home/user/project-4"
+          ]
+        },
+        {
+          "paths": [
+            "/home/user/project-5"
+          ]
+        }
+      ]
+    },
+    {
+      "host": "host-3.example",
+      "args": [],
+      "projects": [
+        {
+          "paths": [
+            "/home/user/project-6"
+          ]
+        },
+        {
+          "paths": [
+            "/home/user/project-7"
+          ]
+        }
+      ]
+    }
+  ],
+  "proxy": "",
+  "language_models": {
+    "openai_compatible": {
+      "micrinf": {
+        "api_url": "http://127.0.0.1:8484/v1",
+        "available_models": [
+          {
+            "name": "qwen4-35b-a3b",
+            "display_name": "Qwen4 35B (Micrinf)",
+            "max_tokens": 131072,
+            "max_output_tokens": 32768,
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": false,
+              "prompt_cache_key": false
+            }
+          }
+        ]
+      }
+    }
+  },
+  "agent_servers": {
+    "codex-acp": {
+      "default_config_options": {
+        "reasoning_effort": "medium",
+        "model": "gpt-6-astra"
+      },
+      "type": "registry"
+    },
+    "claude-acp": {
+      "default_config_options": {
+        "effort": "medium",
+        "mode": "auto"
+      },
+      "type": "registry"
+    }
+  },
+  "icon_theme": "Material Icon Theme",
+  "ui_font_size": 16,
+  "buffer_font_size": 15,
+  "theme": {
+    "mode": "light",
+    "light": "Catppuccin Latte",
+    "dark": "One Dark",
+  },
+}

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/micrinf-engine", "crates/micrinf-server", "crates/micrinf", "crates/micrinf-app"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/Micrinf/micrinf"
+authors = ["guswns531 <https://github.com/guswns531>"]
+
+[workspace.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+
+[profile.release]
+debug = 1
+
+# Style lints that do not fit index-heavy kernel-launch code (many buffer arguments, index loops) are allowed.
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+while_let_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+large_enum_variant = "allow"
+field_reassign_with_default = "allow"
+manual_checked_ops = "allow"

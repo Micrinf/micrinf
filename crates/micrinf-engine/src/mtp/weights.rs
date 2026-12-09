@@ -1,0 +1,324 @@
+//! MTP head weights (mtp/mtp-int8.safetensors of the model directory) in one GPU arena, and the base-model parts the head shares
+//! (lm_head INT8 + its 4-bit copy lm4, vocab_map, embedding rows) for standalone use.
+//!
+//! The safetensors data section starts at an offset = 3 mod 16, so tensors cannot be mapped in place: every tensor is
+//! read into the arena at a 256-byte aligned offset (as the engine's dense arena). Projections the reference
+//! `Model::load_mtp` fuses are placed back to back, which is exactly their row concatenation: k_proj + v_proj -> kv
+//! (weights, scales, biases each contiguous), shared gate_proj + up_proj -> gate_up.
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use crate::gpu::{Arg, Buffer, Error, Gpu, Result};
+use crate::loader::Plan;
+use crate::safetensors::SafeTensors;
+
+use super::specs::{self, Kernels};
+
+const ALIGN: usize = 256;
+
+/// An MLX affine-quantized linear (g128) in the arena: byte offsets of weight / scales / biases, out rows, in columns.
+#[derive(Clone, Copy, Debug)]
+pub struct QLin {
+    pub w: usize,
+    pub s: usize,
+    pub b: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HyperW {
+    pub norm: usize,
+    pub down: QLin,
+    pub up: QLin,
+    /// block_inject_weight fp16 [4, 8192] (None for the final mixer)
+    pub inject: Option<usize>,
+}
+
+pub struct MtpWeights {
+    pub arena: Buffer,
+    pub pre_fc_norm_embedding: usize,
+    pub pre_fc_norm_hidden: usize,
+    pub fc_embedding: QLin,
+    pub fc_hidden: QLin,
+    pub attn_hc: HyperW,
+    pub mlp_hc: HyperW,
+    pub mixer: HyperW,
+    pub q_proj: QLin,
+    /// k_proj + v_proj rows (1024 = 512 + 512)
+    pub kv_proj: QLin,
+    pub o_proj: QLin,
+    pub q_norm: usize,
+    pub k_norm: usize,
+    /// router fp16 [256, 2048]
+    pub router: usize,
+    /// shared expert gate_proj + up_proj rows (1024)
+    pub shared_gate_up: QLin,
+    pub shared_down: QLin,
+    /// shared_expert_gate fp16 [1, 2048]
+    pub shared_gate: usize,
+    /// routed experts: gate_up [256, 1024, 2048/4] u32 (+ scales / biases [256, 1024, 16]), down [256, 2048, 512/4]
+    pub experts_gate_up: QLin,
+    pub experts_down: QLin,
+}
+
+/// Places `groups` (each group contiguous, groups 256-aligned) in a new arena and adds their reads to `plan`.
+fn plan_arena(
+    gpu: &Gpu,
+    st: &SafeTensors,
+    groups: &[Vec<String>],
+    plan: &mut Plan,
+    file: usize,
+) -> Result<(Buffer, std::collections::HashMap<String, usize>)> {
+    let mut map = std::collections::HashMap::new();
+    let mut jobs: Vec<(u64, usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for g in groups {
+        off = off.div_ceil(ALIGN) * ALIGN;
+        for n in g {
+            let t = st.info(n)?;
+            let len = (t.end - t.begin) as usize;
+            map.insert(n.clone(), off);
+            jobs.push((t.begin, off, len));
+            off += len;
+        }
+    }
+    let buf = gpu.buffer(off.div_ceil(ALIGN) * ALIGN)?;
+    for (fo, ao, len) in jobs {
+        // SAFETY: disjoint ranges of a fresh buffer the GPU does not use before the plan ran
+        unsafe { plan.add(file, fo, buf.raw_ptr().add(ao), len)? };
+    }
+    Ok((buf, map))
+}
+
+impl MtpWeights {
+    /// Loads the weights (see [`MtpWeights::plan`]).
+    pub fn load(gpu: &Gpu, path: &Path) -> Result<MtpWeights> {
+        let mut plan = Plan::new();
+        let w = MtpWeights::plan(gpu, path, &mut plan)?;
+        plan.run()?;
+        Ok(w)
+    }
+
+    /// Allocates the arena and adds the reads of the weights to `plan`: the weights must not be used before the plan
+    /// ran.
+    pub fn plan(gpu: &Gpu, path: &Path, plan: &mut Plan) -> Result<MtpWeights> {
+        let st = SafeTensors::open(path)?;
+        let file = plan.open(path)?;
+        let p = "layers.0.";
+        let q3 = ["weight", "scales", "biases"];
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for (a, b2) in [
+            (format!("{p}self_attn.k_proj"), format!("{p}self_attn.v_proj")),
+            (format!("{p}mlp.shared_expert.gate_proj"), format!("{p}mlp.shared_expert.up_proj")),
+        ] {
+            for f in q3 {
+                let g = vec![format!("{a}.{f}"), format!("{b2}.{f}")];
+                for n in &g {
+                    used.insert(n.clone());
+                }
+                groups.push(g);
+            }
+        }
+        for n in st.tensors.keys() {
+            if !used.contains(n) {
+                groups.push(vec![n.clone()]);
+            }
+        }
+        let (arena, map) = plan_arena(gpu, &st, &groups, plan, file)?;
+        let off = |n: &str| map.get(n).copied().ok_or_else(|| Error(format!("MTP tensor {n} missing")));
+        let shape = |n: &str| st.info(n).map(|t| t.shape.clone());
+        let ql = |n: &str| -> Result<QLin> {
+            let w = format!("{n}.weight");
+            let shp = shape(&w)?;
+            if st.info(&w)?.dtype != "U32" {
+                return Err(Error(format!("{w}: expected an 8-bit quantized weight")));
+            }
+            let (rows, cols) = (shp[shp.len() - 2], shp[shp.len() - 1] * 4);
+            Ok(QLin { w: off(&w)?, s: off(&format!("{n}.scales"))?, b: off(&format!("{n}.biases"))?, n: rows, k: cols })
+        };
+        let ql2 = |a: &str, b2: &str| -> Result<QLin> {
+            let x = ql(a)?;
+            let y = ql(b2)?;
+            Ok(QLin { n: x.n + y.n, ..x })
+        };
+        let hyper = |h: &str, comb: bool| -> Result<HyperW> {
+            Ok(HyperW {
+                norm: off(&format!("{h}hc_norm.weight"))?,
+                down: ql(&format!("{h}input_mix_weight_down"))?,
+                up: ql(&format!("{h}input_mix_weight_up"))?,
+                inject: if comb { Some(off(&format!("{h}block_inject_weight.weight"))?) } else { None },
+            })
+        };
+        let w = MtpWeights {
+            pre_fc_norm_embedding: off("pre_fc_norm_embedding.weight")?,
+            pre_fc_norm_hidden: off("pre_fc_norm_hidden.weight")?,
+            fc_embedding: ql("fc_embedding")?,
+            fc_hidden: ql("fc_hidden")?,
+            attn_hc: hyper(&format!("{p}attn_hyper_connection."), true)?,
+            mlp_hc: hyper(&format!("{p}mlp_hyper_connection."), true)?,
+            mixer: hyper("hyper_connection_mixer.", false)?,
+            q_proj: ql(&format!("{p}self_attn.q_proj"))?,
+            kv_proj: ql2(&format!("{p}self_attn.k_proj"), &format!("{p}self_attn.v_proj"))?,
+            o_proj: ql(&format!("{p}self_attn.o_proj"))?,
+            q_norm: off(&format!("{p}self_attn.q_norm.weight"))?,
+            k_norm: off(&format!("{p}self_attn.k_norm.weight"))?,
+            router: off(&format!("{p}mlp.gate.weight"))?,
+            shared_gate_up: ql2(&format!("{p}mlp.shared_expert.gate_proj"), &format!("{p}mlp.shared_expert.up_proj"))?,
+            shared_down: ql(&format!("{p}mlp.shared_expert.down_proj"))?,
+            shared_gate: off(&format!("{p}mlp.shared_expert_gate.weight"))?,
+            experts_gate_up: ql(&format!("{p}mlp.experts.gate_up"))?,
+            experts_down: ql(&format!("{p}mlp.experts.down"))?,
+            arena,
+        };
+        // shapes the kernels are specialised for
+        let chk = |what: &str, l: &QLin, n: usize, k: usize| {
+            if l.n != n || l.k != k {
+                Err(Error(format!("MTP {what}: shape {}x{} (expected {n}x{k})", l.n, l.k)))
+            } else {
+                Ok(())
+            }
+        };
+        chk("fc_embedding", &w.fc_embedding, 2048, 2048)?;
+        chk("fc_hidden", &w.fc_hidden, 2048, 2048)?;
+        chk("q_proj", &w.q_proj, 8192, 2048)?;
+        chk("kv_proj", &w.kv_proj, 1024, 2048)?;
+        chk("o_proj", &w.o_proj, 2048, 4096)?;
+        chk("shared gate_up", &w.shared_gate_up, 1024, 2048)?;
+        chk("shared down", &w.shared_down, 2048, 512)?;
+        chk("experts gate_up", &w.experts_gate_up, 1024, 2048)?;
+        chk("experts down", &w.experts_down, 2048, 512)?;
+        for h in [&w.attn_hc, &w.mlp_hc, &w.mixer] {
+            chk("hyper down", &h.down, 256, 8192)?;
+            chk("hyper up", &h.up, 8192, 256)?;
+        }
+        Ok(w)
+    }
+
+    pub fn arg(&self, off: usize) -> Arg<'_> {
+        Arg { buf: &self.arena, offset: off }
+    }
+}
+
+/// The base model's lm_head (INT8 g128 over vocabulary A) and its 4-bit copy (two-stage decode lm_head), as buffer
+/// bindings: from the engine's arena or from a [`BaseHead`].
+#[derive(Clone, Copy)]
+pub struct LmHead<'a> {
+    pub w8: Arg<'a>,
+    pub s8: Arg<'a>,
+    pub b8: Arg<'a>,
+    pub w4: Arg<'a>,
+    pub s4: Arg<'a>,
+    pub b4: Arg<'a>,
+    /// int32 [vocab_a]: vocabulary-A index -> token id
+    pub vmap: Arg<'a>,
+    pub vocab_a: usize,
+}
+
+/// Rows of the base embedding table (fp16 [vocab, 2048]).
+pub trait Embeddings {
+    /// Writes the embedding rows of `ids` to `out` (len = ids.len() * 2048, fp16 bits).
+    fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()>;
+}
+
+/// Standalone base-model parts for the MTP head (what the engine already holds): lm_head INT8 (pread from
+/// dense-remote.safetensors), lm4 = MLX quantize(dequantize(lm_head), 128, 4) built on the GPU (kMtpDeq8 + kMtpQuant4,
+/// bit-exact with MLX, as the engine's build_lm4), vocab_map, and the embedding rows read on demand.
+pub struct BaseHead {
+    st: SafeTensors,
+    pub lm8: [Buffer; 3],
+    pub lm4: [Buffer; 3],
+    pub vmap: Buffer,
+    pub vocab_map: Vec<i32>,
+    pub vocab_a: usize,
+}
+
+impl BaseHead {
+    pub fn load(gpu: &Gpu, dense: &Path) -> Result<BaseHead> {
+        let st = SafeTensors::open(dense)?;
+        let lm8 = [
+            st.buffer(gpu, "lm_head.weight", None)?,
+            st.buffer(gpu, "lm_head.scales", None)?,
+            st.buffer(gpu, "lm_head.biases", None)?,
+        ];
+        let vocab_a = st.info("lm_head.weight")?.shape[0];
+        let k = st.info("lm_head.weight")?.shape[1] * 4;
+        if k != 2048 {
+            return Err(Error(format!("lm_head: {k} input columns (expected 2048)")));
+        }
+        let vocab_map = {
+            let tv = st.info("vocab_map")?;
+            let mut v = vec![0i32; ((tv.end - tv.begin) / 4) as usize];
+            // SAFETY: i32 slice viewed as bytes
+            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) };
+            st.file.read_exact_at(bytes, tv.begin)?;
+            v
+        };
+        crate::engine::check_vocab_a(vocab_map.len(), vocab_a)?;
+        let ks =
+            Kernels::build(gpu, &[specs::spec("kMtpDeq8").instance(&[]), specs::spec("kMtpQuant4").instance(&[])])?;
+        let lm4 =
+            [gpu.buffer(vocab_a * k / 2)?, gpu.buffer(vocab_a * k / 128 * 2)?, gpu.buffer(vocab_a * k / 128 * 2)?];
+        let rows = 8192;
+        let tmp = gpu.buffer(rows * k * 2)?;
+        let (deq, qnt) = (ks.get("kMtpDeq8", &[])?, ks.get("kMtpQuant4", &[])?);
+        let mut r0 = 0;
+        while r0 < vocab_a {
+            let r = rows.min(vocab_a - r0);
+            gpu.run(|enc| {
+                let a = [
+                    Arg { buf: &lm8[0], offset: r0 * k },
+                    Arg { buf: &lm8[1], offset: r0 * (k / 128) * 2 },
+                    Arg { buf: &lm8[2], offset: r0 * (k / 128) * 2 },
+                    Arg::from(&tmp),
+                ];
+                enc.dispatch(deq, &a, [r * k, 1, 1], [256, 1, 1])?;
+                let q = [
+                    Arg::from(&tmp),
+                    Arg { buf: &lm4[0], offset: r0 * k / 2 },
+                    Arg { buf: &lm4[1], offset: r0 * (k / 128) * 2 },
+                    Arg { buf: &lm4[2], offset: r0 * (k / 128) * 2 },
+                ];
+                enc.dispatch(qnt, &q, [r * k / 4, 1, 1], [1024, 1, 1])
+            })?;
+            r0 += r;
+        }
+        gpu.unpin(&tmp);
+        let vmap = gpu.buffer_from(&vocab_map)?;
+        Ok(BaseHead { st, lm8, lm4, vmap, vocab_map, vocab_a })
+    }
+
+    pub fn lm_head(&self) -> LmHead<'_> {
+        LmHead {
+            w8: Arg::from(&self.lm8[0]),
+            s8: Arg::from(&self.lm8[1]),
+            b8: Arg::from(&self.lm8[2]),
+            w4: Arg::from(&self.lm4[0]),
+            s4: Arg::from(&self.lm4[1]),
+            b4: Arg::from(&self.lm4[2]),
+            vmap: Arg::from(&self.vmap),
+            vocab_a: self.vocab_a,
+        }
+    }
+}
+
+impl Embeddings for BaseHead {
+    fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
+        let t = self.st.info("model.embed_tokens.weight")?;
+        let h = t.shape[1];
+        let row = 2 * h;
+        if out.len() < ids.len() * h {
+            return Err(Error("embed_rows: output too small".into()));
+        }
+        for (j, &id) in ids.iter().enumerate() {
+            if t.begin + ((id as usize + 1) * row) as u64 > t.end {
+                return Err(Error(format!("token {id} out of the embedding table")));
+            }
+            // SAFETY: u16 slice viewed as bytes
+            let dst = unsafe { std::slice::from_raw_parts_mut(out[j * h..].as_mut_ptr() as *mut u8, row) };
+            self.st.file.read_exact_at(dst, t.begin + (id as usize * row) as u64)?;
+        }
+        Ok(())
+    }
+}

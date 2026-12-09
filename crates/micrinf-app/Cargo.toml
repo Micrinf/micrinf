@@ -1,0 +1,27 @@
+[package]
+name = "micrinf-app"
+description = "Micrinf: a small macOS chat window (WKWebView) for the local Micrinf server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "micrinf-app"
+path = "src/main.rs"
+
+# No async runtime and no HTTP crate: the app only talks to 127.0.0.1 over plain HTTP/1.1 (src/http.rs).
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tao = { version = "0.34", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.53", default-features = false }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-metal = { workspace = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSColor", "NSAttributedString"] }
+
+[lints]
+workspace = true

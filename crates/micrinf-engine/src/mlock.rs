@@ -1,0 +1,567 @@
+//! Memory pinning with `mlock`: keeps the engine's memory wired so that macOS cannot compress or swap it while the
+//! engine is idle.
+//!
+//! The Metal residency set (gpu.rs) does not do this: it makes the allocations resident for the GPU while command
+//! buffers run, but between requests the kernel may compress / swap shared-storage GPU memory like any other page
+//! (measured on a 32 GB M5 under memory pressure: 18.8 of the daemon's 23.2 GB of GPU buffers compressed or swapped
+//! two minutes after a request, and the next prefill of 14 tokens took 82 s to page it back in). `mlock` on the CPU
+//! mapping of a shared `MTLBuffer` does wire its pages (the system's wired page count grows by the buffer size).
+//!
+//! Measured (32 GB M5, macOS 26.6): Metal wires every buffer of the residency set while command buffers run
+//! (system wired memory 27.8 GB right after the model loaded) and unwires them after ~10-30 s without GPU work
+//! (2.7 GB wired 33 s later): from then on they can be compressed / swapped. `mlock` on pages Metal holds wired adds
+//! nothing to the wired count, but the kernel checks every user wiring against `vm.global_user_wire_limit` (~79 % of
+//! the memory) over ALL wired pages, Metal's included: while the GPU is busy (or just was) every lock is refused.
+//!
+//! So locking happens when the GPU is idle: regions are registered when allocated; [`lock_pending`] locks what is
+//! not locked yet, in [`Prio`] order, as far as the limit allows; the engine thread calls it after loading and again
+//! whenever the GPU has been idle long enough for Metal to have unwired (backend.rs, until nothing is pending).
+//! CPU-side regions (n-gram tables) are also tried at once when registered (during the load, before the GPU runs).
+//! Once locked, a region stays locked through GPU activity (Metal's wiring of the same pages costs nothing more).
+//! Buffers are locked whole: when a command buffer runs, Metal makes every allocation of the residency set resident
+//! in full, so a KV cache locked only up to its used rows still has its (compressed) unused rows paged in after an
+//! idle period (measured: 1.8 GB of unlocked GPU memory compressed, all of it decompressed by the next 24-token
+//! prefill, 296 ms before the GPU started).
+//!
+//! Priority (mode [`Mode::All`], the default):
+//! 1. [`Prio::Ngram`]: the n-gram resident tiers (CPU memory: 16 random rows per token, every prefill and decode step);
+//! 2. [`Prio::Hot`]: GPU buffers used by every step (dense weights, lm_head, MTP head, activations, chunk buffers);
+//! 3. [`Prio::Experts`]: the routed-expert banks (16.5 GB);
+//! 4. [`Prio::State`]: capacity-sized buffers (KV / indexer caches, MTP cache, long-context scores; mostly unused rows);
+//! 5. [`Prio::Snapshot`]: the prefix-cache snapshots (host copies of the filled KV prefix), while they live, within
+//!    [`snapshot_cap`].
+//!
+//! [`Mode::Cpu`] locks only the CPU-side data (n-gram tiers, snapshots).
+//!
+//! On a 32 GB Mac about 24 GB fit below the limit, less than the engine's ~27 GB at the default context: the rest
+//! (in priority order: part of the expert banks, the KV caches, snapshots) stays pageable. Each lock leaves [`MARGIN`]
+//! below the limit, and the total is capped at the physical memory minus 6 GiB.
+//! The soft `RLIMIT_MEMLOCK` is raised to the hard limit. A lock that does not fit is shortened to what fits (whole
+//! pages) or left for the next attempt; never fatal.
+//!
+//! Configuration: `MICRINF_MLOCK` = `all` (default) | `cpu` | `off` (also `0`), or [`configure`] before the engine
+//! loads (`micrinf serve --no-mlock`).
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, Once};
+
+extern "C" {
+    fn mlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    fn getrlimit(resource: i32, rlp: *mut RLimit) -> i32;
+    fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    fn sysctlbyname(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> i32;
+    fn getpagesize() -> i32;
+    fn mach_host_self() -> u32;
+    fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+}
+
+#[repr(C)]
+struct RLimit {
+    cur: u64,
+    max: u64,
+}
+const RLIMIT_MEMLOCK: i32 = 6;
+
+/// Kept free below the system's user wiring limit (for other processes' mlock and the kernel's growth).
+pub const MARGIN: u64 = 512 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off = 0,
+    /// CPU-side data only (n-gram tiers, snapshots)
+    Cpu = 1,
+    /// CPU-side data and every GPU buffer
+    All = 2,
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Mode, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "on" | "all" | "true" => Ok(Mode::All),
+            "cpu" => Ok(Mode::Cpu),
+            "0" | "off" | "none" | "false" => Ok(Mode::Off),
+            o => Err(format!("mlock mode must be all, cpu or off, got {o:?}")),
+        }
+    }
+}
+
+/// What a lock is for (accounting, and what [`Mode::Cpu`] locks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Gpu,
+    Cpu,
+    Snapshot,
+}
+
+/// Lock order of the registered regions (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Prio {
+    Ngram = 0,
+    Hot = 1,
+    Experts = 2,
+    State = 3,
+    Snapshot = 4,
+}
+
+const UNSET: u8 = 255;
+static MODE: AtomicU8 = AtomicU8::new(UNSET);
+static INIT: Once = Once::new();
+static CAP: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static SNAP_CAP: AtomicU64 = AtomicU64::new(0);
+static LOCKED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static SKIPPED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static WARNED: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+
+struct Region {
+    addr: usize,
+    kind: Kind,
+    prio: Prio,
+    seq: usize,
+    /// bytes to lock from addr
+    want: usize,
+    /// bytes locked from the page-aligned start (a page multiple; a prefix of the target)
+    locked: usize,
+}
+
+impl Region {
+    /// page-aligned start and the bytes from it that cover [addr, addr + want)
+    fn target(&self) -> (usize, usize) {
+        if self.want == 0 {
+            (span(self.addr, 1).0, 0)
+        } else {
+            span(self.addr, self.want)
+        }
+    }
+}
+
+static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+/// system wired bytes when the last [`lock_pending`] started (what decided how much could be locked; the count right
+/// after locking GPU memory is not reliable: measured 7.2 GB just after locking 22 GB, 27.0 GB 25 s later)
+static WIRED_BEFORE: AtomicU64 = AtomicU64::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Smallest region worth locking (smaller allocations share pages with other heap data).
+const MIN_BYTES: usize = 256 << 10;
+
+/// Sets the mode (call before the engine allocates; later calls only affect later allocations).
+pub fn configure(mode: Mode) {
+    MODE.store(mode as u8, Ordering::SeqCst);
+    init();
+}
+
+pub fn mode() -> Mode {
+    let m = MODE.load(Ordering::Relaxed);
+    let m = if m == UNSET {
+        let m = std::env::var("MICRINF_MLOCK").ok().map(|v| v.parse::<Mode>()).unwrap_or(Ok(Mode::All)).unwrap_or_else(
+            |e| {
+                eprintln!("warning: MICRINF_MLOCK: {e}; using all");
+                Mode::All
+            },
+        );
+        // a concurrent configure() wins
+        let _ = MODE.compare_exchange(UNSET, m as u8, Ordering::SeqCst, Ordering::SeqCst);
+        MODE.load(Ordering::SeqCst)
+    } else {
+        m
+    };
+    match m {
+        0 => Mode::Off,
+        1 => Mode::Cpu,
+        _ => Mode::All,
+    }
+}
+
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let mut v = 0u64;
+    let mut n = std::mem::size_of::<u64>();
+    // SAFETY: plain sysctl read into a u64 (also accepts a 4-byte value: the upper bytes stay 0)
+    let r = unsafe { sysctlbyname(c.as_ptr(), &mut v as *mut u64 as *mut _, &mut n, std::ptr::null_mut(), 0) };
+    (r == 0).then_some(v)
+}
+
+fn init() {
+    INIT.call_once(|| {
+        // SAFETY: plain rlimit calls on our own process
+        unsafe {
+            let mut rl = RLimit { cur: 0, max: 0 };
+            if getrlimit(RLIMIT_MEMLOCK, &mut rl) == 0 && rl.cur < rl.max {
+                let want = RLimit { cur: rl.max, max: rl.max };
+                if setrlimit(RLIMIT_MEMLOCK, &want) != 0 {
+                    eprintln!("warning: mlock: could not raise RLIMIT_MEMLOCK from {} to {}", rl.cur, rl.max);
+                }
+            }
+        }
+        let gib = 1u64 << 30;
+        let mut global = u64::MAX;
+        for k in ["vm.user_wire_limit", "vm.global_user_wire_limit"] {
+            if let Some(v) = sysctl_u64(k) {
+                global = global.min(v);
+            }
+        }
+        GLOBAL_LIMIT.store(global, Ordering::SeqCst);
+        let mut cap = u64::MAX;
+        if let Some(m) = sysctl_u64("hw.memsize") {
+            cap = m.saturating_sub(6 * gib);
+        }
+        CAP.store(cap, Ordering::SeqCst);
+        SNAP_CAP.store(2 * gib, Ordering::SeqCst);
+    });
+}
+
+/// Total bytes the locks of this process may hold (physical memory - 6 GiB).
+pub fn cap() -> u64 {
+    init();
+    CAP.load(Ordering::Relaxed)
+}
+
+/// Bytes the snapshot locks may hold (2 GiB).
+pub fn snapshot_cap() -> u64 {
+    init();
+    SNAP_CAP.load(Ordering::Relaxed)
+}
+
+/// Wired bytes of the whole system now (host_statistics64 wire_count).
+fn wired_now() -> Option<u64> {
+    let mut buf = [0u64; 19];
+    let mut count = 38u32;
+    // SAFETY: the buffer holds HOST_VM_INFO64_COUNT natural_t
+    let r = unsafe { host_statistics64(mach_host_self(), 4, buf.as_mut_ptr() as *mut i32, &mut count) };
+    // wire_count: the 4th natural_t
+    (r == 0).then(|| (buf[1] >> 32) * page() as u64)
+}
+
+fn enabled(kind: Kind) -> bool {
+    match mode() {
+        Mode::Off => false,
+        Mode::Cpu => kind != Kind::Gpu,
+        Mode::All => true,
+    }
+}
+
+fn page() -> usize {
+    // SAFETY: no arguments
+    (unsafe { getpagesize() }).max(4096) as usize
+}
+
+/// Page range covering [ptr, ptr + len) (mlock works on whole pages).
+fn span(ptr: usize, len: usize) -> (usize, usize) {
+    let p = page();
+    let a = ptr & !(p - 1);
+    let e = (ptr + len).div_ceil(p) * p;
+    (a, e - a)
+}
+
+fn total_locked() -> u64 {
+    LOCKED.iter().map(|x| x.load(Ordering::Relaxed)).sum()
+}
+
+fn warn_once(kind: Kind, msg: String) {
+    if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
+        eprintln!("note: mlock ({kind:?}): {msg}; the rest stays pageable (not reported again)");
+    }
+}
+
+/// Locks as much of [addr, addr + len) as the budget allows (whole pages from the start). Returns the locked bytes.
+///
+/// # Safety
+/// The range must be mapped memory of this process.
+unsafe fn lock_span(addr: usize, len: usize, kind: Kind) -> usize {
+    let (a, n) = span(addr, len);
+    lock_at(a, n, kind, MIN_BYTES)
+}
+
+/// Locks as much of the page-aligned [a, a + n) as the budget allows, from its start, at least `min` bytes.
+///
+/// # Safety
+/// The range must be mapped memory of this process.
+unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize) -> usize {
+    let p = page() as u64;
+    let mut room = cap().saturating_sub(total_locked());
+    if let Some(w) = wired_now() {
+        room = room.min(GLOBAL_LIMIT.load(Ordering::Relaxed).saturating_sub(MARGIN).saturating_sub(w));
+    }
+    if kind == Kind::Snapshot {
+        room = room.min(snapshot_cap().saturating_sub(LOCKED[Kind::Snapshot as usize].load(Ordering::Relaxed)));
+    }
+    let mut want = (n as u64).min(room) / p * p;
+    // the kernel may still refuse (other wiring meanwhile): shorten
+    while want >= min.max(page()) as u64 {
+        if mlock(a as *const _, want as usize) == 0 {
+            LOCKED[kind as usize].fetch_add(want, Ordering::Relaxed);
+            return want as usize;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(35) && e.raw_os_error() != Some(12) {
+            warn_once(kind, format!("mlock of {:.0} MB failed: {e}", want as f64 / 1e6));
+            SKIPPED[kind as usize].fetch_add(n as u64, Ordering::Relaxed);
+            break;
+        }
+        want = want / 2 / p * p;
+    }
+    0
+}
+
+/// Registers [ptr, ptr + len) for locking by [`lock_pending`] (CPU-side regions are also tried at once). Release with
+/// [`forget`] before the memory is freed.
+///
+/// # Safety
+/// The range must stay mapped until [`forget`] (or forever).
+pub unsafe fn register(ptr: *const u8, len: usize, kind: Kind, prio: Prio) {
+    if len < MIN_BYTES || !enabled(kind) {
+        return;
+    }
+    let addr = ptr as usize;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as usize;
+    let mut regs = REGIONS.lock().unwrap();
+    let locked = if kind == Kind::Cpu { lock_span(addr, len, kind) } else { 0 };
+    regs.push(Region { addr, kind, prio, seq, want: len, locked });
+}
+
+/// Unlocks and unregisters the region registered at `ptr` (no-op if none).
+///
+/// # Safety
+/// The range must still be mapped.
+pub unsafe fn forget(ptr: *const u8) {
+    let mut regs = REGIONS.lock().unwrap();
+    if let Some(i) = regs.iter().position(|r| r.addr == ptr as usize) {
+        let r = regs.swap_remove(i);
+        if r.locked > 0 {
+            let (a, _) = r.target();
+            munlock(a as *const _, r.locked);
+            LOCKED[r.kind as usize].fetch_sub(r.locked as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Locks the registered regions that are not locked yet, in priority order, as far as the limits allow (call while
+/// the GPU is idle: see the module docs). Returns the bytes newly locked.
+pub fn lock_pending() -> u64 {
+    WIRED_BEFORE.store(wired_now().unwrap_or(0), Ordering::Relaxed);
+    let mut regs = REGIONS.lock().unwrap();
+    let mut order: Vec<usize> = (0..regs.len()).filter(|&i| regs[i].locked < regs[i].target().1).collect();
+    order.sort_by_key(|&i| (regs[i].prio, regs[i].seq));
+    let mut new = 0;
+    for i in order {
+        let r = &regs[i];
+        let (a, t) = r.target();
+        // a region never locked needs MIN_BYTES to be worth it; the growth of a locked one any whole pages
+        let min = if r.locked == 0 { MIN_BYTES } else { page() };
+        // SAFETY: registered regions are mapped until forgotten (we hold the registry lock)
+        let l = unsafe { lock_at(a + r.locked, t - r.locked, r.kind, min) };
+        regs[i].locked += l;
+        new += l as u64;
+    }
+    new
+}
+
+/// Bytes registered but not locked.
+pub fn pending() -> u64 {
+    REGIONS.lock().unwrap().iter().map(|r| (r.target().1 - r.locked.min(r.target().1)) as u64).sum()
+}
+
+/// Bytes the system's user-wiring limit leaves now (minus [`MARGIN`]); low while Metal holds the GPU buffers wired.
+pub fn room() -> u64 {
+    init();
+    GLOBAL_LIMIT.load(Ordering::Relaxed).saturating_sub(MARGIN).saturating_sub(wired_now().unwrap_or(u64::MAX))
+}
+
+/// Locks [ptr, ptr + len) now (as much as fits). Returns the locked byte count (0: not locked); pass it to [`unlock`]
+/// before the memory is freed.
+///
+/// # Safety
+/// The range must be mapped memory of this process.
+pub unsafe fn lock(ptr: *const u8, len: usize, kind: Kind) -> usize {
+    if len < MIN_BYTES || !enabled(kind) {
+        return 0;
+    }
+    lock_span(ptr as usize, len, kind)
+}
+
+/// Undoes a [`lock`] that returned `locked` (> 0) for the same range.
+///
+/// # Safety
+/// The range must still be mapped.
+pub unsafe fn unlock(ptr: *const u8, len: usize, locked: usize, kind: Kind) {
+    if locked == 0 {
+        return;
+    }
+    let (a, _) = span(ptr as usize, len);
+    munlock(a as *const _, locked);
+    LOCKED[kind as usize].fetch_sub(locked as u64, Ordering::Relaxed);
+}
+
+/// Bytes currently locked, by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub mode_on: bool,
+    pub gpu: u64,
+    pub cpu: u64,
+    pub snapshots: u64,
+    /// requested but not locked (budget or failure), cumulative
+    pub skipped: u64,
+    pub cap: u64,
+}
+
+impl Stats {
+    pub fn total(&self) -> u64 {
+        self.gpu + self.cpu + self.snapshots
+    }
+}
+
+pub fn stats() -> Stats {
+    let l = |k: Kind| LOCKED[k as usize].load(Ordering::Relaxed);
+    Stats {
+        mode_on: mode() != Mode::Off,
+        gpu: l(Kind::Gpu),
+        cpu: l(Kind::Cpu),
+        snapshots: l(Kind::Snapshot),
+        skipped: SKIPPED.iter().map(|x| x.load(Ordering::Relaxed)).sum(),
+        cap: cap(),
+    }
+}
+
+/// One line for logs.
+pub fn describe() -> String {
+    let s = stats();
+    if !s.mode_on {
+        return "memory pinning (mlock) off".into();
+    }
+    let mb = |b: u64| b as f64 / 1e6;
+    let pending = pending();
+    format!(
+        "memory pinning (mlock, {:?}): {:.0} MB locked (GPU buffers {:.0} MB, n-gram tiers {:.0} MB, snapshots {:.0} MB), \
+         {:.0} MB registered but not locked, system wiring limit {:.0} MB, system wired {:.0} MB before this attempt",
+        mode(),
+        mb(s.total()),
+        mb(s.gpu),
+        mb(s.cpu),
+        mb(s.snapshots),
+        mb(pending),
+        mb(GLOBAL_LIMIT.load(Ordering::Relaxed)),
+        mb(WIRED_BEFORE.load(Ordering::Relaxed))
+    )
+}
+
+/// A byte vector registered for locking while it lives (prefix-cache snapshots: [`Prio::Snapshot`], locked by
+/// [`lock_pending`] within the snapshot cap), unlocked on drop.
+pub struct LockedBytes {
+    v: Vec<u8>,
+    kind: Kind,
+}
+
+impl LockedBytes {
+    pub fn new(v: Vec<u8>, kind: Kind) -> LockedBytes {
+        // SAFETY: the vector's heap block, forgotten by Drop
+        unsafe { register(v.as_ptr(), v.len(), kind, Prio::Snapshot) };
+        LockedBytes { v, kind }
+    }
+}
+
+impl std::ops::Deref for LockedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.v
+    }
+}
+
+impl std::ops::DerefMut for LockedBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.v
+    }
+}
+
+impl Clone for LockedBytes {
+    fn clone(&self) -> Self {
+        LockedBytes::new(self.v.clone(), self.kind)
+    }
+}
+
+impl Drop for LockedBytes {
+    fn drop(&mut self) {
+        // SAFETY: the block is still allocated (freed after this)
+        unsafe { forget(self.v.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the tests that count locked GPU bytes run one at a time
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn mode_parse() {
+        assert_eq!("".parse::<Mode>(), Ok(Mode::All));
+        assert_eq!("cpu".parse::<Mode>(), Ok(Mode::Cpu));
+        assert_eq!("0".parse::<Mode>(), Ok(Mode::Off));
+        assert!("bogus".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn span_covers_pages() {
+        let p = page();
+        let (a, n) = span(3 * p + 10, p);
+        assert_eq!(a, 3 * p);
+        assert_eq!(n, 2 * p);
+    }
+
+    #[test]
+    fn wired_count_plausible() {
+        let w = wired_now().unwrap();
+        assert!(w > 100 << 20 && w < sysctl_u64("hw.memsize").unwrap(), "{w}");
+    }
+
+    /// GPU buffers are registered at allocation, locked by lock_registered (or at once after it) and released by
+    /// unpin (needs a Metal device; 4 MB, well inside any limit)
+    #[test]
+    fn gpu_buffer_locked_and_unpinned() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if mode() != Mode::All {
+            return;
+        }
+        init();
+        if room() < 64 << 20 {
+            eprintln!("skipped: the system's wiring limit is reached ({})", describe());
+            return;
+        }
+        let Ok(gpu) = crate::gpu::Gpu::new() else { return };
+        let before = stats().gpu;
+        let b = gpu.buffer(4 << 20).unwrap();
+        lock_pending();
+        assert!(stats().gpu >= before + (4 << 20), "{}", describe());
+        gpu.unpin(&b);
+        assert_eq!(stats().gpu, before);
+    }
+
+    /// a locked vector is counted while it lives and released on drop (8 MB)
+    #[test]
+    fn locked_bytes_roundtrip() {
+        if mode() == Mode::Off {
+            return;
+        }
+        init();
+        if room() < 64 << 20 {
+            eprintln!("skipped: the system's wiring limit is reached ({})", describe());
+            return;
+        }
+        let before = stats().snapshots;
+        let b = LockedBytes::new(vec![7u8; 8 << 20], Kind::Snapshot);
+        let c = b.clone();
+        assert_eq!(c[123], 7);
+        lock_pending();
+        assert!(stats().snapshots >= before + (16 << 20), "{}", describe());
+        drop(b);
+        drop(c);
+        assert_eq!(stats().snapshots, before);
+    }
+}

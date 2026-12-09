@@ -1,0 +1,270 @@
+//! Model backends behind one trait: the in-process Rust Metal engine (`MetalEngine`, micrinf-engine) and the
+//! in-process fake (`crate::fake::FakeBackend`, tests and UI trials).
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Result};
+pub use micrinf_engine::backend::{Ban, Repeat, TokenMask};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum From {
+    /// the current decoding state
+    Live,
+    /// the state right after the previous gen's prompt prefill
+    Snap,
+}
+
+/// Where a checkpoint's KV rows come from when it is restored (`Backend::load_checkpoint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvSource {
+    /// still in the backend's KV buffers (the prefix cache tracks which tokens the rows hold)
+    Live,
+    /// from slot `name` (its first tokens are the checkpoint's)
+    Slot(String),
+    /// from snap (the last prompt)
+    Snap,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sampling {
+    /// 0 = greedy
+    pub temperature: f32,
+    pub top_p: f32,
+    /// 0 = off
+    pub top_k: u32,
+    /// subtracted from the logit of every token already generated in this response (0 = off)
+    pub presence_penalty: f32,
+    /// subtracted from the logit of Latin-initial tokens after Korean text (micrinf-engine engine/script.rs; 0 = off)
+    pub script_penalty: f32,
+    /// tokens the response may not contain (chat: `Tok::chat_ban`; default: none)
+    pub ban: Ban,
+    /// repetition guard: DRY penalty and loop stop (micrinf-engine engine/repeat.rs; default: off)
+    pub repeat: Repeat,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    Eos,
+    Length,
+    /// stopped through the backend's cancel flag (`Backend::cancel_handle`)
+    Cancelled,
+    /// the response ended in a loop (`Repeat::loop_stop`); a client sees a normal stop
+    Loop,
+}
+
+impl EndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndReason::Eos => "eos",
+            EndReason::Length => "length",
+            EndReason::Cancelled => "cancelled",
+            EndReason::Loop => "loop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    pub reason: EndReason,
+    pub n_prompt: usize,
+    pub n_gen: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    /// tokens in live after the call
+    pub context: usize,
+}
+
+/// Result of `Backend::resize`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resized {
+    /// the new KV capacity (the backend's granularity: a multiple of 2048)
+    pub capacity: usize,
+    /// live tokens kept
+    pub kept: usize,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenEvent {
+    /// one generated id (EOS included when produced)
+    Token(u32),
+    /// prefill progress (done, total)
+    Progress(usize, usize),
+}
+
+/// A model that keeps decoding state between calls (live / snap / named slots).
+pub trait Backend: Send {
+    /// Append `ids` to live (after restoring snap if `from == Snap`), prefill, then generate up to `max_new` tokens,
+    /// reporting each through `on_event`. After the call live has consumed ids + every generated id but the last.
+    fn generate(
+        &mut self,
+        from: From,
+        ids: &[u32],
+        max_new: u32,
+        sampling: &Sampling,
+        on_event: &mut dyn FnMut(GenEvent),
+    ) -> Result<End>;
+    /// Copy live into slot `name`.
+    fn save(&mut self, name: &str) -> Result<()>;
+    /// Replace live with a copy of slot `name`.
+    fn load(&mut self, name: &str) -> Result<()>;
+    /// Free slot `name`.
+    fn drop_slot(&mut self, name: &str) -> Result<()>;
+    /// live = snap = empty (slots are kept).
+    fn reset(&mut self) -> Result<()>;
+    /// Called after an error. Returns true if all state (including slots) was lost (e.g. the process restarted).
+    fn recover(&mut self) -> Result<bool> {
+        self.reset().map(|_| false)
+    }
+    /// Constrained decoding: the next `generate` call may only pick tokens that `mask` allows (it is consumed by
+    /// that call).
+    fn set_mask(&mut self, _mask: Box<dyn TokenMask>) -> Result<()> {
+        bail!("constrained decoding is not supported by this backend")
+    }
+    /// Checkpoints for the next `generate` call: once the prefill has consumed `ids[..at]`, save the recurrent state
+    /// (no KV rows) as `name`, for each (at, name). Err: not supported.
+    fn set_checkpoints(&mut self, _at: Vec<(usize, String)>) -> Result<()> {
+        bail!("checkpoints are not supported by this backend")
+    }
+    /// The checkpoints the last `generate` saved: (name, host bytes). `drop_slot` frees them.
+    fn take_checkpoints(&mut self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    /// Replace live with checkpoint `name` over the KV rows of `kv`.
+    fn load_checkpoint(&mut self, _name: &str, _kv: KvSource) -> Result<()> {
+        bail!("checkpoints are not supported by this backend")
+    }
+    /// A flag that stops a running `generate` early (prefill or decode) when set: `generate` then returns
+    /// `EndReason::Cancelled` with the state invariant intact (live = ids + generated[..-1]; if nothing was
+    /// generated the state is unknown). The engine worker clears it before each job. None = no cancel support.
+    fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    /// Changes the KV capacity to `tokens` (rounded up to a multiple of 2048) without reloading, keeping live (its
+    /// tokens must fit); slots, checkpoints and snap with more tokens than the new capacity are dropped (the caller
+    /// drops them first: `StateCache::resize`). On an error the old capacity stays.
+    fn resize(&mut self, _tokens: usize) -> Result<Resized> {
+        bail!("this backend cannot change its context size")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The native Rust Metal engine (micrinf-engine) in-process.
+pub struct MetalEngine(micrinf_engine::backend::MetalBackend, Option<Box<dyn TokenMask>>, CheckpointState);
+
+/// Checkpoints requested for the next generate / saved by the last one.
+#[derive(Default)]
+struct CheckpointState {
+    next: Vec<(usize, String)>,
+    saved: Vec<(String, u64)>,
+}
+
+impl MetalEngine {
+    /// Loads the model (expert banks, dense arena, n-gram tiers) on the engine thread; returns when ready.
+    pub fn spawn(opts: micrinf_engine::engine::EngineOpts) -> Result<Self> {
+        let b = micrinf_engine::backend::MetalBackend::spawn(opts).map_err(|e| anyhow!("metal engine: {e}"))?;
+        Ok(MetalEngine(b, None, CheckpointState::default()))
+    }
+}
+
+impl Backend for MetalEngine {
+    fn generate(
+        &mut self,
+        from: From,
+        ids: &[u32],
+        max_new: u32,
+        s: &Sampling,
+        on_event: &mut dyn FnMut(GenEvent),
+    ) -> Result<End> {
+        use micrinf_engine::backend as mb;
+        let from = match from {
+            From::Live => mb::From::Live,
+            From::Snap => mb::From::Snap,
+        };
+        let s = mb::Sampling {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            presence_penalty: s.presence_penalty,
+            script_penalty: s.script_penalty,
+            ban: s.ban.clone(),
+            repeat: s.repeat,
+            seed: s.seed,
+        };
+        let cps = std::mem::take(&mut self.2.next);
+        self.2.saved.clear();
+        let names: Vec<String> = cps.iter().map(|c| c.1.clone()).collect();
+        let r = self.0.generate_with(from, ids, max_new, &s, self.1.take(), cps, &mut |ev| {
+            on_event(match ev {
+                mb::GenEvent::Token(t) => GenEvent::Token(t),
+                mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+            })
+        });
+        let e = match r {
+            Ok(e) => e,
+            Err(err) => {
+                // checkpoints saved before the failure are not reported: free them
+                for n in names {
+                    let _ = self.0.drop_slot(&n);
+                }
+                return Err(anyhow!("metal engine: {err}"));
+            }
+        };
+        self.2.saved = e.checkpoints.clone();
+        let reason = match e.reason {
+            mb::EndReason::Eos => EndReason::Eos,
+            mb::EndReason::Length => EndReason::Length,
+            mb::EndReason::Cancelled => EndReason::Cancelled,
+            mb::EndReason::Loop => EndReason::Loop,
+        };
+        Ok(End {
+            reason,
+            n_prompt: e.n_prompt,
+            n_gen: e.n_gen,
+            prefill_s: e.prefill_s,
+            decode_s: e.decode_s,
+            context: e.context,
+        })
+    }
+    fn save(&mut self, n: &str) -> Result<()> {
+        self.0.save(n).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn load(&mut self, n: &str) -> Result<()> {
+        self.0.load(n).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn drop_slot(&mut self, n: &str) -> Result<()> {
+        self.0.drop_slot(n).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.0.reset().map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn set_mask(&mut self, mask: Box<dyn TokenMask>) -> Result<()> {
+        self.1 = Some(mask);
+        Ok(())
+    }
+    fn set_checkpoints(&mut self, at: Vec<(usize, String)>) -> Result<()> {
+        self.2.next = at;
+        Ok(())
+    }
+    fn take_checkpoints(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.2.saved)
+    }
+    fn load_checkpoint(&mut self, name: &str, kv: KvSource) -> Result<()> {
+        use micrinf_engine::backend::KvSource as K;
+        let kv = match kv {
+            KvSource::Live => K::Live,
+            KvSource::Slot(n) => K::Slot(n),
+            KvSource::Snap => K::Snap,
+        };
+        self.0.load_checkpoint(name, kv).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.0.cancel_handle())
+    }
+    fn resize(&mut self, tokens: usize) -> Result<Resized> {
+        let r = self.0.resize(tokens).map_err(|e| anyhow!("metal engine: {e}"))?;
+        Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
+    }
+}

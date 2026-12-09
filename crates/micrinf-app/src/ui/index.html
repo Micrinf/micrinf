@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Micrinf</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<header>
+  <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
+  <div class="tools">
+    <label class="dim" for="effort">effort</label>
+    <select id="effort" title="Thinking effort for this chat (New chat starts with the default from Settings)">
+      <option value="off">off</option>
+      <option value="low">low</option>
+      <option value="high">high</option>
+      <option value="xhigh">xhigh</option>
+    </select>
+    <button id="histbtn" title="Saved chats">History</button>
+    <button id="newchat" title="New chat (⌘N)">New chat</button>
+    <button id="gear" class="icon" title="Settings (⌘,)" aria-label="Settings">⚙</button>
+  </div>
+</header>
+
+<div id="hist" class="hist hidden" role="dialog" aria-label="History">
+  <div class="hist-head"><b id="hist-title">History</b><span id="hist-where" class="dim"></span></div>
+  <div id="hist-list" class="hist-list"></div>
+</div>
+
+<main id="scroll">
+  <div id="log"></div>
+  <div id="panel" class="panel hidden">
+    <div id="panel-title" class="panel-title"></div>
+    <div id="panel-text" class="panel-text"></div>
+    <div id="panel-progress" class="progress hidden"><div class="bar"><div id="panel-bar"></div></div><div id="panel-ptext" class="ptext"></div></div>
+    <pre id="panel-log" class="panel-log hidden"></pre>
+    <div id="panel-buttons" class="panel-buttons"></div>
+  </div>
+</main>
+
+<footer>
+  <div id="queue" class="queue hidden"></div>
+  <div id="notice" class="notice hidden"></div>
+  <div id="ctxline" class="ctxline hidden"></div>
+  <div class="inputrow">
+    <textarea id="input" rows="1" placeholder="Message Micrinf — Enter to send, Shift+Enter for a new line" autofocus></textarea>
+    <button id="send" class="primary" title="Send (Enter)">Send</button>
+    <button id="stop" class="danger hidden" title="Stop the reply (⌘.)">Stop</button>
+  </div>
+  <div class="statusbar">
+    <span id="live"></span>
+    <span id="server" class="dim"></span>
+  </div>
+</footer>
+
+<section id="settings" class="settings hidden" aria-label="Settings">
+  <div class="set-inner">
+    <h2>Settings</h2>
+    <div class="about dim" id="s-about"></div>
+
+    <h3>Server <span class="dim small">fields marked <span class="rtag">restart</span> apply when the server starts</span></h3>
+    <div class="row">
+      <label id="s-models-label">Model</label>
+      <div id="s-models" class="models"></div>
+    </div>
+    <div class="row" data-field="model_dir">
+      <label>Model folder <span class="rtag">restart</span></label>
+      <div class="ctl"><input id="s-model" type="text" spellcheck="false" placeholder="~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac">
+        <button data-pick="model_dir">Choose…</button></div>
+    </div>
+    <div class="row" data-field="max_context" id="s-ctx-row">
+      <label id="s-ctx-label">Context size</label>
+      <div id="s-ctx-opts" class="ctxopts"></div>
+      <div class="hint ctxstatus" id="s-ctx-status"></div>
+      <div class="hint" id="s-mem"></div>
+    </div>
+    <div class="row" data-field="kv_cache">
+      <label>KV cache <span class="rtag">restart</span></label>
+      <div class="ctl"><select id="s-kv"><option value="int8">int8 (half the context memory)</option><option value="f16">f16 (bit-exact reference)</option></select></div>
+    </div>
+    <div class="row" data-field="port">
+      <label>Port <span class="rtag">restart</span></label>
+      <div class="ctl"><input id="s-port" type="number" min="1024" max="65535" class="num"></div>
+      <div class="hint" id="s-port-hint"></div>
+    </div>
+    <div class="row" data-field="api_key">
+      <label>API key <span class="rtag">restart</span></label>
+      <div class="ctl"><input id="s-key" type="password" spellcheck="false" autocomplete="off" placeholder="none (no authentication)"></div>
+    </div>
+    <div class="row" data-field="on_quit">
+      <label>When quitting</label>
+      <div class="ctl"><select id="s-quit">
+        <option value="ask">Ask whether to stop the server</option>
+        <option value="keep">Keep the server running</option>
+        <option value="stop">Stop the server</option>
+      </select></div>
+      <div class="hint">Only for a server the app started; a server started elsewhere is always left running.</div>
+    </div>
+    <div class="row" data-field="menubar_with_cli">
+      <label>Menu bar</label>
+      <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> show the status item when the server is started in a terminal (<code>micrinf start</code>)</label></div>
+      <div class="hint">The app then runs as a menu bar item only (no window, no Dock icon) and quits a few seconds after the server stops. <code>micrinf start --no-menubar</code> skips it once.</div>
+    </div>
+
+    <h3>Replies</h3>
+    <div class="row" data-field="effort">
+      <label>Default effort</label>
+      <div class="ctl"><select id="s-effort"><option value="off">off (recommended)</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></div>
+      <div class="hint">off: fastest; high/xhigh: more accurate for hard questions. Each chat starts with this and can switch in the top bar.</div>
+    </div>
+    <div class="row" data-field="sampling.mode">
+      <label>Sampling</label>
+      <div class="ctl">
+        <label class="check"><input type="radio" name="s-samp" value="auto"> auto (the model's defaults for the effort)</label>
+        <label class="check"><input type="radio" name="s-samp" value="manual"> manual</label>
+      </div>
+    </div>
+    <div class="row sub" id="s-manual">
+      <div class="grid4">
+        <div data-field="sampling.temperature"><label>temperature</label><input id="s-temp" type="number" step="0.05" min="0" max="2" class="num"></div>
+        <div data-field="sampling.top_p"><label>top_p</label><input id="s-topp" type="number" step="0.01" min="0" max="1" class="num"></div>
+        <div data-field="sampling.top_k"><label>top_k</label><input id="s-topk" type="number" step="1" min="1" max="1000" class="num"></div>
+        <div data-field="sampling.presence_penalty"><label>presence_penalty</label><input id="s-pp" type="number" step="0.1" min="0" max="2" class="num"></div>
+      </div>
+    </div>
+    <div class="row" data-field="max_tokens">
+      <label>Max reply tokens</label>
+      <div class="ctl"><input id="s-maxtok" type="number" min="1" step="1024" class="num"></div>
+    </div>
+    <div class="row" data-field="auto_compact">
+      <label id="s-auto-label">Auto-summarize (90%)</label>
+      <div class="ctl"><label class="check"><input id="s-auto" type="checkbox"> <span id="s-auto-text"></span></label></div>
+    </div>
+
+    <h3 id="s-connect-h">Connect other apps</h3>
+    <div class="hint dim" id="s-connect-hint"></div>
+    <div id="s-connect" class="connect"></div>
+
+  </div>
+  <div id="s-stats" class="set-stats"></div>
+  <div class="set-foot">
+    <div id="s-msg" class="set-msg"></div>
+    <button id="s-cancel">Cancel</button>
+    <button id="s-save" class="primary">Save</button>
+  </div>
+</section>
+
+<div id="confirm" class="modal hidden">
+  <div class="dialog">
+    <div id="c-title" class="dialog-title"></div>
+    <div id="c-text" class="dialog-text"></div>
+    <div id="c-buttons" class="dialog-buttons"></div>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="dialog">
+    <div class="dialog-title">Stop the model server?</div>
+    <div class="dialog-text">Micrinf started the model server. Stopping it unloads the model and frees about 23 GB of
+      memory. Keep it running if you also use the API (Claude Code, other apps) or want the next start to be instant.</div>
+    <label class="check remember"><input id="q-remember" type="checkbox"> Remember my choice (change it in Settings)</label>
+    <div class="dialog-buttons">
+      <button id="q-cancel">Cancel</button>
+      <button id="q-keep">Keep running</button>
+      <button id="q-stop" class="primary">Stop server and quit</button>
+    </div>
+  </div>
+</div>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

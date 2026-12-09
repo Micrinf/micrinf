@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # GitHub's macOS runners have no Apple M5 GPU: the kernel tests skip themselves
+  MICRINF_GPU_TESTS: "0"
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      # actions/checkout cannot fetch from a SHA-256 repository (it creates a SHA-1 one first), so clone directly
+      - name: Checkout
+        run: |
+          git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
+          if [ -n "${{ github.event.pull_request.number }}" ]; then
+            git fetch --depth 1 origin "pull/${{ github.event.pull_request.number }}/head"
+          else
+            # the pushed commit, not whatever the default branch points to by now
+            git fetch --depth 1 origin "$GITHUB_SHA"
+          fi
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build
+        run: cargo build --release --workspace --all-targets
+      - name: Test
+        run: cargo test --release --workspace
