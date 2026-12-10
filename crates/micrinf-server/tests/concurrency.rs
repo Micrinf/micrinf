@@ -360,7 +360,12 @@ async fn beyond_ram_request_runs_alone() {
             generate(&s, ids_for(rl, 5000), 50, Some("main"), None, t0).await
         },
         async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            // sent once the long request is known to wait (a fixed delay raced the long request's admission on a
+            // slow CI runner)
+            let t = Instant::now();
+            while !states.lock().unwrap().iter().any(|x| x == "waiting") && t.elapsed() < Duration::from_secs(60) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             generate(&s, ids_for("c</think>after", 12), 50, Some("main"), None, t0).await
         }
     );
