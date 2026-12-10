@@ -269,7 +269,8 @@ async fn long_prompt_keeps_half_speed_beside_an_answer() {
     eprintln!(
         "16K prompt beside an answer: read in {ttft:.2} s ({alone:.2} s alone), {during} answer tokens meanwhile"
     );
-    assert!(during as f64 > ttft / 0.010 * 0.3, "{during} answer tokens in the {ttft:.2} s of the prompt");
+    // (a token every 10 ms alone; slower runners: the same allowance as the time bounds)
+    assert!(during as f64 > ttft / slow(0.010) * 0.3, "{during} answer tokens in the {ttft:.2} s of the prompt");
     // a new interactive request still goes first: its first token comes within about one chunk while a long prompt
     // is read
     let t1 = Instant::now();
@@ -338,8 +339,9 @@ async fn beyond_ram_request_runs_alone() {
     let rl = "l</think>long done";
     let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (st2, url) = (states.clone(), s.url("/engine/v1/status"));
+    // polls until aborted below (a fixed number of polls ran out before "running" on a slow CI runner)
     let watch = tokio::spawn(async move {
-        for _ in 0..200 {
+        loop {
             let v: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
             if let Some(o) = v["one_at_a_time"]["state"].as_str() {
                 assert!(v["one_at_a_time"]["note"].as_str().unwrap().contains("one at a time"), "{v}");
