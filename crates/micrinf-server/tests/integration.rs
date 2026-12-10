@@ -1366,9 +1366,11 @@ async fn text_match_reuses_non_canonical_replies() {
     let m = chat(&json!(msgs), "high").await;
     continues_live(&m, live, 4);
 
-    // the status reports the last generation and the thermal state
+    // the status reports the last generation and the thermal state (Linux: no thermal state, "unknown")
     let st: Value = c.get(s.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
-    assert!(["nominal", "fair", "serious", "critical"].contains(&st["thermal_state"].as_str().unwrap()), "{st}");
+    let states: &[&str] =
+        if cfg!(target_os = "macos") { &["nominal", "fair", "serious", "critical"] } else { &["unknown"] };
+    assert!(states.contains(&st["thermal_state"].as_str().unwrap()), "{st}");
     let last = &st["last"];
     assert_eq!(last["gen_tokens"], m["usage"]["completion_tokens"], "{st}");
     assert_eq!(last["end"], "eos");
@@ -1552,11 +1554,13 @@ async fn engine_gen(s: &Server, ids: &[u32]) -> Vec<Value> {
 
 #[tokio::test]
 async fn live_context_resize() {
-    // a fake GPU working set of 24 GB: 22.5 GB for the engine, whose weights take 20.9 GB (published sizes)
+    // a fake GPU working set of 24 GB: 22.5 GB for the engine, whose weights take 20.9 GB (published sizes; Linux:
+    // the CUDA prefill buffers of the estimate on top)
+    let ws = (24_000_000_000 + micrinf_server::memory::CUDA_PREFILL).to_string();
     let s = Server::start(
         "resize",
         &["--max-context", "16384"],
-        &[("MICRINF_WORKING_SET", "24000000000"), ("MICRINF_FAKE_TOKEN_DELAY_MS", "5")],
+        &[("MICRINF_WORKING_SET", ws.as_str()), ("MICRINF_FAKE_TOKEN_DELAY_MS", "5")],
     );
     let c = client();
     let ctx = |body: Value| {
@@ -1591,7 +1595,7 @@ async fn live_context_resize() {
     assert_eq!((code, v["error"]["type"].as_str()), (409, Some("memory")), "{v}");
     let e = &v["error"];
     assert!(e["needed_bytes"].as_u64().unwrap() > e["available_bytes"].as_u64().unwrap(), "{v}");
-    assert_eq!(e["available_bytes"], 22_500_000_000u64);
+    assert_eq!(e["available_bytes"], 22_500_000_000u64 + micrinf_server::memory::CUDA_PREFILL);
     let fits = e["max_context_fits"].as_u64().unwrap();
     assert!((65536..131072).contains(&fits), "{v}");
     assert_eq!(status().await["max_context"], 16384, "unchanged");

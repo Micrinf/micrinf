@@ -37,6 +37,16 @@ pub fn home_dir() -> PathBuf {
     env_dir(brand::HOME_ENV).unwrap_or_else(|| user_home().join(brand::HOME_DIR_NAME))
 }
 
+/// The models directory (`micrinf download`, the default model): `<home>/models`. Linux: `$MICRINF_MODELS_DIR`
+/// overrides it (e.g. the model on a fast local disk, the binaries and settings in a home on a network drive).
+pub fn models_dir() -> PathBuf {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(d) = env_dir(brand::MODELS_DIR_ENV) {
+        return d;
+    }
+    home_dir().join("models")
+}
+
 /// `--state-dir`, else `$MICRINF_STATE_DIR`, else the home directory.
 pub fn state_dir(over: Option<&Path>) -> PathBuf {
     over.map(Path::to_path_buf).or_else(|| env_dir(brand::STATE_DIR_ENV)).unwrap_or_else(home_dir)
@@ -108,8 +118,117 @@ pub struct Running {
     pub status: Value,
 }
 
-/// The server described by the state file, if its process lives and answers. A stale file is removed.
+/// Linux: `MICRINF_SERVER`, the URL of a server started elsewhere (e.g. in a Docker container) that the CLI attaches
+/// to instead of the state file's (`MICRINF_API_KEY`: its key). Always None on macOS.
+pub fn server_env() -> Option<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var("MICRINF_SERVER")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
+}
+
+/// The server at `MICRINF_SERVER`, if it answers.
+fn find_env(url: &str) -> Option<Running> {
+    let key = std::env::var("MICRINF_API_KEY").ok().filter(|k| !k.is_empty());
+    let status = client::probe(url, key.as_deref(), Duration::from_secs(3))?;
+    let s = |k: &str| status.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let u = |k: &str| status.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let file = ServerFile {
+        pid: u("pid") as u32,
+        url: url.to_string(),
+        model_id: s("model_id").unwrap_or_default(),
+        model_dir: s("model_dir").map(PathBuf::from),
+        engine: s("engine").unwrap_or_default(),
+        max_context: u("max_context") as usize,
+        started_unix: 0,
+        version: s("version").unwrap_or_default(),
+        api_key: key,
+    };
+    Some(Running { file, status })
+}
+
+/// How the CLI reaches its server (Linux; always [`Mode::Native`] on macOS): `MICRINF_SERVER` (or `--server`) names a
+/// server started elsewhere, which the CLI only attaches to; `"mode": "docker"` in `<home>/config.json` (written by
+/// install.sh --docker) is the Docker server of `<home>/docker/compose.yaml`, which the CLI starts and stops
+/// (`docker compose up -d` / `stop`); otherwise the CLI runs `micrinf-server` itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mode {
+    Native,
+    Docker { profile: String, url: String, compose: PathBuf },
+    Remote(String),
+}
+
+impl Mode {
+    /// "native", "docker (rtx)", "remote <url>"
+    pub fn label(&self) -> String {
+        match self {
+            Mode::Native => "native".into(),
+            Mode::Docker { profile, .. } => format!("docker ({profile})"),
+            Mode::Remote(u) => format!("remote {u}"),
+        }
+    }
+
+    fn url(&self) -> Option<&str> {
+        match self {
+            Mode::Native => None,
+            Mode::Docker { url, .. } | Mode::Remote(url) => Some(url),
+        }
+    }
+}
+
+/// The [`Mode`] of this CLI.
+pub fn mode() -> Mode {
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(u) = server_env() {
+            return Mode::Remote(u);
+        }
+        let cfg: Option<Value> =
+            std::fs::read_to_string(home_dir().join("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if let Some(c) = cfg.filter(|c| c.get("mode").and_then(|m| m.as_str()) == Some("docker")) {
+            let s = |k: &str| c.get(k).and_then(|v| v.as_str()).map(str::to_string);
+            return Mode::Docker {
+                profile: s("profile").unwrap_or_else(|| "rtx".into()),
+                url: s("url")
+                    .map(|u| u.trim_end_matches('/').to_string())
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", brand::DEFAULT_PORT)),
+                compose: s("compose").map(PathBuf::from).unwrap_or_else(|| home_dir().join("docker/compose.yaml")),
+            };
+        }
+    }
+    Mode::Native
+}
+
+/// Runs `docker compose -f <compose> --profile <profile> <verb...>`; Ok(the command), Err naming it.
+fn docker_compose(compose: &Path, profile: &str, verb: &[&str]) -> Result<String> {
+    let mut args = vec!["compose".to_string(), "-f".into(), compose.to_string_lossy().into_owned()];
+    args.extend(["--profile".to_string(), profile.to_string()]);
+    args.extend(verb.iter().map(|v| v.to_string()));
+    let text = format!("docker {}", args.join(" "));
+    let st = Command::new("docker")
+        .args(&args)
+        .stdout(Stdio::null())
+        .status()
+        .with_context(|| format!("running `{text}`"))?;
+    if !st.success() {
+        bail!("`{text}` failed ({st})");
+    }
+    Ok(text)
+}
+
+/// The server described by the state file, if its process lives and answers. A stale file is removed. (Linux: the
+/// server at `MICRINF_SERVER` instead, when set.)
 pub fn find_running(dir: &Path) -> Option<Running> {
+    if let Some(url) = mode().url() {
+        return find_env(url);
+    }
     find_in(dir).or_else(|| {
         // the former default state directory, when the default is used
         (dir == home_dir())
@@ -211,6 +330,28 @@ pub fn ensure_running(dir: &Path, serve_args: &[String], timeout: Duration) -> R
     if let Some(r) = find_running(dir) {
         return Ok((r, false));
     }
+    match mode() {
+        Mode::Native => {}
+        Mode::Remote(url) => bail!(
+            "no {} server answers at MICRINF_SERVER={url} (attach only: start it where it runs)",
+            brand::SERVER_ID
+        ),
+        // Linux, install.sh --docker: the container starts on demand
+        Mode::Docker { profile, url, compose } => {
+            eprintln!("{}: starting the server in Docker (`{} stop` stops it)…", brand::CLI, brand::CLI);
+            docker_compose(&compose, &profile, &["up", "-d"])?;
+            let t0 = Instant::now();
+            loop {
+                if let Some(r) = find_env(&url) {
+                    return Ok((r, true));
+                }
+                if t0.elapsed() > timeout.max(Duration::from_secs(120)) {
+                    bail!("the Docker server does not answer at {url} yet: see `docker logs micrinf`");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
     let _lock = lock_start(dir)?;
     // somebody else may have started one while we waited for the lock
     if let Some(r) = find_running(dir) {
@@ -222,6 +363,19 @@ pub fn ensure_running(dir: &Path, serve_args: &[String], timeout: Duration) -> R
 
 /// Stop the daemon: ask it to shut down, then SIGTERM / SIGKILL if it does not exit within `timeout`.
 pub fn stop(dir: &Path, timeout: Duration) -> Result<String> {
+    match mode() {
+        Mode::Native => {}
+        Mode::Remote(url) => {
+            return Ok(format!(
+                "the server at MICRINF_SERVER={url} was not started here: stop it where it runs (Docker: `docker stop \
+                 micrinf`)"
+            ))
+        }
+        Mode::Docker { profile, compose, .. } => {
+            let cmd = docker_compose(&compose, &profile, &["stop"])?;
+            return Ok(format!("stopped the Docker server container ({cmd})"));
+        }
+    }
     let Some(f) = read_server_file(dir) else { return Ok("not running".into()) };
     if !pid_alive(f.pid) {
         let _ = std::fs::remove_file(server_file(dir));
@@ -276,6 +430,13 @@ pub fn fmt_duration(s: f64) -> String {
 
 /// Human-readable status; the bool says whether a server runs.
 pub fn status_text(dir: &Path) -> (String, bool) {
+    let (text, running) = status_lines(dir);
+    #[cfg(not(target_os = "macos"))]
+    let text = format!("mode {}\n{text}", mode().label());
+    (text, running)
+}
+
+fn status_lines(dir: &Path) -> (String, bool) {
     let Some(r) = find_running(dir) else {
         let mut text = format!("not running (state dir {})", dir.display());
         if let Err(e) = crate::model::resolve(None) {

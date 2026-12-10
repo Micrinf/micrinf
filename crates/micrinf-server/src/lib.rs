@@ -1,6 +1,12 @@
 //! Micrinf server: the HTTP APIs (Anthropic Messages, OpenAI chat / text completions, engine endpoints) on top of
 //! the Metal engine, with the prompt-state cache, chat template, tokenizer, tool-call / reasoning parsers, structured
 //! output and the daemon state file. The `micrinf` CLI (crates/micrinf) builds on this library.
+// The native engine: Metal on macOS, CUDA elsewhere. Both crates expose the module paths the server uses
+// (`backend::TokenMask`, `engine::{EngineOpts, TokenBytes, DEFAULT_MTP}`, `kv`, `gpu::recommended_working_set`,
+// `mlock`, `stats`, `npy`).
+#[cfg(not(target_os = "macos"))]
+extern crate micrinf_cuda as micrinf_engine;
+
 pub mod backend;
 pub mod brand;
 pub mod cache;

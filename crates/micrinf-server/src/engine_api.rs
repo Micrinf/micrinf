@@ -180,7 +180,8 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     };
     let pid = std::process::id();
     let mem = crate::model::process_memory(pid);
-    Json(json!({
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut v = json!({
         "server": crate::brand::SERVER_ID,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": pid,
@@ -190,7 +191,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "uptime_s": st.started.elapsed().as_secs_f64(),
         "model_id": st.cfg.model_id,
         "model_dir": st.info.model_dir,
-        "engine": st.info.engine,
+        "engine": crate::brand::engine_label(&st.info.engine),
         "max_context": st.max_context(),
         "slots": st.info.slots,
         "can_cancel": es.can_cancel,
@@ -205,8 +206,16 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "memory_locked_bytes": (st.info.engine == "metal").then(|| micrinf_engine::mlock::stats().total()),
         "thermal_state": crate::model::thermal_state(),
         "last": es.last,
-    }))
-    .into_response()
+    });
+    // Linux: the continuous batching counters, the hardware detected and the CUDA engine's load plan
+    #[cfg(not(target_os = "macos"))]
+    {
+        let info = (st.info.engine == "metal").then(micrinf_engine::hw::info);
+        v["batch"] = json!(es.batch);
+        v["hardware"] = info.as_ref().map_or(Value::Null, |i| i["hardware"].clone());
+        v["plan"] = info.as_ref().and_then(|i| i.get("plan").cloned()).unwrap_or(Value::Null);
+    }
+    Json(v).into_response()
 }
 
 pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -436,9 +445,10 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
         if peak > budget {
             let fits = memory::max_resize_context(&files, prev, kv, mtp, budget);
             let msg = format!(
-                "{cap} tokens need {:.1} GB of GPU memory while resizing, this Mac has {:.1} GB for the engine (GPU \
+                "{cap} tokens need {:.1} GB of GPU memory while resizing, {} has {:.1} GB for the engine (GPU \
                  working set minus {:.1} GB for other apps); the largest context that fits is {fits}",
                 peak as f64 / memory::GB,
+                crate::brand::THIS_MACHINE,
                 budget as f64 / memory::GB,
                 memory::GPU_MARGIN as f64 / memory::GB
             );

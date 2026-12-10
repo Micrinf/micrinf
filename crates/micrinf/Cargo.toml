@@ -8,8 +8,14 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 micrinf-engine = { path = "../micrinf-engine" }
+
+# Linux: the CUDA engine, reached under the name `micrinf_engine` (src/lib.rs)
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+micrinf-cuda = { path = "../micrinf-cuda" }
+
+[dependencies]
 micrinf-server = { path = "../micrinf-server" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }

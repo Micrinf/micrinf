@@ -1,0 +1,146 @@
+name: Release (Linux / CUDA)
+
+# On a version tag: the Linux release tarballs (micrinf, micrinf-server; CUDA kernels built in, no GPU needed to
+# build) attached to the GitHub release of the tag (a draft is created when there is none), and the multi-arch
+# container image ghcr.io/<owner>/micrinf:<version>-cuda (+ :cuda). Docker Hub (micrinf/micrinf) only when the
+# DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets exist. The macOS CI (ci.yml) is separate and unchanged.
+#
+# CUDA per architecture: x86_64 CUDA 12.9 (runs on any driver for CUDA 12 or later; SASS for RTX 30xx / 40xx / 50xx
+# plus PTX), aarch64 CUDA 13.2 (Jetson Thor, JetPack 7). The tarballs are built on Ubuntu 22.04 (glibc 2.35).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.1.2)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  tarball:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04, cuda: 12.9.1 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, cuda: 13.2.0 }
+    runs-on: ${{ matrix.runner }}
+    # Ubuntu 22.04 userland: the binaries need glibc 2.35 or later
+    container: nvcr.io/nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu22.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config libssl-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+      # actions/checkout cannot fetch from a SHA-256 repository (see ci.yml)
+      - name: Checkout
+        run: |
+          git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
+          git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout --detach "$TAG"
+      - name: Version matches the tag
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          [ "v$v" = "$TAG" ] || { echo "Cargo.toml version $v does not match tag $TAG"; exit 1; }
+      - name: Build
+        run: cargo build --release --locked -p micrinf -p micrinf-server --bins
+      - name: Package
+        run: |
+          v="${TAG#v}"; n="micrinf-$v-linux-${{ matrix.arch }}-cuda"
+          mkdir -p "dist/$n/bin"
+          cp target/release/micrinf target/release/micrinf-server "dist/$n/bin/"
+          strip "dist/$n/bin/"*
+          cp LICENSE NOTICE CHANGELOG.md "dist/$n/"
+          cp docs/cuda.md "dist/$n/README-linux.md"
+          tar -C dist -czf "dist/$n.tar.gz" "$n"
+          sha256sum "dist/$n.tar.gz" | sed 's| dist/| |' > "dist/$n.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+
+  release-assets:
+    needs: tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+          path: dist
+      - name: Fetch install.sh
+        run: curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/$TAG/install.sh" -o dist/install.sh
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "${{ github.repository }}" --draft --title "Micrinf ${TAG#v}" --notes "See CHANGELOG.md."
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber dist/*
+
+  image:
+    strategy:
+      matrix:
+        include:
+          - { platform: linux/amd64, arch: amd64, runner: ubuntu-24.04 }
+          - { platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        run: |
+          git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
+          git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout --detach "$TAG"
+      - name: Free disk space (the CUDA build image is large)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push (one architecture)
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          docker buildx build -f docker/Dockerfile.cuda --platform ${{ matrix.platform }} \
+            -t "ghcr.io/$owner/micrinf:${TAG#v}-cuda-${{ matrix.arch }}" --push .
+
+  image-manifest:
+    needs: image
+    runs-on: ubuntu-24.04
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Multi-arch tags on GHCR (<version>-cuda, cuda)
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]'); v="${TAG#v}"
+          img="ghcr.io/$owner/micrinf"
+          docker buildx imagetools create -t "$img:$v-cuda" -t "$img:cuda" "$img:$v-cuda-amd64" "$img:$v-cuda-arm64"
+      # optional mirror: skipped unless the Docker Hub secrets exist
+      - if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - name: Mirror to Docker Hub (micrinf/micrinf)
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]'); v="${TAG#v}"
+          docker buildx imagetools create -t "docker.io/micrinf/micrinf:$v-cuda" -t "docker.io/micrinf/micrinf:cuda" \
+            "ghcr.io/$owner/micrinf:$v-cuda"

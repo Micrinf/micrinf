@@ -38,6 +38,12 @@ const CPU_OVERHEAD: u64 = 500_000_000;
 const PREFILL_ROWS: u64 = 2048;
 /// the engine's KV capacity granularity
 pub const CAP_STEP: usize = 2048;
+/// CUDA engine only: FP16 copies of the INT8 projections for the cuBLAS prefill GEMMs (3.44 GB) and the prefill
+/// chunk's activation buffers (~1.5 GB at 4096 rows)
+#[cfg(not(target_os = "macos"))]
+pub const CUDA_PREFILL: u64 = 5_000_000_000;
+#[cfg(target_os = "macos")]
+pub const CUDA_PREFILL: u64 = 0;
 
 /// Weight files read at load (bytes); the published model's sizes when a file is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,7 +155,7 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
         capacity,
         kv,
         mtp,
-        gpu_fixed: files.experts + files.dense + files.lm4 + if mtp { files.mtp } else { 0 },
+        gpu_fixed: files.experts + files.dense + files.lm4 + CUDA_PREFILL + if mtp { files.mtp } else { 0 },
         cpu_fixed: files.ngram_resident + CPU_OVERHEAD,
         per_token: per_token(kv, mtp),
         snapshot: kv_bytes_per_token(kv, mtp) as u64 * capacity as u64,
@@ -205,8 +211,9 @@ pub struct Limits {
 impl Limits {
     pub fn describe(&self) -> String {
         format!(
-            "GPU working set {:.1} GB (recommendedMaxWorkingSetSize{}), memory {:.1} GB{}",
+            "GPU working set {:.1} GB ({}{}), memory {:.1} GB{}",
             self.working_set as f64 / GB,
+            if cfg!(target_os = "macos") { "recommendedMaxWorkingSetSize" } else { "CUDA device memory" },
             if self.wired_limit_mb > 0 {
                 format!(", iogpu.wired_limit_mb {}", self.wired_limit_mb)
             } else {
@@ -254,21 +261,25 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
                 }
             }
             return Err(format!(
-                "{}: the GPU part exceeds this Mac's GPU working set of {:.1} GB minus {:.1} GB for other apps (Metal \
+                "{}: the GPU part exceeds {}'s GPU working set of {:.1} GB minus {:.1} GB for other apps ({} \
                  would fail with out-of-memory); {hint} (--skip-checks starts anyway)",
                 e.describe(),
+                crate::brand::THIS_MACHINE,
                 lim.working_set as f64 / GB,
-                GPU_MARGIN as f64 / GB
+                GPU_MARGIN as f64 / GB,
+                crate::brand::GPU_API
             ));
         }
     }
     if lim.physical > 0 && e.total() > lim.physical.saturating_sub(RAM_MARGIN) {
         warnings.push(format!(
-            "the estimate ({:.1} GB) leaves less than {:.0} GB of this Mac's {:.1} GB for macOS and other apps; expect \
+            "the estimate ({:.1} GB) leaves less than {:.0} GB of {}'s {:.1} GB for {} and other apps; expect \
              swapping",
             e.total() as f64 / GB,
             RAM_MARGIN as f64 / GB,
-            lim.physical as f64 / GB
+            crate::brand::THIS_MACHINE,
+            lim.physical as f64 / GB,
+            crate::brand::OS_NAME
         ));
     }
     if lim.free_percent > 0 && lim.physical > 0 {
@@ -285,7 +296,8 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
     Ok(Checked { estimate: e, warnings })
 }
 
-#[cfg(test)]
+// calibrated on the Metal engine (no CUDA prefill buffers)
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

@@ -10,8 +10,11 @@
 //!                     conversation; without N: the sizes this Mac can take
 //!   download          download a model from Hugging Face (resumable; `--repo` picks the 4-bit one)
 //!   stats             usage statistics of a server started with `--stats` (`--reset` drops them)
+//!   connect           Linux: settings for Claude Code (`connect claude-code`; on the Mac the app does this)
 //! `micrinf-server` (crates/micrinf-server) = `micrinf serve`.
 pub mod chat;
+#[cfg(not(target_os = "macos"))]
+pub mod connect;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -61,8 +64,15 @@ pub enum Cmd {
         #[arg(long, default_value_t = 30.0)]
         timeout: f64,
     },
-    /// Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or the 4-bit one
-    /// (~44 GB) with `--repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac`
+    #[cfg_attr(
+        target_os = "macos",
+        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or the 4-bit one",
+        doc = " (~44 GB) with `--repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac`"
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = " Download the model into ~/.micrinf/models/ (resumable): Qwen4-35B-A3B-Trellis-3.8bit-Cuda (~43 GB)"
+    )]
     Download(crate::download::DownloadArgs),
     /// Show whether the server runs: pid, url, model, state, memory (exit status 1 if not running)
     Status {
@@ -91,6 +101,10 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Write the settings that point another app at the server: `connect claude-code` writes
+    /// ~/.micrinf/claude-code.json for `claude --settings ~/.micrinf/claude-code.json` (`--print-env`: shell exports)
+    #[cfg(not(target_os = "macos"))]
+    Connect(connect::ConnectArgs),
 }
 
 /// `micrinf`
@@ -129,6 +143,8 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Download(a)) => crate::download::run(a),
+        #[cfg(not(target_os = "macos"))]
+        Some(Cmd::Connect(a)) => connect::run(a),
         Some(Cmd::Stats { state_dir, reset, json }) => {
             println!("{}", micrinf_server::stats::cli(&daemon::state_dir(state_dir.as_deref()), reset, json)?);
             Ok(())
@@ -194,7 +210,11 @@ fn context(dir: &std::path::Path, tokens: Option<usize>) -> Result<()> {
             );
         }
         if p.get("max_context_fits").is_some_and(|f| !f.is_null()) {
-            println!("largest context this Mac can switch to now: {}", u(&p, "max_context_fits"));
+            println!(
+                "largest context {} can switch to now: {}",
+                micrinf_server::brand::THIS_MACHINE,
+                u(&p, "max_context_fits")
+            );
         }
         return Ok(());
     };

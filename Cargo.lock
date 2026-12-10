@@ -2068,13 +2068,14 @@ dependencies = [
 
 [[package]]
 name = "micrinf"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
  "futures-util",
  "libc",
+ "micrinf-cuda",
  "micrinf-engine",
  "micrinf-server",
  "rand 0.10.4",
@@ -2089,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2102,8 +2103,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "micrinf-cuda"
+version = "0.1.2"
+dependencies = [
+ "cc",
+ "libc",
+ "micrinf-cuda-kernels",
+ "serde_json",
+]
+
+[[package]]
+name = "micrinf-cuda-kernels"
+version = "0.1.2"
+
+[[package]]
 name = "micrinf-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -2112,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2121,6 +2136,7 @@ dependencies = [
  "futures-util",
  "libc",
  "llguidance",
+ "micrinf-cuda",
  "micrinf-engine",
  "minijinja",
  "minijinja-contrib",

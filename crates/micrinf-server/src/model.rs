@@ -28,7 +28,7 @@ impl ModelPaths {
 
 /// The default model directory: `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac`.
 pub fn default_dir() -> PathBuf {
-    crate::daemon::home_dir().join("models").join(crate::brand::MODEL_DIR_NAME)
+    crate::daemon::models_dir().join(crate::brand::MODEL_DIR_NAME)
 }
 
 /// Resolve `--model <dir>`, else `$MICRINF_MODEL`, else [`default_dir`].
@@ -104,6 +104,7 @@ impl Report {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sysctl_string(name: &str) -> Option<String> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut len: libc::size_t = 0;
@@ -125,6 +126,7 @@ fn sysctl_string(name: &str) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sysctl_u64(name: &str) -> Option<u64> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut v: u64 = 0;
@@ -133,6 +135,31 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     let r =
         unsafe { libc::sysctlbyname(cname.as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
     (r == 0 && len == std::mem::size_of::<u64>()).then_some(v)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sysctl_string(_: &str) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+fn sysctl_u64(name: &str) -> Option<u64> {
+    // Linux: the physical memory from /proc/meminfo stands in for hw.memsize
+    (name == "hw.memsize").then(|| meminfo_kb("MemTotal:")).flatten().map(|kb| kb * 1024)
+}
+#[cfg(not(target_os = "macos"))]
+fn sysctl_int(name: &str) -> Option<u64> {
+    // Linux: kern.memorystatus_level (percent of memory available) from /proc/meminfo
+    if name != "kern.memorystatus_level" {
+        return None;
+    }
+    let (a, t) = (meminfo_kb("MemAvailable:")?, meminfo_kb("MemTotal:")?);
+    (t > 0).then(|| a * 100 / t)
+}
+/// A field of /proc/meminfo in kB.
+#[cfg(not(target_os = "macos"))]
+fn meminfo_kb(field: &str) -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    m.lines().find(|l| l.starts_with(field))?.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,15 +292,62 @@ pub fn check_model(dir: &Path) -> Report {
     r
 }
 
+/// Linux / CUDA: a CUDA device and enough memory (the Apple checks above do not apply); with the model directory also
+/// the CPU (AVX2 for the CPU experts) and the RAM the Offload strategy needs at least (micrinf-cuda `hw::system_check`).
+#[cfg(not(target_os = "macos"))]
+pub fn check_system_cuda(model_dir: Option<&Path>) -> Report {
+    let (summary, errors, warnings) = micrinf_engine::hw::system_check(model_dir, MIN_MEMORY_GB);
+    tracing::info!("{summary}");
+    Report { errors, warnings }
+}
+
+/// `--max-context` default of `micrinf serve` / `micrinf`: the brand default (65536) on macOS; on Linux 0 = by the
+/// GPU's memory ([`resolve_context`]).
+#[cfg(target_os = "macos")]
+pub const MAX_CONTEXT_ARG: usize = crate::brand::DEFAULT_MAX_CONTEXT;
+#[cfg(not(target_os = "macos"))]
+pub const MAX_CONTEXT_ARG: usize = 0;
+
+/// The KV context for a `--max-context` value: as given, except 0 on Linux: the CUDA engine's default for this GPU and
+/// the model in `model_dir` (micrinf-cuda `policy::default_context`: smaller on small GPUs, 256K when there is room),
+/// the brand default without a model directory.
+pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine::kv::KvCache, mtp: usize) -> usize {
+    #[cfg(not(target_os = "macos"))]
+    if arg == 0 {
+        let Some(dir) = model_dir else { return crate::brand::DEFAULT_MAX_CONTEXT };
+        let (c, why) = micrinf_engine::policy::default_context(dir, kv, mtp);
+        tracing::info!("default context {c}: {why}");
+        return c;
+    }
+    let _ = (model_dir, kv, mtp);
+    arg
+}
+
 /// System + model checks for loading the real model.
 pub fn check_all(model_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
     let mut r = check_system(&SystemInfo::detect());
+    #[cfg(not(target_os = "macos"))]
+    let mut r = check_system_cuda(Some(model_dir));
     r.merge(check_model(model_dir));
     r.into_result()
 }
 
+/// Resident memory of a process as (footprint, resident set size) (Linux: both the resident set of
+/// /proc/<pid>/statm; on Jetson this includes the GPU allocations).
+#[cfg(not(target_os = "macos"))]
+pub fn process_memory(pid: u32) -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf query
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let b = pages * page.max(4096) as u64;
+    Some((b, b))
+}
+
 /// Physical footprint of a process (what Activity Monitor shows as Memory; includes GPU allocations) and its
 /// resident set size.
+#[cfg(target_os = "macos")]
 pub fn process_memory(pid: u32) -> Option<(u64, u64)> {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     // SAFETY: proc_pid_rusage writes a rusage_info_v2 for flavor RUSAGE_INFO_V2
@@ -284,6 +358,7 @@ pub fn process_memory(pid: u32) -> Option<(u64, u64)> {
 }
 
 /// `ProcessInfo.thermalState`: nominal, fair, serious or critical (from serious on macOS lowers CPU and GPU speed).
+#[cfg(target_os = "macos")]
 pub fn thermal_state() -> &'static str {
     use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState as T};
     match NSProcessInfo::processInfo().thermalState() {
@@ -295,7 +370,14 @@ pub fn thermal_state() -> &'static str {
     }
 }
 
+/// Linux: no portable equivalent of macOS's thermal state (GPU clocks are throttled by the driver itself).
+#[cfg(not(target_os = "macos"))]
+pub fn thermal_state() -> &'static str {
+    "unknown"
+}
+
 /// An integer sysctl of 4 or 8 bytes.
+#[cfg(target_os = "macos")]
 fn sysctl_int(name: &str) -> Option<u64> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut v: u64 = 0;
@@ -341,6 +423,12 @@ pub fn check_memory(
         tracing::info!("{m}");
     };
     say(&lim.describe());
+    #[cfg(not(target_os = "macos"))]
+    match micrinf_engine::policy::preflight(model_dir, capacity, kv, mtp) {
+        Ok(plan) => plan.iter().for_each(|p| tracing::info!("{p}")),
+        Err(msg) if !skip => return Err(anyhow::anyhow!(msg)),
+        Err(msg) => say(&format!("warning: {msg}")),
+    }
     match crate::memory::check(model_dir, capacity, kv, mtp, &lim) {
         Ok(c) => {
             say(&c.estimate.describe());
@@ -381,9 +469,11 @@ mod tests {
         assert!(r.errors[2].contains("macOS 15.6"));
         let intel = SystemInfo { chip: "Intel(R) Core(TM) i9".into(), ..ok.clone() };
         assert_eq!(check_system(&intel).errors.len(), 1);
-        // this machine: the sysctls are readable
+        // this machine: the sysctls are readable (Linux: the memory size from /proc/meminfo)
         let me = SystemInfo::detect();
-        assert!(me.memory_bytes > 0 && !me.macos.is_empty(), "{me:?}");
+        assert!(me.memory_bytes > 0, "{me:?}");
+        #[cfg(target_os = "macos")]
+        assert!(!me.macos.is_empty(), "{me:?}");
     }
 
     #[test]

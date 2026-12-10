@@ -31,6 +31,7 @@ pub struct ChatArgs {
     #[arg(long, alias = "fake-runner")]
     pub fake: bool,
     /// Attach to the server at this URL (e.g. http://127.0.0.1:8484) instead of the one in the state file
+    #[cfg_attr(not(target_os = "macos"), doc = " (Linux: default $MICRINF_SERVER)")]
     #[arg(long)]
     pub server: Option<String>,
     /// --engine auto: fail instead of starting a server when none runs
@@ -48,7 +49,8 @@ pub struct ChatArgs {
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
     /// Model directory (laid out like the Hugging Face download); default $MICRINF_MODEL or
-    /// ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac
+    #[cfg_attr(target_os = "macos", doc = " ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac")]
+    #[cfg_attr(not(target_os = "macos"), doc = " ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Cuda")]
     #[arg(long)]
     pub model: Option<PathBuf>,
     /// MTP speculative decoding of an in-process engine or of a server started here: draft tokens per cycle (0 = off)
@@ -84,7 +86,11 @@ pub struct ChatArgs {
     #[arg(long, default_value_t = 32768)]
     pub max_tokens: u32,
     /// KV capacity in tokens of an in-process engine or of a server started here (attached: the server's)
-    #[arg(long, alias = "capacity", default_value_t = brand::DEFAULT_MAX_CONTEXT)]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
+    )]
+    #[arg(long, alias = "capacity", default_value_t = model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format of an in-process engine or of a server started here: int8 (half the memory per token) or f16
     /// (bit-identical to the reference)
@@ -157,6 +163,7 @@ fn mode(a: &ChatArgs) -> Result<Mode> {
     Ok(match a.engine.as_str() {
         "auto" | "server" | "daemon" => Mode::Auto,
         "metal" | "local" => Mode::Metal,
+        "cuda" if cfg!(not(target_os = "macos")) => Mode::Metal,
         "fake" => Mode::Fake,
         e => bail!("--engine must be auto, metal or fake, got {e:?}"),
     })
@@ -197,6 +204,17 @@ fn attach(
     // the server's tokenizer / template (always the ones its model uses)
     let server_dir = status.get("model_dir").and_then(|m| m.as_str()).map(PathBuf::from);
     let paths = match &server_dir {
+        // Linux: a server in a container or on another host names a directory that is not here: the local model
+        // (in docker mode the same directory, mounted into the container)
+        #[cfg(not(target_os = "macos"))]
+        Some(d) if !d.exists() => model::resolve(a.model.as_deref()).with_context(|| {
+            format!(
+                "the server's model directory {} is not on this machine: the chat needs the model's tokenizer here \
+                 (--model <dir>, or `{} download`)",
+                d.display(),
+                brand::CLI
+            )
+        })?,
         Some(d) => model::resolve(Some(d))?,
         None => model::resolve(a.model.as_deref())?,
     };
@@ -212,10 +230,16 @@ fn attach(
         }
     }
     let (tok, tpl) = load_assets(&paths)?;
-    let max_context = status.get("max_context").and_then(|m| m.as_u64()).map(|m| m as usize).unwrap_or(a.max_context);
+    let max_context = status
+        .get("max_context")
+        .and_then(|m| m.as_u64())
+        .map(|m| m as usize)
+        .unwrap_or_else(|| model::resolve_context(a.max_context, None, a.kv_cache, a.mtp));
     let pid = status.get("pid").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
     let info = AttachInfo { url: url.to_string(), pid, started, load_s: None };
-    let log = (started || status.get("state").and_then(|s| s.as_str()) == Some("loading"))
+    // the loading progress from the log of a server started here (Linux: not of one in Docker or elsewhere)
+    let log = ((started || status.get("state").and_then(|s| s.as_str()) == Some("loading"))
+        && daemon::mode() == daemon::Mode::Native)
         .then(|| daemon::log_file(state_dir));
     Ok(Session::attach(tok, tpl, RemoteEngine::new(url, key), info, session_config(a, max_context), log))
 }
@@ -255,6 +279,12 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
                 .with_context(|| format!("no {} server answers at {url}", brand::SERVER_ID))?;
             return attach(a, &url, None, &st, false, &state_dir);
         }
+        // Linux: the server at MICRINF_SERVER (attach only), or the Docker server of install.sh --docker (started on
+        // demand)
+        if daemon::mode() != daemon::Mode::Native {
+            let (r, started) = daemon::ensure_running(&state_dir, &[], Duration::from_secs(60))?;
+            return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, started, &state_dir);
+        }
         if let Some(r) = daemon::find_running(&state_dir) {
             return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, false, &state_dir);
         }
@@ -267,7 +297,8 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             if !a.skip_checks && !fake {
                 // fail here, with the friendly message, rather than in the background
                 model::check_all(&paths.model_dir)?;
-                model::check_memory(&paths.model_dir, a.max_context, a.kv_cache, a.mtp > 0, false, false)?;
+                let ctx = model::resolve_context(a.max_context, Some(&paths.model_dir), a.kv_cache, a.mtp);
+                model::check_memory(&paths.model_dir, ctx, a.kv_cache, a.mtp > 0, false, false)?;
             }
             eprintln!("{}: starting the server in the background ({} stop unloads it)…", brand::CLI, brand::CLI);
             let (r, started) =
@@ -282,15 +313,25 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
     }
     let paths = model::resolve(a.model.as_deref())?;
     let (tok, tpl) = load_assets(&paths)?;
-    let cfg = session_config(a, a.max_context);
+    let max_context = model::resolve_context(
+        a.max_context,
+        (m != Mode::Fake).then_some(paths.model_dir.as_path()),
+        a.kv_cache,
+        a.mtp,
+    );
+    let cfg = session_config(a, max_context);
     Ok(match m {
         Mode::Fake => Session::spawn_fake(tok, tpl, micrinf_server::fake::FakeConfig::from_env(), cfg, a.slots),
         _ => {
             if !a.skip_checks {
                 model::check_all(&paths.model_dir)?;
             }
-            model::check_memory(&paths.model_dir, a.max_context, a.kv_cache, a.mtp > 0, a.skip_checks, false)?;
-            let mut opts = model::engine_opts(&paths, a.max_context, a.mtp, &state_dir);
+            model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, false)?;
+            let mut opts = model::engine_opts(&paths, max_context, a.mtp, &state_dir);
+            #[cfg(not(target_os = "macos"))]
+            {
+                opts.capacity_auto = a.max_context == 0;
+            }
             opts.kv_cache = a.kv_cache;
             opts.token_bytes = Some(tok.token_bytes());
             Session::spawn_metal(tok, tpl, opts, cfg, a.slots, a.slot_min_tokens)
