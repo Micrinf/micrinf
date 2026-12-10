@@ -392,7 +392,8 @@ impl ChunkBuffers {
     /// # Safety
     /// The GPU must not be using `hx`.
     pub unsafe fn write_bus(&self, emb: &[u16]) {
-        let hx = self.hx.as_mut_slice::<u16>();
+        // SAFETY: the GPU does not use `hx` (this function's contract); the only view, bounds-checked writes
+        let hx = unsafe { self.hx.as_mut_slice::<u16>() };
         for (r, row) in emb.chunks(H).enumerate() {
             for s in 0..NS {
                 hx[(r * NS + s) * H..(r * NS + s + 1) * H].copy_from_slice(row);

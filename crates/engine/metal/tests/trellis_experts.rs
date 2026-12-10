@@ -8,6 +8,9 @@
 //! Random records of each format (three per format in one synthetic layer) always; with MICRINF_TEST_STORE=<store dir>
 //! (a model's d4p-rows4/) also real records: the layer with the most trellis formats, two experts per format.
 //! Run:  cargo test --release -p micrinf-engine-metal --test trellis_experts -- --nocapture
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod common;
 
 use std::{fs::File, io::Write, os::unix::fs::FileExt, path::Path};

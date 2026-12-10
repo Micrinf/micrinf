@@ -111,6 +111,8 @@ pub struct LongSeq {
     nslots: usize,
     kc: Vec<Ptr>,
     vc: Vec<Ptr>,
+    /// bytes behind each of `kc` / `vc` (0 while the pool is freed for a long prefill: the pointers dangle then)
+    pool_len: usize,
     cap: usize,
     base: usize,
     /// the GPU page table ([layer][page] -> slot), written in place between steps
@@ -181,7 +183,9 @@ impl LongSeq {
 
     fn set_map(&mut self, l: usize, pg: usize, slot: i32) {
         self.slot_of[l][pg] = slot;
-        // SAFETY: the GPU page table holds ATTN_LAYERS x pages i32; written between steps only
+        // SAFETY: `ptab` is the tier's page table (ATTN_LAYERS x pages i32), alive while the tier is, which outlives
+        // this LongSeq (disable_tier runs only after `long` is cleared); l < ATTN_LAYERS and pg < pages (the
+        // `slot_of[l][pg]` index above is bounds checked); written between steps only (the GPU reads it in steps)
         unsafe { *(self.ptab.0 as *mut i32).add(l * self.pages + pg) = slot };
     }
 
@@ -235,7 +239,8 @@ impl LongSeq {
                 if !self.recent(old, pos) {
                     if let Ok(c) = self.take_slot(l, pos) {
                         for q in 0..4 {
-                            // SAFETY: two distinct slots of the pool buffer (GPU idle between steps)
+                            // SAFETY: two distinct slots (s != c: c was free or evicted, s is the ring slot) of the
+                            // pool buffer, bounds checked by slot_piece; GPU idle between steps
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
                                     self.slot_piece(l, s, q),
@@ -264,10 +269,13 @@ impl LongSeq {
         ((l * self.pages + pg) * self.page_bytes) as u64
     }
 
-    /// Pool address of piece q (K h0, K h1, V h0, V h1) of slot `s` in layer `l`.
+    /// Pool address of piece q (K h0, K h1, V h0, V h1) of slot `s` in layer `l` (`self.piece` bytes from it lie
+    /// inside the pool buffer: checked).
     fn slot_piece(&self, l: usize, s: usize, q: usize) -> *mut u8 {
         let b = if q < 2 { self.kc[l].0 } else { self.vc[l].0 };
-        ((b + ((q % 2) * self.cap + self.base + s * self.p) * self.row) as *mut u8).cast()
+        let off = ((q % 2) * self.cap + self.base + s * self.p) * self.row;
+        assert!(s < self.nslots && off + self.piece <= self.pool_len, "long context: slot {s} outside the pool");
+        (b + off) as *mut u8
     }
 
     /// Reads the pages `jobs` ((layer, page, slot)) from the file into their slots, on the I/O threads.
@@ -290,7 +298,9 @@ impl LongSeq {
                             break;
                         }
                         for q in 0..4 {
-                            // SAFETY: slot rows of the pool buffer; the GPU is idle or does not read this slot
+                            // SAFETY: slot rows of the pool buffer (bounds checked by slot_piece); jobs name distinct
+                            // slots (one page per slot, duplicates removed), so the threads write disjoint ranges; the GPU is idle, or (overlap mode, during a
+                            // step) the slot is in no page-table entry of the running step, so the GPU does not read it
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
                                     buf[q * self.piece..].as_ptr(),
@@ -318,7 +328,8 @@ impl LongSeq {
                 return Err(Error(format!("long context: page {pg} of layer {l} not resident at write-back")));
             }
             for q in 0..4 {
-                // SAFETY: a complete page's slot rows: the GPU does not write them any more
+                // SAFETY: a complete page's slot rows (bounds checked by slot_piece): the GPU only reads them (a step
+                // writes the newest page's row only), and this copy only reads them too
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.slot_piece(l, s as usize, q),
@@ -345,6 +356,8 @@ impl LongSeq {
         let nblk = pages.div_ceil(BLK);
         let next = AtomicUsize::new(0);
         let (wk, wv) = (Ptr(w.kc.raw_ptr() as usize), Ptr(w.vc.raw_ptr() as usize));
+        let wlen = w.kc.len().min(w.vc.len());
+        assert!(((pages - 1) * self.p + lcap) * self.row + self.piece <= wlen, "long context: window too small");
         let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         std::thread::scope(|sc| {
             for _ in 0..self.o.workers.min(nblk).max(1) {
@@ -366,7 +379,8 @@ impl LongSeq {
                             for q in 0..4 {
                                 let dst =
                                     if q < 2 { wk.0 } else { wv.0 } + ((q % 2) * lcap + (p0 + k) * self.p) * self.row;
-                                // SAFETY: window rows of page p0 + k (inside [NKV][lcap][row]); the GPU is idle
+                                // SAFETY: window rows of page p0 + k, inside the window (asserted above); blocks are
+                                // disjoint between threads; the GPU is idle (between the chunk's command buffers)
                                 unsafe {
                                     std::ptr::copy_nonoverlapping(
                                         bytes[k * self.page_bytes + q * self.piece..].as_ptr(),
@@ -391,10 +405,15 @@ impl LongSeq {
         let (p0, p1) = (off / self.p, (off + s).div_ceil(self.p));
         let mut buf = vec![0u8; (p1 - p0) * self.page_bytes];
         let (wk, wv) = (w.kc.raw_ptr() as usize, w.vc.raw_ptr() as usize);
+        let wlen = w.kc.len().min(w.vc.len());
+        assert!(
+            p1 == p0 || ((p1 - 1) * self.p + lcap) * self.row + self.piece <= wlen,
+            "long context: window too small"
+        );
         for pg in p0..p1 {
             for q in 0..4 {
                 let src = if q < 2 { wk } else { wv } + ((q % 2) * lcap + pg * self.p) * self.row;
-                // SAFETY: window rows (GPU idle)
+                // SAFETY: window rows inside the window (asserted above); GPU idle (between command buffers)
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         src as *const u8,
@@ -448,13 +467,33 @@ impl LongSeq {
     }
 }
 
+/// The page reads to do for jobs (layer, page, slot) planned in one pass: a slot given to several pages in turn is
+/// read once, for the page it holds now (a page that left a slot and came back to it is listed twice), so that no two
+/// I/O threads of `read_pages` write the same slot.
+fn final_jobs(mut jobs: Vec<(usize, usize, usize)>, page_of: &[Vec<i32>]) -> Vec<(usize, usize, usize)> {
+    jobs.retain(|&(l, pg, s)| page_of[l][s] == pg as i32);
+    jobs.sort_unstable();
+    jobs.dedup();
+    jobs
+}
+
+/// Bytes of the smallest K / V pool buffer of the attention layers `ai`.
+fn pool_len(e: &Engine, ai: &[usize]) -> usize {
+    ai.iter()
+        .flat_map(|&li| [&e.state[li].kc, &e.state[li].vc])
+        .map(|b| b.as_ref().map_or(0, |b| b.len()))
+        .min()
+        .unwrap_or(0)
+}
+
 fn attn_states(e: &Engine) -> Vec<usize> {
     e.layers.iter().enumerate().filter(|(_, l)| matches!(l.mixer, Mixer::Attn(_))).map(|(i, _)| i).collect()
 }
 
 impl Engine {
     /// Turns the selected (empty) sequence into a beyond-RAM sequence of up to `o.lcap` tokens: its KV region becomes
-    /// the RAM page pool, the K / V go to a file in `o.dir`. One sequence engines only.
+    /// the RAM page pool, the K / V go to a file in `o.dir`. With several sequences only while no other one holds KV
+    /// pages: the sequence then maps the whole pool in order, and no other sequence can be selected until it ends.
     pub fn long_begin(&mut self, o: LongOpts) -> Result<()> {
         if self.pos != 0 {
             return Err(Error("long context: the sequence must be empty".into()));
@@ -469,17 +508,18 @@ impl Engine {
             return Err(Error("long context: already on".into()));
         }
         self.settle()?;
-        if self.seqs() != 1 {
-            return Err(Error("long context: needs a single-sequence engine".into()));
-        }
         if self.pf.is_none() {
             return Err(Error("long context: needs chunked prefill".into()));
         }
+        // several sequences: only while no other one holds KV pages (checked by identity_pages below)
+        if (0..self.seqs()).any(|i| i != self.slot && self.mapped(i) > 0) {
+            return Err(Error("long context: other sequences hold KV pages (they must be released first)".into()));
+        }
         let p = o.page;
         let lcap = o.lcap.div_ceil(BLOCK) * BLOCK;
-        let region = self.region();
-        if lcap <= region.len {
-            return Err(Error(format!("long context: {lcap} tokens fit the KV pool ({}): not needed", region.len)));
+        let pool_rows = self.kvp.refc.len() << self.kvp.lp;
+        if lcap <= pool_rows {
+            return Err(Error(format!("long context: {lcap} tokens fit the KV pool ({pool_rows}): not needed")));
         }
         let row = self.kv.row_bytes();
         let fbytes = file_bytes(lcap, row);
@@ -510,13 +550,17 @@ impl Engine {
             libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
         }
         file.set_len(fbytes).map_err(|e| Error(format!("long context: {e}")))?;
+        // the region is the whole pool in order (a single sequence's layout): the live rows moved into place
+        self.identity_pages(self.pos)?;
+        let region = self.region();
         self.enable_tier(p, lcap, true)?;
         let pages = lcap.div_ceil(p);
         let nslots = region.len / p;
         let ai = attn_states(self);
         let kc = ai.iter().map(|&li| Ptr(self.state[li].kc.as_ref().unwrap().raw_ptr() as usize)).collect();
         let vc = ai.iter().map(|&li| Ptr(self.state[li].vc.as_ref().unwrap().raw_ptr() as usize)).collect();
-        // SAFETY: GPU idle; the table lives as long as the tier
+        let pool_len = pool_len(self, &ai);
+        // SAFETY: GPU idle (settled by enable_tier); only the address is kept: see set_map
         let ptab = Ptr(unsafe { self.tier_ptab() }.as_mut_ptr() as usize);
         self.long = Some(LongSeq {
             p,
@@ -529,6 +573,7 @@ impl Engine {
             nslots,
             kc,
             vc,
+            pool_len,
             cap: self.capacity,
             base: region.base,
             ptab,
@@ -562,10 +607,10 @@ impl Engine {
         for (l, &li) in ai.iter().enumerate() {
             let src = self.state[li].kg.as_ref().unwrap();
             let dst = self.tier_kg(l).unwrap();
-            // SAFETY: GPU idle (settled); group keys of the complete groups
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.raw_ptr().add(og), dst.raw_ptr(), pos / 4 * 256);
-            }
+            let n = pos / 4 * 256;
+            // SAFETY: GPU idle (settled); two distinct buffers (the sequence's and the tier's own group keys);
+            // bounds checked by the slicing
+            unsafe { dst.as_mut_slice::<u8>()[..n].copy_from_slice(&src.as_slice::<u8>()[og..og + n]) };
         }
         let ls = self.long.as_mut().unwrap();
         let pages = pos.div_ceil(ls.p);
@@ -578,7 +623,7 @@ impl Engine {
                     for q in 0..4 {
                         // identity layout: page pg is slot pg of the region
                         let src = ls.slot_piece(l, p0 + k, q);
-                        // SAFETY: region rows (GPU idle)
+                        // SAFETY: region rows (bounds checked by slot_piece); GPU idle (settled)
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 src,
@@ -606,6 +651,8 @@ impl Engine {
         self.long = None;
         self.disable_tier();
         self.reset();
+        // several sequences: the pool goes back to the free list (single sequence: it keeps the identity table)
+        self.unmap_all();
     }
 
     pub fn long(&self) -> Option<&LongSeq> {
@@ -692,6 +739,8 @@ impl Engine {
         }
         ls.fill = true;
         ls.pending.clear();
+        // the pool buffers are gone: slot_piece refuses every slot until long_pool_back
+        ls.pool_len = 0;
         Ok(())
     }
 
@@ -707,9 +756,11 @@ impl Engine {
         self.gpu.sync_residency();
         let kc: Vec<Ptr> = ai.iter().map(|&li| Ptr(self.state[li].kc.as_ref().unwrap().raw_ptr() as usize)).collect();
         let vc: Vec<Ptr> = ai.iter().map(|&li| Ptr(self.state[li].vc.as_ref().unwrap().raw_ptr() as usize)).collect();
+        let pool_len = pool_len(self, &ai);
         let ls = self.long.as_mut().unwrap();
         ls.kc = kc;
         ls.vc = vc;
+        ls.pool_len = pool_len;
         Ok(())
     }
 
@@ -902,6 +953,8 @@ impl Engine {
                 }
             }
         }
+        // (a small pool: a slot given to a page and then to another one is read once, for its final page)
+        let jobs = final_jobs(jobs, &ls.page_of);
         let t = Instant::now();
         ls.read_pages(&jobs)?;
         ls.stats.loads += jobs.len() as u64;
@@ -1040,7 +1093,7 @@ impl Engine {
                 }
             }
             // a slot loaded and then given to another page in the same pass: only its final page is read
-            jobs.retain(|&(l, pg, s)| ls.page_of[l][s] == pg as i32);
+            let jobs = final_jobs(jobs, &ls.page_of);
             let lsp = &mut ls.pending;
             let po = &ls.page_of;
             lsp.retain(|&(l, pg, s)| po[l][s] == pg as i32);
@@ -1073,6 +1126,19 @@ impl Engine {
 
 const LONG_MAGIC: &[u8; 8] = b"MILONG01";
 
+/// Bytes of group keys per attention layer in a saved `.kg` file of a long sequence at `pos` (logical capacity
+/// `lcap`), checked against the file's length `kg_len` (a truncated or foreign file was copied out of bounds before).
+fn resume_kg_per_layer(pos: usize, lcap: usize, kg_len: usize) -> Result<usize> {
+    if pos > lcap {
+        return Err(Error(format!("long resume: position {pos} beyond the capacity {lcap}")));
+    }
+    let per = pos / 4 * 256;
+    if kg_len != ATTN_LAYERS * per {
+        return Err(Error(format!("long resume: group keys of {kg_len} bytes, {} expected", ATTN_LAYERS * per)));
+    }
+    Ok(per)
+}
+
 impl Engine {
     /// Saves the long sequence (between steps / prefill calls) to `<path>.kv` (an APFS clone of the sequence file),
     /// `<path>.kg` (group keys) and `<path>.lstate` (position, recurrent state). Resumable with [`Engine::long_resume`].
@@ -1089,8 +1155,8 @@ impl Engine {
         let mut kg = Vec::with_capacity(ATTN_LAYERS * pos / 4 * 256);
         for l in 0..ATTN_LAYERS {
             let b = self.tier_kg(l).unwrap();
-            // SAFETY: GPU idle
-            kg.extend_from_slice(unsafe { std::slice::from_raw_parts(b.raw_ptr(), pos / 4 * 256) });
+            // SAFETY: GPU idle (settled above; no command buffer in flight between steps)
+            kg.extend_from_slice(&unsafe { b.as_slice::<u8>() }[..pos / 4 * 256]);
         }
         std::fs::write(path.with_extension("kg"), &kg).map_err(|e| Error(format!("long save: {e}")))?;
         let cp = self.snapshot_state();
@@ -1142,6 +1208,8 @@ impl Engine {
         if p != o.page || lcap != o.lcap.div_ceil(BLOCK) * BLOCK {
             return Err(Error("long resume: different page size or capacity".into()));
         }
+        let kg = std::fs::read(path.with_extension("kg")).map_err(|e| Error(format!("long resume: {e}")))?;
+        let per = resume_kg_per_layer(pos, lcap, kg.len())?;
         self.reset();
         self.long_begin(o)?;
         // the saved file replaces the new one
@@ -1164,12 +1232,10 @@ impl Engine {
             ls.fill = true;
             ls.cold = true;
         }
-        let kg = std::fs::read(path.with_extension("kg")).map_err(|e| Error(format!("long resume: {e}")))?;
-        let per = pos / 4 * 256;
         for l in 0..ATTN_LAYERS {
             let d = self.tier_kg(l).unwrap();
-            // SAFETY: GPU idle
-            unsafe { std::ptr::copy_nonoverlapping(kg[l * per..].as_ptr(), d.raw_ptr(), per) };
+            // SAFETY: GPU idle (long_begin settled; nothing was submitted since); bounds checked by the slicing
+            unsafe { d.as_mut_slice::<u8>()[..per].copy_from_slice(&kg[l * per..(l + 1) * per]) };
         }
         let cp = Snapshot { pos, ctx, bufs, kv: false };
         self.restore_state(&cp, None)?;
@@ -1184,5 +1250,31 @@ impl Engine {
         if let Some(l) = self.long.as_mut() {
             l.o.overlap = on;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved long sequence's group keys must match its position (truncated / foreign files were copied out of
+    /// bounds into the tier buffers)
+    /// no two page reads of a pass target the same slot
+    #[test]
+    fn page_reads_one_per_slot() {
+        // layer 0: slot 3 went to page 7, then page 9, then page 7 again; slot 4 holds page 2
+        let page_of = vec![vec![-1, -1, -1, 7, 2]];
+        let jobs = vec![(0, 7, 3), (0, 9, 3), (0, 2, 4), (0, 7, 3)];
+        assert_eq!(final_jobs(jobs, &page_of), vec![(0, 2, 4), (0, 7, 3)]);
+    }
+
+    #[test]
+    fn resume_checks_the_group_keys() {
+        let per = 4096 / 4 * 256;
+        assert_eq!(resume_kg_per_layer(4096, 65536, ATTN_LAYERS * per).unwrap(), per);
+        assert!(resume_kg_per_layer(4096, 65536, ATTN_LAYERS * per - 1).is_err());
+        assert!(resume_kg_per_layer(4096, 65536, 0).is_err());
+        assert!(resume_kg_per_layer(70000, 65536, ATTN_LAYERS * (70000 / 4 * 256)).is_err());
+        assert_eq!(resume_kg_per_layer(0, 65536, 0).unwrap(), 0);
     }
 }

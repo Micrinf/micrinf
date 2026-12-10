@@ -1,4 +1,7 @@
 //! `micrinf-server`: the API server in the foreground (the same as `micrinf serve`).
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 use clap::Parser;
 use micrinf_server::serve::{self, ServeArgs};
 

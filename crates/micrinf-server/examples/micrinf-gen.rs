@@ -10,6 +10,9 @@
 //! entry (0 = plain decode, k = MTP speculative decoding with k drafts per cycle), in order, each compared with the
 //! first k = 0 run (greedy output must be identical). `--kv-cache`: KV cache format (default int8). With
 //! MICRINF_STATS=1 the usage statistics (micrinf_engine::stats) are collected and their summary printed at the end.
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]

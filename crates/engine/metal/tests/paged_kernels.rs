@@ -392,6 +392,5 @@ fn paged_kernels_match_contiguous() {
 }
 
 fn bytemuck_u16(v: &[u16]) -> &[u8] {
-    // SAFETY: u16 slice viewed as bytes
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }
+    micrinf_engine_metal::gpu::bytes_of(v)
 }

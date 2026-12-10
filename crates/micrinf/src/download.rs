@@ -147,8 +147,9 @@ fn next_link(h: &str) -> Option<String> {
 fn free_bytes(dir: &Path) -> Option<u64> {
     let p = dir.ancestors().find(|p| p.exists())?;
     let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statvfs is a plain C struct of integers: all-zero is a valid value
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: statvfs fills `s` for a NUL-terminated path
+    // SAFETY: statvfs fills `s` for a NUL-terminated path; the result is checked
     (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize)
 }
 

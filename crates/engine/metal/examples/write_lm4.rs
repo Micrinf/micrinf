@@ -2,6 +2,9 @@
 //! built on the GPU from the model's INT8 lm_head, and checks it is bit-identical to the lm4 the engine loaded.
 //!
 //!   cargo run --release -p micrinf-engine-metal --example write_lm4 -- <model dir> [--force]
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 use micrinf_engine_metal::engine::{lm4, Engine, EngineOpts};
 
 fn main() {

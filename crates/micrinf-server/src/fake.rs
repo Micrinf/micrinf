@@ -97,6 +97,10 @@ pub struct FakeConfig {
     pub kv_tokens: usize,
     /// idle sequences can be swapped out to the SSD (MICRINF_FAKE_SWAP=1; as the Metal engine's engine/swap.rs)
     pub swap: bool,
+    /// beyond-RAM contexts up to this many tokens (MICRINF_FAKE_LONG_TOKENS; 0 = off; as the Metal engine's SSD tier,
+    /// engine/longseq.rs): a generation that does not fit the KV pool (`kv_tokens`) turns the selected sequence long,
+    /// which needs every other sequence to hold no KV; no other sequence can be selected until it is released
+    pub long_tokens: usize,
 }
 
 impl FakeConfig {
@@ -119,6 +123,7 @@ impl FakeConfig {
                 "MICRINF_FAKE_SEQS" => c.seqs = v.parse().unwrap_or(1),
                 "MICRINF_FAKE_KV_TOKENS" => c.kv_tokens = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_SWAP" => c.swap = v == "1",
+                "MICRINF_FAKE_LONG_TOKENS" => c.long_tokens = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -213,6 +218,8 @@ pub struct FakeBackend {
     res: Vec<usize>,
     /// KV swapped out per sequence (`swap_out`): back on its next `reserve`
     swapped: Vec<bool>,
+    /// the beyond-RAM sequence (`FakeConfig::long_tokens`)
+    long: Option<usize>,
 }
 
 impl FakeBackend {
@@ -236,6 +243,7 @@ impl FakeBackend {
             tasks: (0..n).map(|_| None).collect(),
             res: vec![0; n],
             swapped: vec![false; n],
+            long: None,
         }
     }
 
@@ -253,6 +261,10 @@ impl FakeBackend {
 
     /// Ok(false): the KV pool cannot give the selected sequence `tokens` rows.
     fn grow(&mut self, tokens: usize) -> bool {
+        if self.long == Some(self.sel) {
+            // the whole pool is its page cache, the context on the "SSD"
+            return tokens <= self.cfg.long_tokens;
+        }
         if self.swapped[self.sel] {
             // swapped out: its rows come back first (as the Metal engine's reserve)
             let rows = self.kv.len().max(tokens);
@@ -279,6 +291,38 @@ impl FakeBackend {
         } else {
             false
         }
+    }
+
+    /// Before a generation that needs `need` tokens: as the Metal engine's `long_switch` (backend.rs), the selected
+    /// sequence turns long when `need` does not fit the pool (every other sequence must hold no KV), and a long one
+    /// with an empty context that fits again ends.
+    fn long_switch(&mut self, need: usize) -> Result<()> {
+        let pool = self.cfg.kv_tokens;
+        if self.cfg.long_tokens == 0 || pool == 0 {
+            return Ok(());
+        }
+        if self.long == Some(self.sel) {
+            if need <= pool && self.live.is_empty() {
+                self.long = None;
+                self.res[self.sel] = 0;
+                self.log(json!({"cmd": "long_off", "seq": self.sel}));
+            }
+            return Ok(());
+        }
+        if need <= pool {
+            return Ok(());
+        }
+        if need > self.cfg.long_tokens {
+            bail!("context full: {need} > {} (long context limit)", self.cfg.long_tokens);
+        }
+        if (0..self.res.len()).any(|i| i != self.sel && self.res[i] > 0) {
+            bail!("long context: other sequences hold KV pages (they must be released first)");
+        }
+        self.long = Some(self.sel);
+        // the whole pool is its page cache
+        self.res[self.sel] = pool;
+        self.log(json!({"cmd": "long_on", "seq": self.sel, "need": need}));
+        Ok(())
     }
 
     fn cancel_prefill(&mut self, t: &FakeTask) -> End {
@@ -498,6 +542,9 @@ impl Backend for FakeBackend {
         if seq >= self.parked.len() {
             bail!("sequence {seq} of {}", self.parked.len());
         }
+        if seq != self.sel && self.long.is_some() {
+            bail!("sequence {} is beyond RAM (SSD tier): release it before selecting sequence {seq}", self.sel);
+        }
         if seq != self.sel {
             let p = &mut self.parked[self.sel];
             p.live = std::mem::take(&mut self.live);
@@ -538,6 +585,7 @@ impl Backend for FakeBackend {
             self.live = self.snap.clone();
             self.kv = kv_write(&self.kv, &self.snap);
         }
+        self.long_switch(self.live.len() + ids.len() + max_new as usize)?;
         self.tasks[self.sel] = Some(FakeTask {
             ids: ids.to_vec(),
             max_new,
@@ -592,7 +640,12 @@ impl Backend for FakeBackend {
     }
 
     fn swap_out(&mut self) -> Result<bool> {
-        if !self.cfg.swap || self.parked.len() < 2 || self.res[self.sel] == 0 || self.kv.is_empty() {
+        if self.long == Some(self.sel)
+            || !self.cfg.swap
+            || self.parked.len() < 2
+            || self.res[self.sel] == 0
+            || self.kv.is_empty()
+        {
             return Ok(false);
         }
         self.log(json!({"cmd": "swap_out", "seq": self.sel, "rows": self.kv.len()}));
@@ -627,6 +680,10 @@ impl Backend for FakeBackend {
     }
 
     fn release(&mut self) -> Result<()> {
+        if self.long == Some(self.sel) {
+            self.long = None;
+            self.log(json!({"cmd": "long_off", "seq": self.sel}));
+        }
         self.swapped[self.sel] = false;
         self.log(json!({"cmd": "release", "seq": self.sel}));
         self.live.clear();
@@ -641,7 +698,13 @@ impl Backend for FakeBackend {
         let seqs = (0..self.parked.len())
             .map(|i| (self.res[i], if i == self.sel { self.live.len() } else { self.parked[i].live.len() }))
             .collect();
-        Some(PoolStatus { capacity: self.cfg.kv_tokens, seqs, ..Default::default() })
+        Some(PoolStatus {
+            capacity: self.cfg.kv_tokens,
+            seqs,
+            long: self.long,
+            long_max: if self.cfg.kv_tokens > 0 { self.cfg.long_tokens } else { 0 },
+            ..Default::default()
+        })
     }
     fn save(&mut self, name: &str) -> Result<()> {
         self.log(json!({"cmd": "save", "name": name, "live": self.live.len()}));

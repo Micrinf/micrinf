@@ -92,6 +92,7 @@ impl Params {
     /// # Safety
     /// The GPU must not be using `buf`.
     pub unsafe fn write(&self, buf: &Buffer, at: usize) {
-        buf.as_mut_slice::<i32>()[at..at + 16].copy_from_slice(&self.as_array());
+        // SAFETY: the GPU does not use `buf` (this function's contract); a temporary view, bounds checked
+        unsafe { buf.as_mut_slice::<i32>()[at..at + 16].copy_from_slice(&self.as_array()) };
     }
 }

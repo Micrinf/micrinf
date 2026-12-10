@@ -445,7 +445,9 @@ pub fn start(cli: &Path, model: &Path, args: &[String]) -> Result<(), StartError
     Err(StartError { text: short_error(&msg), raw: msg })
 }
 
-/// `micrinf stop` (asks the server to shut down, then SIGTERM / SIGKILL); without the CLI, POST /engine/v1/shutdown.
+/// `micrinf stop` (asks the server to shut down, then SIGTERM / SIGKILL, and returns once it exited and its memory
+/// was released: a server started before that could not lock its own memory); without the CLI, POST
+/// /engine/v1/shutdown and wait until the server no longer answers.
 pub fn stop(cli: Option<&Path>, server: &Server) -> String {
     if let Some(cli) = cli {
         if let Ok(out) = Command::new(cli).arg("stop").stdin(Stdio::null()).output() {
@@ -460,7 +462,13 @@ pub fn stop(cli: Option<&Path>, server: &Server) -> String {
         Some(&json!({})),
         Duration::from_secs(5),
     ) {
-        Ok(_) => "asked the server to shut down".into(),
+        Ok(_) => {
+            let t0 = std::time::Instant::now();
+            while probe(server).is_some() && t0.elapsed() < Duration::from_secs(35) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            "asked the server to shut down".into()
+        }
         Err(e) => format!("shutdown failed: {e}"),
     }
 }

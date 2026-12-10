@@ -462,7 +462,8 @@ pub mod sigint {
     }
 
     pub fn install() {
-        // SAFETY: installs a handler that only touches atomics / calls _exit
+        // SAFETY: `on_sigint` has the sighandler_t ABI (extern "C" fn(c_int)) and is async-signal-safe: it only uses
+        // lock-free atomics and _exit
         unsafe {
             libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
         }

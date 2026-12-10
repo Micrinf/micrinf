@@ -138,3 +138,55 @@ fn long_sequence_matches_the_normal_path() {
     e.long_end();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Several sequences (v0.2.1): a conversation of sequence 0 whose KV pages are not in order (sequence 1 took the
+/// first ones) moves to the SSD once sequence 1 has released its pages, and continues exactly; while it is long no
+/// other sequence can be selected; afterwards the pool is free again. Loads the model (`MICRINF_TEST_MODEL`).
+#[test]
+fn long_sequence_beside_other_sequences() {
+    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
+        eprintln!("skipped: MICRINF_TEST_MODEL not set");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("micrinf-longseq2-test-{}", std::process::id()));
+    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    o.capacity = 16384;
+    o.mtp = 0;
+    o.seqs = 2;
+    let mut e = Engine::new(&o).unwrap();
+    let a = prompt(9000, 1);
+    // reference: sequence 0 alone
+    e.select(0).unwrap();
+    assert!(e.reserve(a.len() + 64).unwrap());
+    let st = e.prefill(&a, &mut |_, _| {}).unwrap();
+    let want = decode(&mut e, st.step.token, 24);
+    e.release();
+
+    // sequence 1 takes the first pages, then sequence 0 reads the same prompt into later ones
+    e.select(1).unwrap();
+    let c = prompt(3000, 5);
+    assert!(e.reserve(c.len() + 64).unwrap());
+    e.prefill(&c, &mut |_, _| {}).unwrap();
+    e.select(0).unwrap();
+    assert!(e.reserve(a.len() + 64).unwrap());
+    let st = e.prefill(&a, &mut |_, _| {}).unwrap();
+    let first = decode(&mut e, st.step.token, 8);
+    assert_eq!(first.0, want.0[..9], "paged sequence differs");
+    // not while sequence 1 holds pages
+    assert!(e.long_begin_from_live(LongOpts::new(dir.clone(), 65536)).is_err());
+    e.select(1).unwrap();
+    e.release();
+    e.select(0).unwrap();
+    e.long_begin_from_live(LongOpts::new(dir.clone(), 65536)).unwrap();
+    assert!(e.select(1).is_err(), "another sequence selected beside a long one");
+    let rest = decode(&mut e, *first.0.last().unwrap(), 16);
+    let mut joined = first.0.clone();
+    joined.extend(&rest.0[1..]);
+    assert_eq!(joined, want.0, "moved conversation differs");
+    assert_eq!(e.pool().long, Some(0));
+    e.long_end();
+    let p = e.pool();
+    assert_eq!((p.long, p.free_rows), (None, p.capacity), "pool not free after the long sequence");
+    e.select(1).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

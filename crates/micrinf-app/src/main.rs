@@ -2,6 +2,9 @@
 //! The page holds the conversation and the queue; this process attaches to (or starts) the resident server and
 //! streams replies from its OpenAI-compatible endpoint. Messages: page -> app through `window.ipc.postMessage`
 //! (JSON `{cmd, ...}`), app -> page through `window.micrinf([events])`.
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod apply;
 mod chat;
 mod connect;
@@ -128,7 +131,11 @@ impl App {
             "ready" if generating || st.get("busy").and_then(|b| b.as_bool()) == Some(true) => {
                 // several requests at once (--max-concurrency): how many
                 let n = st.get("active").and_then(|a| a.as_array()).map_or(0, |a| a.len());
-                let count = if n > 1 { format!(" · {n} requests") } else { String::new() };
+                let mut count = if n > 1 { format!(" · {n} requests") } else { String::new() };
+                // a conversation beyond memory (SSD) makes the requests run one at a time for now
+                if st.get("one_at_a_time").is_some_and(|o| o.is_object()) {
+                    count += " · one at a time (SSD)";
+                }
                 ("busy", format!("● Generating{count} · {model}{fake}"))
             }
             "ready" => ("ready", format!("● Ready · {model}{fake}")),

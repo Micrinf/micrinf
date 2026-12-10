@@ -75,8 +75,8 @@ impl Script {
                 }
                 Err(e) => {
                     let (ok, bad) = rest.split_at(e.valid_up_to());
-                    // SAFETY: valid UTF-8 up to valid_up_to
-                    unsafe { std::str::from_utf8_unchecked(ok) }.chars().for_each(|c| self.ch(c));
+                    // (valid up to valid_up_to: the check cannot fail; rare path, a token ending inside a character)
+                    std::str::from_utf8(ok).unwrap_or_default().chars().for_each(|c| self.ch(c));
                     match e.error_len() {
                         // invalid bytes: skipped
                         Some(n) => rest = &bad[n..],

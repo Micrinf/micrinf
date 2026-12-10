@@ -107,8 +107,36 @@ pub fn read_embedding(st: &SafeTensors, token: usize, hidden: usize, out: &mut [
     if t.begin + ((token + 1) * row) as u64 > t.end {
         return Err(Error(format!("token {token} out of the embedding table")));
     }
-    // SAFETY: u16 slice viewed as bytes
-    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, row) };
-    st.file.read_exact_at(bytes, t.begin + (token * row) as u64)?;
+    // (the row's length is checked: an output shorter than `hidden` was written past its end before)
+    let n = out.len();
+    let out = out.get_mut(..hidden).ok_or_else(|| Error(format!("embedding row: output of {n} < {hidden}")))?;
+    st.file.read_exact_at(crate::gpu::bytes_of_mut(out), t.begin + (token * row) as u64)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An output shorter than the row is refused (it was written past its end)
+    #[test]
+    fn embedding_row_output_checked() {
+        let dir = std::env::temp_dir().join(format!("micrinf-emb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.safetensors");
+        // 3 rows of hidden 4 (fp16)
+        let hdr = r#"{"model.embed_tokens.weight":{"dtype":"F16","shape":[3,4],"data_offsets":[0,24]}}"#;
+        let mut f = (hdr.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(hdr.as_bytes());
+        f.extend((0..12u16).flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, &f).unwrap();
+        let st = SafeTensors::open(&path).unwrap();
+        let mut out = vec![0u16; 4];
+        read_embedding(&st, 1, 4, &mut out).unwrap();
+        assert_eq!(out, [4, 5, 6, 7]);
+        let mut short = vec![0u16; 3];
+        assert!(read_embedding(&st, 1, 4, &mut short).is_err());
+        assert!(read_embedding(&st, 3, 4, &mut out).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

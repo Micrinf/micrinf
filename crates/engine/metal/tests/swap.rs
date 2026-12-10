@@ -93,6 +93,12 @@ fn swapped_out_sequence_continues_exactly() {
     e.release();
     e.select(1).unwrap();
     e.release();
+    // a corrupt state file (truncated) is refused with an error, not a panic, and leaves the sequence usable
+    let bad = dir.join("bad");
+    std::fs::copy(path.with_extension("kv"), bad.with_extension("kv")).unwrap();
+    let st = std::fs::read(path.with_extension("state")).unwrap();
+    std::fs::write(bad.with_extension("state"), &st[..st.len() - 1000]).unwrap();
+    assert!(e.load_persisted(&bad).is_err(), "a truncated state file was loaded");
     let t = std::time::Instant::now();
     let pos = e.load_persisted(&path).unwrap().expect("not loaded");
     eprintln!("load: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);

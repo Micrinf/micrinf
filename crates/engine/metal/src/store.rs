@@ -199,7 +199,10 @@ pub fn plan_layer_bank(
             signs.experts.push(e.expert);
             let o = e.offset;
             let sg = signs.raw.as_mut_ptr();
-            // SAFETY: fresh buffers (not used by the GPU until the plan ran) and the sign vector, disjoint ranges
+            // SAFETY: fresh buffers (not used by the GPU until the plan ran) and the sign vector (allocated in full
+            // above, never reallocated), disjoint ranges of `len` bytes inside them (n records of gvb / rows * 4 /
+            // dvb bytes, ntr * SIGNS sign bytes); on an error return these destinations are freed with the plan not
+            // started, and every caller then drops the plan (`?`)
             unsafe {
                 plan.add(file, o + gu.vals as u64, bufs[0].raw_ptr().add(i * gvb), gvb)?;
                 plan.add(file, o + gu.scale as u64, bufs[1].raw_ptr().add(i * gu.rows * 4), gu.rows * 4)?;

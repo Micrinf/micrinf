@@ -250,9 +250,7 @@ impl BaseHead {
         let vocab_map = {
             let tv = st.info("vocab_map")?;
             let mut v = vec![0i32; ((tv.end - tv.begin) / 4) as usize];
-            // SAFETY: i32 slice viewed as bytes
-            let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) };
-            st.file.read_exact_at(bytes, tv.begin)?;
+            st.file.read_exact_at(crate::gpu::bytes_of_mut(&mut v), tv.begin)?;
             v
         };
         crate::engine::check_vocab_a(vocab_map.len(), vocab_a)?;
@@ -315,8 +313,7 @@ impl Embeddings for BaseHead {
             if t.begin + ((id as usize + 1) * row) as u64 > t.end {
                 return Err(Error(format!("token {id} out of the embedding table")));
             }
-            // SAFETY: u16 slice viewed as bytes
-            let dst = unsafe { std::slice::from_raw_parts_mut(out[j * h..].as_mut_ptr() as *mut u8, row) };
+            let dst = crate::gpu::bytes_of_mut(&mut out[j * h..(j + 1) * h]);
             self.st.file.read_exact_at(dst, t.begin + (id as usize * row) as u64)?;
         }
         Ok(())

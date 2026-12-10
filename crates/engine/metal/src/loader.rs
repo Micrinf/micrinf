@@ -99,10 +99,12 @@ impl Plan {
     ///
     /// # Safety
     /// `dst .. dst + len` must stay valid and must not be accessed by anyone else (CPU or GPU) until the plan has run
-    /// (`run` / [`Loading::wait`] returned or the [`Loading`] was dropped).
+    /// (`run` / [`Loading::wait`] returned or the [`Loading`] was dropped), and must not overlap the destination of
+    /// another piece (pieces are written by several threads). A plan whose destinations were freed (e.g. after an
+    /// error while it was being built) must be dropped without running it.
     pub unsafe fn add(&mut self, file: usize, off: u64, dst: *mut u8, len: usize) -> Result<()> {
         let (_, size, name) = &self.files[file];
-        if off + len as u64 > *size {
+        if off.checked_add(len as u64).is_none_or(|e| e > *size) {
             return Err(Error(format!("{name}: read of {len} bytes at {off} past the end ({size} bytes)")));
         }
         if len > 0 {
@@ -360,19 +362,25 @@ mod tests {
         let mut out: Vec<Vec<u8>> = spans.iter().map(|&(_, l)| vec![0u8; l]).collect();
         // an aligned destination for the direct piece
         let layout = std::alloc::Layout::from_size_align(1 << 20, ALIGN as usize).unwrap();
+        // SAFETY: non-zero size
         let direct = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!direct.is_null());
         let mut plan = Plan::new();
         let f = plan.open(&path).unwrap();
         for (k, &(o, l)) in spans.iter().enumerate() {
             let dst = if k == 2 { direct } else { out[k].as_mut_ptr() };
+            // SAFETY: disjoint destinations of l bytes (`out[k]`, or the 1 MB `direct` block for the 1 MB piece) that
+            // nothing else touches until `run` returns
             unsafe { plan.add(f, o as u64, dst, l).unwrap() };
         }
         let st = plan.run().unwrap();
         assert_eq!(st.bytes, spans.iter().map(|s| s.1 as u64).sum::<u64>());
         for (k, &(o, l)) in spans.iter().enumerate() {
+            // SAFETY: `direct` holds 1 MB (= l for piece 2), initialized (zeroed, then read into)
             let got = if k == 2 { unsafe { std::slice::from_raw_parts(direct, l) } } else { &out[k][..] };
             assert_eq!(got, &data[o..o + l], "piece {k}");
         }
+        // SAFETY: allocated above with `layout`, no view of it left
         unsafe { std::alloc::dealloc(direct, layout) };
         let _ = std::fs::remove_dir_all(&dir);
     }

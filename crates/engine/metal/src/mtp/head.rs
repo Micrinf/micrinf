@@ -839,12 +839,11 @@ impl MtpHead {
         let logits_from = logits_from.max(full_from);
         // SAFETY: the GPU is idle between steps
         emb.embed_rows(ids, &mut unsafe { self.act.emb.as_mut_slice::<u16>() }[..s * H])?;
-        let (bin_buf, bin_off, out_idx) = match bus {
-            Bus::Ext(b, off) => (b as *const Buffer, off, 1 - self.out),
-            Bus::Prev(row) => (&self.bus[self.out] as *const Buffer, row * HC * 2, 1 - self.out),
+        let (bin_buf, bin_off, out_idx): (&Buffer, usize, usize) = match bus {
+            Bus::Ext(b, off) => (b, off, 1 - self.out),
+            Bus::Prev(row) => (&self.bus[self.out], row * HC * 2, 1 - self.out),
         };
-        // SAFETY: bin_buf points to a live buffer (external, or self.bus which is not moved during the call)
-        let bin = Arg { buf: unsafe { &*bin_buf }, offset: bin_off };
+        let bin = Arg { buf: bin_buf, offset: bin_off };
         if std::ptr::eq(bin.buf, &self.bus[out_idx]) {
             return Err(Error("MTP step: input bus aliases the output bus".into()));
         }

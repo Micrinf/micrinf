@@ -42,6 +42,10 @@ pub struct PoolInfo {
     pub page: usize,
     /// pages copied on write so far
     pub cow_pages: usize,
+    /// the beyond-RAM sequence (engine/longseq.rs), if one is on: it maps the whole pool as its page cache
+    pub long: Option<usize>,
+    /// largest context of a beyond-RAM sequence ([`super::EngineOpts::long`]; 0: off)
+    pub long_max: usize,
 }
 
 impl PoolInfo {
@@ -113,7 +117,8 @@ impl KvPages {
         if pages - have > self.free.len() || pages > self.tab_cap {
             return false;
         }
-        // SAFETY: entries past the sequence's mapped pages are not read by the GPU (kernels stay below the length)
+        // SAFETY: GPU idle between calls (Engine::pending_copy: the commit copy does not touch page tables); the only
+        // view; indexing is bounds checked (pages <= tab_cap, checked above)
         let t = unsafe { self.bufs[i].as_mut_slice::<i32>() };
         for l in have..pages {
             let p = self.free.pop().unwrap();
@@ -189,6 +194,49 @@ impl KvPages {
         }
         Ok(())
     }
+}
+
+/// A step of [`identity_plan`]: copy physical page `from` to `to`, or swap the contents of two physical pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageMove {
+    Copy { from: u32, to: u32 },
+    Swap(u32, u32),
+}
+
+/// The page moves that bring the logical pages [0, keep) of the page table `tab` (distinct physical pages below
+/// `np`, owned by this table only) to the physical pages [0, keep), in order; afterwards the whole pool can be mapped
+/// as the identity. The table's pages from `keep` on hold nothing that matters (they are overwritten freely).
+pub(crate) fn identity_plan(tab: &[u32], np: usize, keep: usize) -> Vec<PageMove> {
+    let keep = keep.min(tab.len());
+    // logical -> physical, physical -> logical (of the pages that matter)
+    let mut at: Vec<u32> = tab[..keep].to_vec();
+    let mut owner: Vec<Option<u32>> = vec![None; np];
+    for (l, &p) in at.iter().enumerate() {
+        owner[p as usize] = Some(l as u32);
+    }
+    let mut out = Vec::new();
+    for l in 0..keep {
+        let cur = at[l];
+        if cur as usize == l {
+            continue;
+        }
+        match owner[l] {
+            // physical page l is free (or holds nothing that matters)
+            None => {
+                out.push(PageMove::Copy { from: cur, to: l as u32 });
+                owner[cur as usize] = None;
+            }
+            // it holds logical page k (> l: the pages below l are in place): the two change places
+            Some(k) => {
+                out.push(PageMove::Swap(cur, l as u32));
+                at[k as usize] = cur;
+                owner[cur as usize] = Some(k);
+            }
+        }
+        at[l] = l as u32;
+        owner[l] = Some(l as u32);
+    }
+    out
 }
 
 /// Runs of consecutive physical rows for the logical rows [from, from + n) of a table `pt` whose pages hold `ppr`
@@ -317,6 +365,8 @@ impl Engine {
             shared_rows: shared,
             page: self.kvp.page(),
             cow_pages: self.kvp.cow,
+            long: self.long.as_ref().map(|_| self.slot),
+            long_max: self.long_cfg.as_ref().map_or(0, |c| c.max_tokens),
         }
     }
 
@@ -391,6 +441,13 @@ impl Engine {
         }
         if slot == self.slot {
             return Ok(());
+        }
+        if self.long.is_some() {
+            // the beyond-RAM sequence maps the whole pool and the tier's state is the engine's: it ends first
+            return Err(Error(format!(
+                "sequence {} is beyond RAM (SSD tier): release it before selecting sequence {slot}",
+                self.slot
+            )));
         }
         // (no settle: a pending commit copy writes the outgoing sequence's buffers on the GPU, ordered before the
         // next pass in the queue; CPU readers settle as before)
@@ -489,12 +546,80 @@ impl Engine {
         }
     }
 
+    /// Swaps physical pages `a` and `b` (a != b) in every pool buffer, as [`Engine::copy_page`] copies (GPU idle).
+    pub(super) fn swap_page(&self, a: usize, b: usize) {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let p = self.kvp.page();
+        let (lo, hi) = (a.min(b), a.max(b));
+        let sw = |buf: &Buffer, blocks: usize, stride: usize, rb: usize, ppr: usize| {
+            // SAFETY: the GPU is idle (settled)
+            let s = unsafe { buf.as_mut_slice::<u8>() };
+            let n = ppr * rb;
+            for k in 0..blocks {
+                let o = k * stride * rb;
+                let (x, y) = s.split_at_mut(o + hi * n);
+                x[o + lo * n..o + (lo + 1) * n].swap_with_slice(&mut y[..n]);
+            }
+        };
+        for s in &self.state {
+            if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
+                sw(kc, 2, cap, row, p);
+                sw(vc, 2, cap, row, p);
+                sw(kg, 1, cap / 4, 256, p / 4);
+            }
+        }
+        if let Some([kc, vc]) = &self.mtp_kv {
+            sw(kc, 2, cap, row, p);
+            sw(vc, 2, cap, row, p);
+        }
+    }
+
+    /// Maps the whole pool to the selected sequence in order (its page table becomes the identity, as with a single
+    /// sequence), moving the pages that hold its first `keep_rows` rows into place; the rest of the pool's content is
+    /// not kept. Only while no other sequence holds a page (a beyond-RAM sequence, engine/longseq.rs).
+    pub(super) fn identity_pages(&mut self, keep_rows: usize) -> Result<()> {
+        let slot = self.slot;
+        if (0..self.seqs()).any(|i| i != slot && !self.kvp.tabs[i].is_empty()) {
+            return Err(Error("other sequences hold KV pages: they must be released first".into()));
+        }
+        let np = self.kvp.refc.len();
+        let tab = self.kvp.tabs[slot].clone();
+        if tab.len() == np && tab.iter().enumerate().all(|(l, &p)| p as usize == l) {
+            return Ok(());
+        }
+        self.settle()?;
+        let keep = keep_rows.div_ceil(self.kvp.page()).min(tab.len());
+        for m in identity_plan(&tab, np, keep) {
+            match m {
+                PageMove::Copy { from, to } => self.copy_page(from as usize, to as usize),
+                PageMove::Swap(a, b) => self.swap_page(a as usize, b as usize),
+            }
+        }
+        self.kvp.tabs[slot] = (0..np as u32).collect();
+        self.kvp.refc.iter_mut().for_each(|r| *r = 1);
+        self.kvp.free.clear();
+        // SAFETY: GPU idle (settled); the table buffer holds at least the pool's pages
+        let t = unsafe { self.kvp.bufs[slot].as_mut_slice::<i32>() };
+        for (l, x) in t.iter_mut().enumerate().take(np) {
+            *x = l as i32;
+        }
+        Ok(())
+    }
+
+    /// Several sequences: the selected sequence gives all its pages back (after a beyond-RAM sequence ended).
+    pub(super) fn unmap_all(&mut self) {
+        if self.seqs() > 1 {
+            self.kvp.unmap_from(self.slot, 0);
+        }
+    }
+
     /// Makes the selected sequence's rows [0, rows) the same as sequence `src`'s by sharing its pages (refcounted, no
     /// copy; the MTP layer's rows come with them). `rows` <= `src`'s position. The selected sequence's recurrent
     /// state is not touched (restore a light checkpoint of `src`'s prefix next). The partial last page is shared too
     /// and copied when either sequence writes it. A swapped-out source's rows are read from its file instead.
     pub fn copy_prefix(&mut self, src: usize, rows: usize) -> Result<()> {
-        if src >= self.seqs() || src == self.slot || rows > self.pos_of(src) {
+        if src >= self.seqs() || src == self.slot || rows > self.pos_of(src) || self.long.is_some() {
             return Err(Error(format!("copy_prefix: sequence {src} does not hold {rows} rows")));
         }
         self.settle()?;
@@ -588,7 +713,57 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::phys_runs;
+    use super::{identity_plan, phys_runs, PageMove};
+
+    /// Applies the plan to a simulated pool (physical page -> the logical page whose rows it holds) and checks that
+    /// the kept pages end up in order.
+    fn check_identity(tab: &[u32], np: usize, keep: usize) {
+        let mut pool: Vec<Option<u32>> = vec![None; np];
+        for (l, &p) in tab.iter().enumerate() {
+            pool[p as usize] = Some(l as u32);
+        }
+        let plan = identity_plan(tab, np, keep);
+        for m in &plan {
+            match *m {
+                PageMove::Copy { from, to } => pool[to as usize] = pool[from as usize],
+                PageMove::Swap(a, b) => pool.swap(a as usize, b as usize),
+            }
+        }
+        for (l, p) in pool.iter().enumerate().take(keep.min(tab.len())) {
+            assert_eq!(*p, Some(l as u32), "tab {tab:?} keep {keep}: plan {plan:?} gave {pool:?}");
+        }
+        // at most one move per page out of place
+        assert!(plan.len() <= tab.iter().enumerate().filter(|(l, &p)| p as usize != *l).count());
+    }
+
+    #[test]
+    fn pages_put_in_order() {
+        // already in order: nothing to do
+        assert!(identity_plan(&[0, 1, 2], 8, 3).is_empty());
+        // a cycle, a free target, a page that matters only below `keep`, the whole pool mapped
+        check_identity(&[2, 0, 1], 3, 3);
+        check_identity(&[5, 6, 7], 8, 3);
+        check_identity(&[1, 0, 3, 2], 6, 2);
+        check_identity(&[3, 2, 1, 0], 4, 4);
+        check_identity(&[7, 3, 0, 5, 1, 6, 2, 4], 8, 8);
+        check_identity(&[7, 3, 0, 5, 1, 6, 2, 4], 9, 5);
+        check_identity(&[4, 0], 5, 0);
+        // pseudo-random tables (a permutation of the pool, cut to a prefix)
+        let mut x = 0x2545f491u64;
+        for _ in 0..300 {
+            let np = 1 + (x % 40) as usize;
+            let mut perm: Vec<u32> = (0..np as u32).collect();
+            for i in (1..np).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                perm.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+            let len = (x as usize >> 8) % (np + 1);
+            let keep = (x as usize >> 16) % (len + 1);
+            check_identity(&perm[..len], np, keep);
+        }
+    }
 
     #[test]
     fn runs_through_a_page_table() {

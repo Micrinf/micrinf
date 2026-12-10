@@ -3,12 +3,23 @@
 //!
 //! With a stepwise backend (`Backend::stepwise`: the Metal engine and the fake) the worker is a scheduler
 //! ([`scheduler`]): up to `max_concurrency` jobs are active at once, one per backend sequence (each with its own
-//! prefix cache), and their work units (a prefill chunk, a decode step or an MTP cycle) are interleaved: weighted
-//! fair sharing of the GPU time by priority (interactive 8 : main 2 : side 1; a new job starts at the current
-//! minimum, so it runs next), preemption only between work units, smaller prefill chunks
-//! (`SchedConfig::interleave_rows`) while other jobs run. A job alone runs to its end in one backend call (no
-//! per-unit overhead; a new job or a cancel interrupts it at the next unit boundary). Admission: a job waits for a
-//! free sequence and for KV room (idle sequences' KV is released, least recently used first). A backend with
+//! prefix cache), and their work units (a prefill chunk, a decode step or an MTP cycle) are interleaved, with
+//! preemption only between work units and smaller prefill chunks (`SchedConfig::interleave_rows`) while other jobs
+//! decode. GPU time (see [`Sched::pick`]):
+//! - a job that has not run yet, or whose first token is at most one prompt chunk away, runs first (best priority
+//!   first): a short prompt's first token, or a long one's first chunk, does not wait for the others' turns;
+//! - prefilling jobs (no token yet) and decoding jobs are two classes sharing the GPU time half and half
+//!   ([`PREFILL_SHARE`]) while both exist, so a long prompt keeps about half its speed beside answers being written
+//!   (and they keep about half theirs);
+//! - within the prefilling class the priority weights apply (interactive 8 : main 2 : side 1, stride scheduling);
+//!   once a job decodes (after its first token) it shares the decoding class's time equally with the others, which
+//!   run together in merged decode passes when the backend has them.
+//!
+//! A job alone runs to its end in one backend call (no per-unit overhead; a new job or a cancel interrupts it at the
+//! next unit boundary). Admission: a job waits for a free sequence and for KV room (idle sequences' KV is swapped out
+//! or released, least recently used first). Beyond-RAM sequences (the Metal engine's SSD tier, `PoolStatus::long`):
+//! a job that will not fit the KV pool waits until the other jobs end and then runs alone, and nothing else starts
+//! while it runs; an idle long conversation is released when another conversation needs the sequences. A backend with
 //! continuous batching (`Backend::batching`: the CUDA engine with `--max-batch`) gets every job at once
 //! ([`worker_batched`]). Other backends: jobs one at a time (FIFO), as before.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -53,7 +64,7 @@ impl Priority {
             Priority::Side => "side",
         }
     }
-    /// share of the GPU time while jobs of several classes run
+    /// share of the GPU time among prefilling jobs (until the first token; decoding jobs share equally)
     fn weight(self) -> f64 {
         match self {
             Priority::Interactive => 8.0,
@@ -203,6 +214,33 @@ pub struct EngineStatus {
     pub sequences: Vec<SeqStatus>,
     /// KV pool: capacity and tokens reserved (scheduler with a backend that reports it)
     pub kv_pool: Option<(usize, usize)>,
+    /// requests run one at a time for now because of a conversation beyond memory (SSD tier)
+    pub one_at_a_time: Option<OneAtATime>,
+}
+
+/// Why the scheduler runs one request at a time for now (status endpoints / UIs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OneAtATime {
+    /// a conversation beyond memory (SSD tier) is running: other requests wait until it ends
+    Running,
+    /// a request beyond memory waits for the running ones to end, then runs alone (later requests wait behind it)
+    Waiting,
+}
+
+impl OneAtATime {
+    /// One line for people.
+    pub fn note(self) -> &'static str {
+        match self {
+            OneAtATime::Running => {
+                "one at a time: a conversation beyond memory (SSD) is running; other requests wait until it ends"
+            }
+            OneAtATime::Waiting => {
+                "one at a time: a conversation beyond memory (SSD) waits for the running requests to end, then runs \
+                 alone"
+            }
+        }
+    }
 }
 
 /// One backend sequence (status endpoints).
@@ -263,6 +301,7 @@ struct Shared {
     pool: Mutex<Option<(usize, usize)>>,
     /// running jobs (scheduler)
     running: AtomicUsize,
+    one_at_a_time: Mutex<Option<OneAtATime>>,
 }
 
 struct Queued {
@@ -352,6 +391,7 @@ impl Engine {
             seqs: Mutex::new(Vec::new()),
             pool: Mutex::new(None),
             running: AtomicUsize::new(0),
+            one_at_a_time: Mutex::new(None),
         });
         let sh = shared.clone();
         let handle = std::thread::Builder::new()
@@ -451,6 +491,7 @@ impl Engine {
             last: self.shared.last.lock().unwrap().clone(),
             sequences: self.shared.seqs.lock().unwrap().clone(),
             kv_pool: *self.shared.pool.lock().unwrap(),
+            one_at_a_time: *self.shared.one_at_a_time.lock().unwrap(),
         }
     }
 }
@@ -902,8 +943,11 @@ struct Active {
     seq: u64,
     cancelled: Arc<AtomicBool>,
     priority: Priority,
-    /// weighted GPU time received (stride scheduling: the smallest runs next)
+    /// GPU time received within its class (prefilling: weighted by priority; decoding: plain), stride scheduling: the
+    /// smallest of the class runs next
     vtime: f64,
+    /// no work unit has run yet (it runs before everything else)
+    fresh: bool,
     /// the KV pool has no room for its next unit
     blocked: bool,
     /// prompt tokens prefilled so far (progress)
@@ -928,6 +972,42 @@ const MERGED_ROWS: usize = 4;
 /// Rows of KV a new job asks for beyond its prompt before it starts (the rest grows on demand).
 const ADMIT_MARGIN: usize = 256;
 
+/// Share of the GPU time the prefilling jobs get while other jobs decode (and the decoding ones the rest). Measured
+/// on v0.2.0 with the old per-priority weights everywhere: Zed's 16K-token prompt (main) beside the app's long answer
+/// (interactive) got 20 % of the GPU, 94 tok/s instead of ~600.
+pub const PREFILL_SHARE: f64 = 0.5;
+
+/// Scheduling classes ([`Sched::pick`]).
+const PRE: usize = 0;
+const DEC: usize = 1;
+
+/// The class of an active job: prefilling until its first token, then decoding.
+fn class_of(a: &Active) -> usize {
+    if a.p.generated.is_empty() {
+        PRE
+    } else {
+        DEC
+    }
+}
+
+/// Weight of a job's GPU time within its class.
+fn class_weight(a: &Active, class: usize) -> f64 {
+    if class == PRE {
+        a.priority.weight()
+    } else {
+        1.0
+    }
+}
+
+/// The share of the GPU time of a class while both have runnable jobs.
+fn class_share(class: usize) -> f64 {
+    if class == PRE {
+        PREFILL_SHARE
+    } else {
+        1.0 - PREFILL_SHARE
+    }
+}
+
 struct Sched {
     backend: Box<dyn Backend>,
     caches: Vec<StateCache>,
@@ -940,6 +1020,15 @@ struct Sched {
     cfg: SchedConfig,
     /// last status update
     published: Instant,
+    /// GPU time of the prefilling / decoding class, each divided by its share, counted while both have runnable jobs
+    /// (`contended`, set by [`Sched::pick`] for the unit it picks)
+    clock: [f64; 2],
+    contended: bool,
+    /// the sequence that is beyond RAM (`PoolStatus::long`; refreshed at every admission and status update)
+    long: Option<usize>,
+    /// largest beyond-RAM context of the backend (`PoolStatus::long_max`; 0: none) and the KV pool's capacity
+    long_max: usize,
+    capacity: usize,
 }
 
 impl Sched {
@@ -968,6 +1057,10 @@ impl Sched {
     /// Saves the conversations for the next start (`SchedConfig::persist`): idle sequences, most recently used first.
     fn persist_all(&mut self) -> String {
         let Some(pc) = self.cfg.persist.clone() else { return "off".into() };
+        if let Some(l) = self.backend.pool().and_then(|p| p.long) {
+            // not saved (its file goes with the process), and the other sequences cannot be selected beside it
+            self.drop_long(l);
+        }
         let _ = std::fs::remove_dir_all(&pc.dir);
         if let Err(e) = std::fs::create_dir_all(&pc.dir) {
             return format!("{}: {e}", pc.dir.display());
@@ -1106,6 +1199,10 @@ impl Sched {
     /// A checkpoint of sequence `j` whose KV rows it holds now and keeps until the copy: below its running job's
     /// reused prefix when it is busy (the job's prefill overwrites the rows past it).
     fn shared_from(&self, j: usize, ids: &[u32]) -> Option<(String, Vec<u32>)> {
+        if self.long == Some(j) {
+            // a beyond-RAM sequence's pool pages are its page cache, not its rows
+            return None;
+        }
         match &self.acts[j] {
             // rows [0, reused + prefilled) of the running job's prompt are written and stay
             Some(a) => {
@@ -1137,6 +1234,49 @@ impl Sched {
         })
     }
 
+    /// The queued job to admit next: best priority first, FIFO within one; a job that continues a running job's
+    /// conversation (its prompt starts with that job's whole prompt: the next turn, e.g. after a stop) waits for that
+    /// sequence, and one that shares a long prefix still being prefilled waits for its checkpoint.
+    fn next_queued(&self) -> Option<usize> {
+        let mut order: Vec<usize> = (0..self.queue.len()).collect();
+        order.sort_by_key(|&i| (self.queue[i].job.priority, self.queue[i].seq));
+        order.into_iter().find(|&i| {
+            let ids = &self.queue[i].job.ids;
+            !self.continues_running(ids) && !self.waits_for_prefix(ids)
+        })
+    }
+
+    /// The job will not fit the KV pool (prompt + max_new tokens: the backend's measure) and the backend serves it
+    /// beyond RAM (`PoolStatus::long_max`): it runs alone.
+    fn is_long(&self, job: &Job) -> bool {
+        self.long_max > 0 && self.capacity > 0 && job.ids.len() + job.max_new as usize > self.capacity
+    }
+
+    /// The next job to admit is beyond RAM and waits for the running jobs to end.
+    fn long_waits(&self) -> bool {
+        self.long_max > 0
+            && self.acts.iter().any(|a| a.is_some())
+            && self.next_queued().is_some_and(|i| self.is_long(&self.queue[i].job))
+    }
+
+    /// Ends the idle conversation beyond RAM on sequence `l` (its SSD file is deleted; its next turn reads it again):
+    /// another conversation needs the KV pool, or the sequences.
+    fn drop_long(&mut self, l: usize) {
+        match self.select(l).and_then(|_| self.backend.release()) {
+            Ok(()) => {
+                tracing::info!(
+                    "sequence {l}: conversation beyond RAM released (another conversation needs the memory)"
+                );
+                self.caches[l].did_reset();
+            }
+            Err(e) => {
+                tracing::error!("sequence {l}: release of the conversation beyond RAM failed: {e:#}");
+                self.caches[l].invalidate();
+            }
+        }
+        self.long = None;
+    }
+
     /// Starts queued jobs on free sequences while the KV pool has room (best priority first, FIFO within one).
     fn admit(&mut self) {
         loop {
@@ -1150,17 +1290,32 @@ impl Sched {
             if self.queue.is_empty() {
                 return;
             }
-            // best priority first, FIFO within one; a job that continues a running job's conversation (its prompt
-            // starts with that job's whole prompt: the next turn, e.g. after a stop) waits for that sequence
-            let mut order: Vec<usize> = (0..self.queue.len()).collect();
-            order.sort_by_key(|&i| (self.queue[i].job.priority, self.queue[i].seq));
-            let Some(qi) = order.into_iter().find(|&i| {
-                let ids = &self.queue[i].job.ids;
-                !self.continues_running(ids) && !self.waits_for_prefix(ids)
-            }) else {
+            if let Some(p) = self.backend.pool().filter(|_| self.long_max > 0) {
+                (self.long, self.capacity) = (p.long, p.capacity);
+            }
+            if self.long.is_some_and(|l| self.acts[l].is_some()) {
+                // a job beyond RAM runs alone: nothing else starts until it ends
                 return;
-            };
+            }
+            let Some(qi) = self.next_queued() else { return };
+            let long_job = self.is_long(&self.queue[qi].job);
+            if long_job && self.acts.iter().any(|a| a.is_some()) {
+                // it runs alone: it waits for the running jobs to end (and the jobs queued after it wait behind it)
+                return;
+            }
             let Some(slot) = self.place(&self.queue[qi].job.ids) else { return };
+            if let Some(l) = self.long.filter(|&l| l != slot) {
+                // an idle conversation beyond RAM holds the whole pool, and no other sequence can run beside it
+                self.drop_long(l);
+            }
+            if long_job {
+                // the pool becomes its page cache: every other sequence gives its KV up (swapped out or released)
+                for _ in 0..self.n() {
+                    if !self.evict_idle(slot) {
+                        break;
+                    }
+                }
+            }
             if let Err(e) = self.select(slot) {
                 tracing::error!("sequence {slot}: select failed: {e:#}");
                 return;
@@ -1255,9 +1410,9 @@ impl Sched {
         self.used[slot] = self.tick;
         match r {
             Ok((p, Ok(()))) => {
-                let vtime = self.acts.iter().flatten().map(|a| a.vtime).fold(f64::INFINITY, f64::min);
-                // just below the running jobs: the new job runs next (its first token does not wait for their turns)
-                let vtime = if vtime.is_finite() { vtime - 1e-3 } else { 0.0 };
+                // it runs first anyway (`fresh`); afterwards it competes with the other prefilling jobs from their
+                // smallest time (no credit for the time it did not exist)
+                let vtime = self.class_min(PRE).unwrap_or(0.0);
                 self.shared.running.fetch_add(1, Ordering::Relaxed);
                 self.acts[slot] = Some(Active {
                     p,
@@ -1265,6 +1420,7 @@ impl Sched {
                     cancelled,
                     priority,
                     vtime,
+                    fresh: true,
                     blocked: false,
                     prefilled: 0,
                     busy_s: 0.0,
@@ -1289,13 +1445,60 @@ impl Sched {
         }
     }
 
-    /// The next job to run: not blocked (unless cancelled: it ends now), smallest weighted time.
-    fn pick(&self) -> Option<usize> {
+    /// Smallest time of the active jobs of `class` (None: none).
+    fn class_min(&self, class: usize) -> Option<f64> {
+        self.acts.iter().flatten().filter(|a| class_of(a) == class).map(|a| a.vtime).min_by(f64::total_cmp)
+    }
+
+    /// The next job to run (not blocked, unless cancelled: it ends now):
+    /// 1. a job that has not run yet, or whose first token is at most one prompt chunk ([`LONG_PREFILL`]) away (best
+    ///    priority, then the oldest): a short prompt's first token, a long one's first chunk, come at once;
+    /// 2. the class (prefilling / decoding) whose clock (its GPU time divided by its share, [`PREFILL_SHARE`]) is
+    ///    behind, when both have runnable jobs (the clocks only count such units: no class banks time or keeps a debt
+    ///    from a time it ran alone);
+    /// 3. within the class the smallest time (prefilling: weighted by priority; decoding: equal shares).
+    fn pick(&mut self) -> Option<usize> {
         let runnable = |a: &Active| !a.blocked || a.cancelled.load(Ordering::Relaxed);
-        (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(runnable)).min_by(|&a, &b| {
-            let (x, y) = (self.acts[a].as_ref().unwrap(), self.acts[b].as_ref().unwrap());
+        let cands: Vec<usize> = (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(runnable)).collect();
+        let act = |i: usize| self.acts[i].as_ref().unwrap();
+        // the shares only count while both classes have runnable jobs: otherwise no class banks time or keeps a debt
+        // (e.g. a job that ran alone through its prompt and part of its answer in one call)
+        let has = |c: usize| cands.iter().any(|&i| class_of(act(i)) == c);
+        let (pre, dec) = (has(PRE), has(DEC));
+        self.contended = pre && dec;
+        if !self.contended {
+            let m = self.clock[PRE].max(self.clock[DEC]);
+            self.clock = [m, m];
+        }
+        // a new job, and one whose first token is at most one prompt chunk away (a short prompt, or the end of a long
+        // one), goes first
+        let first = |a: &Active| {
+            let left = a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled);
+            a.fresh || (class_of(a) == PRE && left <= LONG_PREFILL)
+        };
+        if let Some(&i) = cands.iter().filter(|&&i| first(act(i))).min_by_key(|&&i| (act(i).priority, act(i).seq)) {
+            return Some(i);
+        }
+        let class = if pre && (!dec || self.clock[PRE] <= self.clock[DEC]) { PRE } else { DEC };
+        let act = |i: usize| self.acts[i].as_ref().unwrap();
+        cands.into_iter().filter(|&i| class_of(act(i)) == class).min_by(|&a, &b| {
+            let (x, y) = (act(a), act(b));
             x.vtime.total_cmp(&y.vtime).then(x.priority.cmp(&y.priority)).then(x.seq.cmp(&y.seq))
         })
+    }
+
+    /// Books `dt` seconds of GPU time of `a`, which was in `class` when its unit started: its time within the class,
+    /// the class clock. A job that got its first token moves to the decoding class at the smallest time there.
+    fn charge(&mut self, a: &mut Active, class: usize, dt: f64) {
+        a.fresh = false;
+        a.vtime += dt / class_weight(a, class);
+        if self.contended {
+            self.clock[class] += dt / class_share(class);
+        }
+        if class == PRE && class_of(a) == DEC {
+            // (`a` is not in `self.acts` while it runs)
+            a.vtime = self.class_min(DEC).unwrap_or(0.0);
+        }
     }
 
     /// The next work for the picked job on `slot`: if it decodes and other jobs decode too, one merged pass over up
@@ -1356,9 +1559,14 @@ impl Sched {
             Ok(v) => group.iter().map(|_| Err(anyhow::anyhow!("merged pass returned {} results", v.len()))).collect(),
             Err(e) => group.iter().map(|_| Err(anyhow::anyhow!("{e:#}"))).collect(),
         };
+        // one pass of the decoding class; every job in it got the pass's time
+        if self.contended {
+            self.clock[DEC] += dt / class_share(DEC);
+        }
         for ((q, mut a), o) in group.into_iter().zip(acts.drain(..)).zip(outs) {
             a.busy_s += dt;
-            a.vtime += dt / a.priority.weight();
+            a.vtime += dt;
+            a.fresh = false;
             a.merged += 1;
             self.used[q] = self.tick;
             match o {
@@ -1388,6 +1596,7 @@ impl Sched {
         let left = a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled);
         let decoding = decoding && left > LONG_PREFILL;
         let mut a = self.acts[slot].take().unwrap();
+        let class = class_of(&a);
         let cancel = a.cancelled.load(Ordering::Relaxed);
         let quota = Quota {
             // alone: until the end (a new job or a cancel sets the wake flag: back at the next unit boundary)
@@ -1423,7 +1632,7 @@ impl Sched {
         }
         let dt = t.elapsed().as_secs_f64();
         a.busy_s += dt;
-        a.vtime += dt / a.priority.weight();
+        self.charge(&mut a, class, dt);
         for o in self.acts.iter_mut().flatten() {
             o.waited_s += dt;
         }
@@ -1546,6 +1755,15 @@ impl Sched {
             })
             .collect();
         *self.shared.seqs.lock().unwrap() = seqs;
+        self.long = pool.as_ref().and_then(|p| p.long);
+        let one = if self.long.is_some_and(|l| self.acts[l].is_some()) {
+            Some(OneAtATime::Running)
+        } else if self.long_waits() {
+            Some(OneAtATime::Waiting)
+        } else {
+            None
+        };
+        *self.shared.one_at_a_time.lock().unwrap() = one;
         *self.shared.pool.lock().unwrap() = pool.map(|p| (p.capacity, p.reserved()));
         *self.shared.live_tokens.lock().unwrap() = Some(self.recent_live());
     }
@@ -1615,6 +1833,14 @@ fn scheduler(
 ) {
     let n = cfg.max_concurrency.clamp(1, backend.sequences().max(1));
     tracing::info!("scheduler: up to {n} concurrent requests (backend sequences: {})", backend.sequences());
+    let pool = backend.pool();
+    let (capacity, long_max) = pool.as_ref().map_or((0, 0), |p| (p.capacity, p.long_max));
+    if long_max > 0 && n > 1 {
+        tracing::info!(
+            "beyond-RAM contexts on: a request that does not fit the {capacity}-token KV pool runs alone (up to \
+             {long_max} tokens); the others run side by side as usual"
+        );
+    }
     let mut s = Sched {
         backend,
         caches: (0..n).map(|i| cache.for_sequence(i, n)).collect(),
@@ -1625,6 +1851,11 @@ fn scheduler(
         shared,
         cfg,
         published: Instant::now(),
+        clock: [0.0; 2],
+        contended: false,
+        long: pool.and_then(|p| p.long),
+        long_max,
+        capacity,
     };
     if n == 1 {
         // one sequence: the cache as configured (names unchanged)
@@ -1636,6 +1867,7 @@ fn scheduler(
     let mut open = true;
     loop {
         let idle = s.acts.iter().all(|a| a.is_none());
+        let pending = !resizes.is_empty() || !persists.is_empty();
         let mut take = |m: Msg, s: &mut Sched| match m {
             Msg::Job(q) => s.queue.push(q),
             Msg::Resize(t, r) => resizes.push((t, r)),
@@ -1643,7 +1875,9 @@ fn scheduler(
         };
         // cleared before the queue is read: a job or cancel that comes later sets it again (a backend run returns)
         s.shared.wake.store(false, Ordering::Relaxed);
-        if idle && s.queue.is_empty() && open {
+        // (a persist or resize that came while jobs ran is handled below, without waiting for another message: the
+        // shutdown's persist used to wait here for its 30 s timeout)
+        if idle && s.queue.is_empty() && open && !pending {
             s.publish();
             match rx.blocking_recv() {
                 Some(m) => take(m, &mut s),

@@ -90,7 +90,7 @@ impl Engine {
         let g = &self.gpu;
         let pages = lcap.div_ceil(p);
         let ptab = g.buffer(ATTN_LAYERS * pages * 4)?;
-        // SAFETY: new buffer, not used by the GPU
+        // SAFETY: a fresh buffer: no other view, never submitted to the GPU
         unsafe { ptab.as_mut_slice::<i32>() }.fill(-1);
         let kg = if own_kg {
             let mut v = Vec::with_capacity(ATTN_LAYERS);
@@ -139,7 +139,8 @@ impl Engine {
     /// The GPU must be idle (between steps).
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn tier_ptab(&self) -> &mut [i32] {
-        self.tier.as_ref().expect("tier on").ptab.as_mut_slice::<i32>()
+        // SAFETY: the GPU is idle (this function's contract); the caller holds no other view of the table
+        unsafe { self.tier.as_ref().expect("tier on").ptab.as_mut_slice::<i32>() }
     }
 
     /// The identity page table over the tier's logical capacity.
@@ -159,9 +160,11 @@ impl Engine {
         let t_ = self.pos; // tokens after the step
         let ng = t_ / 4;
         let nsel = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-        // SAFETY: GPU idle between steps; the slices are only read
-        let toks = unsafe { t.toks.as_mut_slice::<i32>() };
-        let raw = unsafe { t.raw.as_mut_slice::<f32>() };
+        // SAFETY: GPU idle between steps; shared views only (callers hold the slices of several layers at once:
+        // `as_mut_slice` here made a new `&mut` over the whole buffer while earlier results were alive)
+        let toks = unsafe { t.toks.as_slice::<i32>() };
+        // SAFETY: as above
+        let raw = unsafe { t.raw.as_slice::<f32>() };
         let c4 = t.lcap / 4;
         (&toks[l * TOKS_STRIDE..l * TOKS_STRIDE + nsel], &raw[l * c4..l * c4 + ng])
     }
@@ -181,7 +184,8 @@ impl Engine {
         if write_row >= self.mapped(self.slot) {
             return Err(Error(format!("step_tiered: row {write_row} outside the region")));
         }
-        // SAFETY: GPU idle between steps; prm slot 5 is the write row of kAttnPrep (WR)
+        // SAFETY: GPU idle between steps (every step is waited for; the pending commit copy does not touch prm); prm
+        // slot 5 is the write row of kAttnPrep (WR)
         unsafe { self.act.prm.as_mut_slice::<i32>()[5] = write_row as i32 };
         let icb = &self.icbs[&v];
         let pending = self.gpu.submit_concurrent(|enc| {

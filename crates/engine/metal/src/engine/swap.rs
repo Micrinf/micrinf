@@ -124,7 +124,8 @@ impl Engine {
     pub fn swap_out(&mut self) -> Result<bool> {
         let slot = self.slot;
         let mapped = self.mapped(slot);
-        if !enabled() || self.seqs() == 1 || self.pos == 0 || mapped == 0 || self.swapped(slot) {
+        // (a beyond-RAM sequence's pool pages are not its rows: it is released instead)
+        if !enabled() || self.seqs() == 1 || self.pos == 0 || mapped == 0 || self.swapped(slot) || self.long.is_some() {
             return Ok(false);
         }
         let rows = (self.pos + VERIFY_MAX_ROWS).min(mapped);
@@ -291,8 +292,9 @@ impl Engine {
         let rows = get_u64(&b, &mut o)? as usize;
         let row_bytes = get_u64(&b, &mut o)? as usize;
         let _cap = get_u64(&b, &mut o)?;
+        // (counts and sizes come from the file: capped by its length, never trusted for an allocation)
         let nu = get_u64(&b, &mut o)? as usize;
-        let mut units = Vec::with_capacity(nu);
+        let mut units = Vec::with_capacity(nu.min(b.len() / 16));
         for _ in 0..nu {
             units.push((get_u64(&b, &mut o)? as usize, get_u64(&b, &mut o)? as usize));
         }
@@ -300,19 +302,28 @@ impl Engine {
             return Ok(None);
         }
         let nc = get_u64(&b, &mut o)? as usize;
-        let mut ctx = Vec::with_capacity(nc);
+        let mut ctx = Vec::with_capacity(nc.min(b.len() / 8));
         for _ in 0..nc {
             ctx.push(get_u64(&b, &mut o)? as i64);
         }
         let nb = get_u64(&b, &mut o)? as usize;
-        let mut bufs = Vec::with_capacity(nb);
+        let mut bufs = Vec::with_capacity(nb.min(b.len() / 8));
         for _ in 0..nb {
             let n = get_u64(&b, &mut o)? as usize;
-            let v = b.get(o..o + n).ok_or_else(|| Error("persisted state: truncated".into()))?.to_vec();
+            let v = o
+                .checked_add(n)
+                .and_then(|e| b.get(o..e))
+                .ok_or_else(|| Error("persisted state: truncated".into()))?
+                .to_vec();
             o += n;
             bufs.push(crate::mlock::LockedBytes::new(v, crate::mlock::Kind::Snapshot));
         }
         let cp = Snapshot { pos, ctx, bufs, kv: false };
+        // a corrupt or foreign file fails here, before the sequence changes (restore_state would refuse it later)
+        self.check_state(&cp)?;
+        if rows < pos || rows > self.capacity {
+            return Err(Error(format!("persisted state: {rows} KV rows for position {pos}")));
+        }
         self.reset();
         if !self.reserve(rows.max(pos + 1))? {
             return Ok(None);

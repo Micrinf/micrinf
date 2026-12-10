@@ -137,6 +137,12 @@ pub struct PoolStatus {
     pub free: Option<usize>,
     /// rows of pages shared by several sequences (counted once)
     pub shared: usize,
+    /// the sequence that is beyond RAM (SSD KV tier): it holds the whole pool, no other sequence can be selected
+    /// until it is released
+    pub long: Option<usize>,
+    /// largest context of a beyond-RAM sequence (0: none; a generation that does not fit `capacity` turns the
+    /// selected sequence long when every other sequence holds no KV)
+    pub long_max: usize,
 }
 
 impl PoolStatus {
@@ -533,6 +539,8 @@ impl Backend for MetalEngine {
             seqs: p.seqs.iter().map(|(r, u)| (r.len, *u)).collect(),
             free: Some(p.free_rows),
             shared: p.shared_rows,
+            long: p.long,
+            long_max: p.long_max,
         })
     }
 }

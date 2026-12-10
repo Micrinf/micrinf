@@ -38,6 +38,8 @@ define_class!(
     #[name = "MicrinfMenuTarget"]
     struct Target;
 
+    // SAFETY (the method attributes below): each method has the signature of an AppKit action, `- (void)name:(id)sender`
+    // (`&self`, an optional object, no return value)
     impl Target {
         #[unsafe(method(openChat:))]
         fn open_chat(&self, _sender: Option<&AnyObject>) {

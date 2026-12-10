@@ -131,7 +131,8 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut v: u64 = 0;
     let mut len: libc::size_t = std::mem::size_of::<u64>();
-    // SAFETY: reads a 64-bit integer sysctl into `v`
+    // SAFETY: `cname` is NUL-terminated; oldp / oldlenp describe the 8 bytes of `v`; no new value; the result and the
+    // returned length are checked
     let r =
         unsafe { libc::sysctlbyname(cname.as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
     (r == 0 && len == std::mem::size_of::<u64>()).then_some(v)
@@ -349,8 +350,10 @@ pub fn process_memory(pid: u32) -> Option<(u64, u64)> {
 /// resident set size.
 #[cfg(target_os = "macos")]
 pub fn process_memory(pid: u32) -> Option<(u64, u64)> {
+    // SAFETY: rusage_info_v2 is a plain C struct of integers and byte arrays: all-zero is a valid value
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: proc_pid_rusage writes a rusage_info_v2 for flavor RUSAGE_INFO_V2
+    // SAFETY: proc_pid_rusage writes one rusage_info_v2 (flavor RUSAGE_INFO_V2) through the pointer to `info`; the
+    // result is checked
     let r = unsafe {
         libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V2, (&mut info as *mut libc::rusage_info_v2).cast())
     };

@@ -10,7 +10,7 @@ micrinf                          # chat in the terminal (starts the server in th
 micrinf -p "What is a B-tree?"   # one answer on stdout; `-p -` reads the prompt from stdin
 micrinf start                    # start the server in the background (loads the model, about 24 GB)
 micrinf start -- --port 9000     # ... with serve options after --
-micrinf stop                     # stop it and free the memory
+micrinf stop                     # stop it; returns once its memory is free (a new server can then pin its own)
 micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
 micrinf download                 # the model (about 42 GB, resumable)
 micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac   # the optional 4-bit model (about 44 GB)
@@ -61,9 +61,16 @@ The header `x-micrinf-priority` sets a request's place:
 
 | Value | | Without the header |
 |---|---|---|
-| `interactive` | first, and the largest share | chat requests without tools (the app's chat) |
+| `interactive` | first, and the largest share while prompts are read | chat requests without tools (the app's chat) |
 | `main` | next | requests with tools (Claude Code, Zed's agent), `/v1/completions` |
 | `side` | last | Claude Code's short requests without tools (titles, summaries) |
+
+How the time is shared: a new request starts at once (a short prompt's first token, or a long prompt's first part,
+does not wait for the others). Prompts being read get the priority shares above among themselves (8 : 2 : 1). Once
+a request is answering, it shares the time equally with the other answers, and they are computed together. While
+some requests read prompts and others answer, each side gets about half the time: a long prompt (Zed's or Claude
+Code's ~16K-token ones) is read at about half its speed instead of waiting behind a long chat answer, and the answer
+keeps coming at about half its speed meanwhile.
 
 `micrinf status` and `GET /engine/v1/status` ([api.md](api.md#status)) list the requests being answered.
 
@@ -118,8 +125,11 @@ does. `micrinf context N` (or the app's Settings › Context size) changes it wi
   512K, 11 GB at 1M, in `~/.micrinf/longctx`, deleted when the conversation ends or the server stops; refused when
   less than 3 GB of disk would stay free). Memory holds the most useful part of it (about half at 512K, a quarter at
   1M on a 32 GB Mac).
-- One request at a time (`--max-concurrency 1`); other clients wait. Switching to another long conversation drops
-  the first one (it is read again later), and long conversations are not kept across restarts.
+- Requests run side by side as usual (`--max-concurrency`) until one does not fit in memory: that one waits for the
+  running requests to end, then runs alone, and requests that come meanwhile wait until it ends (`micrinf status`,
+  the app's Settings and menu bar say "one at a time"). When the long conversation is idle and another one needs the
+  memory, the long one is dropped (it is read again later); long conversations are not kept across restarts. With a
+  context that fits in memory the option changes nothing.
 - Reading a long prompt is slow: about 20 minutes for 512K tokens on a 32 GB M5 (measured; 1M: about 45-55 minutes,
   estimated). Answers then come at about 20 tokens/s at 512K (measured; 1M: about 17-19, estimated), and a follow-up
   question starts within a few seconds.

@@ -93,6 +93,7 @@ claude
 | `last` | the last finished reply: `gen_tokens`, `decode_tok_s`, `prefill_tokens`, `prefill_tok_s`, `reused_tokens`, `end` |
 | `sequences` | one entry per request slot (`--max-concurrency`), below |
 | `kv_pool` | `capacity` and `reserved`: context tokens shared by the slots |
+| `one_at_a_time` | null, or `state` (`running` / `waiting`) and `note` while a conversation beyond memory (`--kv-tier ssd`) makes the requests run one at a time |
 
 Each entry of `sequences`:
 

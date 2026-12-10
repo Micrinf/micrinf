@@ -1446,8 +1446,7 @@ impl crate::mtp::Embeddings for EmbTable {
             if o + row as u64 > self.end {
                 return Err(Error(format!("token {id} out of the embedding table")));
             }
-            // SAFETY: u16 slice viewed as bytes
-            let dst = unsafe { std::slice::from_raw_parts_mut(out[j * H..].as_mut_ptr() as *mut u8, row) };
+            let dst = crate::gpu::bytes_of_mut(&mut out[j * H..(j + 1) * H]);
             self.file.read_exact_at(dst, o)?;
         }
         Ok(())

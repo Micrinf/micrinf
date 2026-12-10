@@ -22,12 +22,12 @@
 #                       Thor or RTX profile, the same model directory); `micrinf` starts and stops the container
 #
 # Environment: MICRINF_HOME (default ~/.micrinf: bin/, lib/, models/, claude-code.json, the server's state),
-# MICRINF_MODELS_DIR (models elsewhere, e.g. a larger disk; default $MICRINF_HOME/models), MICRINF_VERSION (default
-# below), MICRINF_SKIP_CHECKS=1 (install even when a check fails), MICRINF_NO_CUBLAS=1 (do not fetch cuBLAS),
+# MICRINF_MODELS_DIR (models elsewhere, e.g. a larger disk; default $MICRINF_HOME/models), MICRINF_VERSION (default:
+# the latest GitHub release), MICRINF_SKIP_CHECKS=1 (install even when a check fails), MICRINF_NO_CUBLAS=1 (do not fetch cuBLAS),
 # MICRINF_IMAGE / MICRINF_COMPOSE_FILE (--docker: another image, a local compose.yaml).
 set -eu
 
-VERSION="${MICRINF_VERSION:-0.1.2}"
+VERSION="${MICRINF_VERSION:-}"
 HOME_DIR="${MICRINF_HOME:-$HOME/.micrinf}"
 BIN_DIR="$HOME_DIR/bin"
 REPO="Micrinf/micrinf"
@@ -68,6 +68,21 @@ if [ -n "$from" ]; then
     [ -f "$from" ] || die "no such file: $from"
     from="$(cd "$(dirname "$from")" && pwd)/$(basename "$from")"
 fi
+# the version: MICRINF_VERSION, else the one in the --from tarball's name, else the latest GitHub release (the
+# /releases/latest redirect: no API call, no rate limit)
+latest_version() {
+    if have curl; then
+        curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null
+    elif have wget; then
+        wget -q -S --max-redirect=5 -O /dev/null "https://github.com/$REPO/releases/latest" 2>&1 |
+            sed -n 's/^ *[Ll]ocation: *//p' | tail -n1
+    fi | sed -n 's#.*/tag/v\([0-9][0-9.]*\).*#\1#p' | tr -d '\r'
+}
+if [ -z "$VERSION" ] && [ -n "$from" ]; then
+    VERSION="$(basename "$from" | sed -n 's/^micrinf-\([0-9][0-9.]*\)-linux-.*/\1/p')"
+fi
+[ -n "$VERSION" ] || VERSION="$(latest_version || true)"
+[ -n "$VERSION" ] || die "could not find the latest release (set MICRINF_VERSION, e.g. MICRINF_VERSION=0.2.0)"
 
 say "Micrinf $VERSION for Linux / NVIDIA"
 

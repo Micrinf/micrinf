@@ -40,19 +40,45 @@ fn ns_err(what: &str, e: &NSError) -> Error {
 /// # Safety
 /// Every bit pattern must be a valid value and the type must have no padding.
 pub unsafe trait Pod: Copy + 'static {}
-unsafe impl Pod for u8 {}
-unsafe impl Pod for i8 {}
-unsafe impl Pod for u16 {}
-unsafe impl Pod for i16 {}
-unsafe impl Pod for u32 {}
-unsafe impl Pod for i32 {}
-unsafe impl Pod for u64 {}
-unsafe impl Pod for i64 {}
-unsafe impl Pod for f32 {}
-unsafe impl Pod for f64 {}
+macro_rules! pod {
+    ($($t:ty),*) => {$(
+        // SAFETY: a primitive integer / float: no padding, and every bit pattern is a valid value (NaNs included)
+        unsafe impl Pod for $t {}
+    )*};
+}
+pod!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
+
+/// The bytes of a [`Pod`] slice.
+pub fn bytes_of<T: Pod>(v: &[T]) -> &[u8] {
+    // SAFETY: `Pod` has no padding, so every byte of the slice is initialized; u8 needs no alignment; the length is the
+    // slice's size in bytes
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+/// The bytes of a [`Pod`] slice, writable (e.g. the target of a file read).
+pub fn bytes_of_mut<T: Pod>(v: &mut [T]) -> &mut [u8] {
+    // SAFETY: as in `bytes_of`; and every bit pattern is a valid `Pod` value, so any bytes written leave valid
+    // values; the exclusive borrow of `v` is moved into the result
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
+}
 
 pub type Device = ProtocolObject<dyn MTLDevice>;
 pub type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+/// Buffer binding slots of a compute function (Metal's argument table: indices 0..31).
+pub const MAX_ARGS: usize = 31;
+
+fn check_args(p: &Pipeline, args: &[Arg]) -> Result<()> {
+    if args.len() > MAX_ARGS {
+        return Err(Error(format!("{}: {} buffer arguments > {MAX_ARGS}", p.name, args.len())));
+    }
+    for (i, a) in args.iter().enumerate() {
+        if a.offset >= a.buf.len.max(1) {
+            return Err(Error(format!("{}: arg {i} offset {} out of range", p.name, a.offset)));
+        }
+    }
+    Ok(())
+}
 
 pub struct Gpu {
     pub device: Retained<Device>,
@@ -101,24 +127,27 @@ impl Gpu {
         })
     }
 
-    fn pin_raw(&self, b: &ProtocolObject<dyn MTLBuffer>) {
+    /// Adds `raw` to the residency set; the returned [`Pin`] takes it out again (and forgets its mlock region) when
+    /// the buffer's last handle drops.
+    fn pin_raw(&self, raw: &Retained<ProtocolObject<dyn MTLBuffer>>) -> std::rc::Rc<Pin> {
         if let Some(set) = &self.residency {
-            let a: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(b);
+            let a: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&**raw);
             set.addAllocation(a);
             self.resid_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        std::rc::Rc::new(Pin {
+            raw: raw.clone(),
+            set: self.residency.clone(),
+            dirty: self.resid_dirty.clone(),
+            released: std::cell::Cell::new(false),
+        })
     }
 
-    /// Removes a (temporary) buffer from the residency set (and unlocks it); the memory is freed once the last handle
-    /// drops. Call once per buffer.
+    /// Removes a buffer from the residency set (and unlocks it) now, before its last handle drops (which does the
+    /// same: [`Pin`]); the memory is freed once the last handle drops and the set is committed
+    /// ([`Gpu::sync_residency`]). Idempotent.
     pub fn unpin(&self, b: &Buffer) {
-        // SAFETY: the buffer is alive (b holds a handle)
-        unsafe { crate::mlock::forget(b.raw_ptr()) };
-        if let Some(set) = &self.residency {
-            let a: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b.raw);
-            set.removeAllocation(a);
-            self.resid_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        b.pin.release();
     }
 
     /// Commits pending residency-set changes and asks for residency now (called before every submission).
@@ -166,11 +195,13 @@ impl Gpu {
             let cb = self.queue.commandBuffer().ok_or_else(|| Error("commandBuffer failed".into()))?;
             let enc = cb.blitCommandEncoder().ok_or_else(|| Error("blitCommandEncoder failed".into()))?;
             for (src, dst, n) in copies {
-                if src.offset + n > src.buf.len || dst.offset + n > dst.buf.len {
+                let fits = |a: &Arg| a.offset.checked_add(*n).is_some_and(|e| e <= a.buf.len);
+                if !fits(src) || !fits(dst) {
                     enc.endEncoding();
                     return Err(Error("copy out of range".into()));
                 }
-                // SAFETY: ranges checked; buffers alive until the wait below
+                // SAFETY: both ranges lie inside their buffers (checked above, without overflow); the command buffer
+                // retains both buffers until it completes
                 unsafe {
                     enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         &src.buf.raw,
@@ -257,7 +288,8 @@ impl Gpu {
         let old_rows = old.len() / (blocks * row);
         let new = self.buffer_prio(blocks * rows * row, prio)?;
         let n = keep.min(rows).min(old_rows) * row;
-        // SAFETY: the GPU is idle (caller); `new` is not used by anything yet
+        // SAFETY: the GPU is idle (the caller's contract: resize settles first); `new` is fresh, so the two views are
+        // of different buffers; all indexing below is bounds checked
         let (s, d) = unsafe { (old.as_slice::<u8>(), new.as_mut_slice::<u8>()) };
         for k in 0..blocks {
             d[k * rows * row..][..n].copy_from_slice(&s[k * old_rows * row..][..n]);
@@ -275,10 +307,11 @@ impl Gpu {
             .device
             .newBufferWithLength_options(bytes.max(1), MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| Error(format!("newBuffer({bytes}) failed")))?;
-        self.pin_raw(&raw);
-        // SAFETY: the buffer's CPU mapping (shared storage); forgotten by unpin, else it lives as long as the engine
+        let pin = self.pin_raw(&raw);
+        // SAFETY: the buffer's CPU mapping (shared storage), at least `bytes` long; it stays mapped until the region is
+        // forgotten, which `pin` does (unpin, or the last handle's drop) while it still holds the buffer
         unsafe { crate::mlock::register(raw.contents().as_ptr() as *const u8, bytes, crate::mlock::Kind::Gpu, prio) };
-        Ok(Buffer { raw, len: bytes })
+        Ok(Buffer { raw, len: bytes, pin })
     }
 
     /// Wraps existing memory (e.g. an `mmap` of a weight file) as a shared buffer without copying.
@@ -287,25 +320,28 @@ impl Gpu {
     /// `ptr` must be page aligned (16 KB), `len` a multiple of the page size, and the memory must stay mapped and
     /// unchanged by the CPU while the buffer or any command using it is alive.
     pub unsafe fn buffer_no_copy(&self, ptr: NonNull<u8>, len: usize) -> Result<Buffer> {
-        let raw = self
-            .device
-            .newBufferWithBytesNoCopy_length_options_deallocator(
+        // SAFETY: the caller's contract (page-aligned mapped memory of `len` bytes that outlives the buffer); no
+        // deallocator: the memory stays the caller's
+        let raw = unsafe {
+            self.device.newBufferWithBytesNoCopy_length_options_deallocator(
                 ptr.cast(),
                 len,
                 MTLResourceOptions::StorageModeShared,
                 None,
             )
-            .ok_or_else(|| Error(format!("newBufferWithBytesNoCopy({len}) failed")))?;
-        self.pin_raw(&raw);
-        // SAFETY: the caller keeps the memory mapped while the buffer lives
+        }
+        .ok_or_else(|| Error(format!("newBufferWithBytesNoCopy({len}) failed")))?;
+        let pin = self.pin_raw(&raw);
+        // SAFETY: the caller keeps the memory mapped while the buffer lives, and `pin` (which holds the buffer)
+        // forgets the region before the buffer is released
         unsafe { crate::mlock::register(ptr.as_ptr(), len, crate::mlock::Kind::Gpu, crate::mlock::Prio::Hot) };
-        Ok(Buffer { raw, len })
+        Ok(Buffer { raw, len, pin })
     }
 
     /// Shared buffer holding a copy of `data`.
     pub fn buffer_from<T: Pod>(&self, data: &[T]) -> Result<Buffer> {
         let b = self.buffer(std::mem::size_of_val(data))?;
-        // SAFETY: fresh buffer, not in use by the GPU
+        // SAFETY: a fresh buffer: no other view, never submitted to the GPU
         unsafe { b.as_mut_slice::<T>() }.copy_from_slice(data);
         Ok(b)
     }
@@ -412,6 +448,39 @@ pub struct Pipeline {
 pub struct Buffer {
     pub raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
+    /// residency-set membership and mlock region, released with the last handle
+    pin: std::rc::Rc<Pin>,
+}
+
+/// A buffer's membership of the residency set and its crate::mlock region. The set retains its allocations, so a
+/// buffer still in it is never freed (measured: a dropped 64 MB buffer stayed allocated until removed): the last
+/// handle's drop (or an earlier [`Gpu::unpin`]) removes it; the next submission commits the set, which frees it.
+struct Pin {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    released: std::cell::Cell<bool>,
+}
+
+impl Pin {
+    fn release(&self) {
+        if self.released.replace(true) {
+            return;
+        }
+        // SAFETY: `self.raw` keeps the buffer (and so its CPU mapping) alive during the call
+        unsafe { crate::mlock::forget(self.raw.contents().as_ptr() as *const u8) };
+        if let Some(set) = &self.set {
+            let a: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*self.raw);
+            set.removeAllocation(a);
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Buffer {
@@ -436,19 +505,24 @@ impl Buffer {
     /// # Safety
     /// The GPU must not be writing the buffer while the slice lives.
     pub unsafe fn as_slice<T: Pod>(&self) -> &[T] {
-        std::slice::from_raw_parts(self.ptr().as_ptr() as *const T, self.len / std::mem::size_of::<T>())
+        // SAFETY: the CPU mapping of a live buffer (self holds it) of at least `len` bytes, page aligned (so aligned
+        // for any Pod); every bit pattern is a valid T; no GPU writes while the slice lives (the caller's contract)
+        unsafe { std::slice::from_raw_parts(self.ptr().as_ptr() as *const T, self.len / std::mem::size_of::<T>()) }
     }
 
     /// # Safety
     /// The GPU must not be using the buffer while the slice lives, and no other view may exist.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice<T: Pod>(&self) -> &mut [T] {
-        std::slice::from_raw_parts_mut(self.ptr().as_ptr() as *mut T, self.len / std::mem::size_of::<T>())
+        // SAFETY: as in `as_slice`; exclusive: no other view and no GPU use while it lives (the caller's contract)
+        unsafe { std::slice::from_raw_parts_mut(self.ptr().as_ptr() as *mut T, self.len / std::mem::size_of::<T>()) }
     }
 
     /// Copy of the contents (call after the command buffer that wrote it has completed).
     pub fn to_vec<T: Pod>(&self) -> Vec<T> {
-        // SAFETY: Gpu::run waits for completion, so no GPU work is pending on the buffer
+        // SAFETY: no command buffer writing the buffer is in flight: every compute command buffer is waited for
+        // before the engine call that submitted it returns (Pending is must_use); the only asynchronous work between
+        // calls, Engine::pending_copy, writes state buffers that are read after Engine::settle
         unsafe { self.as_slice::<T>() }.to_vec()
     }
 }
@@ -505,12 +579,15 @@ impl Gpu {
         let n = cmds.iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).count();
         let max_args =
             cmds.iter().map(|c| if let Cmd::Dispatch { bufs, .. } = c { bufs.len() } else { 0 }).max().unwrap_or(1);
+        if max_args > MAX_ARGS {
+            return Err(Error(format!("make_icb: {max_args} buffer arguments > {MAX_ARGS}")));
+        }
         let d = MTLIndirectCommandBufferDescriptor::new();
         d.setCommandTypes(MTLIndirectCommandType::ConcurrentDispatchThreads);
         d.setInheritPipelineState(false);
         d.setInheritBuffers(false);
         d.setMaxKernelBufferBindCount(max_args);
-        // SAFETY: valid descriptor
+        // SAFETY: a fully initialized descriptor; max command count >= 1; bind count <= MAX_ARGS (checked above)
         let icb = unsafe {
             self.device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
                 &d,
@@ -527,10 +604,12 @@ impl Gpu {
             match c {
                 Cmd::Barrier => barrier = true,
                 Cmd::Dispatch { pso, bufs, grid, tg } => {
-                    // SAFETY: index < max count; buffers retained by the Icb
+                    // SAFETY: i < n, the ICB's command count (n counts the dispatches)
                     let cmd = unsafe { icb.indirectComputeCommandAtIndex(i) };
                     cmd.setComputePipelineState(pso);
                     for (k, (b, off)) in bufs.iter().enumerate() {
+                        // SAFETY: k < max_args (the descriptor's bind count); the offset was checked by
+                        // Recorder::dispatch; the ICB does not retain `b`: `resources` (owned by the Icb) does
                         unsafe { cmd.setKernelBuffer_offset_atIndex(b, *off, k) };
                         if seen.insert(Retained::as_ptr(b) as usize) {
                             resources.push(b.clone());
@@ -561,11 +640,7 @@ impl Recorder {
         if tg[0] * tg[1] * tg[2] > max {
             return Err(Error(format!("{}: threadgroup {tg:?} > max {max}", p.name)));
         }
-        for (i, a) in args.iter().enumerate() {
-            if a.offset >= a.buf.len.max(1) {
-                return Err(Error(format!("{}: arg {i} offset {} out of range", p.name, a.offset)));
-            }
-        }
+        check_args(p, args)?;
         let bufs = args.iter().map(|a| (a.buf.raw.clone(), a.offset)).collect();
         self.cmds.borrow_mut().push(Cmd::Dispatch { pso: p.pso.clone(), bufs, grid, tg });
         Ok(())
@@ -590,12 +665,11 @@ impl Encoder<'_> {
         if tg[0] * tg[1] * tg[2] > max {
             return Err(Error(format!("{}: threadgroup {tg:?} > max {max}", p.name)));
         }
+        check_args(p, args)?;
         self.enc.setComputePipelineState(&p.pso);
         for (i, a) in args.iter().enumerate() {
-            if a.offset >= a.buf.len.max(1) {
-                return Err(Error(format!("{}: arg {i} offset {} out of range", p.name, a.offset)));
-            }
-            // SAFETY: the buffer is retained by the caller until the command buffer completes (Gpu::run waits)
+            // SAFETY: index < MAX_ARGS and offset inside the buffer (check_args); the command buffer (created with
+            // `commandBuffer`, i.e. retained references) keeps the buffer alive until it completes
             unsafe { self.enc.setBuffer_offset_atIndex(Some(&a.buf.raw), a.offset, i) };
         }
         let size = |v: [usize; 3]| MTLSize { width: v[0], height: v[1], depth: v[2] };
@@ -613,7 +687,9 @@ impl Encoder<'_> {
                 NonNull::from(r)
             })
             .collect();
-        // SAFETY: resources retained by the Icb for the duration of the command buffer (caller waits)
+        // SAFETY: `ptrs` holds icb.resources.len() valid resource pointers, alive while `icb` is borrowed; the ICB's
+        // commands cover [0, n); the caller keeps the Icb (and so its buffers) alive until the command buffer
+        // completes (every ICB execution is waited for before the step returns)
         unsafe {
             self.enc.useResources_count_usage(
                 NonNull::new(ptrs.as_ptr() as *mut _).unwrap(),
@@ -632,7 +708,8 @@ impl Encoder<'_> {
                 Cmd::Dispatch { pso, bufs, grid, tg } => {
                     self.enc.setComputePipelineState(pso);
                     for (i, (b, off)) in bufs.iter().enumerate() {
-                        // SAFETY: the recorded buffers are retained by the command list, which outlives the call
+                        // SAFETY: i < MAX_ARGS and the offset in range (checked when recorded); the command buffer
+                        // retains the buffer it binds
                         unsafe { self.enc.setBuffer_offset_atIndex(Some(b), *off, i) };
                     }
                     self.enc.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*tg));
@@ -667,5 +744,43 @@ impl Enc for Recorder {
     }
     fn barrier(&self) {
         Recorder::barrier(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A buffer leaves the residency set (and the mlock registry) when its last handle drops, without an explicit
+    /// unpin: the set retains its members, so before this every dropped buffer stayed allocated (e.g. the tier
+    /// buffers of every long conversation, engine/tiered.rs). Needs a Metal device (8 MB, no kernels).
+    #[test]
+    fn last_handle_drop_releases_the_buffer() {
+        let Ok(gpu) = Gpu::new() else { return };
+        if gpu.residency.is_none() {
+            return;
+        }
+        let b = gpu.buffer(8 << 20).unwrap();
+        let c = b.clone();
+        let addr = b.raw_ptr() as usize;
+        gpu.sync_residency();
+        let with = gpu.pinned_bytes();
+        assert!(with >= 8 << 20, "{with}");
+        let locking = crate::mlock::mode() == crate::mlock::Mode::All;
+        assert_eq!(crate::mlock::registered(addr), locking);
+        drop(b);
+        gpu.sync_residency();
+        assert_eq!(gpu.pinned_bytes(), with, "a clone still holds the buffer");
+        drop(c);
+        gpu.sync_residency();
+        assert_eq!(gpu.pinned_bytes(), 0);
+        assert!(!crate::mlock::registered(addr));
+        // an explicit unpin and then the drop: released once
+        let d = gpu.buffer(8 << 20).unwrap();
+        gpu.unpin(&d);
+        gpu.unpin(&d);
+        drop(d);
+        gpu.sync_residency();
+        assert_eq!(gpu.pinned_bytes(), 0);
     }
 }

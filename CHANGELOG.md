@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1 - 2026-12-10
+
+- **No more starved prompts:** while one request is answering, a long prompt from another client (Zed's or Claude
+  Code's ~16K tokens) is read at about half its usual speed instead of about a fifth. The priority (`x-micrinf-priority`,
+  the app's chat first) now applies while prompts are read; answers being written share the time equally, and a new
+  request still starts at once.
+- **Beyond memory (SSD) no longer forces one request at a time:** with **Settings › Beyond memory (SSD)** on
+  (`--kv-tier ssd`), requests run side by side as usual. Only a conversation that does not fit in memory runs alone
+  (the others wait for it, and it waits for them); the app's Settings, the menu bar and `micrinf status` say "one at a
+  time" while that happens. With a context that fits in memory the option changes nothing.
+- **Memory pinned after a restart:** `micrinf stop` (and the app's restart) waits until the stopped server's memory is
+  released before a new one starts, and a new server retries pinning its memory within its first minute instead of
+  only after the Mac has been idle.
+- **Faster stop:** stopping the server while it answers no longer waits 30 seconds.
+- **Safer:** `micrinf stop` signals only a real Micrinf server (a stale state file can no longer stop another
+  program); a damaged saved conversation is skipped instead of stopping the engine; fixes from a review of all
+  low-level (unsafe) code, among them GPU memory that was not freed after a long SSD conversation and a race that
+  could load the wrong page in that mode.
+- **Linux install:** `install.sh` installs the latest release (it was pinned to 0.1.2); Linux otherwise works as 0.2.0.
+
 ## 0.2.0 - 2026-12-10
 
 - **Several requests at once:** up to 4 requests (the app, Claude Code, Zed) are answered side by side instead of

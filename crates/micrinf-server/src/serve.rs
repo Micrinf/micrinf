@@ -160,8 +160,10 @@ pub struct ServeArgs {
     pub state_dir: Option<PathBuf>,
     /// Contexts beyond what fits in memory (opt-in, experimental): "ssd" keeps the attention KV of a conversation that
     /// does not fit the RAM pool in a file on the SSD (next to the state dir, or $TMPDIR with --no-state-file) and
-    /// decodes with the pages it needs in RAM (approximate: each step attends to the best resident tokens). One
-    /// request at a time; --max-context up to 1048576. Needs free disk space: ~11 GB per 1M tokens, plus 3 GB kept free
+    /// decodes with the pages it needs in RAM (approximate: each step attends to the best resident tokens). Off unless
+    /// --max-context exceeds what fits in memory; requests run side by side as usual, except that a conversation beyond
+    /// memory runs alone (the others wait for it, it waits for them); --max-context up to 1048576. Needs free disk
+    /// space: ~11 GB per 1M tokens, plus 3 GB kept free
     #[arg(long, default_value = "off", value_parser = ["off", "ssd"])]
     pub kv_tier: String,
     /// Collect usage statistics (n-gram RAM / SSD lookups and row demand, expert routing; no text, but the n-gram row
@@ -221,16 +223,13 @@ fn tier_file_bytes(tokens: usize, kv: micrinf_engine::kv::KvCache) -> u64 {
 /// (at least 128K with several at once, memory::pool_tokens; each request stays within --max-context).
 #[cfg(target_os = "macos")]
 fn metal_pool(
-    mut a: ServeArgs,
+    a: ServeArgs,
     kind: &str,
     paths: &model::ModelPaths,
     max_context: usize,
 ) -> Result<(ServeArgs, Option<usize>, usize)> {
     let tier = a.kv_tier == "ssd" && kind == "metal";
-    if tier && a.max_concurrency != 1 {
-        eprintln!("note: --kv-tier ssd serves one request at a time (--max-concurrency 1)");
-        a.max_concurrency = 1;
-    }
+    // (--max-concurrency stays: the scheduler runs a request beyond memory alone, crate::engine)
     // with the SSD tier: the RAM pool that leaves room for the tier's buffers at --max-context
     let long_pool = if tier {
         let files = crate::memory::Files::read(&paths.model_dir);
@@ -318,7 +317,8 @@ pub fn run(a: ServeArgs) -> Result<()> {
             let peak = crate::memory::long_peak(&files, p, max_context, a.kv_cache, a.mtp > 0) as f64 / 1e9;
             eprintln!(
                 "SSD KV tier on: contexts up to {max_context} tokens; RAM pool {p} tokens ({:.0} % of the largest \
-                 context), GPU peak {peak:.1} GB; up to {:.1} GB on the disk; one request at a time",
+                 context), GPU peak {peak:.1} GB; up to {:.1} GB on the disk; a conversation beyond the pool runs \
+                 alone",
                 100.0 * p as f64 / max_context as f64,
                 tier_file_bytes(max_context, a.kv_cache) as f64 / 1e9
             );

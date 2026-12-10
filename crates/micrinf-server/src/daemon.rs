@@ -102,6 +102,36 @@ pub fn remove_server_file(dir: &Path, pid: u32) {
     }
 }
 
+/// The executable of process `pid` (None: gone, or not readable).
+fn process_exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: proc_pidpath writes at most `buffersize` bytes into the buffer and returns the length
+        let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+}
+
+/// Process `pid` runs a Micrinf binary (the CLI's `serve`, or micrinf-server): what `stop` may signal. A stale state
+/// file's pid can name another program once the server is gone (pid reuse).
+pub fn is_server_process(pid: u32) -> bool {
+    process_exe(pid).is_some_and(|p| is_server_exe(&p))
+}
+
+fn is_server_exe(p: &Path) -> bool {
+    // (not the app, micrinf-app: it never serves)
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == brand::CLI || n == "micrinf-server")
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -381,6 +411,16 @@ pub fn stop(dir: &Path, timeout: Duration) -> Result<String> {
         let _ = std::fs::remove_file(server_file(dir));
         return Ok(format!("not running (removed the stale state file of pid {})", f.pid));
     }
+    // a stale state file whose pid now names another program (pid reuse): never signal it
+    if !is_server_process(f.pid) && client::probe(&f.url, f.api_key.as_deref(), Duration::from_secs(2)).is_none() {
+        let _ = std::fs::remove_file(server_file(dir));
+        return Ok(format!(
+            "not running (removed the stale state file: pid {} is another program, not signalled)",
+            f.pid
+        ));
+    }
+    // what it holds wired (macOS: its locked memory), to wait for its release after the exit
+    let held = memory_held(&f);
     let asked = client::RemoteEngine::new(&f.url, f.api_key.clone()).shutdown().is_ok();
     let wait = |t: Duration| {
         let t0 = Instant::now();
@@ -392,11 +432,20 @@ pub fn stop(dir: &Path, timeout: Duration) -> Result<String> {
     let how = if asked && wait(timeout) {
         "stopped"
     } else {
-        // SAFETY: plain kill(2) of the daemon's pid
+        // signals only to our own server's process (checked again: the pid may have been reused meanwhile)
+        if !is_server_process(f.pid) {
+            bail!("pid {} did not exit and is not a {} server process: not signalled", f.pid, brand::CLI);
+        }
+        // SAFETY: kill(2) has no memory-safety preconditions (the pid is the one in the state file, checked to be
+        // our server process just above; its result is observed through pid_alive)
         unsafe { libc::kill(f.pid as libc::pid_t, libc::SIGTERM) };
         if wait(Duration::from_secs(5)) {
             "stopped (SIGTERM)"
         } else {
+            if !is_server_process(f.pid) {
+                bail!("pid {} is no longer a {} server process: not signalled", f.pid, brand::CLI);
+            }
+            // SAFETY: as above
             unsafe { libc::kill(f.pid as libc::pid_t, libc::SIGKILL) };
             if !wait(Duration::from_secs(5)) {
                 return Err(anyhow!("pid {} did not exit", f.pid));
@@ -405,7 +454,67 @@ pub fn stop(dir: &Path, timeout: Duration) -> Result<String> {
         }
     };
     remove_server_file(dir, f.pid);
-    Ok(format!("{how} the server (pid {}, {})", f.pid, f.url))
+    let mut msg = format!("{how} the server (pid {}, {})", f.pid, f.url);
+    if let Some((locked, before)) = held {
+        // the kernel frees a large wired process some time after its exit: a server started before that cannot lock
+        // its own memory (the wiring limit counts every wired page; seen as "0 MB GPU buffers locked" after a restart)
+        let t0 = Instant::now();
+        let ok = wait_released(locked, before, MEMORY_WAIT, wired_now, std::thread::sleep);
+        let s = t0.elapsed().as_secs_f64();
+        msg += &if ok {
+            format!("; its memory was released ({s:.1} s)")
+        } else {
+            format!("; its memory was not released within {s:.0} s")
+        };
+    }
+    Ok(msg)
+}
+
+/// Longest wait for a stopped server's memory ([`wait_released`]).
+const MEMORY_WAIT: Duration = Duration::from_secs(15);
+
+/// The server's locked bytes (its status) and the system's wired bytes now (macOS; None: unknown or nothing locked).
+fn memory_held(f: &ServerFile) -> Option<(u64, u64)> {
+    let st = client::probe(&f.url, f.api_key.as_deref(), Duration::from_secs(2))?;
+    let locked = st.get("memory_locked_bytes").and_then(|v| v.as_u64()).filter(|&l| l > 0)?;
+    Some((locked, wired_now()?))
+}
+
+#[cfg(target_os = "macos")]
+fn wired_now() -> Option<u64> {
+    micrinf_engine::mlock::system_wired()
+}
+#[cfg(not(target_os = "macos"))]
+fn wired_now() -> Option<u64> {
+    None
+}
+
+/// Waits until the system's wired memory (`wired`) is at least 3/4 of `locked` below `before` (what a stopped server
+/// had locked has been freed), then until it stops falling (the rest of its wiring), at most `limit` in all. Returns
+/// whether the first condition was met (an unknown reading counts as released).
+fn wait_released(
+    locked: u64,
+    before: u64,
+    limit: Duration,
+    mut wired: impl FnMut() -> Option<u64>,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    const STEP: Duration = Duration::from_millis(100);
+    let target = before.saturating_sub(locked / 4 * 3);
+    let steps = (limit.as_millis() / STEP.as_millis()).max(1) as usize;
+    let mut released = false;
+    let mut last = u64::MAX;
+    for _ in 0..steps {
+        let Some(w) = wired() else { return true };
+        if released && w + (64 << 20) > last {
+            // no longer falling
+            return true;
+        }
+        released |= w <= target;
+        last = w;
+        sleep(STEP);
+    }
+    released
 }
 
 pub fn fmt_bytes(b: u64) -> String {
@@ -484,6 +593,10 @@ fn status_lines(dir: &Path) -> (String, bool) {
         get("max_context").as_u64().unwrap_or(0),
         get("slots").as_u64().unwrap_or(0)
     ));
+    // a conversation beyond memory (SSD tier) makes the requests run one at a time for now
+    if let Some(note) = get("one_at_a_time").get("note").and_then(|n| n.as_str()) {
+        lines.push(note.to_string());
+    }
     // active requests (more than one sequence: --max-concurrency)
     if let Some(seqs) = get("sequences").as_array().filter(|a| a.len() > 1) {
         let busy: Vec<&Value> =
@@ -524,4 +637,71 @@ fn status_lines(dir: &Path) -> (String, bool) {
         ));
     }
     (lines.join("\n"), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_released;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// only Micrinf binaries are signalled by `stop`; this test process is not one, an unknown pid has no executable
+    #[test]
+    fn server_process_check() {
+        assert!(super::is_server_exe(Path::new("/Applications/Micrinf.app/Contents/MacOS/micrinf")));
+        assert!(super::is_server_exe(Path::new("/tmp/t/release/micrinf-server")));
+        assert!(!super::is_server_exe(Path::new("/usr/bin/vim")));
+        assert!(!super::is_server_exe(Path::new("/Applications/Micrinf.app/Contents/MacOS/micrinf-app")));
+        let me = super::process_exe(std::process::id()).expect("own executable");
+        assert!(me.is_absolute(), "{me:?}");
+        assert!(super::process_exe(0x7fff_fff0).is_none());
+    }
+
+    const GB: u64 = 1 << 30;
+
+    /// Runs `wait_released` over scripted readings; returns (released, readings taken).
+    fn run(locked: u64, before: u64, readings: &[u64]) -> (bool, usize) {
+        let mut i = 0;
+        let r = wait_released(
+            locked,
+            before,
+            Duration::from_secs(1),
+            || {
+                let w = readings.get(i).or(readings.last()).copied();
+                i += 1;
+                w
+            },
+            |_| {},
+        );
+        (r, i)
+    }
+
+    #[test]
+    fn waits_for_a_stopped_server_memory() {
+        // 22 GB locked, 26 GB wired while it ran: the kernel frees it over a few readings, then wiring settles
+        let (ok, n) = run(22 * GB, 26 * GB, &[26 * GB, 25 * GB, 12 * GB, 5 * GB, 4 * GB, 4 * GB]);
+        assert!(ok);
+        assert_eq!(n, 6, "stops once the wiring no longer falls");
+        // never released: gives up after the limit (10 readings of 100 ms in 1 s)
+        assert_eq!(run(22 * GB, 26 * GB, &[26 * GB]), (false, 10));
+        // already released at the first reading
+        let (ok, n) = run(22 * GB, 26 * GB, &[4 * GB]);
+        assert!(ok && n == 2, "{n}");
+    }
+
+    #[test]
+    fn unknown_wiring_does_not_wait() {
+        let mut calls = 0;
+        assert!(wait_released(
+            GB,
+            2 * GB,
+            Duration::from_secs(5),
+            || {
+                calls += 1;
+                None
+            },
+            |_| panic!("no wait")
+        ));
+        assert_eq!(calls, 1);
+    }
 }

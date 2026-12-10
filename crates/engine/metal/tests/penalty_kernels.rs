@@ -10,6 +10,9 @@
 //! and the mask. And the DRY penalty (engine/repeat.rs): per-row (index, amount) lists added to the shift, alone and
 //! with P, B and the ban.
 //! Run:  cargo test --release --test penalty_kernels -- --nocapture
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod common;
 
 use std::collections::HashSet;

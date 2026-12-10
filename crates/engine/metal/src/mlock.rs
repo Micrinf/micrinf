@@ -183,14 +183,16 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     let c = std::ffi::CString::new(name).ok()?;
     let mut v = 0u64;
     let mut n = std::mem::size_of::<u64>();
-    // SAFETY: plain sysctl read into a u64 (also accepts a 4-byte value: the upper bytes stay 0)
+    // SAFETY: `c` is NUL-terminated; oldp / oldlenp describe the 8 bytes of `v` (a 4-byte value fills the low half on
+    // this little-endian target, the upper bytes stay 0); no new value
     let r = unsafe { sysctlbyname(c.as_ptr(), &mut v as *mut u64 as *mut _, &mut n, std::ptr::null_mut(), 0) };
     (r == 0).then_some(v)
 }
 
 fn init() {
     INIT.call_once(|| {
-        // SAFETY: plain rlimit calls on our own process
+        // SAFETY: getrlimit / setrlimit on this process with pointers to live RLimit values (the C struct rlimit:
+        // two 64-bit fields); both results are checked
         unsafe {
             let mut rl = RLimit { cur: 0, max: 0 };
             if getrlimit(RLIMIT_MEMLOCK, &mut rl) == 0 && rl.cur < rl.max {
@@ -229,12 +231,21 @@ pub fn snapshot_cap() -> u64 {
     SNAP_CAP.load(Ordering::Relaxed)
 }
 
+/// The host port, fetched once: every `mach_host_self()` call adds a user reference to the send right, which is
+/// never released (this is called for every region at every lock attempt).
+fn host_port() -> u32 {
+    static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: no arguments; returns a send right to the host port of this task
+    *HOST.get_or_init(|| unsafe { mach_host_self() })
+}
+
 /// Wired bytes of the whole system now (host_statistics64 wire_count).
 fn wired_now() -> Option<u64> {
     let mut buf = [0u64; 19];
     let mut count = 38u32;
-    // SAFETY: the buffer holds HOST_VM_INFO64_COUNT natural_t
-    let r = unsafe { host_statistics64(mach_host_self(), 4, buf.as_mut_ptr() as *mut i32, &mut count) };
+    // SAFETY: flavor HOST_VM_INFO64 (4) writes at most `count` = HOST_VM_INFO64_COUNT (38) natural_t, the 152 bytes
+    // of `buf` (vm_statistics64, 8-byte aligned like `buf`); the call only writes through the two pointers
+    let r = unsafe { host_statistics64(host_port(), 4, buf.as_mut_ptr() as *mut i32, &mut count) };
     // wire_count: the 4th natural_t
     (r == 0).then(|| (buf[1] >> 32) * page() as u64)
 }
@@ -248,7 +259,7 @@ fn enabled(kind: Kind) -> bool {
 }
 
 fn page() -> usize {
-    // SAFETY: no arguments
+    // SAFETY: no arguments, no side effects
     (unsafe { getpagesize() }).max(4096) as usize
 }
 
@@ -276,7 +287,8 @@ fn warn_once(kind: Kind, msg: String) {
 /// The range must be mapped memory of this process.
 unsafe fn lock_span(addr: usize, len: usize, kind: Kind) -> usize {
     let (a, n) = span(addr, len);
-    lock_at(a, n, kind, MIN_BYTES)
+    // SAFETY: [a, a + n) is the page span of the caller's mapped range
+    unsafe { lock_at(a, n, kind, MIN_BYTES) }
 }
 
 /// Locks as much of the page-aligned [a, a + n) as the budget allows, from its start, at least `min` bytes.
@@ -295,7 +307,9 @@ unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize) -> usize {
     let mut want = (n as u64).min(room) / p * p;
     // the kernel may still refuse (other wiring meanwhile): shorten
     while want >= min.max(page()) as u64 {
-        if mlock(a as *const _, want as usize) == 0 {
+        // SAFETY: a prefix (whole pages) of the caller's mapped range; mlock only changes the pages' wiring, and its
+        // result is checked
+        if unsafe { mlock(a as *const _, want as usize) } == 0 {
             LOCKED[kind as usize].fetch_add(want, Ordering::Relaxed);
             return want as usize;
         }
@@ -322,7 +336,8 @@ pub unsafe fn register(ptr: *const u8, len: usize, kind: Kind, prio: Prio) {
     let addr = ptr as usize;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) as usize;
     let mut regs = REGIONS.lock().unwrap();
-    let locked = if kind == Kind::Cpu { lock_span(addr, len, kind) } else { 0 };
+    // SAFETY: the caller's range is mapped (this function's contract)
+    let locked = if kind == Kind::Cpu { unsafe { lock_span(addr, len, kind) } } else { 0 };
     regs.push(Region { addr, kind, prio, seq, want: len, locked });
 }
 
@@ -336,10 +351,18 @@ pub unsafe fn forget(ptr: *const u8) {
         let r = regs.swap_remove(i);
         if r.locked > 0 {
             let (a, _) = r.target();
-            munlock(a as *const _, r.locked);
+            // SAFETY: the pages this region locked, still mapped (the caller's contract); a failure (the range was
+            // unmapped) would leave nothing locked anyway
+            unsafe { munlock(a as *const _, r.locked) };
             LOCKED[r.kind as usize].fetch_sub(r.locked as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether a region is registered at `addr` (tests).
+#[cfg(test)]
+pub(crate) fn registered(addr: usize) -> bool {
+    REGIONS.lock().unwrap().iter().any(|r| r.addr == addr)
 }
 
 /// Locks the registered regions that are not locked yet, in priority order, as far as the limits allow (call while
@@ -355,12 +378,20 @@ pub fn lock_pending() -> u64 {
         let (a, t) = r.target();
         // a region never locked needs MIN_BYTES to be worth it; the growth of a locked one any whole pages
         let min = if r.locked == 0 { MIN_BYTES } else { page() };
-        // SAFETY: registered regions are mapped until forgotten (we hold the registry lock)
+        // SAFETY: registered regions are mapped until forgotten (register's contract; GPU buffers forget theirs before
+        // they are released, gpu::Pin), and we hold the registry lock, so none is forgotten meanwhile
         let l = unsafe { lock_at(a + r.locked, t - r.locked, r.kind, min) };
         regs[i].locked += l;
         new += l as u64;
     }
     new
+}
+
+/// Wired bytes of the whole system now (None: unknown). `micrinf stop` waits for a stopped server's wired memory to
+/// be released before a new one starts (its locks would be refused otherwise: the wiring limit counts every wired
+/// page).
+pub fn system_wired() -> Option<u64> {
+    wired_now()
 }
 
 /// Bytes registered but not locked.
@@ -383,7 +414,8 @@ pub unsafe fn lock(ptr: *const u8, len: usize, kind: Kind) -> usize {
     if len < MIN_BYTES || !enabled(kind) {
         return 0;
     }
-    lock_span(ptr as usize, len, kind)
+    // SAFETY: the caller's range is mapped (this function's contract)
+    unsafe { lock_span(ptr as usize, len, kind) }
 }
 
 /// Undoes a [`lock`] that returned `locked` (> 0) for the same range.
@@ -395,7 +427,8 @@ pub unsafe fn unlock(ptr: *const u8, len: usize, locked: usize, kind: Kind) {
         return;
     }
     let (a, _) = span(ptr as usize, len);
-    munlock(a as *const _, locked);
+    // SAFETY: the pages `lock` locked for this range, still mapped (the caller's contract)
+    unsafe { munlock(a as *const _, locked) };
     LOCKED[kind as usize].fetch_sub(locked as u64, Ordering::Relaxed);
 }
 
@@ -460,7 +493,8 @@ pub struct LockedBytes {
 
 impl LockedBytes {
     pub fn new(v: Vec<u8>, kind: Kind) -> LockedBytes {
-        // SAFETY: the vector's heap block, forgotten by Drop
+        // SAFETY: the vector's heap block (v.len() bytes), which stays allocated while `v` lives: LockedBytes never
+        // reallocates it (no push through Deref), and Drop forgets it before the vector is freed
         unsafe { register(v.as_ptr(), v.len(), kind, Prio::Snapshot) };
         LockedBytes { v, kind }
     }
@@ -487,7 +521,7 @@ impl Clone for LockedBytes {
 
 impl Drop for LockedBytes {
     fn drop(&mut self) {
-        // SAFETY: the block is still allocated (freed after this)
+        // SAFETY: the block is still allocated (the vector is freed after this)
         unsafe { forget(self.v.as_ptr()) };
     }
 }

@@ -1,6 +1,9 @@
 //! Throughput of the INT8 prefill GEMM (kernels/prefill_gemm.metal, NAX) on the prefill shapes: an ignored
 //! benchmark on random data (the fanless M5 throttles, so interleave short runs).
 //! Run:  cargo test --release -p micrinf-engine-metal --test prefill_gemm -- --ignored --nocapture --test-threads 1
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod common;
 
 use micrinf_engine_metal::{

@@ -1560,6 +1560,7 @@ async fn engine_gen(s: &Server, ids: &[u32]) -> Vec<Value> {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "the expected sizes follow the Mac (Metal) memory model")]
 async fn live_context_resize() {
     // a fake GPU working set of 24 GB: 22.5 GB for the engine, whose weights take 20.9 GB (published sizes; Linux:
     // the CUDA prefill buffers of the estimate on top)

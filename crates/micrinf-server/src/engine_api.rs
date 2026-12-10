@@ -211,6 +211,8 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "last": es.last,
         "sequences": es.sequences,
         "kv_pool": es.kv_pool.map(|(cap, used)| serde_json::json!({"capacity": cap, "reserved": used})),
+        // a conversation beyond memory (SSD tier) makes the requests run one at a time for now
+        "one_at_a_time": es.one_at_a_time.map(|o| serde_json::json!({"state": o, "reason": "ssd", "note": o.note()})),
     });
     // Linux: the continuous batching counters, the hardware detected and the CUDA engine's load plan
     #[cfg(not(target_os = "macos"))]

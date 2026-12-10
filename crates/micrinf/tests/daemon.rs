@@ -1,5 +1,8 @@
 //! The resident server as a daemon, driven through the `micrinf` binary with the fake model: start / status /
 //! attach (one-shot) / cancel / stop, the start-up checks, and opening the menu bar app.
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 #[path = "../../micrinf-server/tests/common/mod.rs"]
 mod common;
 
@@ -81,6 +84,7 @@ fn text(b: &[u8]) -> String {
 }
 
 fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists; no memory is involved
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
@@ -147,6 +151,7 @@ fn start_status_attach_cancel_stop() {
     let mut child = e.cmd(&p).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut first = [0u8; 4];
     child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap(); // the answer streams
+                                                                    // SAFETY: kill(2) of our own child (not reaped yet, so the pid is still its own)
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     let t0 = Instant::now();
     let st = child.wait().unwrap();

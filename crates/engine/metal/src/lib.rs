@@ -3,6 +3,9 @@
 //! Kernels are MLX-style kernel bodies (the body of an `mx.fast.metal_kernel`, so they can be checked against MLX
 //! during development) kept in `kernels/*.metal`, turned into string constants at build time
 //! (build.rs) and wrapped into full Metal kernels by [`mlx_kernel`]. MLX itself is not used at run time.
+// Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
+// covered yet.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 pub mod backend;
 pub mod engine;
 pub mod gpu;
