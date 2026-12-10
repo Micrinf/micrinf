@@ -44,6 +44,8 @@ jobs:
       # actions/checkout cannot fetch from a SHA-256 repository (see ci.yml)
       - name: Checkout
         run: |
+          # the CUDA build container runs as root over a runner-owned workspace: git refuses it otherwise
+          git config --global --add safe.directory '*'
           git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
           git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
           git checkout --detach "$TAG"
@@ -97,6 +99,8 @@ jobs:
     steps:
       - name: Checkout
         run: |
+          # the CUDA build container runs as root over a runner-owned workspace: git refuses it otherwise
+          git config --global --add safe.directory '*'
           git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
           git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
           git checkout --detach "$TAG"
