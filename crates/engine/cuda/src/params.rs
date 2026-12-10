@@ -469,6 +469,8 @@ pub struct PfGatedNormP {
 pub struct PfAttnPrepP {
     pub a: AttnPrepP,
     pub p0: i32,
+    /// page table of the KV rows (0: contiguous)
+    pub pt: P,
 }
 
 #[repr(C)]
@@ -476,6 +478,8 @@ pub struct PfAttnPrepP {
 pub struct PfGroupP {
     pub a: IdxGroupP,
     pub g0: i32,
+    /// page table (0: contiguous)
+    pub pt: P,
 }
 
 #[repr(C)]
@@ -509,6 +513,10 @@ pub struct PfAttnP {
     pub cap: i32,
     pub p0: i32,
     pub s: i32,
+    /// page table of the KV rows (0: contiguous)
+    pub pt: P,
+    /// tokens a row may see at most (the group bitmaps of the tensor-core kernels; 0: `cap`)
+    pub ctx: i32,
 }
 
 #[repr(C)]
@@ -739,4 +747,34 @@ pub struct Lm4DeqP {
     pub b4: P,
     pub out: P,
     pub groups: i32,
+}
+
+// ---- paged KV pool (kernels/pages.cuh)
+/// One buffer of the KV pool for [`KvPageCopyP`]: `heads` blocks of `hstride` bytes, `pbytes` bytes per page.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KvRegion {
+    pub base: P,
+    pub hstride: u64,
+    pub heads: i32,
+    pub pbytes: i32,
+    pub pad: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KvPageCopyP {
+    /// [`KvRegion`] array
+    pub regs: P,
+    /// (from, to) physical page pairs, int32 x 2
+    pub pairs: P,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct KgGatherP {
+    pub kg: P,
+    pub pt: P,
+    pub out: P,
+    pub ng: i32,
 }

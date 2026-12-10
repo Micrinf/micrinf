@@ -113,8 +113,7 @@ pub enum RunOut {
 #[cfg(target_os = "macos")]
 pub use micrinf_engine::backend::Quota;
 
-/// Work one `Backend::run` call may do (the Metal engine's `Quota`; the CUDA engine has no stepwise generation, the
-/// scheduler only drives the fake backend with it).
+/// Work one `Backend::run` call may do (the Metal engine's `Quota`; mapped to the CUDA engine's).
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, Default)]
 pub struct Quota {
@@ -155,57 +154,12 @@ impl PoolStatus {
     }
 }
 
-/// A request for a backend's continuous batching (`Backend::submit`): the whole prompt (no prefix cache), its own
-/// sampling / penalties / repetition guard. `on_event` / `on_end` run on the backend's thread; `on_end` exactly once.
-pub struct BatchJob {
-    pub ids: Vec<u32>,
-    pub max_new: u32,
-    pub sampling: Sampling,
-    /// set to stop the request wherever it is (waiting, prefilling, decoding): it ends `Cancelled`
-    pub cancel: Arc<AtomicBool>,
-    pub on_event: Box<dyn FnMut(GenEvent) + Send>,
-    pub on_end: Box<dyn FnOnce(Result<End>) + Send>,
-}
-
-/// Counters of a batching backend (status endpoint, log lines).
-#[derive(Debug, Clone, Default, serde::Serialize)]
-pub struct BatchStatus {
-    /// sequence slots (max concurrent sequences) and the positions of each
-    pub max_batch: usize,
-    pub slot_context: usize,
-    /// sequences holding a slot (prefilling or decoding), decoding, waiting for a slot
-    pub active: usize,
-    pub decoding: usize,
-    pub waiting: usize,
-    /// generated tokens per second, all sequences, over the last few seconds
-    pub tok_s: f64,
-    /// generated tokens, batched passes, mean rows per pass (since start)
-    pub tokens: u64,
-    pub passes: u64,
-    pub mean_rows: f64,
-    /// seconds (since start) in batched passes, in sampling / penalties of their rows, in prompt prefill
-    pub pass_s: f64,
-    pub host_s: f64,
-    pub prefill_s: f64,
-}
-
-pub type BatchStatusFn = Arc<dyn Fn() -> BatchStatus + Send + Sync>;
-
 /// A model that keeps decoding state between calls (live / snap / named slots).
 ///
 /// Several sequences (`sequences() > 1`, each with its own live / snap) and stepwise generation (`start` + `run`
 /// in work units: a prefill chunk, a decode step or an MTP cycle) let the worker interleave requests
 /// (crate::engine). The other calls act on the sequence chosen with `select`.
 pub trait Backend: Send {
-    /// Continuous batching: Some(counters) when the backend serves `submit` (several sequences decoded together)
-    /// instead of `generate`. Called once after the backend started.
-    fn batching(&self) -> Option<BatchStatusFn> {
-        None
-    }
-    /// Queues a request for continuous batching (only when `batching` is Some).
-    fn submit(&mut self, _job: BatchJob) -> Result<()> {
-        bail!("continuous batching is not supported by this backend")
-    }
     /// Append `ids` to live (after restoring snap if `from == Snap`), prefill, then generate up to `max_new` tokens,
     /// reporting each through `on_event`. After the call live has consumed ids + every generated id but the last.
     fn generate(
@@ -315,7 +269,12 @@ pub trait Backend: Send {
     fn merged(&self) -> bool {
         false
     }
-    /// One merged decode pass over the generations of `seqs` (2..=4, each decoding, not constrained): every sequence
+    /// Most decoding sequences in one merged pass (the Metal engine: 4, engine/multi.rs; the CUDA engine: up to its
+    /// rows per batched pass).
+    fn merged_rows(&self) -> usize {
+        4
+    }
+    /// One merged decode pass over the generations of `seqs` (2..=`merged_rows`, each decoding, not constrained): every sequence
     /// gets one token, as its own decode step would give it. Per sequence: Yield / Blocked / Done.
     fn run_merged(&mut self, _seqs: &[usize], _on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
         bail!("this backend has no merged passes")
@@ -335,7 +294,6 @@ pub type NativeEngine = CudaEngine;
 pub struct MetalEngine(micrinf_engine::backend::MetalBackend, Option<Box<dyn TokenMask>>, CheckpointState);
 
 /// Checkpoints requested for the next generate / saved by the last one.
-#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct CheckpointState {
     next: Vec<(usize, String)>,
@@ -588,30 +546,82 @@ fn end_of(e: micrinf_engine::backend::End) -> End {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The Rust CUDA engine (micrinf-cuda) in-process. No constrained decoding and no light checkpoints yet: `set_mask`
-/// and `set_checkpoints` keep the trait's defaults (structured-output requests fail; the prefix cache runs without
-/// checkpoints).
+/// The Rust CUDA engine (micrinf-cuda) in-process: a stepwise backend with `EngineOpts::seqs` sequences (the
+/// scheduler interleaves their work units and merges their decode steps; `--max-concurrency 32` serves 32 requests
+/// at once, which replaced the former batch worker of `--max-batch`). Idle sequences' KV is swapped to the disk when
+/// the pool is short, and conversations persist across restarts (engine_swap.rs). Light checkpoints as on the Mac (the
+/// prefix cache restores them over a sequence's own rows or over another sequence's KV pages). No constrained
+/// decoding yet: `set_mask` keeps the trait's default (structured-output requests fail).
 #[cfg(not(target_os = "macos"))]
-pub struct CudaEngine(micrinf_engine_cuda::backend::CudaBackend, Option<Arc<micrinf_engine_cuda::backend::BatchStats>>);
+pub struct CudaEngine(micrinf_engine_cuda::backend::CudaBackend, CheckpointState);
 
 #[cfg(not(target_os = "macos"))]
 impl CudaEngine {
-    /// Loads the model (expert records, dense arena, n-gram tiers) on the engine thread; returns when ready.
+    /// Loads the model (expert records, dense arena, n-gram tiers) on the engine thread with `opts.seqs` sequences
+    /// (0: by the strategy); returns when ready.
     pub fn spawn(opts: micrinf_engine_cuda::engine::EngineOpts) -> Result<Self> {
         let b = micrinf_engine_cuda::backend::CudaBackend::spawn(opts).map_err(|e| anyhow!("cuda engine: {e}"))?;
-        Ok(CudaEngine(b, None))
+        Ok(CudaEngine(b, CheckpointState::default()))
     }
+}
 
-    /// Loads the model with continuous batching of up to `max_batch` sequences (0 = by the load plan; 1 = the
-    /// single-stream path with MTP and the prefix cache) of `slot_context` tokens each (0 = the KV capacity).
-    pub fn spawn_batched(
-        opts: micrinf_engine_cuda::engine::EngineOpts,
-        max_batch: usize,
-        slot_context: usize,
-    ) -> Result<Self> {
-        let (b, st) = micrinf_engine_cuda::backend::CudaBackend::spawn_batched(opts, max_batch, slot_context)
-            .map_err(|e| anyhow!("cuda engine: {e}"))?;
-        Ok(CudaEngine(b, st))
+#[cfg(not(target_os = "macos"))]
+fn cb_from(from: From) -> micrinf_engine_cuda::backend::From {
+    match from {
+        From::Live => micrinf_engine_cuda::backend::From::Live,
+        From::Snap => micrinf_engine_cuda::backend::From::Snap,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cb_sampling(s: &Sampling) -> micrinf_engine_cuda::backend::Sampling {
+    micrinf_engine_cuda::backend::Sampling {
+        temperature: s.temperature,
+        top_p: s.top_p,
+        top_k: s.top_k,
+        presence_penalty: s.presence_penalty,
+        script_penalty: s.script_penalty,
+        ban: s.ban.clone(),
+        repeat: s.repeat,
+        seed: s.seed,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cb_event(ev: micrinf_engine_cuda::backend::GenEvent) -> GenEvent {
+    use micrinf_engine_cuda::backend as cb;
+    match ev {
+        cb::GenEvent::Token(t) => GenEvent::Token(t),
+        cb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+        cb::GenEvent::Checkpoint(n, b) => GenEvent::Checkpoint(n, b),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cb_end(e: micrinf_engine_cuda::backend::End) -> End {
+    use micrinf_engine_cuda::backend as cb;
+    End {
+        reason: match e.reason {
+            cb::EndReason::Eos => EndReason::Eos,
+            cb::EndReason::Length => EndReason::Length,
+            cb::EndReason::Cancelled => EndReason::Cancelled,
+            cb::EndReason::Loop => EndReason::Loop,
+        },
+        n_prompt: e.n_prompt,
+        n_gen: e.n_gen,
+        prefill_s: e.prefill_s,
+        decode_s: e.decode_s,
+        context: e.context,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cb_out(o: micrinf_engine_cuda::backend::RunOut) -> RunOut {
+    use micrinf_engine_cuda::backend as cb;
+    match o {
+        cb::RunOut::Yield => RunOut::Yield,
+        cb::RunOut::Blocked { need } => RunOut::Blocked { need },
+        cb::RunOut::Done(e) => RunOut::Done(cb_end(e)),
     }
 }
 
@@ -625,44 +635,23 @@ impl Backend for CudaEngine {
         s: &Sampling,
         on_event: &mut dyn FnMut(GenEvent),
     ) -> Result<End> {
-        use micrinf_engine_cuda::backend as cb;
-        let from = match from {
-            From::Live => cb::From::Live,
-            From::Snap => cb::From::Snap,
+        let cps = std::mem::take(&mut self.1.next);
+        self.1.saved.clear();
+        let names: Vec<String> = cps.iter().map(|c| c.1.clone()).collect();
+        let r =
+            self.0.generate_with(cb_from(from), ids, max_new, &cb_sampling(s), cps, &mut |ev| on_event(cb_event(ev)));
+        let e = match r {
+            Ok(e) => e,
+            Err(err) => {
+                // checkpoints saved before the failure are not reported: free them
+                for n in names {
+                    let _ = self.0.drop_slot(&n);
+                }
+                return Err(anyhow!("cuda engine: {err}"));
+            }
         };
-        let s = cb::Sampling {
-            temperature: s.temperature,
-            top_p: s.top_p,
-            top_k: s.top_k,
-            presence_penalty: s.presence_penalty,
-            script_penalty: s.script_penalty,
-            ban: s.ban.clone(),
-            repeat: s.repeat,
-            seed: s.seed,
-        };
-        let e = self
-            .0
-            .generate(from, ids, max_new, &s, &mut |ev| {
-                on_event(match ev {
-                    cb::GenEvent::Token(t) => GenEvent::Token(t),
-                    cb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
-                })
-            })
-            .map_err(|e| anyhow!("cuda engine: {e}"))?;
-        let reason = match e.reason {
-            cb::EndReason::Eos => EndReason::Eos,
-            cb::EndReason::Length => EndReason::Length,
-            cb::EndReason::Cancelled => EndReason::Cancelled,
-            cb::EndReason::Loop => EndReason::Loop,
-        };
-        Ok(End {
-            reason,
-            n_prompt: e.n_prompt,
-            n_gen: e.n_gen,
-            prefill_s: e.prefill_s,
-            decode_s: e.decode_s,
-            context: e.context,
-        })
+        self.1.saved = e.checkpoints.clone();
+        Ok(cb_end(e))
     }
     fn save(&mut self, n: &str) -> Result<()> {
         self.0.save(n).map_err(|e| anyhow!("cuda engine: {e}"))
@@ -676,6 +665,23 @@ impl Backend for CudaEngine {
     fn reset(&mut self) -> Result<()> {
         self.0.reset().map_err(|e| anyhow!("cuda engine: {e}"))
     }
+    fn set_checkpoints(&mut self, at: Vec<(usize, String)>) -> Result<()> {
+        self.1.next = at;
+        Ok(())
+    }
+    fn take_checkpoints(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.1.saved)
+    }
+    fn load_checkpoint(&mut self, name: &str, kv: KvSource) -> Result<()> {
+        use micrinf_engine_cuda::backend::KvSource as K;
+        let kv = match kv {
+            KvSource::Live => K::Live,
+            KvSource::Slot(n) => K::Slot(n),
+            KvSource::Snap => K::Snap,
+            KvSource::Seq(n) => K::Seq(n),
+        };
+        self.0.load_checkpoint(name, kv).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
     fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
         Some(self.0.cancel_handle())
     }
@@ -683,70 +689,104 @@ impl Backend for CudaEngine {
         let r = self.0.resize(tokens).map_err(|e| anyhow!("cuda engine: {e}"))?;
         Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
     }
-    fn batching(&self) -> Option<BatchStatusFn> {
-        let st = self.1.clone()?;
-        Some(Arc::new(move || {
-            use std::sync::atomic::Ordering::Relaxed;
-            let (passes, rows) = (st.passes.load(Relaxed), st.rows.load(Relaxed));
-            BatchStatus {
-                max_batch: st.slots.load(Relaxed),
-                slot_context: st.slot_cap.load(Relaxed),
-                active: st.active.load(Relaxed),
-                decoding: st.decoding.load(Relaxed),
-                waiting: st.waiting.load(Relaxed),
-                tok_s: st.tok_s(),
-                tokens: st.tokens.load(Relaxed),
-                passes,
-                mean_rows: if passes > 0 { rows as f64 / passes as f64 } else { 0.0 },
-                pass_s: st.pass_ns.load(Relaxed) as f64 / 1e9,
-                host_s: st.host_ns.load(Relaxed) as f64 / 1e9,
-                prefill_s: st.prefill_ns.load(Relaxed) as f64 / 1e9,
-            }
-        }))
+    fn sequences(&self) -> usize {
+        self.0.seqs()
     }
-    fn submit(&mut self, j: BatchJob) -> Result<()> {
-        use micrinf_engine_cuda::backend as cb;
-        let s = &j.sampling;
-        let sampling = cb::Sampling {
-            temperature: s.temperature,
-            top_p: s.top_p,
-            top_k: s.top_k,
-            presence_penalty: s.presence_penalty,
-            script_penalty: s.script_penalty,
-            ban: s.ban.clone(),
-            repeat: s.repeat,
-            seed: s.seed,
+    fn stepwise(&self) -> bool {
+        true
+    }
+    fn select(&mut self, seq: usize) -> Result<()> {
+        self.0.select(seq).map_err(|e| anyhow!("cuda engine: {e}"))?;
+        self.1.sel = seq;
+        Ok(())
+    }
+    fn start(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling) -> Result<()> {
+        let cps = std::mem::take(&mut self.1.next);
+        self.1.saved.clear();
+        self.1.running.insert(self.1.sel, cps.iter().map(|c| c.1.clone()).collect());
+        self.0.start(cb_from(from), ids, max_new, &cb_sampling(s), cps).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn run(&mut self, seq: usize, quota: Quota, on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
+        let q = micrinf_engine_cuda::backend::Quota {
+            units: quota.units,
+            prefill_rows: quota.prefill_rows,
+            yield_flag: quota.yield_flag,
+            cancel: quota.cancel,
         };
-        let mut on_event = j.on_event;
-        let on_end = j.on_end;
-        self.0
-            .submit(cb::BatchReq {
-                ids: j.ids,
-                max_new: j.max_new,
-                sampling,
-                cancel: j.cancel,
-                on_event: Box::new(move |ev| {
-                    on_event(match ev {
-                        cb::GenEvent::Token(t) => GenEvent::Token(t),
-                        cb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
-                    })
-                }),
-                on_end: Box::new(move |r| {
-                    on_end(r.map_err(|e| anyhow!("cuda engine: {e}")).map(|e| End {
-                        reason: match e.reason {
-                            cb::EndReason::Eos => EndReason::Eos,
-                            cb::EndReason::Length => EndReason::Length,
-                            cb::EndReason::Cancelled => EndReason::Cancelled,
-                            cb::EndReason::Loop => EndReason::Loop,
-                        },
-                        n_prompt: e.n_prompt,
-                        n_gen: e.n_gen,
-                        prefill_s: e.prefill_s,
-                        decode_s: e.decode_s,
-                        context: e.context,
-                    }))
-                }),
-            })
-            .map_err(|e| anyhow!("cuda engine: {e}"))
+        let r = match self.0.run(seq, q, &mut |ev| on_event(cb_event(ev))) {
+            Ok(r) => r,
+            Err(err) => {
+                // checkpoints saved before the failure are not reported: free them
+                for n in self.1.running.remove(&seq).unwrap_or_default() {
+                    let _ = self.0.drop_slot(&n);
+                }
+                return Err(anyhow!("cuda engine: {err}"));
+            }
+        };
+        if let micrinf_engine_cuda::backend::RunOut::Done(e) = &r {
+            self.1.running.remove(&seq);
+            self.1.saved = e.checkpoints.clone();
+        }
+        Ok(cb_out(r))
+    }
+    fn reserve(&mut self, tokens: usize) -> Result<bool> {
+        self.0.reserve(tokens).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn release(&mut self) -> Result<()> {
+        self.0.release().map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn swap_out(&mut self) -> Result<bool> {
+        self.0.swap_out().map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
+        // (the scheduler keeps the token history in its index)
+        self.0.persist(path, &[]).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn load_persisted(&mut self, path: &std::path::Path) -> Result<Option<usize>> {
+        Ok(self.0.load_persisted(path).map_err(|e| anyhow!("cuda engine: {e}"))?.map(|p| p.pos))
+    }
+    fn pool(&self) -> Option<PoolStatus> {
+        let p = self.0.pool().ok()?;
+        Some(PoolStatus {
+            capacity: p.capacity,
+            seqs: p.seqs,
+            free: Some(p.free_rows),
+            shared: p.shared_rows,
+            long: None,
+            long_max: 0,
+        })
+    }
+    fn merged(&self) -> bool {
+        // MICRINF_MERGED=0: interleaved single-sequence steps only (A/B measurements)
+        self.0.merged() && std::env::var("MICRINF_MERGED").map_or(true, |v| v != "0")
+    }
+    fn merged_rows(&self) -> usize {
+        // MICRINF_MERGED_ROWS: most sequences per merged pass (default: every sequence, up to the engine's rows)
+        let all = self.0.seqs().min(micrinf_engine_cuda::engine::BM);
+        std::env::var("MICRINF_MERGED_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(all)
+            .clamp(2, all.max(2))
+    }
+    fn run_merged(&mut self, seqs: &[usize], on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
+        let r = match self.0.run_merged(seqs, &mut |q, ev| on_event(q, cb_event(ev))) {
+            Ok(r) => r,
+            Err(err) => {
+                for q in seqs {
+                    for n in self.1.running.remove(q).unwrap_or_default() {
+                        let _ = self.0.drop_slot(&n);
+                    }
+                }
+                return Err(anyhow!("cuda engine: {err}"));
+            }
+        };
+        for (q, o) in seqs.iter().zip(&r) {
+            if let micrinf_engine_cuda::backend::RunOut::Done(e) = o {
+                self.1.running.remove(q);
+                self.1.saved = e.checkpoints.clone();
+            }
+        }
+        Ok(r.into_iter().map(cb_out).collect())
     }
 }

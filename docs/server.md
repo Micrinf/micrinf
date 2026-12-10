@@ -39,7 +39,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). |
 | `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only. |
-| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)). The app starts the server with its setting (4 by default). Mac only; on Linux see `--max-batch` in [cuda.md](cuda.md). |
+| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)). The app starts the server with its setting (4 by default). On Linux 1-32 (Thor default 4), see [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
 | `--no-mlock` | | Do not pin the model in memory (it may then be slow after idling). |

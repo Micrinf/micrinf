@@ -20,6 +20,8 @@ use super::*;
 pub enum Src {
     /// the base pass's bus rows (act.hx row 0 ..)
     Base,
+    /// the base pass's bus rows from row `r` (a sequence's rows of a merged pass, engine_multi.rs)
+    Row(usize),
     /// row `r` of the head's previous step output
     Out(usize),
     /// the pending prompt row
@@ -50,8 +52,8 @@ pub struct Mtp {
     _arena: DevBuf,
     _router_buf: DevBuf,
     w: MtpW,
-    kc: DevBuf,
-    vc: DevBuf,
+    pub(super) kc: DevBuf,
+    pub(super) vc: DevBuf,
     /// cache rows filled (= base positions with an MTP row)
     pub offset: usize,
     /// the bus of base position `offset` waits for its next token (prompt rows)
@@ -63,7 +65,7 @@ pub struct Mtp {
     e: DevBuf,
     hb: DevBuf,
     bus: DevBuf,
-    pend: DevBuf,
+    pub(super) pend: DevBuf,
     gu: DevBuf,
     ye: DevBuf,
     graphs: HashMap<(usize, Src), Graph>,
@@ -72,6 +74,10 @@ pub struct Mtp {
     /// draft vocabulary: the first `vocab` rows of vocabulary A (MICRINF_MTP_VOCAB; default all)
     pub vocab: usize,
 }
+
+/// Byte offset in `Mtp::inp` of the head's cache table `[kc, vc, 0, 0]` (after the RM rows' parameters): the
+/// captured steps read the cache pointers from it, so they serve every sequence (engine_seq.rs).
+const MTP_TAB: usize = 128;
 
 /// Loading plan of mtp/mtp-int8.safetensors (read with the dense weights).
 pub struct MtpLoad {
@@ -233,6 +239,7 @@ impl Engine {
     fn mtp_src(&self, m: &Mtp, src: Src) -> u64 {
         match src {
             Src::Base => self.act.hx.ptr,
+            Src::Row(r) => self.act.hx.at(r * HC * 2),
             Src::Out(r) => m.bus.at(r * HC * 2),
             Src::Pend => m.pend.ptr,
         }
@@ -274,9 +281,10 @@ impl Engine {
             n,
         )?;
         self.qmv("plain", &w.q, QmvP { x: a.mixed.at(last * H * 2), y: a.qg.ptr, ..Default::default() }, 1)?;
-        let cap = self.capacity;
+        let cap = self.kv_cap;
         let rb = self.cfg.rope_theta.log2();
         let q8 = self.kv.kq() != 0;
+        let tab = if table_kv() { m.inp.at(MTP_TAB) } else { 0 };
         for r in 0..n {
             let p = AttnPrepP {
                 qg: a.qg.ptr,
@@ -292,11 +300,11 @@ impl Engine {
                 rb,
                 eps: self.cfg.eps,
                 cap: cap as i32,
-                tab: 0,
+                tab,
             };
             self.k(if q8 { "attn_prep_q8" } else { "attn_prep_f16" }, [18, 1, 1], [64, 1, 1], 0, &p)?;
         }
-        self.sdpa(a.q.ptr, m.kc.ptr, m.vc.ptr, m.inp.at(last * 32), false, a.qg.ptr, a.og.ptr, cap)?;
+        self.sdpa_t(a.q.ptr, m.kc.ptr, m.vc.ptr, m.inp.at(last * 32), false, a.qg.ptr, a.og.ptr, cap, tab)?;
         let p = QmvP { x: a.og.ptr, inj: a.inj.at(last * 4 * 2), y: lbus, ..Default::default() };
         self.qmv("inject", &w.o, p, 1)?;
         // MoE of the last row
@@ -349,6 +357,12 @@ impl Engine {
     pub fn mtp_step(&mut self, ids: &[u32], src: Src) -> Result<Step> {
         let t0 = Instant::now();
         let n = ids.len();
+        // the rows this step writes: mapped and private (paged KV pool)
+        let off = self.mtp.as_ref().map_or(0, |m| m.offset);
+        if n > 0 && off + n <= self.capacity {
+            self.kv_rows(off, off + n)?;
+        }
+        let pt = self.kv_prm_pt();
         let mut m = self.mtp.take().ok_or_else(|| Error("no MTP head".into()))?;
         let r = (|| -> Result<Step> {
             if n == 0 || n > RM || m.offset + n > self.capacity {
@@ -359,9 +373,10 @@ impl Engine {
                     return Err(Error(format!("token {id} out of range")));
                 }
                 let p = (m.offset + r) as i32;
-                m.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&[p, p + 1, -1, 0, p + 1, 0, 0, 0]);
+                m.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&[p, p + 1, -1, 0, p + 1, 0, 0, pt]);
                 read_embedding(&self.st, id as usize, m.inp_h.slice::<u16>(256 + r * H * 2, H))?;
             }
+            m.inp_h.slice::<u64>(MTP_TAB, 4).copy_from_slice(&[m.kc.ptr, m.vc.ptr, 0, 0]);
             self.cuda.stream.h2d(m.inp.ptr, m.inp_h.ptr, 256 + n * H * 2)?;
             self.pen_sync()?;
             let s = &self.cuda.stream;
@@ -467,7 +482,7 @@ impl Engine {
             ik: 0,
             rb: self.cfg.rope_theta.log2(),
             eps: self.cfg.eps,
-            cap: self.capacity as i32,
+            cap: self.kv_cap as i32,
             tab: 0,
         };
         let q8 = self.kv.kq() != 0;
@@ -476,21 +491,29 @@ impl Engine {
             [18, su, 1],
             [64, 1, 1],
             0,
-            &PfAttnPrepP { a, p0: p0 as i32 },
+            &PfAttnPrepP { a, p0: p0 as i32, pt: self.kv_pt() },
         )
+    }
+
+    /// The MTP layer's K / V buffers (pool buffers, paged with the base layers' tables).
+    pub(super) fn mtp_kv(&self) -> Option<(u64, u64)> {
+        self.mtp.as_ref().map(|m| (m.kc.ptr, m.vc.ptr))
     }
 
     /// The MTP cache at capacity `to` (live context resizing, engine_resize.rs): rows [0, offset) of each KV head kept;
     /// the captured steps are dropped.
     pub(super) fn mtp_set_capacity(&mut self, from: usize, to: usize) -> Result<()> {
         let row = self.kv.row_bytes();
+        // (paged KV pool: the physical rows in use)
+        let keep = self.kv_keep_rows();
         let Some(m) = self.mtp.as_mut() else { return Ok(()) };
         if m.offset > to {
             return Err(Error(format!("MTP cache holds {} rows, more than {to}", m.offset)));
         }
+        let keep = keep.max(m.offset);
         m.graphs.clear();
-        m.kc = super::resize::regrow(&m.kc, 2, from, to, row, m.offset)?;
-        m.vc = super::resize::regrow(&m.vc, 2, from, to, row, m.offset)?;
+        m.kc = super::resize::regrow(&m.kc, 2, from, to, row, keep)?;
+        m.vc = super::resize::regrow(&m.vc, 2, from, to, row, keep)?;
         Ok(())
     }
 
@@ -501,34 +524,8 @@ impl Engine {
         }
     }
 
-    /// Saved MTP rows (cache rows 0..offset per kv head, the pending bus).
-    pub(super) fn mtp_snapshot(&self, bufs: &mut Vec<Vec<u8>>) -> Result<(usize, bool)> {
-        let Some(m) = self.mtp.as_ref() else { return Ok((0, false)) };
-        let row = self.kv.row_bytes();
-        for h in 0..2 {
-            bufs.push(m.kc.bytes(h * self.capacity * row, m.offset * row)?);
-            bufs.push(m.vc.bytes(h * self.capacity * row, m.offset * row)?);
-        }
-        bufs.push(m.pend.bytes(0, HC * 2)?);
-        Ok((m.offset, m.pending))
-    }
-
-    pub(super) fn mtp_restore(
-        &mut self,
-        it: &mut std::slice::Iter<Vec<u8>>,
-        offset: usize,
-        pending: bool,
-    ) -> Result<()> {
-        let row = self.kv.row_bytes();
-        let cap = self.capacity;
-        let Some(m) = self.mtp.as_mut() else { return Ok(()) };
-        for h in 0..2 {
-            m.kc.write(h * cap * row, it.next().unwrap())?;
-            m.vc.write(h * cap * row, it.next().unwrap())?;
-        }
-        m.pend.write(0, it.next().unwrap())?;
-        m.offset = offset;
-        m.pending = pending;
-        Ok(())
+    /// Device addresses of the MTP K cache, V cache and pending bus (engine_swap.rs), None without the head.
+    pub(super) fn mtp_bufs(&self) -> Option<(u64, u64, u64)> {
+        self.mtp.as_ref().map(|m| (m.kc.ptr, m.vc.ptr, m.pend.ptr))
     }
 }

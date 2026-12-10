@@ -24,7 +24,7 @@ pub(super) struct Pf {
     /// slots for chunks of up to `max_rows` (MICRINF_OFFLOAD_PF_MAX_ROWS, 4096) and give it back afterwards
     arena: Option<crate::cuda::VmmArena>,
     base_rows: usize,
-    max_rows: usize,
+    pub(super) max_rows: usize,
 }
 
 pub(super) struct PfBufs {
@@ -146,6 +146,15 @@ impl Engine {
                 .max(rows),
             None => rows,
         };
+        // a chunk's group keys read its raw indexer keys back from the ring (up to 3 rows before the chunk)
+        if max_rows > crate::kv::max_prefill_rows() {
+            return Err(Error(format!(
+                "prefill chunks of {max_rows} rows > {} (indexer key ring of {} rows; MICRINF_PREFILL_ROWS / \
+                 MICRINF_OFFLOAD_PF_MAX_ROWS)",
+                crate::kv::max_prefill_rows(),
+                crate::kv::IK_RING
+            )));
+        }
         let (arena, b) = if max_rows > rows && rows >= SC_ROWS {
             let (_, full) = pf_bufs(max_rows, cap, Some(0))?;
             let mut a = crate::cuda::VmmArena::reserve(self.cuda.dev, full)?;
@@ -186,7 +195,7 @@ impl Engine {
         // expert records over PCIe once, so fewer chunks cross the bus fewer times)
         let mut grown = false;
         if pf.arena.is_some() && ids.len() > pf.base_rows + 4 {
-            let r = self.kv_need(self.pos + ids.len()).and_then(|_| self.pf_grow(&mut pf, ids.len()));
+            let r = self.kv_rows(self.pos, self.pos + ids.len()).and_then(|_| self.pf_grow(&mut pf, ids.len()));
             match r {
                 Ok(g) => grown = g,
                 Err(e) => {
@@ -316,7 +325,7 @@ impl Engine {
     ) -> Result<(Option<Step>, usize)> {
         // offload: prompts of up to MICRINF_OFFLOAD_PASS_MAX tokens as multi-row decode passes (default 0: the
         // chunked prefill with expert rounds was faster even for 31-51-token prompts)
-        let pass_max = std::env::var("MICRINF_OFFLOAD_PASS_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+        let pass_max = offload_pass_max();
         if self.off.is_some() && self.mtp.is_none() && ids.len() <= pass_max {
             let last = self.prefill_passes(ids)?;
             return Ok((last, ids.len()));
@@ -383,7 +392,7 @@ impl Engine {
         if p0 + s > self.capacity {
             return Err(Error(format!("context full ({} tokens)", self.capacity)));
         }
-        self.kv_need(p0 + s)?;
+        self.kv_rows(p0, p0 + s)?;
         let b = &pf.b;
         let su = s as u32;
         // ---- inputs: embedding rows and n-gram rows (fp16) for the chunk
@@ -561,7 +570,8 @@ impl Engine {
 
     fn pf_attn(&self, pf: &Pf, st: &LayerState, w: &AttnW, s: usize, p0: usize) -> Result<()> {
         let b = &pf.b;
-        let cap = self.capacity;
+        let cap = self.kv_cap;
+        let ctx = self.capacity;
         let q8 = self.kv.kq() != 0;
         self.g(pf, b.mixed.ptr, &w.q, b.qg.ptr, s)?;
         self.gh(pf, b.mixed.ptr, &w.kv, b.kv.ptr, s, w.kv.n)?;
@@ -585,7 +595,8 @@ impl Engine {
             cap: cap as i32,
             tab: 0,
         };
-        let p = PfAttnPrepP { a, p0: p0 as i32 };
+        let pt = self.kv_pt();
+        let p = PfAttnPrepP { a, p0: p0 as i32, pt };
         self.k(if q8 { "pf_attn_prep_q8" } else { "pf_attn_prep_f16" }, [18, s as u32, 1], [64, 1, 1], 0, &p)?;
         // indexer group keys of the groups completed in this chunk
         let g0 = (p0 + 3) / 4;
@@ -600,13 +611,15 @@ impl Engine {
                 eps: self.cfg.eps,
                 tab: 0,
             };
-            self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32 })?;
+            self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32, pt })?;
         }
         // QSA selection of the rows past 2051 tokens of context
         let ng_last = (p0 + s) / 4;
         if ng_last > KG {
             let a = IdxQP { qk: b.qk.ptr, w: w.iqn, prm: 0, iq: b.iq.ptr, rb, eps: self.cfg.eps };
             self.k("pf_idx_q", [4, s as u32, 1], [32, 1, 1], 0, &PfIdxQP { a, p0: p0 as i32 })?;
+            // the group keys in logical order (paged pool: gathered once per layer and chunk)
+            let kgl = self.kv_groups_logical(kg.ptr, ng_last)?;
             let mut r0 = 0;
             while r0 < s {
                 let rn = SC_ROWS.min(s - r0);
@@ -614,7 +627,7 @@ impl Engine {
                 if ngr > KG {
                     let ldg = ngr;
                     self.timed("gemm_indexer", &|| {
-                        pf.blas.gemm(b.iq.at(r0 * 512 * 2), kg.ptr, b.sc4.ptr, rn * 4, ngr, 128, ldg, true)
+                        pf.blas.gemm(b.iq.at(r0 * 512 * 2), kgl, b.sc4.ptr, rn * 4, ngr, 128, ldg, true)
                     })?;
                     let p = PfSelectP {
                         sc4: b.sc4.ptr,
@@ -640,6 +653,8 @@ impl Engine {
             cap: cap as i32,
             p0: p0 as i32,
             s: s as i32,
+            pt,
+            ctx: ctx as i32,
         };
         if std::env::var("MICRINF_PF_ATTN_SIMT").map(|v| v == "1").unwrap_or(false) {
             self.k(if q8 { "pf_attn_q8" } else { "pf_attn_f16" }, [2, s.div_ceil(8) as u32, 1], [256, 1, 1], 0, &p)?;
@@ -655,17 +670,9 @@ impl Engine {
                     .and_then(|v| v.parse().ok())
                     .filter(|&r| r == 2 || r == 4)
                     .unwrap_or(2);
-                let gw = (cap / 4).div_ceil(32);
-                // 64-key tiles need ~110 KB of shared memory: 32 on smaller GPUs (sm_86: 99 KB)
                 let small = self.cuda.max_smem < 160 * 1024;
-                let tk = if r == 4 || small { 32 } else { 64 };
-                let ta = 8 * r * 264 * 2
-                    + 2 * tk * 264 * 2
-                    + 8 * r * tk * 4
-                    + 8 * r * (tk + 8) * 2
-                    + 8 * r * 256 * 4
-                    + 3 * 8 * r * 4;
-                let smem_r = (ta + r * gw * 4 + (KG * 4 + 4) * 4) as u32;
+                // (the group bitmaps cover a sequence's context, not the pool)
+                let smem_r = pf_attn_smem(ctx, r, small) as u32;
                 let name = match (r, q8) {
                     (2, true) if small => "pf_attn_tc2s_q8",
                     (2, false) if small => "pf_attn_tc2s_f16",
@@ -1032,6 +1039,27 @@ impl PfAlloc {
     }
 }
 
+/// Dynamic shared memory of the tensor-core prefill attention with `r` rows per block at KV capacity `cap`: the tiles
+/// (64-key tiles need ~110 KB: 32-key tiles on `small` GPUs (sm_86: 99 KB) and with 4 rows), a QSA group bitmap per
+/// row (cap / 4 bits: grows with the context) and one extra-key list.
+pub(super) fn pf_attn_smem(cap: usize, r: usize, small: bool) -> usize {
+    let tk = if r == 4 || small { 32 } else { 64 };
+    let ta =
+        8 * r * 264 * 2 + 2 * tk * 264 * 2 + 8 * r * tk * 4 + 8 * r * (tk + 8) * 2 + 8 * r * 256 * 4 + 3 * 8 * r * 4;
+    let gw = (cap / 4).div_ceil(32);
+    ta + r * gw * 4 + (KG * 4 + 4) * 4
+}
+
+/// Largest KV capacity (a multiple of 2048) whose prefill attention fits in `max_smem` bytes of shared memory per block
+/// (cuda.rs leaves 8 KB of the opt-in maximum): Thor (227 KB) above 1M, sm_86 (99 KB) about 352K.
+pub(super) fn max_capacity_for_smem(max_smem: usize) -> usize {
+    let small = max_smem < 160 * 1024;
+    let avail = max_smem.saturating_sub(8 * 1024);
+    let base = pf_attn_smem(0, 2, small);
+    // each 2048 positions add 2 rows x 512 bits = 128 bytes
+    avail.saturating_sub(base) / 128 * 2048
+}
+
 /// The prefill buffers for chunks of `s` rows (`base`: views from that address; returns the bytes used).
 pub(super) fn pf_bufs(s: usize, cap: usize, base: Option<u64>) -> Result<(PfBufs, usize)> {
     let mut a = PfAlloc { base, off: 0 };
@@ -1086,4 +1114,22 @@ pub(super) fn pf_bufs(s: usize, cap: usize, base: Option<u64>) -> Result<(PfBufs
         ext: a.take(((s + 9) * HC) * 2, false)?,
     };
     Ok((b, a.off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The context limit of the prefill attention's shared memory: Thor (227 KB opt-in) takes 1M, an sm_86 GPU
+    /// (99 KB) about 356K, and every capacity up to the limit fits.
+    #[test]
+    fn prefill_attention_smem_limit() {
+        let thor = max_capacity_for_smem(232_448);
+        assert!(thor >= crate::policy::MAX_CONTEXT, "{thor}");
+        let sm86 = max_capacity_for_smem(101_376);
+        assert!((327_680..=393_216).contains(&sm86), "{sm86}");
+        assert!(pf_attn_smem(sm86, 2, true) <= 101_376 - 8 * 1024);
+        assert!(pf_attn_smem(sm86 + 2048, 2, true) > 101_376 - 8 * 1024);
+        assert!(pf_attn_smem(crate::policy::MAX_CONTEXT, 2, false) <= 232_448 - 8 * 1024);
+    }
 }

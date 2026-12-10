@@ -25,10 +25,18 @@ use crate::util::{as_bytes, f16_to_f32, f32_to_f16, Error, Result};
 
 #[path = "engine_batch.rs"]
 pub mod batch;
+/// Light checkpoints (snapshot_state / restore_state).
+#[path = "engine_ckpt.rs"]
+mod ckpt;
+pub use ckpt::KvSrc;
 #[path = "engine_guard.rs"]
 mod guard;
 #[path = "engine_mtp.rs"]
 pub mod mtp;
+/// Paged KV pool: several sequences, shared prefixes, copy-on-write.
+#[path = "engine_pages.rs"]
+pub mod pages;
+pub use pages::{KvPoolInfo, Region, KV_PAGE};
 #[path = "engine_prefill.rs"]
 mod prefill;
 /// Repetition guard, host side: micrinf-engine's DRY penalty lists and loop stop, as is (engine_guard.rs writes the
@@ -41,6 +49,11 @@ mod resize;
 /// Latin-initial tokens; the kernels pen_topk / pen_argmax apply it).
 #[path = "../../metal/src/engine/script.rs"]
 pub(crate) mod script;
+#[path = "engine_seq.rs"]
+pub mod seq;
+/// Swap of an idle sequence's KV to the SSD and persistent conversations (engine_swap.rs).
+#[path = "engine_swap.rs"]
+pub mod swap;
 #[path = "engine_verify.rs"]
 mod verify;
 
@@ -68,6 +81,10 @@ pub struct EngineOpts {
     pub residency: Residency,
     /// text bytes of every token id (from the tokenizer), for the script-switch penalty (None: off)
     pub token_bytes: Option<TokenBytes>,
+    /// sequences (conversations held at once, engine_seq.rs; 1: the single-stream engine; 0: by the strategy)
+    pub seqs: usize,
+    /// KV pool of the sequences in tokens (0: sequences x capacity)
+    pub kv_pool: usize,
 }
 
 /// Text bytes of every token id (byte-level BPE: a token can hold part of a character).
@@ -152,6 +169,8 @@ impl EngineOpts {
                 _ => Residency::Resident,
             },
             token_bytes: None,
+            seqs: 1,
+            kv_pool: 0,
         }
     }
     pub fn weights_dir(&self) -> PathBuf {
@@ -312,7 +331,7 @@ struct Act {
 }
 
 /// max rows of one pass of one sequence (decode 1, speculative verify k + 1)
-const RM: usize = 4;
+pub(crate) const RM: usize = 4;
 /// max rows of a batched decode pass (one row per sequence, engine_batch.rs); the activations hold BM rows
 pub const BM: usize = 32;
 const INP_EMB_ROW: usize = BM * 32;
@@ -334,7 +353,8 @@ struct Variant {
     group: bool,
     /// batched decode (engine_batch.rs): row r is a sequence of its own (state and KV pointers from the table)
     batch: bool,
-    /// (unused: 0)
+    /// batched: 1 = a merged pass with drafts (engine_multi.rs: a sequence's rows are consecutive, the DeltaNet rows
+    /// of one sequence run in order); else 0
     smask: u32,
 }
 
@@ -422,13 +442,27 @@ pub struct Engine {
     plan_note: (String, bool),
     /// detected hardware
     pub hw: crate::hw::Hardware,
-    /// batched decode: sequence slots and the rows' penalty words (None until [`Engine::batch_init`])
+    /// batched decode: sequence slots and the rows' penalty words (None until [`Engine::batch_init`]); also the
+    /// scratch of merged passes over the sequences (no slots)
     batch: Option<batch::Batch>,
+    /// the sequences (engine_seq.rs)
+    seqs: seq::Seqs,
+    /// swap file of the selected sequence, staging buffers, model identity (engine_swap.rs)
+    swap: swap::SwapState,
+    /// paged KV pool (None: contiguous KV, one sequence; [`Engine::kv_pages_init`])
+    kvp: Option<pages::KvPages>,
+    /// rows of the KV buffers (their head stride, the kernels' `cap`): the capacity, or with the paged pool of
+    /// several sequences the pool's rows (each sequence still holds at most `capacity` tokens)
+    kv_cap: usize,
 }
 
-/// Elastic KV: per attention layer the kc, vc and ik ranges (in that order); `tokens` positions are backed.
+/// Elastic KV: per attention layer the kc and vc ranges (in that order) and the group-key range (`groups`, one per
+/// attention layer); `tokens` positions are backed. (The raw indexer keys are a fixed ring of kv::IK_RING rows per
+/// layer, not elastic.)
 struct KvElastic {
     arenas: Vec<crate::cuda::VmmArena>,
+    /// per attention layer the pooled group keys (cap / 4 rows of 256 bytes), backed for `tokens / 4` groups
+    groups: Vec<crate::cuda::VmmArena>,
     tokens: usize,
     /// most positions / bytes backed so far
     peak: (usize, usize),
@@ -436,6 +470,9 @@ struct KvElastic {
 
 /// Routed pairs a prefill layer may compute on the CPU.
 pub(crate) const PF_CPU_MAX: usize = 256;
+
+/// Offload: least rows of an interleaved prefill unit (`Engine::prefill_unit_rows`).
+const OFFLOAD_UNIT_ROWS: usize = 2048;
 
 /// Positions the elastic KV grows by (and keeps backed at least).
 const KV_STEP: usize = 4096;
@@ -525,6 +562,16 @@ impl Engine {
         let req = crate::policy::request_from_env(Some(o.capacity), o.kv_cache, o.mtp, forced, o.prefill_rows);
         let pplan = crate::policy::choose(&gpu, free0, &sizes, &req).map_err(Error)?;
         let cap = pplan.capacity.div_ceil(BLOCK) * BLOCK;
+        // the prefill attention keeps a QSA group bitmap per row in shared memory (cap / 4 bits)
+        let smem_cap = prefill::max_capacity_for_smem(cuda.max_smem.max(0) as usize);
+        if o.prefill_rows > 0 && cap > smem_cap {
+            return Err(Error(format!(
+                "context {cap}: the prefill attention needs more shared memory than {} has ({} KB per block): use \
+                 --max-context {smem_cap} or less",
+                cuda.name,
+                cuda.max_smem / 1024
+            )));
+        }
         let dense_path = wd.join("dense-remote.safetensors");
         let st = SafeTensors::open(&dense_path)?;
         let mut plan = Plan::new();
@@ -816,10 +863,11 @@ impl Engine {
         );
         // ---------------------------------------------------------------- state + activations
         let mut state = Vec::new();
-        // elastic KV (offload; MICRINF_KV_ELASTIC=0 disables): kc / vc / ik are VMM address ranges backed up to the
+        // elastic KV (offload; MICRINF_KV_ELASTIC=0 disables): kc / vc are VMM address ranges backed up to the
         // tokens in use, so the expert slots keep the VRAM a long context does not need yet
         let elastic = offload && std::env::var("MICRINF_KV_ELASTIC").map(|v| v != "0").unwrap_or(true);
         let mut kv_arenas: Vec<crate::cuda::VmmArena> = Vec::new();
+        let mut kv_groups: Vec<crate::cuda::VmmArena> = Vec::new();
         let dev = cuda.dev;
         let kvbuf = |ar: &mut Vec<crate::cuda::VmmArena>, n: usize| -> Result<DevBuf> {
             if !elastic {
@@ -832,8 +880,10 @@ impl Engine {
         };
         // recurrent state slots: a verify pass of k + 1 rows keeps the state after each row until the commit
         let kmax = if mtp_load.is_some() { o.mtp.min(RM - 1) } else { 0 };
-        // offload: state slots for passes of RM rows (short prompts run as multi-row decode passes)
-        let slot_rows = if offload { RM } else { kmax + 1 };
+        // offload: state slots for passes of RM rows only when short prompts run as multi-row decode passes
+        // (MICRINF_OFFLOAD_PASS_MAX > 0); otherwise a sequence's passes have kmax + 1 rows as with Resident (each
+        // further DeltaNet slot is 60 MB of VRAM per sequence that the expert slots keep)
+        let slot_rows = if offload && offload_pass_max() > 0 { RM } else { kmax + 1 };
         let (nds, ncs) = (slot_rows, slot_rows + 1);
         if cfg.layers + 1 > TAB_ENTRIES {
             return Err(Error("too many layers for the state table".into()));
@@ -861,13 +911,21 @@ impl Engine {
                     conv: None,
                     kc: Some(kvbuf(&mut kv_arenas, 2 * cap * o.kv_cache.row_bytes())?),
                     vc: Some(kvbuf(&mut kv_arenas, 2 * cap * o.kv_cache.row_bytes())?),
-                    ik: Some(kvbuf(&mut kv_arenas, cap * 128 * 2)?),
-                    kg: Some(DevBuf::zeroed(cap / 4 * 128 * 2)?),
+                    // raw indexer keys: a ring of IK_RING rows (kv.rs), whatever the capacity
+                    ik: Some(DevBuf::zeroed(crate::kv::IK_RING * 128 * 2)?),
+                    // (elastic: backed with the K / V rows, 84 MB per sequence at 128K stay with the slots)
+                    kg: Some(kvbuf(&mut kv_groups, cap / 4 * 128 * 2)?),
                 });
             }
         }
         let kvb = kv_bytes_per_token(o.kv_cache, false) * cap;
-        eprintln!("KV cache {} ({} positions, {:.0} MiB)", o.kv_cache, cap, kvb as f64 / (1 << 20) as f64);
+        eprintln!(
+            "KV cache {} ({} positions, {:.0} MiB + indexer key ring {:.0} MiB)",
+            o.kv_cache,
+            cap,
+            kvb as f64 / (1 << 20) as f64,
+            crate::kv::ik_ring_bytes(1) as f64 / (1 << 20) as f64
+        );
         let f16b = |n: usize| DevBuf::zeroed(n * 2);
         let nb = vocab_a.div_ceil(BLOCK);
         let pen_words = vocab_a.div_ceil(32);
@@ -951,6 +1009,8 @@ impl Engine {
             }
             None => None,
         };
+        // identity of the model for persisted conversations (engine_swap.rs)
+        let model_id = swap::model_identity(&wd, &store_dir, mtp.as_ref().map(|_| mtp_path.as_path()));
         let mut e = Engine {
             ev: (Event::new()?, Event::new()?),
             prof: std::cell::RefCell::new(None),
@@ -961,7 +1021,11 @@ impl Engine {
             gm: std::cell::Cell::new(false),
             qmv_direct: std::env::var("MICRINF_QMV_STAGED").map(|v| v != "1").unwrap_or(true),
             pf: None,
-            kv_el: if elastic { Some(KvElastic { arenas: kv_arenas, tokens: 0, peak: (0, 0) }) } else { None },
+            kv_el: if elastic {
+                Some(KvElastic { arenas: kv_arenas, groups: kv_groups, tokens: 0, peak: (0, 0) })
+            } else {
+                None
+            },
             off: match host {
                 Some(h) => Some(Off {
                     _host: h,
@@ -1024,6 +1088,10 @@ impl Engine {
             plan_note: (ram_why.clone(), o.capacity_auto),
             hw: hw.clone(),
             batch: None,
+            seqs: seq::Seqs::one(),
+            swap: swap::SwapState::new(o.cache_dir.as_deref(), model_id),
+            kvp: None,
+            kv_cap: cap,
         };
         e.init_lm4(o)?;
         // offload (10 GB class GPUs): smaller prefill chunks and no FP16 weight copies (prefill dequantizes per GEMM)
@@ -1056,6 +1124,10 @@ impl Engine {
         e.ngram.resident_hits = 0;
         e.ngram.ssd_reads = 0;
         e.ngram.ssd_ns = 0;
+        // (development: MICRINF_KV_PAGES=N runs every pass through a paged pool of N sequences)
+        if let Some(n) = std::env::var("MICRINF_KV_PAGES").ok().and_then(|v| v.parse::<usize>().ok()) {
+            e.kv_pages_init(n)?;
+        }
         e.record_plan(&ram_why, o.capacity_auto);
         let (free, total) = e.cuda.mem_info()?;
         eprintln!(
@@ -1245,23 +1317,22 @@ impl Engine {
         let cap = self.capacity;
         // bytes of the chunks still to back (an over-estimate by at most a chunk per range)
         let (old, gran) = (kv.tokens, kv.arenas.first().map(|a| a.gran).unwrap_or(1 << 21));
-        let per_layer = 2 * 2 * ((t - old) * row).div_ceil(gran) * gran + ((t - old) * 256).div_ceil(gran) * gran;
-        let want = per_layer * kv.arenas.len() / 3 + (128 << 20);
+        let per_layer = 2 * 2 * ((t - old) * row).div_ceil(gran) * gran + ((t - old) / 4 * 256).div_ceil(gran) * gran;
+        let want = per_layer * kv.arenas.len() / 2 + (128 << 20);
         let (free, _) = self.cuda.mem_info()?;
         if free < want {
             self.slots_yield(want - free)?;
         }
         let kv = self.kv_el.as_mut().unwrap();
-        for (i, a) in kv.arenas.iter_mut().enumerate() {
-            if i % 3 == 2 {
-                a.back(0, t * 256)?;
-            } else {
-                a.back(0, t * row)?;
-                a.back(cap * row, t * row)?;
-            }
+        for a in kv.arenas.iter_mut() {
+            a.back(0, t * row)?;
+            a.back(cap * row, t * row)?;
+        }
+        for g in kv.groups.iter_mut() {
+            g.back(0, t / 4 * 256)?;
         }
         kv.tokens = t;
-        let b = kv.arenas.iter().map(|a| a.backed_bytes()).sum::<usize>();
+        let b = kv.arenas.iter().chain(kv.groups.iter()).map(|a| a.backed_bytes()).sum::<usize>();
         kv.peak = (kv.peak.0.max(t), kv.peak.1.max(b));
         Ok(())
     }
@@ -1324,7 +1395,69 @@ impl Engine {
         Ok(())
     }
 
-    /// Context reset: the KV backing shrinks to one step and the expert slots grow back to their planned counts.
+    /// Rows of one prefill work unit of the stepwise backend, `asked` by the scheduler (0: no limit). Offload: every
+    /// chunk streams its missed experts over PCIe again, so a chunk of 512 rows stalls the other sequences almost as
+    /// long as one of 2048 (RTX 3080, D4++2: 0.94 s vs 1.73 s) while the prompt takes 2-3x longer (33K tokens: 60 s
+    /// at 512 rows, 28 s at 2048, 20 s at 4096). So no limit means the largest chunk (as a prompt running alone, same
+    /// chunk boundaries and numerics), and a limit is raised to MICRINF_OFFLOAD_UNIT_ROWS (2048). Resident: `asked`,
+    /// else the base chunk.
+    pub fn prefill_unit_rows(&self, asked: usize) -> usize {
+        let base = self.pf_rows().max(1);
+        if self.off.is_none() {
+            return if asked > 0 { asked } else { base };
+        }
+        let max = self.pf.as_ref().map_or(base, |p| p.max_rows).max(base);
+        if asked == 0 {
+            return max;
+        }
+        let floor: usize =
+            std::env::var("MICRINF_OFFLOAD_UNIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(OFFLOAD_UNIT_ROWS);
+        asked.max(floor.min(max))
+    }
+
+    /// Elastic KV ranges for another sequence (engine_seq.rs): per attention layer the kc, vc and group-key
+    /// reservations at the engine's capacity, nothing backed yet (the first pass of the sequence backs them through
+    /// `kv_need`), and their views in that order. (The raw indexer keys are a fixed ring per sequence, kv.rs.)
+    fn kv_el_new(&self) -> Result<(KvElastic, Vec<[DevBuf; 3]>)> {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let mut arenas = Vec::new();
+        let mut groups = Vec::new();
+        let mut views = Vec::new();
+        for s in &self.state {
+            if s.kc.is_none() {
+                continue;
+            }
+            let k = crate::cuda::VmmArena::reserve(self.cuda.dev, 2 * cap * row)?;
+            let v = crate::cuda::VmmArena::reserve(self.cuda.dev, 2 * cap * row)?;
+            let g = crate::cuda::VmmArena::reserve(self.cuda.dev, cap / 4 * 128 * 2)?;
+            views.push([k.view(), v.view(), g.view()]);
+            arenas.extend([k, v]);
+            groups.push(g);
+        }
+        Ok((KvElastic { arenas, groups, tokens: 0, peak: (0, 0) }, views))
+    }
+
+    /// Elastic KV with several sequences: swaps the selected sequence's ranges with `other` (engine_seq.rs `select`).
+    fn kv_el_swap(&mut self, other: &mut Option<KvElastic>) {
+        std::mem::swap(&mut self.kv_el, other);
+    }
+
+    /// Releases at least `bytes` of expert slots for state that is not KV (a further sequence's recurrent state and
+    /// group keys), keeping the free VRAM at the slot pool's reserve.
+    fn slots_make_room(&mut self, bytes: usize) -> Result<()> {
+        let Some(off) = self.off.as_ref() else { return Ok(()) };
+        let reserve = off.opts.reserve_mb << 20;
+        let (free, _) = self.cuda.mem_info()?;
+        let want = bytes + reserve;
+        if free < want {
+            self.slots_yield(want - free)?;
+        }
+        Ok(())
+    }
+
+    /// Context reset: the KV backing shrinks to one step and the expert slots grow back to their planned counts (with
+    /// several sequences: as far as the free VRAM allows, the other sequences keep their backing).
     fn kv_reclaim(&mut self) -> Result<()> {
         let Some(kv) = self.kv_el.as_mut() else { return Ok(()) };
         if kv.tokens <= KV_STEP {
@@ -1333,15 +1466,17 @@ impl Engine {
         self.cuda.stream.sync()?;
         let row = self.kv.row_bytes();
         let cap = self.capacity;
-        for (i, a) in kv.arenas.iter_mut().enumerate() {
-            if i % 3 == 2 {
-                a.trim_range(KV_STEP * 256, a.len)?;
-            } else {
-                a.trim_range(KV_STEP * row, cap * row - KV_STEP * row)?;
-                a.trim_range(cap * row + KV_STEP * row, a.len)?;
-            }
+        for a in kv.arenas.iter_mut() {
+            a.trim_range(KV_STEP * row, cap * row - KV_STEP * row)?;
+            a.trim_range(cap * row + KV_STEP * row, a.len)?;
+        }
+        for g in kv.groups.iter_mut() {
+            g.trim_range(KV_STEP / 4 * 256, g.len)?;
         }
         kv.tokens = KV_STEP;
+        if self.seqs() > 1 {
+            return self.slots_regrow();
+        }
         if let Some(off) = self.off.as_mut() {
             for st in off.layers.iter_mut() {
                 for f in 1..store::NFMT {
@@ -1947,7 +2082,10 @@ impl Engine {
             eps: self.cfg.eps,
             tab: self.tab_at(r, li),
         };
-        if v.batch {
+        if v.batch && v.smask != 0 {
+            // merged pass with drafts: each sequence's rows in order (engine_multi.rs)
+            self.delta_multi(dp(0), n)?;
+        } else if v.batch {
             // rows of different sequences: one block row per sequence, each with its own states
             let p = DeltaRowsP { d: dp(0), tstride: (TAB_ROW / 8) as i32 };
             self.k("delta_batch", [128, n as u32, 1], [256, 1, 1], 0, &p)?;
@@ -1989,7 +2127,7 @@ impl Engine {
     fn enc_attn(&self, li: usize, s: &LayerState, w: &AttnW, v: Variant) -> Result<()> {
         let a = &self.act;
         let n = v.rows;
-        let cap = self.capacity;
+        let cap = self.kv_cap;
         let q8 = self.kv.kq() != 0;
         self.branches(&[
             &|| {
@@ -2015,7 +2153,8 @@ impl Engine {
         let rb = self.cfg.rope_theta.log2();
         for r in 0..n {
             let prm = self.prm_at(r);
-            let tab = 0;
+            // the cache pointers from the row's table entry (prep_rows): no sequence's buffers in the graph
+            let tab = if table_kv() { self.tab_at(r, li) } else { 0 };
             let sparse = r >= v.sparse_from;
             let p = AttnPrepP {
                 qg: a.qg.at(r * 8192 * 2),
@@ -2074,6 +2213,8 @@ impl Engine {
         let a = &self.act;
         let b = self.batch.as_ref().ok_or_else(|| Error("batch not initialized".into()))?;
         let cap = b.slot_cap;
+        // the caches' head stride: a slot's, or (merged passes over the sequences) the engine's KV buffers'
+        let stride = if b.has_slots() { cap } else { self.kv_cap };
         let q8 = self.kv.kq() != 0;
         let nu = n as u32;
         let ts = (TAB_ROW / 8) as i32;
@@ -2106,7 +2247,7 @@ impl Engine {
             ik: 0,
             rb,
             eps: self.cfg.eps,
-            cap: cap as i32,
+            cap: stride as i32,
             tab,
         };
         self.k(
@@ -2132,7 +2273,7 @@ impl Engine {
             prm,
             part: b.part.ptr,
             scale: 1.0 / (256f32).sqrt(),
-            cap: cap as i32,
+            cap: stride as i32,
             tab,
         };
         self.k(
@@ -2157,12 +2298,8 @@ impl Engine {
         )
     }
 
-    /// One-query attention of the 16 heads at `q` over the cache (keys / selection from `prm`), gated by qg -> og.
-    #[allow(clippy::too_many_arguments)]
-    fn sdpa(&self, q: u64, kc: u64, vc: u64, prm: u64, sparse: bool, qg: u64, og: u64, cap: usize) -> Result<()> {
-        self.sdpa_t(q, kc, vc, prm, sparse, qg, og, cap, 0)
-    }
-    /// As [`Engine::sdpa`]; `tab` non-zero: the cache pointers from the row's table entry (batched rows).
+    /// One-query attention of the 16 heads at `q` over the cache (keys / selection from `prm`), gated by qg -> og;
+    /// `tab` non-zero: the cache pointers from the row's table entry.
     #[allow(clippy::too_many_arguments)]
     fn sdpa_t(
         &self,
@@ -2391,7 +2528,7 @@ impl Engine {
     /// (eager debugging).
     fn encode(&self, v: Variant, hook: &mut dyn FnMut(&Engine, usize) -> Result<()>) -> Result<()> {
         let n = v.rows;
-        self.gm.set(v.batch && self.batch.as_ref().is_some_and(|b| b.gemm_from <= n) && self.pf.is_some());
+        self.gm.set(v.batch && self.batch.as_ref().is_some_and(|b| b.gemm_min(v.smask != 0) <= n) && self.pf.is_some());
         let r = self.encode_rows(v, hook);
         self.gm.set(false);
         r
@@ -2440,7 +2577,8 @@ impl Engine {
         if pos + n > self.capacity {
             return Err(Error(format!("context full ({} tokens)", self.capacity)));
         }
-        self.kv_need(pos + n)?;
+        self.kv_rows(pos, pos + n)?;
+        let pt = self.kv_prm_pt();
         let ple = self.layers.iter().any(|l| l.ple.is_some());
         let mut sparse_from = n;
         let mut group = false;
@@ -2462,7 +2600,7 @@ impl Engine {
             let ng = t_ / 4;
             let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
             let g = if t_ % 4 == 0 { (t_ / 4) as i32 - 1 } else { -1 };
-            let prm: [i32; 8] = [p as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0];
+            let prm: [i32; 8] = [p as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, pt];
             self.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&prm);
             if ng > KG && sparse_from == n {
                 sparse_from = r;
@@ -2477,6 +2615,9 @@ impl Engine {
             for (li, s) in self.state.iter().enumerate() {
                 if let (Some(st), Some(c)) = (&s.st, &s.conv) {
                     row[li * 4..li * 4 + 4].copy_from_slice(&[st[din].ptr, st[dout].ptr, c[cin].ptr, c[cout].ptr]);
+                } else if let (Some(kc), Some(vc), Some(ik), Some(kg)) = (&s.kc, &s.vc, &s.ik, &s.kg) {
+                    // the caches from the table too (engine_seq.rs): the graphs serve every sequence
+                    row[li * 4..li * 4 + 4].copy_from_slice(&[kc.ptr, vc.ptr, ik.ptr, kg.ptr]);
                 }
             }
             row[nl * 4] = self.act.ple[cin].ptr;
@@ -2733,9 +2874,11 @@ impl Engine {
     // ------------------------------------------------------------------------------------------------- state
     /// Empty context (all states zero).
     pub fn reset(&mut self) {
+        // (a pool shared with other sequences keeps its rows and its backing)
+        let pooled = self.kv_pool_shared();
         for s in &self.state {
             // (elastic KV views are not cleared: rows past the context are never read)
-            for b in [&s.kc, &s.vc, &s.ik, &s.kg].into_iter().flatten().filter(|b| !b.view) {
+            for b in [&s.kc, &s.vc, &s.ik, &s.kg].into_iter().flatten().filter(|b| !b.view && !pooled) {
                 let _ = b.zero();
             }
             for b in [&s.st, &s.conv].into_iter().flatten().flatten() {
@@ -2750,64 +2893,121 @@ impl Engine {
         self.ccur = 0;
         self.spec = None;
         self.ngram.ctx.clear();
-        let _ = self.kv_reclaim();
+        self.drop_swap();
+        if !pooled {
+            let _ = self.kv_reclaim();
+        }
         if let Some(m) = self.mtp.as_mut() {
             m.offset = 0;
             m.pending = false;
         }
     }
 
-    /// Copy of the whole decoding state (KV prefix only).
-    pub fn snapshot(&self) -> Result<Snapshot> {
+    /// Copy of the whole decoding state (KV prefix only), through the pinned staging buffers.
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
         let pos = self.pos;
-        let mut bufs = Vec::new();
         let row = self.kv.row_bytes();
-        for s in &self.state {
+        let cap = self.kv_cap;
+        // device runs per buffer (the KV rows through the selected page table)
+        let mut r: Vec<Vec<(u64, usize)>> = Vec::new();
+        let mut tails: Vec<(usize, usize)> = Vec::new();
+        for (li, s) in self.state.iter().enumerate() {
             if let (Some(st), Some(c)) = (&s.st, &s.conv) {
-                bufs.push(st[self.scur].bytes(0, st[self.scur].len)?);
-                bufs.push(c[self.ccur].bytes(0, c[self.ccur].len)?);
+                r.push(vec![(st[self.scur].ptr, st[self.scur].len)]);
+                r.push(vec![(c[self.ccur].ptr, c[self.ccur].len)]);
             }
-            if let (Some(kc), Some(vc), Some(ik), Some(kg)) = (&s.kc, &s.vc, &s.ik, &s.kg) {
+            if let (Some(kc), Some(vc), Some(_), Some(kg)) = (&s.kc, &s.vc, &s.ik, &s.kg) {
                 for h in 0..2 {
-                    bufs.push(kc.bytes(h * self.capacity * row, pos * row)?);
-                    bufs.push(vc.bytes(h * self.capacity * row, pos * row)?);
+                    r.push(self.kv_runs(kc.ptr, h, cap, row, KV_PAGE, 0, pos));
+                    r.push(self.kv_runs(vc.ptr, h, cap, row, KV_PAGE, 0, pos));
                 }
-                bufs.push(ik.bytes(0, pos * 256)?);
-                bufs.push(kg.bytes(0, pos / 4 * 256)?);
+                // raw indexer keys: only the incomplete group's (the ring may overwrite them before a restore); a
+                // placeholder here, read below
+                tails.push((r.len(), li));
+                r.push(Vec::new());
+                r.push(self.kv_runs(kg.ptr, 0, 0, 256, KV_PAGE / 4, 0, pos / 4));
             }
         }
-        bufs.push(self.act.ple[self.ccur].bytes(0, self.act.ple[self.ccur].len)?);
-        let mtp = self.mtp_snapshot(&mut bufs)?;
-        Ok(Snapshot { pos, ctx: self.ngram.ctx.clone(), bufs, mtp })
+        r.push(vec![(self.act.ple[self.ccur].ptr, self.act.ple[self.ccur].len)]);
+        // MTP rows 0..offset per kv head, the pending bus
+        let mtp = self.mtp.as_ref().map_or((0, false), |m| (m.offset, m.pending));
+        if let Some((kc, vc, pend)) = self.mtp_bufs() {
+            for h in 0..2 {
+                r.push(self.kv_runs(kc, h, cap, row, KV_PAGE, 0, mtp.0));
+                r.push(self.kv_runs(vc, h, cap, row, KV_PAGE, 0, mtp.0));
+            }
+            r.push(vec![(pend, HC * 2)]);
+        }
+        let mut bufs = self.d2h_items(&r)?;
+        for (i, li) in tails {
+            bufs[i] = ik_tail(self.state[li].ik.as_ref().unwrap(), pos)?;
+        }
+        Ok(Snapshot { pos, ctx: self.ngram.ctx.clone(), bufs, mtp, light: false })
     }
 
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        self.kv_need(s.pos.max(1))?;
+        if s.light {
+            return self.restore_state(s, KvSrc::Live);
+        }
+        // the snapshot replaces the conversation (a swapped-out one included)
+        self.drop_swap();
+        self.kv_rows(0, s.pos.max(1))?;
         self.scur = 0;
         self.ccur = 0;
         self.spec = None;
-        let mut it = s.bufs.iter();
         let row = self.kv.row_bytes();
-        for st in &self.state {
+        let cap = self.kv_cap;
+        let pos = s.pos;
+        let mut it = s.bufs.iter();
+        let mut r: Vec<(Vec<(u64, usize)>, &[u8])> = Vec::new();
+        let mut tails: Vec<(usize, &[u8])> = Vec::new();
+        for (li, st) in self.state.iter().enumerate() {
             if let (Some(b), Some(c)) = (&st.st, &st.conv) {
-                b[0].write(0, it.next().unwrap())?;
-                c[0].write(0, it.next().unwrap())?;
+                r.push((vec![(b[0].ptr, b[0].len)], it.next().unwrap()));
+                r.push((vec![(c[0].ptr, c[0].len)], it.next().unwrap()));
             }
-            if let (Some(kc), Some(vc), Some(ik), Some(kg)) = (&st.kc, &st.vc, &st.ik, &st.kg) {
+            if let (Some(kc), Some(vc), Some(_), Some(kg)) = (&st.kc, &st.vc, &st.ik, &st.kg) {
                 for h in 0..2 {
-                    kc.write(h * self.capacity * row, it.next().unwrap())?;
-                    vc.write(h * self.capacity * row, it.next().unwrap())?;
+                    r.push((self.kv_runs(kc.ptr, h, cap, row, KV_PAGE, 0, pos), it.next().unwrap()));
+                    r.push((self.kv_runs(vc.ptr, h, cap, row, KV_PAGE, 0, pos), it.next().unwrap()));
                 }
-                ik.write(0, it.next().unwrap())?;
-                kg.write(0, it.next().unwrap())?;
+                tails.push((li, it.next().unwrap()));
+                r.push((self.kv_runs(kg.ptr, 0, 0, 256, KV_PAGE / 4, 0, pos / 4), it.next().unwrap()));
             }
         }
-        self.act.ple[0].write(0, it.next().unwrap())?;
-        self.mtp_restore(&mut it, s.mtp.0, s.mtp.1)?;
+        r.push((vec![(self.act.ple[0].ptr, self.act.ple[0].len)], it.next().unwrap()));
+        if let Some((kc, vc, pend)) = self.mtp_bufs() {
+            for h in 0..2 {
+                r.push((self.kv_runs(kc, h, cap, row, KV_PAGE, 0, s.mtp.0), it.next().unwrap()));
+                r.push((self.kv_runs(vc, h, cap, row, KV_PAGE, 0, s.mtp.0), it.next().unwrap()));
+            }
+            r.push((vec![(pend, HC * 2)], it.next().unwrap()));
+        }
+        self.h2d_items(&r)?;
+        for (li, t) in tails {
+            put_ik_tail(self.state[li].ik.as_ref().unwrap(), s.pos, t)?;
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            m.offset = s.mtp.0;
+            m.pending = s.mtp.1;
+        }
         self.pos = s.pos;
         self.ngram.ctx = s.ctx.clone();
         Ok(())
     }
+}
+
+/// Offload: prompts of up to this many tokens run as multi-row decode passes (MICRINF_OFFLOAD_PASS_MAX, default 0:
+/// the chunked prefill with expert rounds was faster even for 31-51-token prompts).
+pub(crate) fn offload_pass_max() -> usize {
+    std::env::var("MICRINF_OFFLOAD_PASS_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Single-stream passes read the cache pointers from the state table (MICRINF_TABLE_KV=0: baked into the graphs, as
+/// in v0.2.0; one sequence only).
+pub(crate) fn table_kv() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("MICRINF_TABLE_KV").map(|v| v != "0").unwrap_or(true))
 }
 
 /// Most rows of one INT8 GEMV launch in batched passes (MICRINF_QMV_ROWS: 16, 8 or 4; default 16).
@@ -2854,6 +3054,25 @@ fn row_chunks(n: usize, max: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// The raw indexer keys of the incomplete group at `pos`: rows pos / 4 * 4 .. pos of the ring (kv::IK_RING).
+pub(super) fn ik_tail(ik: &DevBuf, pos: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(pos % 4 * 256);
+    for t in pos / 4 * 4..pos {
+        out.extend(ik.bytes(t % crate::kv::IK_RING * 256, 256)?);
+    }
+    Ok(out)
+}
+
+/// Writes [`ik_tail`] rows back into the ring.
+pub(super) fn put_ik_tail(ik: &DevBuf, pos: usize, tail: &[u8]) -> Result<()> {
+    for (k, t) in (pos / 4 * 4..pos).enumerate() {
+        if let Some(r) = tail.get(k * 256..(k + 1) * 256) {
+            ik.write(t % crate::kv::IK_RING * 256, r)?;
+        }
+    }
+    Ok(())
+}
+
 /// Saved decoding state (see [`Engine::snapshot`]).
 #[derive(Clone)]
 pub struct Snapshot {
@@ -2862,6 +3081,19 @@ pub struct Snapshot {
     bufs: Vec<Vec<u8>>,
     /// MTP cache rows, pending row
     mtp: (usize, bool),
+    /// recurrent state only (a light checkpoint, engine_ckpt.rs `snapshot_state`): no KV rows
+    light: bool,
+}
+
+impl Snapshot {
+    /// No KV rows (a light checkpoint, [`Engine::snapshot_state`]).
+    pub fn is_light(&self) -> bool {
+        self.light
+    }
+    /// Host bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.bufs.iter().map(|b| b.len() as u64).sum::<u64>() + self.ctx.len() as u64 * 8
+    }
 }
 
 /// Every tensor of the dense file except the embedding table (read per token) and vocab_map, grouped so that the

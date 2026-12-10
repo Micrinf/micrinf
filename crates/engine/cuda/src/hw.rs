@@ -281,8 +281,11 @@ impl Gpu {
             pcie: if c.integrated { None } else { c.pci.and_then(pcie_link) },
         }
     }
-    /// Free device memory as the policy sees it (MICRINF_VRAM_GB: minus the emulated shortfall).
+    /// Free device memory as the policy sees it (MICRINF_VRAM_GB: minus the emulated shortfall). Unified memory
+    /// (Jetson): the driver's free count leaves out the page cache, which allocations reclaim (with 29 GB of cache
+    /// on Thor it said 25.6 GB free, MemAvailable 83 GB), so the larger of it and the RAM available now.
     pub fn free(&self, free_now: u64) -> u64 {
+        let free_now = if self.integrated { free_now.max(effective_available()) } else { free_now };
         match self.vram_sim {
             Some(s) => free_now.saturating_sub(self.vram_total - s),
             None => free_now,

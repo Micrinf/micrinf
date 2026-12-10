@@ -100,25 +100,34 @@ pub struct ServeArgs {
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
-    /// Continuous batching (CUDA engine): up to this many requests decoded together, admitted and finished between
-    /// decode passes (at most the engine's rows per pass); "auto" = by the load plan (the engine's rows per pass with
-    /// the Resident strategy, 1 with Offload). 1 = one request at a time: the single-stream path with MTP and the
-    /// prefix cache (batched requests are prefilled whole, without the prefix cache, and decoded without MTP)
+    /// Deprecated: an alias of --max-concurrency ("auto" = 32), which now serves many requests together (merged
+    /// decode passes, with the prefix cache, priorities and MTP for a request alone)
     #[cfg(not(target_os = "macos"))]
-    #[arg(long, default_value = "1", value_parser = parse_max_batch)]
-    pub max_batch: usize,
-    /// Tokens per batched sequence (prompt + output; 0 = the KV capacity, down to 36864 when the memory is short; then
-    /// fewer slots). An explicit value stays: fewer slots when the memory is short
+    #[arg(long, value_parser = parse_max_batch)]
+    pub max_batch: Option<usize>,
+    /// Deprecated, ignored: each request has --max-context tokens of its own
     #[cfg(not(target_os = "macos"))]
-    #[arg(long, default_value_t = 0)]
-    pub batch_context: usize,
+    #[arg(long, hide = true)]
+    pub batch_context: Option<usize>,
     /// max_tokens when a request has none
     #[arg(long, default_value_t = 32768)]
     pub default_max_tokens: u32,
     /// Requests served at once, 1..4: each holds a sequence of the engine (its own conversation state) and their work
     /// is interleaved (prefill chunks, decode steps) by priority (x-micrinf-priority: interactive | main | side);
     /// the KV capacity (--max-context) is shared by them. More requests wait in the queue
-    #[arg(long, default_value_t = DEFAULT_CONCURRENCY, value_parser = clap::value_parser!(u16).range(1..=4))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = " (Linux: 1..32, each with --max-context tokens of its own; 0 = by the strategy: 4 with Resident, 2 with \
+               Offload)"
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        arg(long, default_value_t = DEFAULT_CONCURRENCY, value_parser = clap::value_parser!(u16).range(1..=4))
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=32))
+    )]
     pub max_concurrency: u16,
     /// Prefill chunk rows while other requests run (smaller: they stall less; larger: faster prefill)
     #[arg(long, default_value_t = 512)]
@@ -198,13 +207,22 @@ fn init_tracing() {
 /// `--max-concurrency` default.
 pub const DEFAULT_CONCURRENCY: u16 = 4;
 
-/// Requests at once through the scheduler: --max-concurrency on macOS and with the fake backend; 1 with the CUDA engine
-/// (its batching is --max-batch).
+/// The requests at once a per-request context's KV pool is sized for (`memory::pool_for`): --max-concurrency on
+/// macOS and with the fake backend; 1 with the CUDA engine (each of its sequences has --max-context tokens of its own).
 fn concurrency(a: &ServeArgs, kind: &str) -> usize {
     if cfg!(target_os = "macos") || kind == "fake" {
-        a.max_concurrency as usize
+        requested_concurrency(a)
     } else {
         1
+    }
+}
+
+/// --max-concurrency with Linux's 0 (by the strategy: the CUDA engine decides) as the default for the fake backend.
+fn requested_concurrency(a: &ServeArgs) -> usize {
+    if a.max_concurrency == 0 {
+        DEFAULT_CONCURRENCY as usize
+    } else {
+        a.max_concurrency as usize
     }
 }
 
@@ -264,8 +282,21 @@ fn metal_pool(
 
 type MakeBackend = Box<dyn FnOnce() -> Result<Box<dyn Backend>> + Send>;
 
-pub fn run(a: ServeArgs) -> Result<()> {
+pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     init_tracing();
+    #[cfg(not(target_os = "macos"))]
+    {
+        // --max-batch: the former batch worker, now the scheduler's merged passes (--max-concurrency)
+        if let Some(n) = a.max_batch {
+            eprintln!("note: --max-batch is deprecated: it means --max-concurrency {n} now");
+            if a.max_concurrency == 0 {
+                a.max_concurrency = n as u16;
+            }
+        }
+        if a.batch_context.is_some() {
+            eprintln!("note: --batch-context is deprecated and ignored (each request has --max-context tokens)");
+        }
+    }
     if !EFFORTS.contains(&a.default_effort.as_str()) {
         bail!("--default-effort must be one of {}", EFFORTS.join(", "));
     }
@@ -298,7 +329,7 @@ pub fn run(a: ServeArgs) -> Result<()> {
         bail!("--max-context must be between 1 and {}, got {}", crate::memory::MAX_CONTEXT_LIMIT, max_context);
     }
     // macOS (Metal engine): the SSD tier and the KV pool shared by --max-concurrency requests; Linux (CUDA engine):
-    // the KV capacity is --max-context and requests run one at a time or batched (--max-batch)
+    // each of the --max-concurrency requests has --max-context tokens
     #[cfg(target_os = "macos")]
     let (a, long_pool, pool) = metal_pool(a, kind, &paths, max_context)?;
     #[cfg(not(target_os = "macos"))]
@@ -349,7 +380,7 @@ pub fn run(a: ServeArgs) -> Result<()> {
     let make: MakeBackend = match kind {
         "fake" => {
             let t = tok.clone();
-            let n = a.max_concurrency as usize;
+            let n = requested_concurrency(&a);
             Box::new(move || {
                 let mut c = FakeConfig::from_env();
                 c.seqs = c.seqs.max(n);
@@ -363,8 +394,9 @@ pub fn run(a: ServeArgs) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             let spawn = {
                 opts.capacity_auto = a.max_context == 0;
-                let (mb, bc) = (a.max_batch, a.batch_context);
-                move || crate::backend::NativeEngine::spawn_batched(opts, mb, bc)
+                // the stepwise engine with --max-concurrency sequences (0: by the strategy)
+                opts.seqs = a.max_concurrency as usize;
+                move || crate::backend::NativeEngine::spawn(opts)
             };
             #[cfg(target_os = "macos")]
             let spawn = {
@@ -398,7 +430,8 @@ pub fn run(a: ServeArgs) -> Result<()> {
         .with_text(TextMatch::new(tok.clone()))
         .with_capacity(if long_pool.is_some() { max_context } else { pool });
     let sched = crate::engine::SchedConfig {
-        max_concurrency: a.max_concurrency as usize,
+        // (Linux 0: the CUDA engine's sequences decide)
+        max_concurrency: if a.max_concurrency == 0 { usize::MAX } else { a.max_concurrency as usize },
         interleave_rows: a.interleave_rows,
         alone_rows: std::env::var("MICRINF_ALONE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         slice_units: std::env::var("MICRINF_SLICE_UNITS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -602,11 +635,12 @@ pub fn parse_loop_stop(s: &str) -> std::result::Result<u32, String> {
     crate::sampling::check_repeat(crate::backend::Repeat { loop_stop: n, ..Default::default() }).map(|r| r.loop_stop)
 }
 
-/// `--max-batch`: 1..=32 (the engine caps it at its max rows per pass), or "auto" (0: by the load plan).
+/// `--max-batch` (deprecated alias of --max-concurrency): 1..=32, or "auto" (32: the engine's rows per pass; fewer
+/// when the memory does not hold them, 1 with the Offload strategy).
 #[cfg(not(target_os = "macos"))]
 pub fn parse_max_batch(s: &str) -> std::result::Result<usize, String> {
     if s == "auto" {
-        return Ok(0);
+        return Ok(32);
     }
     match s.parse::<usize>() {
         Ok(n) if (1..=32).contains(&n) => Ok(n),

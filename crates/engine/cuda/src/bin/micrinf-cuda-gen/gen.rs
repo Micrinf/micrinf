@@ -17,8 +17,12 @@
 //! --repeat M,B,L,S | default (the repetition guard, micrinf-engine engine/repeat.rs: DRY multiplier, base, allowed
 //!   length, loop stop; `default` = the server's chat default 0.8,1.75,2,8): applied like --script-penalty (the
 //!   document / the generated tokens are the response); greedy generation ends at a loop ("loop stop" on stderr).
+//! --merged-sweep B1,B2,.. [--merged-modes alone,step,mtp] (with --batch-files): decode throughput of B streams at once
+//!   (merged.rs).
 //! --resize CAP[@K] (live context resizing, Engine::resize): in greedy generation (with or without --mtp), change the
 //!   KV capacity to CAP after K generated tokens (default 16); the output must equal the run without it.
+//! --digest (greedy generation without MTP): a hash of the logits bits after the prompt and after every step on
+//!   stderr ("logits digest"), to compare two builds bit for bit at long contexts.
 use std::io::Write;
 
 use micrinf_engine_cuda::engine::{Engine, EngineOpts};
@@ -143,6 +147,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(prompts.len().min(micrinf_engine_cuda::engine::BM));
         let need = prompts.iter().map(|p| p.len()).max().unwrap_or(0) + n + 8;
         let scap: usize = get("--slot-cap").map(|v| v.parse()).transpose()?.unwrap_or(need.div_ceil(1024) * 1024);
+        if let Some(sw) = get("--merged-sweep") {
+            let modes = get("--merged-modes").unwrap_or_else(|| "alone,step,mtp".into());
+            return crate::merged::sweep(&mut e, &prompts, n, &sw, &modes, scap);
+        }
         e.batch_init(slots, scap)?;
         if let Some(sw) = get("--batch-sweep") {
             // throughput: the first B prompts as one batch, for each B (one engine)
@@ -500,6 +508,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tok = st.unwrap().token;
     let mut out = vec![tok];
     let (mut gpu, mut wall) = (0.0, 0.0);
+    // FNV-1a over the logits bits of every distribution (prompt, then each step)
+    let mut digest: Option<u64> = has("--digest").then_some(0xcbf2_9ce4_8422_2325);
+    let mut fold = |e: &Engine| {
+        if let Some(h) = digest.as_mut() {
+            for x in e.logits() {
+                for b in x.to_bits().to_le_bytes() {
+                    *h = (*h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+    };
+    fold(&e);
     let t1 = std::time::Instant::now();
     for _ in 1..n {
         if tok == e.cfg.eos as u32 || tok == 248046 {
@@ -516,6 +536,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         wall += s.wall_s;
         tok = s.token;
         out.push(tok);
+        fold(&e);
     }
     let dec = t1.elapsed().as_secs_f64();
     let k = (out.len() - 1).max(1) as f64;
@@ -530,6 +551,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         gpu * 1e3 / k,
         wall * 1e3 / k
     );
+    if let Some(h) = digest {
+        eprintln!("logits digest {h:016x} ({} distributions)", out.len());
+    }
+    if let Some(s) = e.offload_stats() {
+        eprintln!("{s}");
+    }
     ids.clear();
     Ok(())
 }

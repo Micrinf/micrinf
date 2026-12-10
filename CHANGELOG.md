@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.2 - 2026-12-10
+
+Linux (the CUDA engine: Jetson Thor, RTX) gets the 0.2 features; the Mac app and engine are as in 0.2.1.
+
+- **Several requests at once on Linux:** the Mac's scheduler now drives the CUDA engine: `serve --max-concurrency N`
+  (Jetson Thor 4 by default, up to 32; RTX 3080 2, taking turns). The priority header `x-micrinf-priority`, short questions between
+  the chunks of a long prompt, a long prompt read at about half speed beside answers, and the requests in
+  `micrinf status` / `/engine/v1/status` work as on the Mac. Up to 4 answers written together give the same tokens as
+  one at a time; on Thor about 95 tok/s in total for 4 (about 83 alone) and about 215 for 32; on an RTX 3080 about
+  80 for 2 (about 40 each). `--max-batch` is now an alias of `--max-concurrency`.
+- **Shared prompts on Linux:** requests that start with the same text share that part of the context memory and read
+  it only once: three Claude Code subagent requests with the same ~23K-token prompt read it once.
+- **Conversations kept on disk on Linux:** a conversation pushed out by others moves to the disk and comes back
+  without reading it again; when the server stops, the recent conversations are saved (`~/.micrinf/kvcache`, up to
+  4 GB) and resume after a restart: the next answer to a 21K-token conversation starts after about 0.1 s of reading
+  instead of 10 s.
+- **Longer context on Jetson Thor:** 256K tokens by default (was 128K), up to 1M in memory (experimental: reading a 1M
+  prompt takes about 15 minutes, then answers come at about 38 tok/s). The context memory per token is 18 % smaller.
+
 ## 0.2.1 - 2026-12-10
 
 - **No more starved prompts:** while one request is answering, a long prompt from another client (Zed's or Claude
