@@ -4,7 +4,7 @@
 <h1 align="center">Micrinf</h1>
 
 <p align="center">
-  <b>클라우드 결제 없이, 내 컴퓨터에서 돌리는 35B AI</b><br>
+  <b>클라우드 결제 없이, 내 컴퓨터에서 돌리는 35B AI · 중국어·일본어 섞임 없이</b><br>
   <sub>Apple M5 Mac (32 GB) · Linux NVIDIA (Jetson Thor, RTX)</sub>
 </p>
 
@@ -26,8 +26,8 @@
   - M5 Mac 32 GB 기준 초당 약 50토큰 · 약 5초 만에 시작
 - **채팅과 에이전트를 함께:** 앱 채팅, Claude Code와 서브 에이전트 등 최대 4개를 동시에 (32 GB Mac 기준 합계 약 70 tok/s)
 - **긴 문맥 64K~1M:** 재시작 없이 늘리기 · 메모리 안 최대 288K (32 GB Mac 기준) · SSD 페이지 캐시로 512K~1M (선택)
-- **한국어·영어·코드 최적화:** 이 기준으로 직접 계층형 양자화 · 언어 섞임 방지
-  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (생각 끔(비추론) 기준, 원본 67.8 / 81.2)\*
+- **한국어·영어·코드 최적화:** 이 기준으로 직접 계층형 양자화 · 한국어 답에 중국어·일본어 섞임 없음
+  - 원본(BF16)과 같은 수준: KMMLU-Pro 66.0% / MMLU-Pro 82.0% (원본 67.8 / 81.2, 생각 끔)
 - **채팅과 개발 도구:** 앱으로 바로 채팅하거나, 클릭 한 번으로 Claude Code·Zed의 로컬 AI로
 
 <table>
@@ -128,19 +128,15 @@ v0.2의 새 기능(동시 요청, SSD 문맥 등)은 Mac에 먼저 들어갔습�
 
 M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30~35), 읽기 약 1,100 tok/s, 시작 4–8초, 메모리 약 24 GB (기본 64K · 동시 요청 4).
 
-| 정확도 (생각 끔, 같은 문항) | 원본 BF16 | **Micrinf** |
+| 정확도 (생각 끔, 같은 문항·같은 조건) | 원본 BF16 | **Micrinf** |
 |---|---|---|
-| KMMLU-Pro (한국어 전문 지식) | 67.8 % | **68.4 %** |
-| MMLU-Pro (영어 지식) | 81.2 % | **81.0 %** |
-| IFEval (지시 따르기) | 79.0 % | **77.6 %** |
+| KMMLU-Pro (한국어 전문 지식, 500문항) | 67.8 % | **66.0 %** |
+| MMLU-Pro (영어 지식, 500문항) | 81.2 % | **82.0 %** |
+| IFEval (지시 따르기, strict / loose) | 79.0 / 81.7 % | **78.8 / 83.3 %** |
+| CRUXEval-O (코드 실행 결과 예측, temp 0) | 61.8 % | **63.3 %** |
 
-| CRUXEval-O (코드 실행 결과 예측, 800문항, temp 0, 생각 끔) | 원본 BF16 | **Micrinf** |
-|---|---|---|
-| 답 최대 128토큰 | 61.75 % | **60.75 %** |
-| 답 최대 256토큰 | — | **66.75 %** |
-
-- CRUXEval-O는 지금 모델로 측정했습니다(공식 프롬프트, 엔진 기본값 켬, 원본 BF16은 vLLM). Micrinf는 답 전에 풀이를 쓰는 경우가 많아 128토큰에서 잘리는 답이 84개(원본 4개)이고, 256토큰이면 대부분 끝까지 답합니다.
-- \* KMMLU-Pro·MMLU-Pro·IFEval은 같은 모델의 이전 빌드(expert 모두 4비트 이상)에서 측정했습니다. 지금 모델과 원본의 차이(KL)는 한국어 0.048 · 영어 0.029 · 코드 0.012입니다.
+- 같은 조건: 엔진 보조 장치(시스템 힌트, 언어 전환 패널티, 반복 방지) 끔, Qwen 공식 샘플링, 원본 BF16은 vLLM. 모든 항목이 원본과 오차 범위 안입니다.
+- 원본과의 차이(KL): 한국어 0.048 · 영어 0.028 · 코드 0.012. 한자를 유도하는 질문을 포함한 45문항에서 한자·가나 0.
 - 더 긴 문맥은 메모리가 큰 Mac에서 가능합니다(추정): 512K는 36 GB, 1M은 48 GB 이상.
 
 </details>
@@ -158,8 +154,8 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
   - about 50 tokens/s on a 32 GB M5 Mac · starts in about 5 s
 - **Chat and agents at once:** the app chat, Claude Code and its subagents, up to 4 requests together (about 70 tok/s in total on a 32 GB M5 Mac)
 - **Long context, 64K–1M:** grow it without a restart · up to 288K in memory (on a 32 GB M5 Mac) · 512K–1M with an SSD page cache (opt-in)
-- **Tuned for Korean, English and code:** our own tiered quantization on that basis · no language mixing
-  - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (thinking off; original 67.8 / 81.2)\*
+- **Tuned for Korean, English and code:** our own tiered quantization on that basis · no Chinese or Japanese in Korean answers
+  - on par with the original (BF16): KMMLU-Pro 66.0% / MMLU-Pro 82.0% (original 67.8 / 81.2, thinking off)
 - **Chat and dev tools:** chat in the app, or one click to use it as the local AI of Claude Code and Zed
 
 <table>
@@ -258,19 +254,15 @@ The v0.2 features (requests at once, SSD context and more) come to the Mac first
 
 On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s, about 24 GB of memory (64K default, 4 requests at once).
 
-| Accuracy (thinking off, same questions) | Original BF16 | **Micrinf** |
+| Accuracy (thinking off, same questions and conditions) | Original BF16 | **Micrinf** |
 |---|---|---|
-| KMMLU-Pro (Korean expert knowledge) | 67.8 % | **68.4 %** |
-| MMLU-Pro (English knowledge) | 81.2 % | **81.0 %** |
-| IFEval (instruction following) | 79.0 % | **77.6 %** |
+| KMMLU-Pro (Korean expert knowledge, 500 questions) | 67.8 % | **66.0 %** |
+| MMLU-Pro (English knowledge, 500 questions) | 81.2 % | **82.0 %** |
+| IFEval (instruction following, strict / loose) | 79.0 / 81.7 % | **78.8 / 83.3 %** |
+| CRUXEval-O (predicting code output, temperature 0) | 61.8 % | **63.3 %** |
 
-| CRUXEval-O (predicting code output, 800 problems, temperature 0, thinking off) | Original BF16 | **Micrinf** |
-|---|---|---|
-| Answers up to 128 tokens | 61.75 % | **60.75 %** |
-| Answers up to 256 tokens | — | **66.75 %** |
-
-- CRUXEval-O was measured on the current model (official prompt, engine defaults on; the original BF16 with vLLM). Micrinf often works through the code before answering, so 84 answers hit the 128-token limit (the original: 4); with 256 tokens most finish.
-- \* KMMLU-Pro, MMLU-Pro and IFEval were measured on an earlier build of the same model with all experts at 4 bits or more. The current model differs from the original (KL) by 0.048 for Korean, 0.029 for English and 0.012 for code.
+- Same conditions: the engine's guards (system hints, script-switch penalty, repetition guard) off, Qwen's recommended sampling; the original BF16 with vLLM. Every row is within the margin of error of the original.
+- Difference from the original (KL): Korean 0.048 · English 0.028 · code 0.012. No Chinese characters or kana in 45 questions, including ones that invite them.
 - Longer contexts need more memory (estimates): 512K needs 36 GB, 1M 48 GB or more.
 
 </details>
