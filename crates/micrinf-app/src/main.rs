@@ -126,7 +126,10 @@ impl App {
         let gbs = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
         let (kind, line1) = match state.as_str() {
             "ready" if generating || st.get("busy").and_then(|b| b.as_bool()) == Some(true) => {
-                ("busy", format!("● Generating · {model}{fake}"))
+                // several requests at once (--max-concurrency): how many
+                let n = st.get("active").and_then(|a| a.as_array()).map_or(0, |a| a.len());
+                let count = if n > 1 { format!(" · {n} requests") } else { String::new() };
+                ("busy", format!("● Generating{count} · {model}{fake}"))
             }
             "ready" => ("ready", format!("● Ready · {model}{fake}")),
             "loading" => ("loading", "◌ Loading the model…".to_string()),
@@ -250,9 +253,10 @@ impl App {
         let t0 = Instant::now();
         let mut misses = 0;
         let mut ready = false;
+        let mut rates = daemon::Rates::default();
         while self.epoch.load(Ordering::SeqCst) == epoch {
             match daemon::probe(&server) {
-                Some(st) => {
+                Some(mut st) => {
                     misses = 0;
                     let label = daemon::model_label(st.get("model_dir").and_then(|m| m.as_str()));
                     match st.get("state").and_then(|s| s.as_str()).unwrap_or("") {
@@ -262,6 +266,10 @@ impl App {
                         }
                         "ready" => {
                             ready = true;
+                            // the requests being answered (Settings, the menu bar item)
+                            let own = self.active.lock().unwrap().job_id();
+                            let reqs = daemon::active_requests(&st, own, &mut rates, t0.elapsed().as_secs_f64());
+                            st["active"] = json!(reqs);
                             {
                                 let mut g = self.state.lock().unwrap();
                                 if g.applied.is_none() {
@@ -613,7 +621,9 @@ impl App {
         let s = settings::load();
         let model = s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
         let files = settings::Files::read(model.as_deref());
-        if let Some((message, fits)) = settings::context_refusal(n, &s.kv_cache, &files, settings::working_set()) {
+        if let Some((message, fits)) =
+            settings::context_refusal_tier(n, &s.kv_cache, &files, settings::working_set(), s.kv_tier)
+        {
             return emit(json!({"ok": false, "kind": "memory", "message": message, "max_context_fits": fits}));
         }
         settings::update(|s| s.max_context = n);
@@ -942,7 +952,14 @@ fn setup_info() -> Value {
 /// The context choices of Settings for these settings' KV format and model (and a custom size as typed), from the
 /// app's estimate.
 fn local_context_plan(s: &Settings, model: Option<&std::path::Path>, custom: Option<&str>) -> Value {
-    settings::context_plan(&s.kv_cache, &settings::Files::read(model), settings::Mac::this(), custom)
+    settings::context_plan_tier(
+        &s.kv_cache,
+        s.max_concurrency,
+        &settings::Files::read(model),
+        settings::Mac::this(),
+        custom,
+        s.kv_tier,
+    )
 }
 
 /// What an attached server runs with: its status and URL (the KV format is not reported).
@@ -953,6 +970,8 @@ fn applied_from_status(server: &Server, st: &Value) -> Applied {
         kv_cache: st.get("kv_cache").and_then(|m| m.as_str()).map(String::from),
         port: http::host_port(&server.url).ok().map(|(_, p)| p),
         api_key: Some(server.api_key.clone().unwrap_or_default()),
+        max_concurrency: daemon::concurrency(st),
+        kv_tier: st.get("kv_tier").and_then(|m| m.as_bool()),
     }
 }
 

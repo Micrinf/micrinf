@@ -65,7 +65,7 @@ impl Server {
 
     /// Commands the fake model received (without its `end` records).
     fn runner_log(&self) -> Vec<Value> {
-        self.full_log().into_iter().filter(|c| c["cmd"] != "end").collect()
+        self.full_log().into_iter().filter(|c| c["cmd"] != "end" && c["cmd"] != "select").collect()
     }
 
     fn full_log(&self) -> Vec<Value> {
@@ -206,7 +206,8 @@ fn bash_tool() -> Value {
 
 #[tokio::test]
 async fn plain_streaming_and_non_streaming() {
-    let s = Server::start("plain", &[], &[]);
+    // one sequence: the identical prompt below resets it (with several it would go to a fresh one)
+    let s = Server::start("plain", &["--max-concurrency", "1"], &[]);
     let body = json!({
         "model": "claude-sonnet-whatever", "max_tokens": 1000, "stream": true,
         "system": [{"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}],
@@ -449,7 +450,8 @@ async fn loop_stop_ends_a_looping_reply() {
 
 #[tokio::test]
 async fn snap_reuse_slots_and_aux_requests() {
-    let s = Server::start("slots", &["--slot-min-tokens", "10"], &[]);
+    // one sequence: aux requests make it save / load slots (with several they run on other sequences)
+    let s = Server::start("slots", &["--slot-min-tokens", "10", "--max-concurrency", "1"], &[]);
     // a reply with whitespace the template trims away -> live does not match next time, snap does
     let main1 = json!({"model": "m", "max_tokens": 100, "stream": false, "system": "MAIN SYSTEM PROMPT",
         "messages": [{"role": "user", "content": "FAKE_REPLY<<pondering</think>\n\n  Answer one.  >>"}]});
@@ -1125,7 +1127,12 @@ async fn generation_failure_ends_stream_and_frees_the_queue() {
 /// effort; misses are explained in the log.
 #[tokio::test]
 async fn checkpoints_serve_new_sessions_and_effort_is_pinned() {
-    let s = Server::start("checkpoints", &["--slot-min-tokens", "10", "--checkpoint-min-tokens", "10"], &[]);
+    // one sequence: the KV rows come from a slot (with several, from the other sequence: tests/concurrency.rs)
+    let s = Server::start(
+        "checkpoints",
+        &["--slot-min-tokens", "10", "--checkpoint-min-tokens", "10", "--max-concurrency", "1"],
+        &[],
+    );
     let system = "You are an interactive CLI tool. ".repeat(20);
     let session = |user: &str, effort: &str| {
         json!({"model": "m", "max_tokens": 50, "stream": false, "system": system, "tools": [bash_tool()],
@@ -1610,9 +1617,10 @@ async fn live_context_resize() {
     let cands = p["candidates"].as_array().unwrap();
     let sizes: Vec<u64> = cands.iter().map(|c| c["max_context"].as_u64().unwrap()).collect();
     assert_eq!(sizes, vec![65536, 131072, 262144, 524288, 1048576, 100352]);
-    // 64K fits in the fake 22.5 GB, the larger sizes do not
+    // in the fake 22.5 GB: 64K and the custom 100352 fit (since the raw indexer keys are rings), 128K+ do not
     assert_eq!(cands[0]["fits"], true, "{p}");
-    assert!(cands[1..].iter().all(|c| c["fits"] == false), "{p}");
+    assert!(cands[1..5].iter().all(|c| c["fits"] == false), "{p}");
+    assert_eq!(cands[5]["fits"], true, "{p}");
     assert!(cands.iter().all(|c| c["extra_bytes"].as_i64().unwrap() > 0), "{p}");
     assert!(cands[0]["total_bytes"].as_u64().unwrap() > cands[0]["gpu_bytes"].as_u64().unwrap());
     assert_eq!(c.get(s.url("/engine/v1/context/plan?n=abc")).send().await.unwrap().status(), 400);

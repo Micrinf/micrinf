@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backend::{End, EndReason, Sampling, TokenMask};
-use crate::engine::{CancelHandle, Engine, Job, WorkerEvent};
+use crate::engine::{CancelHandle, Engine, Job, Priority, WorkerEvent};
 use crate::mapping::{map_request, Mapped};
 use crate::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
 use crate::reasoning::ReasoningCache;
@@ -80,6 +80,8 @@ pub struct ServerInfo {
     pub skip_checks: bool,
     /// the state directory whose server.json this process wrote (its `max_context` follows a resize)
     pub state_dir: Option<PathBuf>,
+    /// requests served at once (`--max-concurrency`): the KV pool is sized for them (`memory::pool_tokens`)
+    pub max_concurrency: usize,
 }
 
 pub struct AppState {
@@ -367,6 +369,26 @@ pub struct Prepared {
     pub ids: Vec<u32>,
     /// the prompt ends inside an open <think>
     pub in_thinking: bool,
+}
+
+/// The priority of a request: the `x-micrinf-priority` header, else `guess` (from the endpoint and the request).
+pub fn request_priority(headers: &HeaderMap, guess: Priority) -> Priority {
+    headers.get(crate::engine::PRIORITY_HEADER).and_then(|h| h.to_str().ok()).and_then(Priority::parse).unwrap_or(guess)
+}
+
+/// The client of a request, from its User-Agent: `app` (the Mac app), `claude-code`, `zed`. It names the job
+/// (`/engine/v1/status` `sequences[].label`, log lines), so clients can tell whose request is running.
+pub fn client_name(headers: &HeaderMap) -> Option<&'static str> {
+    let ua = headers.get(header::USER_AGENT)?.to_str().ok()?.to_ascii_lowercase();
+    if ua.starts_with("micrinf-app") {
+        Some("app")
+    } else if ua.starts_with("claude-cli") || ua.starts_with("claude-code") {
+        Some("claude-code")
+    } else if ua.starts_with("zed") {
+        Some("zed")
+    } else {
+        None
+    }
 }
 
 /// Request header that pins the reasoning effort of one request (`x-micrinf-effort: low`), e.g. sent by Claude Code
@@ -662,11 +684,13 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
-    let label = headers
-        .get("x-claude-code-request-class")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| "-".into());
+    let class = headers.get("x-claude-code-request-class").and_then(|h| h.to_str().ok());
+    let label = match (client_name(&headers), class) {
+        (Some(c), Some(k)) => format!("{c}/{k}"),
+        (Some(c), None) => c.to_string(),
+        (None, Some(k)) => k.to_string(),
+        (None, None) => "-".into(),
+    };
     tracing::info!(
         "req#{req_id} [{label}] model={} stream={stream} msgs={} tools={} effort={} prompt={n_prompt} max_new={max_new} temp={}",
         v.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
@@ -677,7 +701,25 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     );
 
     let (tx, rx) = mpsc::unbounded_channel();
-    let job = Job { req_id, label, ids: prepared.ids, max_new, sampling, mask, events: tx, enqueued: Instant::now() };
+    // Claude Code's main conversation carries its tools; its titles, summaries and quota checks do not; other
+    // Anthropic-API clients without tools are interactive chats
+    let guess = match (prepared.mapped.tools.is_empty(), label != "-") {
+        (false, _) => Priority::Main,
+        (true, true) => Priority::Side,
+        (true, false) => Priority::Interactive,
+    };
+    let priority = request_priority(&headers, guess);
+    let job = Job {
+        req_id,
+        priority,
+        label,
+        ids: prepared.ids,
+        max_new,
+        sampling,
+        mask,
+        events: tx,
+        enqueued: Instant::now(),
+    };
     let guard = match st.engine.submit(job) {
         Ok(c) => JobGuard::new(c),
         Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", e),
@@ -792,4 +834,23 @@ async fn collect_response(
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "model worker stopped");
     }
     Json(r.message(last_end.as_ref())).into_response()
+}
+
+#[cfg(test)]
+mod client_tests {
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    #[test]
+    fn client_from_user_agent() {
+        let name = |ua: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::USER_AGENT, HeaderValue::from_str(ua).unwrap());
+            super::client_name(&h)
+        };
+        assert_eq!(name("micrinf-app"), Some("app"));
+        assert_eq!(name("claude-cli/2.1.3 (external, cli)"), Some("claude-code"));
+        assert_eq!(name("Zed/0.190.5 (macos; aarch64)"), Some("zed"));
+        assert_eq!(name("OpenAI/Python 1.40.0"), None);
+        assert_eq!(super::client_name(&HeaderMap::new()), None);
+    }
 }

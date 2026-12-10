@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backend::{End, EndReason};
-use crate::engine::{Job, WorkerEvent};
+use crate::engine::{Job, Priority, WorkerEvent};
 use crate::engine_api::Registered;
 use crate::mapping::map_openai;
 use crate::parser::{random_id, OutputParser, ParseEvent};
@@ -245,9 +245,12 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         sampling.temperature,
     );
     let (tx, rx) = mpsc::unbounded_channel();
+    // the app's chat (and other chat clients) are interactive; agents send tools
+    let guess = if prepared.mapped.tools.is_empty() { Priority::Interactive } else { Priority::Main };
     let job = Job {
         req_id,
-        label: "openai".into(),
+        priority: crate::server::request_priority(&headers, guess),
+        label: crate::server::client_name(&headers).unwrap_or("openai").into(),
         ids: prepared.ids,
         max_new,
         sampling,

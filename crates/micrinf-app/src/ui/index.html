@@ -80,6 +80,16 @@
       <label>KV cache <span class="rtag">restart</span></label>
       <div class="ctl"><select id="s-kv"><option value="int8">int8 (half the context memory)</option><option value="f16">f16 (bit-exact reference)</option></select></div>
     </div>
+    <div class="row" data-field="max_concurrency">
+      <label><span id="s-conc-label">Requests at once</span> <span class="rtag">restart</span></label>
+      <div class="ctl"><select id="s-conc"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>
+      <div class="hint" id="s-conc-hint"></div>
+    </div>
+    <div class="row" data-field="kv_tier">
+      <label><span id="s-tier-label">Beyond memory (SSD)</span> <span class="rtag">restart</span></label>
+      <div class="ctl"><label class="chk"><input id="s-tier" type="checkbox"> <span id="s-tier-text">Contexts larger than memory, with the KV on the SSD (experimental)</span></label></div>
+      <div class="hint" id="s-tier-hint"></div>
+    </div>
     <div class="row" data-field="port">
       <label>Port <span class="rtag">restart</span></label>
       <div class="ctl"><input id="s-port" type="number" min="1024" max="65535" class="num"></div>

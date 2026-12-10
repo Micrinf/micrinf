@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::http;
@@ -226,6 +227,91 @@ pub fn probe(s: &Server) -> Option<Value> {
     let (code, v) =
         http::json(&s.url, "GET", "/engine/v1/status", s.api_key.as_deref(), None, Duration::from_secs(3)).ok()?;
     (code == 200 && v.get("server").and_then(|x| x.as_str()) == Some(SERVER_ID)).then_some(v)
+}
+
+/// Requests the server answers at once (`sequences` of the status: one per request slot); `None` for a server
+/// without it (before v0.2).
+pub fn concurrency(st: &Value) -> Option<u16> {
+    st.get("sequences").and_then(|q| q.as_array()).filter(|q| !q.is_empty()).and_then(|q| u16::try_from(q.len()).ok())
+}
+
+/// A request the server is working on (a busy entry of the status' `sequences`), for Settings and the menu bar.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Request {
+    pub req_id: u64,
+    /// "prefill" (reading the prompt), "decode" (answering) or "waiting" (for memory)
+    pub state: &'static str,
+    /// "app" (this app's chat), "claude-code", "zed", "terminal" (the `micrinf` chat) or "other"
+    pub client: &'static str,
+    /// interactive | main | side (`x-micrinf-priority`)
+    pub priority: String,
+    pub prompt_tokens: u64,
+    /// prompt tokens read so far, those reused from the cache included
+    pub read_tokens: u64,
+    pub gen_tokens: u64,
+    /// answer tokens per second since the previous status (`None` before a second look while answering)
+    pub tok_s: Option<f64>,
+}
+
+/// Answer tokens of each request at an earlier status (request id -> tokens, seconds, answering), for
+/// [`Request::tok_s`].
+#[derive(Default, Debug)]
+pub struct Rates(std::collections::HashMap<u64, (u64, f64, bool)>);
+
+/// The busy entries of the status' `sequences`, in slot order. `own_job` is this app's running reply (its
+/// `x-micrinf-job`), `now` a clock in seconds.
+pub fn active_requests(st: &Value, own_job: Option<u64>, rates: &mut Rates, now: f64) -> Vec<Request> {
+    let seqs = st.get("sequences").and_then(|q| q.as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut out = vec![];
+    for q in seqs {
+        let n = |k: &str| q.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        let state = match q.get("state").and_then(|v| v.as_str()) {
+            Some("prefill") => "prefill",
+            Some("decode") => "decode",
+            Some("blocked") => "waiting",
+            _ => continue, // idle
+        };
+        let Some(req_id) = q.get("req_id").and_then(|v| v.as_u64()) else { continue };
+        let label = q.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        let gen_tokens = n("gen_tokens");
+        // the rate between two looks while answering (a look during the prompt would count its reading time)
+        let decode = state == "decode";
+        let prev = rates.0.get(&req_id).copied();
+        let tok_s = match prev {
+            Some((g, t, true)) if decode && now - t >= 0.5 => Some(gen_tokens.saturating_sub(g) as f64 / (now - t)),
+            _ => None,
+        };
+        if tok_s.is_some() || prev.is_none_or(|p| !p.2 || !decode) {
+            rates.0.insert(req_id, (gen_tokens, now, decode));
+        }
+        out.push(Request {
+            req_id,
+            state,
+            client: client(label, Some(req_id) == own_job),
+            priority: q.get("priority").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            prompt_tokens: n("prompt_tokens"),
+            read_tokens: (n("reused_tokens") + n("prefilled_tokens")).min(n("prompt_tokens")),
+            gen_tokens,
+            tok_s,
+        });
+    }
+    rates.0.retain(|id, _| out.iter().any(|r| r.req_id == *id));
+    out
+}
+
+/// Who sent a request, from its label in the status (the server names the client from its User-Agent: `app`,
+/// `zed`, `claude-code[/class]`; the `micrinf` chat sends `chat` / `compact`).
+fn client(label: &str, own: bool) -> &'static str {
+    if own {
+        return "app";
+    }
+    match label.split('/').next().unwrap_or("") {
+        "app" => "app",
+        "claude-code" => "claude-code",
+        "zed" => "zed",
+        "chat" | "compact" => "terminal",
+        _ => "other",
+    }
 }
 
 /// The answer to a live context change (`POST /engine/v1/context`).
@@ -529,6 +615,70 @@ mod tests {
         std::fs::write(d.join("tokenizer/vocab.json.part"), b"x").unwrap();
         assert!(!super::has_model(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `/engine/v1/status` `sequences` (micrinf-server `engine::SeqStatus`) -> the active requests shown in
+    /// Settings and the menu bar.
+    #[test]
+    fn reads_active_requests() {
+        use super::{active_requests, concurrency, Rates};
+        use serde_json::json;
+        let seq = |i: u64, state: &str, req: Option<u64>, label: &str, prio: &str, gen: u64| {
+            json!({"seq": i, "state": state, "req_id": req, "label": label, "priority": prio, "prompt_tokens": 1000,
+                   "reused_tokens": 200, "prefilled_tokens": 300, "gen_tokens": gen, "live_tokens": 0, "kv_tokens": 0,
+                   "queue_s": 0.0, "elapsed_s": 1.0})
+        };
+        let status = |gen: u64| {
+            json!({"busy": true, "queued": 1, "sequences": [
+                seq(0, "decode", Some(7), "openai", "interactive", gen),
+                seq(1, "prefill", Some(8), "claude-code", "main", 0),
+                json!({"seq": 2, "state": "idle", "req_id": null, "label": null, "priority": null, "gen_tokens": 0}),
+                seq(3, "blocked", Some(9), "zed", "main", 0),
+            ]})
+        };
+        let mut rates = Rates::default();
+        // this app's reply is job 7 (its label is "openai" on an older server)
+        let r = active_requests(&status(10), Some(7), &mut rates, 100.0);
+        assert_eq!(r.len(), 3, "the idle slot is left out");
+        assert_eq!((r[0].req_id, r[0].state, r[0].client, r[0].priority.as_str()), (7, "decode", "app", "interactive"));
+        assert_eq!(r[0].tok_s, None, "no rate at the first look");
+        assert_eq!(
+            (r[1].state, r[1].client, r[1].read_tokens, r[1].prompt_tokens),
+            ("prefill", "claude-code", 500, 1000)
+        );
+        assert_eq!((r[2].state, r[2].client), ("waiting", "zed"));
+        // 2 s later: 50 more tokens
+        let r = active_requests(&status(60), None, &mut rates, 102.0);
+        assert_eq!(r[0].tok_s, Some(25.0));
+        assert_eq!(r[0].client, "other", "not this app's job: by its label");
+        // too soon for a new rate: none, and the baseline stays
+        assert_eq!(active_requests(&status(62), None, &mut rates, 102.2)[0].tok_s, None);
+        assert_eq!(active_requests(&status(110), None, &mut rates, 104.0)[0].tok_s, Some(25.0));
+        // a request that was reading its prompt at the last look has no rate yet
+        let mut s = status(0);
+        s["sequences"][1]["state"] = json!("decode");
+        s["sequences"][1]["gen_tokens"] = json!(30);
+        assert_eq!(active_requests(&s, None, &mut rates, 106.0)[1].tok_s, None);
+        // finished requests are forgotten
+        let idle = json!({"sequences": [{"seq": 0, "state": "idle"}]});
+        assert!(active_requests(&idle, None, &mut rates, 108.0).is_empty());
+        assert!(rates.0.is_empty());
+        // labels: the server names the client from its User-Agent; the micrinf chat sends chat / compact
+        for (label, client) in [
+            ("app", "app"),
+            ("claude-code/main", "claude-code"),
+            ("chat", "terminal"),
+            ("compact", "terminal"),
+            ("-", "other"),
+            ("engine", "other"),
+        ] {
+            assert_eq!(super::client(label, false), client, "{label}");
+        }
+        // request slots: one per sequence; an older server has none
+        assert_eq!(concurrency(&status(0)), Some(4));
+        assert_eq!(concurrency(&json!({"state": "ready"})), None);
+        assert_eq!(concurrency(&json!({"sequences": []})), None);
+        assert!(active_requests(&json!({"state": "ready"}), None, &mut rates, 0.0).is_empty());
     }
 
     /// The answers of `POST /engine/v1/context` (the server's contract).

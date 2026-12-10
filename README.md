@@ -4,13 +4,14 @@
 <h1 align="center">Micrinf</h1>
 
 <p align="center">
-  <b>클라우드 결제 없이, 내 Mac에서 바로 돌리는 35B AI</b><br>
-  <sub>Apple M5 Mac (32 GB) 최적화 · 채팅부터 Claude Code·Zed 연결까지</sub>
+  <b>클라우드 결제 없이, 내 컴퓨터에서 돌리는 35B AI</b><br>
+  <sub>Apple M5 Mac (32 GB) · Linux NVIDIA (Jetson Thor, RTX)</sub>
 </p>
 
 <p align="center">
   <a href="https://github.com/Micrinf/micrinf/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Micrinf/micrinf?label=release"></a>
   <img alt="Platform" src="https://img.shields.io/badge/macOS%2026-Apple%20M5-black">
+  <img alt="Linux CUDA" src="https://img.shields.io/badge/Linux-CUDA-76B900">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <a href="https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac"><img alt="Model" src="https://img.shields.io/badge/%F0%9F%A4%97%20model-Qwen4--35B--A3B-yellow"></a>
 </p>
@@ -21,11 +22,12 @@
 
 ### 왜 Micrinf인가요?
 
-- **가볍고 빠름:** Rust + Metal로 만든 최소 기능 런타임 · Apple M5 Mac 32 GB에서 메모리 약 22 GB
-  - 초당 약 50토큰(오래 쓰면 발열로 약 30~35) · 약 5초 만에 시작
+- **가볍고 빠름:** Rust로 만든 최소 기능 런타임 · 런타임 7~38 MB, Docker 이미지 약 1 GB (vLLM 이미지는 약 38 GB)
+  - M5 Mac 32 GB 기준 초당 약 50토큰 · 약 5초 만에 시작
+- **채팅과 에이전트를 함께:** 앱 채팅, Claude Code와 서브 에이전트 등 최대 4개를 동시에 (32 GB Mac 기준 합계 약 70 tok/s)
+- **긴 문맥 64K~1M:** 재시작 없이 늘리기 · 메모리 안 최대 288K (32 GB Mac 기준) · SSD 페이지 캐시로 512K~1M (선택)
 - **한국어·영어·코드 최적화:** 이 기준으로 직접 계층형 양자화 · 언어 섞임 방지
   - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (생각 끔(비추론) 기준, 원본 67.8 / 81.2)\*
-- **긴 대화:** 기본 64K · 길어지면 자동 요약, 또는 재시작 없이 문맥 늘리기 (32 GB Mac 최대 약 240K)
 - **채팅과 개발 도구:** 앱으로 바로 채팅하거나, 클릭 한 번으로 Claude Code·Zed의 로컬 AI로
 
 <table>
@@ -42,6 +44,8 @@
 ---
 
 ### 시작하기
+
+#### Mac
 
 **준비물:** Apple M5 이상 · 메모리 32 GB · macOS 26 · 여유 공간 약 42 GB
 
@@ -66,6 +70,32 @@
 2. **모델 받기** — 앱을 열면 안내에 따라 모델을 내려받습니다 (약 42 GB, 한 번만).
 3. **사용 시작** — 바로 채팅하거나, 앱의 **설정 › 다른 앱 연결**에서 Claude Code·Zed를 연결합니다.
 
+#### Linux · NVIDIA (Jetson Thor, RTX 30xx 이상)
+
+**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 43 GB — 또는 Jetson Thor(JetPack 7)
+
+- **Docker 서버 (권장)** — 서버만 컨테이너에서 실행합니다(이미지 약 1 GB, NVIDIA Container Toolkit 필요). 호스트의 `micrinf`가 컨테이너를 켜고 끄며, 로컬 설치와 같은 모델 폴더를 씁니다.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh -s -- --docker
+  ```
+- **로컬 설치** — `micrinf` 명령과 서버를 `~/.micrinf`에 직접 설치하고 모델을 받습니다(root 필요 없음). 채팅은 `micrinf`, 서버는 `micrinf start`.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
+  ```
+- 자세한 내용: [docs/cuda.md](docs/cuda.md)
+
+### 플랫폼별
+
+| | Mac (M5, 32 GB) | Jetson Thor | RTX 3080 (10 GB) |
+|---|---|---|---|
+| 설치 | 앱 (brew · dmg) | Docker 서버 · 로컬 설치 | Docker 서버 · 로컬 설치 |
+| 실행 방식 | 필요한 부분만 메모리, 나머지는 SSD | 모든 expert를 통합 메모리에 | expert는 RAM, 필요한 것만 VRAM |
+| 답변 속도 | 약 50 tok/s | 약 83 tok/s | 약 60~80 tok/s |
+| 동시 요청 | 최대 4 (우선순위) | 최대 32 (합계 약 230 tok/s) | 1 |
+| 최대 문맥 | 288K (SSD로 1M) | 256K | 128K |
+
+v0.2의 새 기능(동시 요청, SSD 문맥 등)은 Mac에 먼저 들어갔습니다.
+
 <details>
 <summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 4비트 모델 · 터미널 명령)</b></summary>
 
@@ -75,22 +105,28 @@
   claude --settings ~/.micrinf/claude-code.json
   ```
   첫 질문은 Claude Code의 시스템 프롬프트(약 20K 토큰)를 읽느라 20초 안팎이 걸리고, 이후에는 2–8초 안에 답합니다.
-- **4비트 모델:** 앱의 **설정 › 모델**에서 원본에 조금 더 가까운 [4비트 모델](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac)(약 44 GB, 메모리 약 23.5 GB, 32 GB Mac에서 문맥 최대 약 144K)로 바꿀 수 있습니다.
+  셸 명령은 macOS 샌드박스 안에서 묻지 않고 실행됩니다(쓰기는 프로젝트 폴더 안, 네트워크는 패키지 저장소만). 프로젝트 편집은 자동 승인되고, 샌드박스 밖이 필요한 명령은 물어봅니다. auto mode와 웹 검색은 Claude 모델이 필요해서 쓰지 않습니다.
+- **4비트 모델:** 앱의 **설정 › 모델**에서 원본에 조금 더 가까운 [4비트 모델](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac)(약 44 GB, 메모리 약 25.5 GB, 32 GB Mac에서 문맥 최대 약 160K)로 바꿀 수 있습니다.
 - **터미널 명령 `micrinf`:** 채팅 `micrinf`, 한 번 묻기 `micrinf -p "질문"`, 서버 `micrinf start | stop`, 모델 받기 `micrinf download`. brew로 설치하면 바로 쓸 수 있고, dmg로 설치했다면 한 번 연결합니다: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
 </details>
 
-### 알아 둘 점
+<details>
+<summary><b>알아 둘 점 (지원 범위 · 생각 모드 · 동시 요청 · 대화 저장 · SSD 모드 · 만든 방식)</b></summary>
 
 - **지원 범위:** 텍스트 전용(이미지 입력 없음)이며 한국어와 영어를 지원합니다.
 - **생각 모드:** 기본은 빠른 생각 끔입니다. 어려운 질문은 생각 모드(앱 메뉴, 터미널은 `/effort high`)가 더 정확합니다.
-- **한 번에 하나씩:** 요청은 순서대로 처리합니다. 앱·Zed·Claude Code가 동시에 보내면 기다리며, 최근 대화 4개는 기억해 두어 오가도 다시 읽지 않습니다.
+- **동시에 최대 4개:** 앱·Zed·Claude Code의 요청을 최대 4개까지 함께 처리합니다(앱의 **설정 › 동시 요청**). 앱의 채팅이 먼저 처리되고, 짧은 질문은 긴 작업이 끝나기를 기다리지 않습니다. 함께 도는 요청은 한 번에 묶어 계산하므로 전체 속도는 하나씩 처리할 때보다 빠르지만, 각 답변은 조금씩 느려집니다. 같은 내용으로 시작하는 요청(Claude Code의 서브에이전트 등)은 그 부분의 메모리를 함께 씁니다.
+- **대화 저장:** 다른 대화에 밀려난 대화는 버리지 않고 SSD로 옮겨 두고, 최근 대화는 서버를 끌 때 `~/.micrinf/kvcache`(최대 4 GB)에 저장해 다시 켜도 처음부터 읽지 않습니다. 저장을 끄려면 `MICRINF_PERSIST_KV_GB=0`으로 서버를 시작합니다.
 - **만든 방식:** Rust와 Apple Metal로 개인 사용자에게 꼭 필요한 기능만 담아 직접 만들었습니다. 한국어·영어·코드 기준으로 중요도에 따라 계층형 양자화(expert 평균 약 3.8비트, 나머지 층 INT8)를 하고, 필요한 부분만 메모리에 두고 나머지는 SSD에서 읽어 적은 메모리로 원본에 가까운 품질을 냅니다. 반복과 언어 혼용을 막는 장치도 넣었습니다.
+- **메모리 초과 (SSD)** (실험적, 기본 꺼짐): 32 GB Mac에서도 **설정 › 메모리 초과 (SSD)**를 켜면 512K·1M 문맥을 쓸 수 있습니다. 문맥의 일부를 SSD에 둡니다(디스크 512K 약 5.7 GB, 1M 약 11 GB, 대화가 끝나면 지움). 한 번에 요청 하나만 답하고, 긴 프롬프트를 처음 읽는 데 오래 걸립니다(512K 약 20분 측정, 1M 약 45–55분 추정). 그 뒤 답변은 512K에서 약 20 tok/s(측정), 1M에서 약 17–19 tok/s(추정)이고, 이어지는 질문은 몇 초 안에 시작합니다. 답은 메모리에 있는 부분을 보고 만들므로 메모리가 충분한 Mac과 조금 다를 수 있습니다([docs/server.md](docs/server.md#contexts-beyond-memory-experimental)).
+
+</details>
 
 <details>
 <summary><b>성능과 상세 정보</b></summary>
 
-M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30~35), 읽기 약 1,100 tok/s, 시작 4–8초.
+M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30~35), 읽기 약 1,100 tok/s, 시작 4–8초, 메모리 약 24 GB (기본 64K · 동시 요청 4).
 
 | 정확도 (생각 끔, 같은 문항) | 원본 BF16 | **Micrinf** |
 |---|---|---|
@@ -105,13 +141,11 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
 - CRUXEval-O는 지금 모델로 측정했습니다(공식 프롬프트, 엔진 기본값 켬, 원본 BF16은 vLLM). Micrinf는 답 전에 풀이를 쓰는 경우가 많아 128토큰에서 잘리는 답이 84개(원본 4개)이고, 256토큰이면 대부분 끝까지 답합니다.
 - \* KMMLU-Pro·MMLU-Pro·IFEval은 같은 모델의 이전 빌드(expert 모두 4비트 이상)에서 측정했습니다. 지금 모델과 원본의 차이(KL)는 한국어 0.048 · 영어 0.029 · 코드 0.012입니다.
-- 더 긴 문맥은 메모리가 큰 Mac에서 가능합니다(추정): 256K는 36 GB, 512K는 48 GB, 1M은 64 GB 이상.
+- 더 긴 문맥은 메모리가 큰 Mac에서 가능합니다(추정): 512K는 36 GB, 1M은 48 GB 이상.
 
 </details>
 
-**Linux · NVIDIA (Jetson Thor, RTX)에서도 실행됩니다:** [docs/cuda.md](docs/cuda.md)
-
-[서버·CLI](docs/server.md) · [API·연결](docs/api.md) · [소스에서 빌드](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · 만든 사람: [guswns531](https://github.com/guswns531) · 모델: Qwen 팀 · Claude (Anthropic)의 도움을 받아 개발
+[서버·CLI](docs/server.md) · [Linux·NVIDIA](docs/cuda.md) · [API·연결](docs/api.md) · [소스에서 빌드](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · 만든 사람: [guswns531](https://github.com/guswns531) · 모델: Qwen 팀 · Claude (Anthropic)의 도움을 받아 개발
 
 ---
 
@@ -120,11 +154,12 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
 ### Why Micrinf?
 
-- **Light and fast:** a minimal Rust + Metal runtime · about 22 GB of memory on a 32 GB Apple M5 Mac
-  - about 50 tokens/s (about 30–35 in long sessions, due to heat) · starts in about 5 s
+- **Light and fast:** a minimal runtime written in Rust · 7–38 MB of runtime, a Docker image of about 1 GB (the vLLM image is about 38 GB)
+  - about 50 tokens/s on a 32 GB M5 Mac · starts in about 5 s
+- **Chat and agents at once:** the app chat, Claude Code and its subagents, up to 4 requests together (about 70 tok/s in total on a 32 GB M5 Mac)
+- **Long context, 64K–1M:** grow it without a restart · up to 288K in memory (on a 32 GB M5 Mac) · 512K–1M with an SSD page cache (opt-in)
 - **Tuned for Korean, English and code:** our own tiered quantization on that basis · no language mixing
   - KMMLU-Pro 68.4% / MMLU-Pro 81.0% (thinking off; original 67.8 / 81.2)\*
-- **Long chats:** 64K by default · summarized when long, or grow the context without a restart (up to about 240K on 32 GB)
 - **Chat and dev tools:** chat in the app, or one click to use it as the local AI of Claude Code and Zed
 
 <table>
@@ -139,6 +174,8 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 </table>
 
 ### Getting started
+
+#### Mac
 
 **You need:** Apple M5 or later · 32 GB of memory · macOS 26 · about 42 GB of free disk
 
@@ -163,6 +200,32 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 2. **Get the model** — open the app and follow the prompt to download it (about 42 GB, once).
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
+#### Linux · NVIDIA (Jetson Thor, RTX 30xx or later)
+
+**You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 43 GB of disk — or Jetson Thor (JetPack 7)
+
+- **Docker server (recommended)** — only the server runs in a container (an image of about 1 GB; needs the NVIDIA Container Toolkit). The host's `micrinf` starts and stops it, with the same model folder as the local install.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh -s -- --docker
+  ```
+- **Local install** — installs the `micrinf` command and the server into `~/.micrinf` and downloads the model (no root needed). Chat with `micrinf`, start the server with `micrinf start`.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
+  ```
+- Details: [docs/cuda.md](docs/cuda.md)
+
+### By platform
+
+| | Mac (M5, 32 GB) | Jetson Thor | RTX 3080 (10 GB) |
+|---|---|---|---|
+| Install | app (brew · dmg) | Docker server · local install | Docker server · local install |
+| How it runs | only what is needed in memory, the rest on the SSD | every expert in unified memory | experts in RAM, only those needed in VRAM |
+| Answer speed | about 50 tok/s | about 83 tok/s | about 60–80 tok/s |
+| Requests at once | up to 4 (by priority) | up to 32 (about 230 tok/s in total) | 1 |
+| Largest context | 288K (1M with the SSD) | 256K | 128K |
+
+The v0.2 features (requests at once, SSD context and more) come to the Mac first.
+
 <details>
 <summary><b>Tips (first-launch warning · Claude Code · 4-bit model · terminal command)</b></summary>
 
@@ -172,22 +235,28 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
   claude --settings ~/.micrinf/claude-code.json
   ```
   The first question takes about 20 s while Claude Code's system prompt (about 20K tokens) is read; later ones start in 2–8 s.
-- **4-bit model:** in the app's **Settings › Model**, switch to the [4-bit model](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac) (about 44 GB, about 23.5 GB of memory, up to about 144K context on a 32 GB Mac), slightly closer to the original.
+  Shell commands run in the macOS sandbox without a prompt (writes inside the project, network only to package registries); project edits are accepted, and a command that has to leave the sandbox asks. Auto mode and web search need a Claude model, so they are off.
+- **4-bit model:** in the app's **Settings › Model**, switch to the [4-bit model](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac) (about 44 GB, about 25.5 GB of memory, up to about 160K context on a 32 GB Mac), slightly closer to the original.
 - **The `micrinf` terminal command:** chat `micrinf`, ask once `micrinf -p "question"`, server `micrinf start | stop`, get the model `micrinf download`. Ready after a brew install; after a dmg install, link it once: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
 </details>
 
-### Good to know
+<details>
+<summary><b>Good to know (scope · thinking · requests at once · saved conversations · SSD mode · how it is made)</b></summary>
 
 - **Scope:** text only (no image input); Korean and English.
 - **Thinking mode:** the default is fast, with thinking off. Hard questions are more accurate with thinking on (the app menu, or `/effort high` in the terminal).
-- **One at a time:** requests run in order; if the app, Zed and Claude Code send at once, they wait. The last 4 conversations are kept, so switching between them does not re-read them from the start.
+- **Up to 4 at once:** requests from the app, Zed and Claude Code are answered side by side, up to 4 (the app's **Settings › Requests at once**). The app's chat goes first, and a short question does not wait for a long job to finish. Requests that run together are computed in one pass, so the total speed is higher than one at a time, while each answer is somewhat slower. Requests that start with the same text (such as Claude Code's subagents) share that part's memory.
+- **Saved conversations:** a conversation pushed out by others is moved to the SSD instead of dropped, and recent conversations are saved in `~/.micrinf/kvcache` (up to 4 GB) when the server stops, so they resume after a restart without being read again. Start the server with `MICRINF_PERSIST_KV_GB=0` to turn the saving off.
 - **How it is made:** written in Rust and Apple Metal with only the essentials a personal user needs. Tiered quantization by importance for Korean, English and code (about 3.8 bits per expert weight on average; the other layers INT8), with only what is needed in memory and the rest read from the SSD, gives quality close to the original in little memory. Guards against repetition and language mixing are built in.
+- **Beyond memory (SSD)** (experimental, off by default): on a 32 GB Mac, **Settings › Beyond memory (SSD)** allows 512K and 1M contexts. Part of the context is kept on the SSD (about 5.7 GB of disk at 512K, 11 GB at 1M, deleted when the conversation ends). One request is answered at a time, and reading a long prompt the first time is slow (512K: about 20 minutes, measured; 1M: about 45–55 minutes, estimated). Answers then come at about 20 tok/s at 512K (measured) and about 17–19 tok/s at 1M (estimated), and a follow-up question starts within seconds. Answers look at the parts held in memory, so they can differ slightly from a Mac with enough memory ([docs/server.md](docs/server.md#contexts-beyond-memory-experimental)).
+
+</details>
 
 <details>
 <summary><b>Performance and details</b></summary>
 
-On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s.
+On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s, about 24 GB of memory (64K default, 4 requests at once).
 
 | Accuracy (thinking off, same questions) | Original BF16 | **Micrinf** |
 |---|---|---|
@@ -202,10 +271,8 @@ On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessi
 
 - CRUXEval-O was measured on the current model (official prompt, engine defaults on; the original BF16 with vLLM). Micrinf often works through the code before answering, so 84 answers hit the 128-token limit (the original: 4); with 256 tokens most finish.
 - \* KMMLU-Pro, MMLU-Pro and IFEval were measured on an earlier build of the same model with all experts at 4 bits or more. The current model differs from the original (KL) by 0.048 for Korean, 0.029 for English and 0.012 for code.
-- Longer contexts need more memory (estimates): 256K needs 36 GB, 512K 48 GB, 1M 64 GB or more.
+- Longer contexts need more memory (estimates): 512K needs 36 GB, 1M 48 GB or more.
 
 </details>
 
-**Also runs on Linux · NVIDIA (Jetson Thor, RTX):** [docs/cuda.md](docs/cuda.md)
-
-[Server & CLI](docs/server.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Made by [guswns531](https://github.com/guswns531) · Model by the Qwen team · Developed with assistance from Claude (Anthropic)
+[Server & CLI](docs/server.md) · [Linux · NVIDIA](docs/cuda.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Made by [guswns531](https://github.com/guswns531) · Model by the Qwen team · Developed with assistance from Claude (Anthropic)

@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backend::{End, EndReason, Sampling};
-use crate::engine::{CancelHandle, Job, LoadState, ResizeError, WorkerEvent};
+use crate::engine::{CancelHandle, Job, LoadState, Priority, ResizeError, WorkerEvent};
 use crate::memory::{self, Estimate, Files};
 use crate::server::{api_error, check_auth, AppState, JobGuard};
 
@@ -202,10 +202,15 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "live_tokens": es.live_tokens,
         "memory_bytes": mem.map(|m| m.0),
         "resident_bytes": mem.map(|m| m.1),
-        "memory_estimate_bytes": st.info.memory_estimate.map(|_| context_estimate(&st, st.max_context()).total()),
+        "memory_estimate_bytes": st.info.memory_estimate.map(|_| {
+            let pool = es.kv_pool.map_or_else(|| pool_of(&st, st.max_context()), |p| p.0);
+            context_estimate(&st, pool).total()
+        }),
         "memory_locked_bytes": (st.info.engine == "metal").then(|| micrinf_engine::mlock::stats().total()),
         "thermal_state": crate::model::thermal_state(),
         "last": es.last,
+        "sequences": es.sequences,
+        "kv_pool": es.kv_pool.map(|(cap, used)| serde_json::json!({"capacity": cap, "reserved": used})),
     });
     // Linux: the continuous batching counters, the hardware detected and the CUDA engine's load plan
     #[cfg(not(target_os = "macos"))]
@@ -268,7 +273,18 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let label = req.label.unwrap_or_else(|| "engine".into());
-    let job = Job { req_id, label, ids: req.ids, max_new, sampling, mask: None, events: tx, enqueued: Instant::now() };
+    let priority = crate::server::request_priority(&headers, Priority::Interactive);
+    let job = Job {
+        req_id,
+        priority,
+        label,
+        ids: req.ids,
+        max_new,
+        sampling,
+        mask: None,
+        events: tx,
+        enqueued: Instant::now(),
+    };
     let cancel = match st.engine.submit(job) {
         Ok(c) => c,
         Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", e),
@@ -383,6 +399,15 @@ fn context_estimate(st: &AppState, tokens: usize) -> Estimate {
     memory::estimate(&context_files(st), tokens, st.info.kv_cache, st.info.mtp)
 }
 
+/// The KV pool for a per-request context of `tokens` ([`memory::pool_for`]; the fake engine: the context).
+fn pool_of(st: &AppState, tokens: usize) -> usize {
+    if st.info.engine != "metal" {
+        return tokens.div_ceil(memory::CAP_STEP) * memory::CAP_STEP;
+    }
+    let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
+    memory::pool_for(&context_files(st), tokens, st.info.max_concurrency, kv, mtp, &crate::model::memory_limits())
+}
+
 fn context_files(st: &AppState) -> Files {
     st.info.model_dir.as_deref().map(Files::read).unwrap_or(Files::PUBLISHED)
 }
@@ -437,13 +462,15 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
     }
     let prev = st.max_context();
     let cap = n.div_ceil(memory::CAP_STEP) * memory::CAP_STEP;
+    // the KV pool follows the per-request context (at least 128K with several requests at once)
+    let (pool_prev, pool) = (es.kv_pool.map_or_else(|| pool_of(&st, prev), |p| p.0), pool_of(&st, cap));
     // growing only: shrinking never needs more memory than the engine already holds
-    if let (false, true, Some((_, budget))) = (st.info.skip_checks, cap > prev, context_budget()) {
+    if let (false, true, Some((_, budget))) = (st.info.skip_checks, pool > pool_prev, context_budget()) {
         let files = context_files(&st);
         let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
-        let peak = memory::resize_peak(&files, prev, cap, kv, mtp);
+        let peak = memory::resize_peak(&files, pool_prev, pool, kv, mtp);
         if peak > budget {
-            let fits = memory::max_resize_context(&files, prev, kv, mtp, budget);
+            let fits = memory::max_resize_context(&files, pool_prev, kv, mtp, budget);
             let msg = format!(
                 "{cap} tokens need {:.1} GB of GPU memory while resizing, {} has {:.1} GB for the engine (GPU \
                  working set minus {:.1} GB for other apps); the largest context that fits is {fits}",
@@ -460,13 +487,14 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
     let t0 = Instant::now();
     // requests validated meanwhile see the smaller of the two sizes
     st.set_max_context(prev.min(cap));
-    match st.engine.resize(cap).await {
+    match st.engine.resize(pool).await {
         Ok(r) => {
-            st.set_max_context(r.capacity);
+            let cap = cap.min(r.capacity);
+            st.set_max_context(cap);
             if let Some(dir) = &st.info.state_dir {
                 match crate::daemon::read_server_file(dir) {
                     Some(mut f) if f.pid == std::process::id() => {
-                        f.max_context = r.capacity;
+                        f.max_context = cap;
                         if let Err(e) = crate::daemon::write_server_file(dir, &f) {
                             tracing::warn!("server file not updated: {e:#}");
                         }
@@ -474,7 +502,7 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
                     _ => {}
                 }
             }
-            Json(json!({"max_context": r.capacity, "previous": prev, "kept_tokens": r.kept,
+            Json(json!({"max_context": cap, "kv_pool": r.capacity, "previous": prev, "kept_tokens": r.kept,
                         "seconds": t0.elapsed().as_secs_f64()}))
             .into_response()
         }
@@ -512,17 +540,20 @@ pub async fn context_plan(
     let files = context_files(&st);
     let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
     let cur = st.max_context();
-    let now = memory::estimate(&files, cur, kv, mtp);
+    let cur_pool = pool_of(&st, cur);
+    let now = memory::estimate(&files, cur_pool, kv, mtp);
     let lim = context_budget();
     let budget = lim.map(|l| l.1);
     let candidates: Vec<Value> = sizes
         .iter()
         .map(|&n| {
-            let e = memory::estimate(&files, n, kv, mtp);
-            let peak = memory::resize_peak(&files, cur, n, kv, mtp);
-            json!({"max_context": e.capacity, "total_bytes": e.total(), "gpu_bytes": e.gpu(),
+            let cap = n.div_ceil(memory::CAP_STEP) * memory::CAP_STEP;
+            let pool = pool_of(&st, cap);
+            let e = memory::estimate(&files, pool, kv, mtp);
+            let peak = memory::resize_peak(&files, cur_pool, pool, kv, mtp);
+            json!({"max_context": cap, "kv_pool": pool, "total_bytes": e.total(), "gpu_bytes": e.gpu(),
                    "extra_bytes": e.total() as i64 - now.total() as i64, "peak_bytes": peak,
-                   "fits": budget.is_none_or(|b| peak <= b), "current": e.capacity == now.capacity})
+                   "fits": budget.is_none_or(|b| peak <= b), "current": cap == cur.div_ceil(memory::CAP_STEP) * memory::CAP_STEP})
         })
         .collect();
     Json(json!({
@@ -535,7 +566,7 @@ pub async fn context_plan(
         "gpu_bytes": now.gpu(),
         "working_set_bytes": lim.map(|l| l.0),
         "available_bytes": budget,
-        "max_context_fits": budget.map(|b| memory::max_resize_context(&files, cur, kv, mtp, b)),
+        "max_context_fits": budget.map(|b| memory::max_resize_context(&files, cur_pool, kv, mtp, b)),
         "max_context_fits_restart": budget.map(|b| memory::max_fitting_context(&files, kv, mtp, b)),
         "candidates": candidates,
     }))

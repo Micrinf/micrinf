@@ -1,0 +1,20 @@
+[package]
+name = "micrinf-engine-cuda"
+description = "Qwen4-35B-A3B inference engine on CUDA (driver API) for NVIDIA Jetson Thor and RTX GPUs (kernels compiled with nvcc at build time, embedded as a fatbin)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# Linux only: on other targets (the macOS build of the workspace) the crate is empty
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+serde_json = "1.0.157"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

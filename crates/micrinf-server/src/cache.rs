@@ -238,6 +238,10 @@ pub struct StateCache {
     text: Option<TextMatch>,
     /// KV capacity in tokens (a text match must leave room for a generated token)
     capacity: usize,
+    /// prefix of the slot / checkpoint names (one cache per backend sequence: names stay unique)
+    prefix: String,
+    /// the backend's snap holds its KV rows (a host copy); false: recurrent state only, its rows are the KV buffers'
+    snap_rows: bool,
 }
 
 fn is_proper_prefix(pre: &[u32], ids: &[u32]) -> bool {
@@ -282,7 +286,98 @@ impl StateCache {
             log_prompts: false,
             text: None,
             capacity: usize::MAX,
+            prefix: String::new(),
+            snap_rows: true,
         }
+    }
+
+    /// The cache of backend sequence `i` of `n`: this one's settings with nothing cached, names prefixed with the
+    /// sequence, the slots and the checkpoint memory divided between the sequences.
+    pub fn for_sequence(&self, i: usize, n: usize) -> StateCache {
+        // slots divided between the sequences (at least one each when there are any)
+        let slots = if n > 1 && self.max_slots > 0 { self.max_slots.div_ceil(n) } else { self.max_slots };
+        let mut c = StateCache::new(slots, self.save_min_tokens);
+        c.cp = self.cp.clone().map(|mut cfg| {
+            cfg.max_bytes /= n.max(1) as u64;
+            cfg
+        });
+        c.decoder = self.decoder.clone();
+        c.log_prompts = self.log_prompts;
+        c.text = self.text.clone();
+        c.capacity = self.capacity;
+        c.prefix = if n > 1 { format!("q{i}.") } else { String::new() };
+        // with several sequences the backend keeps light snaps (micrinf-engine backend.rs `take_snap`)
+        c.snap_rows = n == 1;
+        c
+    }
+
+    /// Prompt tokens a plan for `ids` would reuse (exact token match; no bookkeeping changes).
+    pub fn reusable(&self, ids: &[u32]) -> usize {
+        let mut best = 0;
+        if let Some(l) = self.live.as_ref().filter(|l| !l.is_empty() && is_proper_prefix(l, ids)) {
+            best = l.len();
+        }
+        if let Some(s) = self.snap.as_ref().filter(|s| !s.is_empty() && is_proper_prefix(s, ids) && self.snap_usable(s))
+        {
+            best = best.max(s.len());
+        }
+        for slot in &self.slots {
+            if is_proper_prefix(&slot.ids, ids) {
+                best = best.max(slot.ids.len());
+            }
+        }
+        for cp in &self.checkpoints {
+            if cp.ids.len() > best && is_proper_prefix(&cp.ids, ids) && self.kv_source(&cp.ids, None).is_some() {
+                best = cp.ids.len();
+            }
+        }
+        // a text match (a non-canonical reply sent back as text) counts too
+        if let Some((n, ..)) = self.text_best(ids, best) {
+            best = best.max(n);
+        }
+        best
+    }
+
+    /// The longest checkpoint whose tokens are a proper prefix of `ids` and whose KV rows this cache's backend
+    /// sequence still holds (another sequence can copy them: `KvSource::Seq`): (name, its tokens).
+    pub fn shared_checkpoint(&self, ids: &[u32]) -> Option<(String, Vec<u32>)> {
+        self.checkpoints
+            .iter()
+            .filter(|c| is_proper_prefix(&c.ids, ids) && starts_with(&self.kv, &c.ids))
+            .max_by_key(|c| c.ids.len())
+            .map(|c| (c.name.clone(), c.ids.clone()))
+    }
+
+    /// A checkpoint the running generation of prompt `ids` just saved (its prefill is still running): recorded now,
+    /// so another sequence can start from it. `checkpoints_saved` at the end does not add it twice.
+    pub fn checkpoint_saved_now(&mut self, ids: &[u32], name: &str, bytes: u64) {
+        let Some(&(at, _)) = self.pending.iter().find(|p| p.1 == name) else { return };
+        if at < ids.len() && self.cp.is_some() && !self.checkpoints.iter().any(|c| c.name == name) {
+            self.checkpoints.push(Checkpoint { name: name.to_string(), ids: ids[..at].to_vec(), bytes });
+        }
+    }
+
+    /// The longest checkpoint that is a proper prefix of `ids` and satisfies `ok` (no KV-row check: the caller knows
+    /// which rows the sequence holds).
+    pub fn checkpoint_where(&self, ids: &[u32], ok: impl Fn(&[u32]) -> bool) -> Option<(String, Vec<u32>)> {
+        self.checkpoints
+            .iter()
+            .filter(|c| is_proper_prefix(&c.ids, ids) && ok(&c.ids))
+            .max_by_key(|c| c.ids.len())
+            .map(|c| (c.name.clone(), c.ids.clone()))
+    }
+
+    /// The backend sequence now holds `ids` (state and KV rows), e.g. a checkpoint restored over rows copied from
+    /// another sequence; snap is gone.
+    pub fn adopt(&mut self, ids: &[u32]) {
+        self.live = Some(ids.to_vec());
+        self.kv = ids.to_vec();
+        self.snap = None;
+    }
+
+    /// Tokens the live state holds (0 when unknown).
+    pub fn live_len(&self) -> usize {
+        self.live.as_ref().map_or(0, |l| l.len())
     }
 
     /// The backend's KV capacity: a text match whose prompt leaves no room for a generated token is not used (the
@@ -349,10 +444,15 @@ impl StateCache {
         {
             return Some(KvSource::Slot(s.name.clone()));
         }
-        if self.snap.as_deref().map(|s| starts_with(s, ids)).unwrap_or(false) {
+        if self.snap_rows && self.snap.as_deref().map(|s| starts_with(s, ids)).unwrap_or(false) {
             return Some(KvSource::Snap);
         }
         None
+    }
+
+    /// Snap is usable: it holds its KV rows, or (a light snap) the KV buffers still hold them.
+    fn snap_usable(&self, s: &[u32]) -> bool {
+        self.snap_rows || starts_with(&self.kv, s)
     }
 
     /// Decide how to serve `ids` and update the bookkeeping as if all ops succeed (on failure call `lost_all`
@@ -365,7 +465,7 @@ impl StateCache {
             }
         }
         if let Some(s) = &self.snap {
-            if !s.is_empty() && s.len() > best.0 && is_proper_prefix(s, ids) {
+            if !s.is_empty() && s.len() > best.0 && is_proper_prefix(s, ids) && self.snap_usable(s) {
                 best = (s.len(), Base::Snap);
             }
         }
@@ -414,7 +514,7 @@ impl StateCache {
                     }
                     if self.slots.len() < self.max_slots {
                         self.counter += 1;
-                        let name = format!("s{}", self.counter);
+                        let name = format!("{}s{}", self.prefix, self.counter);
                         ops.push(Op::Save(name.clone()));
                         self.slots.push(Slot { name, ids: live });
                     }
@@ -473,7 +573,7 @@ impl StateCache {
         let tm = self.text.as_ref()?;
         let mut cands: Vec<(Base, &[u32])> = Vec::new();
         cands.extend(self.live.as_deref().map(|l| (Base::Live, l)));
-        cands.extend(self.snap.as_deref().map(|s| (Base::Snap, s)));
+        cands.extend(self.snap.as_deref().filter(|s| self.snap_usable(s)).map(|s| (Base::Snap, s)));
         cands.extend(self.slots.iter().rev().map(|s| (Base::Slot(s.name.clone()), s.ids.as_slice())));
         cands.extend(self.checkpoints.iter().rev().map(|c| (Base::Checkpoint(c.name.clone()), c.ids.as_slice())));
         cands.retain(|(_, c)| c.len() > exact && !is_proper_prefix(c, ids));
@@ -527,7 +627,7 @@ impl StateCache {
                 continue;
             }
             self.cp_counter += 1;
-            let name = format!("c{}", self.cp_counter);
+            let name = format!("{}c{}", self.prefix, self.cp_counter);
             out.push((p - reused, name.clone()));
             self.pending.push((p, name));
         }
@@ -543,7 +643,10 @@ impl StateCache {
         for (name, bytes) in saved {
             match pending.iter().find(|p| p.1 == *name) {
                 Some(&(at, _)) if at < ids.len() && self.cp.is_some() => {
-                    self.checkpoints.push(Checkpoint { name: name.clone(), ids: ids[..at].to_vec(), bytes: *bytes })
+                    // (already recorded when it was saved: `checkpoint_saved_now`)
+                    if !self.checkpoints.iter().any(|c| c.name == *name) {
+                        self.checkpoints.push(Checkpoint { name: name.clone(), ids: ids[..at].to_vec(), bytes: *bytes })
+                    }
                 }
                 _ => drop.push(name.clone()),
             }
@@ -736,6 +839,32 @@ mod tests {
         let p3 = cat(&[&p2, &[77, 78]]);
         let plan = c.plan(&p3);
         assert_eq!((plan.base, plan.from, plan.reused, plan.ops), (Base::Snap, From::Snap, p2.len(), vec![]));
+    }
+
+    /// With several sequences the snap holds no KV rows: it serves only while the KV buffers still hold its tokens,
+    /// and names carry the sequence.
+    #[test]
+    fn light_snap_needs_the_rows() {
+        let base = StateCache::new(4, 10);
+        let mut c = base.for_sequence(1, 2);
+        let p1 = seq(0, 50);
+        c.plan(&p1);
+        c.after_gen(&p1, &[900, 901, 248046], Some(52));
+        // a non-canonical reply: snap (rows still in the KV buffers)
+        let p2 = cat(&[&p1, &[77, 78]]);
+        let plan = c.plan(&p2);
+        assert_eq!((plan.base, plan.reused), (Base::Snap, 50));
+        c.after_gen(&p2, &[5, 248046], Some(53));
+        // another conversation overwrites the rows; then the first one's snap is no longer usable
+        let other = seq(5000, 40);
+        let plan = c.plan(&other);
+        assert_eq!(plan.base, Base::Reset);
+        c.after_gen(&other, &[1, 248046], Some(41));
+        let back = cat(&[&p2, &[66]]);
+        let plan = c.plan(&back);
+        assert_ne!(plan.base, Base::Snap);
+        assert!(c.slot_names().iter().all(|n| n.starts_with("q1.")), "{:?}", c.slot_names());
+        assert_eq!(base.for_sequence(0, 1).prefix, "");
     }
 
     #[test]

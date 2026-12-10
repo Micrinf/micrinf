@@ -12,7 +12,7 @@ tools/bundle-macos-app.sh             # target/Micrinf.app (--dmg: also target/M
 cp -R target/Micrinf.app /Applications/   # install your build
 ```
 
-The workspace: `crates/micrinf-engine` (the Metal engine; all kernels in `crates/micrinf-engine/kernels/`),
+The workspace: `crates/engine/metal` (the Metal engine; all kernels in `crates/engine/metal/kernels/`),
 `crates/micrinf-server` (HTTP APIs and the daemon), `crates/micrinf` (the `micrinf` CLI), `crates/micrinf-app` (the
 Mac app). See [docs/server.md](docs/server.md) and [docs/api.md](docs/api.md).
 

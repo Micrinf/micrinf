@@ -467,7 +467,7 @@ fn status_lines(dir: &Path) -> (String, bool) {
         st.push_str(&format!(" · {queued} queued"));
     }
     lines.push(format!(
-        "state {st} · up {} · {} requests · thermal {}",
+        "state {st} · up {} · {} requests served · thermal {}",
         fmt_duration(get("uptime_s").as_f64().unwrap_or(0.0)),
         get("requests").as_u64().unwrap_or(0),
         get("thermal_state").as_str().unwrap_or("?")
@@ -484,6 +484,34 @@ fn status_lines(dir: &Path) -> (String, bool) {
         get("max_context").as_u64().unwrap_or(0),
         get("slots").as_u64().unwrap_or(0)
     ));
+    // active requests (more than one sequence: --max-concurrency)
+    if let Some(seqs) = get("sequences").as_array().filter(|a| a.len() > 1) {
+        let busy: Vec<&Value> =
+            seqs.iter().filter(|q| q.get("state").and_then(|s| s.as_str()).is_some_and(|s| s != "idle")).collect();
+        lines.push(format!("active requests {} of {}", busy.len(), seqs.len()));
+        for q in busy {
+            let n = |k: &str| q.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+            let state = q.get("state").and_then(|v| v.as_str()).unwrap_or("?");
+            // how far the prompt is read while it is (blocked: waiting for KV room)
+            let progress = match state {
+                "prefill" if n("prompt_tokens") > 0 => {
+                    format!(" {}%", ((n("reused_tokens") + n("prefilled_tokens")) * 100 / n("prompt_tokens")).min(100))
+                }
+                "blocked" => " (waiting for memory)".to_string(),
+                _ => String::new(),
+            };
+            lines.push(format!(
+                "  seq {} · req#{} [{}] {} · {state}{progress} · prompt {} ({} reused) · {} generated",
+                n("seq"),
+                n("req_id"),
+                q.get("label").and_then(|v| v.as_str()).unwrap_or("-"),
+                q.get("priority").and_then(|v| v.as_str()).unwrap_or("-"),
+                n("prompt_tokens"),
+                n("reused_tokens"),
+                n("gen_tokens"),
+            ));
+        }
+    }
     let last = get("last");
     if let Some(g) = last.get("gen_tokens").and_then(|g| g.as_u64()) {
         let f = |k: &str| last.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);

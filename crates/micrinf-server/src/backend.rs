@@ -24,6 +24,8 @@ pub enum KvSource {
     Slot(String),
     /// from snap (the last prompt)
     Snap,
+    /// copied from backend sequence `n` (its KV rows hold the checkpoint's tokens; `Backend::select`)
+    Seq(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +94,59 @@ pub enum GenEvent {
     Token(u32),
     /// prefill progress (done, total)
     Progress(usize, usize),
+    /// a checkpoint was saved during the prefill (name, host bytes; also reported by `take_checkpoints`)
+    Checkpoint(String, u64),
+}
+
+/// What a `Backend::run` call ended with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOut {
+    /// the quota is used up (or the yield flag was set): the generation continues with the next call
+    Yield,
+    /// the KV pool has no room for the next work unit: the sequence needs `need` rows
+    Blocked { need: usize },
+    /// the generation ended
+    Done(End),
+}
+
+/// Work one `Backend::run` call may do.
+#[cfg(target_os = "macos")]
+pub use micrinf_engine::backend::Quota;
+
+/// Work one `Backend::run` call may do (the Metal engine's `Quota`; the CUDA engine has no stepwise generation, the
+/// scheduler only drives the fake backend with it).
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, Default)]
+pub struct Quota {
+    /// work units (prefill chunk, decode step, MTP cycle) before returning; 0: until the generation ends
+    pub units: usize,
+    /// rows per prefill chunk in this call (0: the engine's chunk)
+    pub prefill_rows: usize,
+    /// return at the next unit boundary once set (checked after every unit; not cleared)
+    pub yield_flag: Option<Arc<AtomicBool>>,
+    /// end the generation now (`EndReason::Cancelled`; the state stays consistent as after a cancel flag)
+    pub cancel: bool,
+}
+
+/// KV pool occupancy: capacity and, per sequence, (rows reserved, tokens in use).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PoolStatus {
+    pub capacity: usize,
+    pub seqs: Vec<(usize, usize)>,
+    /// free rows, when the backend knows them (a paged pool: rows shared by several sequences count once)
+    pub free: Option<usize>,
+    /// rows of pages shared by several sequences (counted once)
+    pub shared: usize,
+}
+
+impl PoolStatus {
+    /// Rows in use: capacity - free, else the sum of the sequences' reservations.
+    pub fn reserved(&self) -> usize {
+        match self.free {
+            Some(f) => self.capacity.saturating_sub(f),
+            None => self.seqs.iter().map(|s| s.0).sum(),
+        }
+    }
 }
 
 /// A request for a backend's continuous batching (`Backend::submit`): the whole prompt (no prefix cache), its own
@@ -131,6 +186,10 @@ pub struct BatchStatus {
 pub type BatchStatusFn = Arc<dyn Fn() -> BatchStatus + Send + Sync>;
 
 /// A model that keeps decoding state between calls (live / snap / named slots).
+///
+/// Several sequences (`sequences() > 1`, each with its own live / snap) and stepwise generation (`start` + `run`
+/// in work units: a prefill chunk, a decode step or an MTP cycle) let the worker interleave requests
+/// (crate::engine). The other calls act on the sequence chosen with `select`.
 pub trait Backend: Send {
     /// Continuous batching: Some(counters) when the backend serves `submit` (several sequences decoded together)
     /// instead of `generate`. Called once after the backend started.
@@ -193,6 +252,68 @@ pub trait Backend: Send {
     fn resize(&mut self, _tokens: usize) -> Result<Resized> {
         bail!("this backend cannot change its context size")
     }
+    /// Sequences (conversations held at once, each with its own live / snap).
+    fn sequences(&self) -> usize {
+        1
+    }
+    /// `start` / `run` are supported.
+    fn stepwise(&self) -> bool {
+        false
+    }
+    /// The sequence the other calls act on.
+    fn select(&mut self, seq: usize) -> Result<()> {
+        if seq == 0 {
+            Ok(())
+        } else {
+            bail!("this backend has one sequence")
+        }
+    }
+    /// As `generate`, without doing the work: `run` does it (the mask and checkpoints set before are taken).
+    fn start(&mut self, _from: From, _ids: &[u32], _max_new: u32, _sampling: &Sampling) -> Result<()> {
+        bail!("this backend has no stepwise generation")
+    }
+    /// Work units of sequence `seq`'s generation within `quota`.
+    fn run(&mut self, _seq: usize, _quota: Quota, _on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
+        bail!("this backend has no stepwise generation")
+    }
+    /// Makes the selected sequence's KV hold `tokens` rows; false: no room in the KV pool.
+    fn reserve(&mut self, _tokens: usize) -> Result<bool> {
+        Ok(true)
+    }
+    /// Frees the selected sequence's KV (live = snap = empty).
+    fn release(&mut self) -> Result<()> {
+        self.reset()
+    }
+    /// Hook for SSD-tiered KV (track E): moves the selected sequence's KV out of the pool (to the SSD) keeping its
+    /// state, so its conversation continues without a prefill once it is brought back (by the backend, on the next
+    /// `reserve` / `start` of the sequence). Its pool rows must be free afterwards (`pool` reports 0 for it). Ok(false):
+    /// not supported (the scheduler then calls `release`).
+    fn swap_out(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Persistent prefix cache: saves the selected sequence's conversation (KV rows + state) under `path` (files
+    /// `path.*`). Ok(None): not supported or nothing to save.
+    fn persist(&mut self, _path: &std::path::Path) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Loads a conversation saved by `persist` into the selected sequence: its position, or None (not supported,
+    /// no room, or saved by another configuration).
+    fn load_persisted(&mut self, _path: &std::path::Path) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// KV pool occupancy (None: not reported).
+    fn pool(&self) -> Option<PoolStatus> {
+        None
+    }
+    /// Merged decode passes (`run_merged`) are supported.
+    fn merged(&self) -> bool {
+        false
+    }
+    /// One merged decode pass over the generations of `seqs` (2..=4, each decoding, not constrained): every sequence
+    /// gets one token, as its own decode step would give it. Per sequence: Yield / Blocked / Done.
+    fn run_merged(&mut self, _seqs: &[usize], _on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
+        bail!("this backend has no merged passes")
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -213,6 +334,9 @@ pub struct MetalEngine(micrinf_engine::backend::MetalBackend, Option<Box<dyn Tok
 struct CheckpointState {
     next: Vec<(usize, String)>,
     saved: Vec<(String, u64)>,
+    /// selected sequence, and the checkpoints each sequence's running generation may save (freed if it fails)
+    sel: usize,
+    running: std::collections::HashMap<usize, Vec<String>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -235,27 +359,14 @@ impl Backend for MetalEngine {
         on_event: &mut dyn FnMut(GenEvent),
     ) -> Result<End> {
         use micrinf_engine::backend as mb;
-        let from = match from {
-            From::Live => mb::From::Live,
-            From::Snap => mb::From::Snap,
-        };
-        let s = mb::Sampling {
-            temperature: s.temperature,
-            top_p: s.top_p,
-            top_k: s.top_k,
-            presence_penalty: s.presence_penalty,
-            script_penalty: s.script_penalty,
-            ban: s.ban.clone(),
-            repeat: s.repeat,
-            seed: s.seed,
-        };
         let cps = std::mem::take(&mut self.2.next);
         self.2.saved.clear();
         let names: Vec<String> = cps.iter().map(|c| c.1.clone()).collect();
-        let r = self.0.generate_with(from, ids, max_new, &s, self.1.take(), cps, &mut |ev| {
+        let r = self.0.generate_with(mb_from(from), ids, max_new, &mb_sampling(s), self.1.take(), cps, &mut |ev| {
             on_event(match ev {
                 mb::GenEvent::Token(t) => GenEvent::Token(t),
                 mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+                mb::GenEvent::Checkpoint(n, b) => GenEvent::Checkpoint(n, b),
             })
         });
         let e = match r {
@@ -269,20 +380,7 @@ impl Backend for MetalEngine {
             }
         };
         self.2.saved = e.checkpoints.clone();
-        let reason = match e.reason {
-            mb::EndReason::Eos => EndReason::Eos,
-            mb::EndReason::Length => EndReason::Length,
-            mb::EndReason::Cancelled => EndReason::Cancelled,
-            mb::EndReason::Loop => EndReason::Loop,
-        };
-        Ok(End {
-            reason,
-            n_prompt: e.n_prompt,
-            n_gen: e.n_gen,
-            prefill_s: e.prefill_s,
-            decode_s: e.decode_s,
-            context: e.context,
-        })
+        Ok(end_of(e))
     }
     fn save(&mut self, n: &str) -> Result<()> {
         self.0.save(n).map_err(|e| anyhow!("metal engine: {e}"))
@@ -313,6 +411,7 @@ impl Backend for MetalEngine {
             KvSource::Live => K::Live,
             KvSource::Slot(n) => K::Slot(n),
             KvSource::Snap => K::Snap,
+            KvSource::Seq(n) => K::Seq(n),
         };
         self.0.load_checkpoint(name, kv).map_err(|e| anyhow!("metal engine: {e}"))
     }
@@ -323,6 +422,160 @@ impl Backend for MetalEngine {
         let r = self.0.resize(tokens).map_err(|e| anyhow!("metal engine: {e}"))?;
         Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
     }
+    fn sequences(&self) -> usize {
+        self.0.seqs()
+    }
+    fn stepwise(&self) -> bool {
+        true
+    }
+    fn select(&mut self, seq: usize) -> Result<()> {
+        self.0.select(seq).map_err(|e| anyhow!("metal engine: {e}"))?;
+        self.2.sel = seq;
+        Ok(())
+    }
+    fn start(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling) -> Result<()> {
+        let cps = std::mem::take(&mut self.2.next);
+        self.2.saved.clear();
+        self.2.running.insert(self.2.sel, cps.iter().map(|c| c.1.clone()).collect());
+        self.0
+            .start(mb_from(from), ids, max_new, &mb_sampling(s), self.1.take(), cps)
+            .map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn run(&mut self, seq: usize, quota: Quota, on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
+        use micrinf_engine::backend as mb;
+        let r = self.0.run(seq, quota, &mut |ev| {
+            on_event(match ev {
+                mb::GenEvent::Token(t) => GenEvent::Token(t),
+                mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+                mb::GenEvent::Checkpoint(n, b) => GenEvent::Checkpoint(n, b),
+            })
+        });
+        let r = match r {
+            Ok(r) => r,
+            Err(err) => {
+                // checkpoints saved before the failure are not reported: free them
+                for n in self.2.running.remove(&seq).unwrap_or_default() {
+                    let _ = self.0.drop_slot(&n);
+                }
+                return Err(anyhow!("metal engine: {err}"));
+            }
+        };
+        Ok(match r {
+            mb::RunOut::Yield => RunOut::Yield,
+            mb::RunOut::Blocked { need } => RunOut::Blocked { need },
+            mb::RunOut::Done(e) => {
+                self.2.running.remove(&seq);
+                self.2.saved = e.checkpoints.clone();
+                RunOut::Done(end_of(e))
+            }
+        })
+    }
+    fn reserve(&mut self, tokens: usize) -> Result<bool> {
+        self.0.reserve(tokens).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn release(&mut self) -> Result<()> {
+        self.0.release().map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn swap_out(&mut self) -> Result<bool> {
+        self.0.swap_out().map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
+        self.0.persist(path).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn load_persisted(&mut self, path: &std::path::Path) -> Result<Option<usize>> {
+        self.0.load_persisted(path).map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn merged(&self) -> bool {
+        // MICRINF_MERGED=0: interleaved single-sequence steps only (A/B measurements)
+        std::env::var("MICRINF_MERGED").map_or(true, |v| v != "0")
+    }
+    fn run_merged(&mut self, seqs: &[usize], on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
+        use micrinf_engine::backend as mb;
+        let r = self.0.run_merged(seqs, &mut |q, ev| {
+            on_event(
+                q,
+                match ev {
+                    mb::GenEvent::Token(t) => GenEvent::Token(t),
+                    mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+                    mb::GenEvent::Checkpoint(n, b) => GenEvent::Checkpoint(n, b),
+                },
+            )
+        });
+        let r = match r {
+            Ok(r) => r,
+            Err(err) => {
+                for q in seqs {
+                    for n in self.2.running.remove(q).unwrap_or_default() {
+                        let _ = self.0.drop_slot(&n);
+                    }
+                }
+                return Err(anyhow!("metal engine: {err}"));
+            }
+        };
+        Ok(seqs
+            .iter()
+            .zip(r)
+            .map(|(q, o)| match o {
+                mb::RunOut::Yield => RunOut::Yield,
+                mb::RunOut::Blocked { need } => RunOut::Blocked { need },
+                mb::RunOut::Done(e) => {
+                    self.2.running.remove(q);
+                    self.2.saved = e.checkpoints.clone();
+                    RunOut::Done(end_of(e))
+                }
+            })
+            .collect())
+    }
+    fn pool(&self) -> Option<PoolStatus> {
+        let p = self.0.pool().ok()?;
+        Some(PoolStatus {
+            capacity: p.capacity,
+            seqs: p.seqs.iter().map(|(r, u)| (r.len, *u)).collect(),
+            free: Some(p.free_rows),
+            shared: p.shared_rows,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mb_from(from: From) -> micrinf_engine::backend::From {
+    match from {
+        From::Live => micrinf_engine::backend::From::Live,
+        From::Snap => micrinf_engine::backend::From::Snap,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mb_sampling(s: &Sampling) -> micrinf_engine::backend::Sampling {
+    micrinf_engine::backend::Sampling {
+        temperature: s.temperature,
+        top_p: s.top_p,
+        top_k: s.top_k,
+        presence_penalty: s.presence_penalty,
+        script_penalty: s.script_penalty,
+        ban: s.ban.clone(),
+        repeat: s.repeat,
+        seed: s.seed,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn end_of(e: micrinf_engine::backend::End) -> End {
+    use micrinf_engine::backend as mb;
+    let reason = match e.reason {
+        mb::EndReason::Eos => EndReason::Eos,
+        mb::EndReason::Length => EndReason::Length,
+        mb::EndReason::Cancelled => EndReason::Cancelled,
+        mb::EndReason::Loop => EndReason::Loop,
+    };
+    End {
+        reason,
+        n_prompt: e.n_prompt,
+        n_gen: e.n_gen,
+        prefill_s: e.prefill_s,
+        decode_s: e.decode_s,
+        context: e.context,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -331,24 +584,24 @@ impl Backend for MetalEngine {
 /// and `set_checkpoints` keep the trait's defaults (structured-output requests fail; the prefix cache runs without
 /// checkpoints).
 #[cfg(not(target_os = "macos"))]
-pub struct CudaEngine(micrinf_cuda::backend::CudaBackend, Option<Arc<micrinf_cuda::backend::BatchStats>>);
+pub struct CudaEngine(micrinf_engine_cuda::backend::CudaBackend, Option<Arc<micrinf_engine_cuda::backend::BatchStats>>);
 
 #[cfg(not(target_os = "macos"))]
 impl CudaEngine {
     /// Loads the model (expert records, dense arena, n-gram tiers) on the engine thread; returns when ready.
-    pub fn spawn(opts: micrinf_cuda::engine::EngineOpts) -> Result<Self> {
-        let b = micrinf_cuda::backend::CudaBackend::spawn(opts).map_err(|e| anyhow!("cuda engine: {e}"))?;
+    pub fn spawn(opts: micrinf_engine_cuda::engine::EngineOpts) -> Result<Self> {
+        let b = micrinf_engine_cuda::backend::CudaBackend::spawn(opts).map_err(|e| anyhow!("cuda engine: {e}"))?;
         Ok(CudaEngine(b, None))
     }
 
     /// Loads the model with continuous batching of up to `max_batch` sequences (0 = by the load plan; 1 = the
     /// single-stream path with MTP and the prefix cache) of `slot_context` tokens each (0 = the KV capacity).
     pub fn spawn_batched(
-        opts: micrinf_cuda::engine::EngineOpts,
+        opts: micrinf_engine_cuda::engine::EngineOpts,
         max_batch: usize,
         slot_context: usize,
     ) -> Result<Self> {
-        let (b, st) = micrinf_cuda::backend::CudaBackend::spawn_batched(opts, max_batch, slot_context)
+        let (b, st) = micrinf_engine_cuda::backend::CudaBackend::spawn_batched(opts, max_batch, slot_context)
             .map_err(|e| anyhow!("cuda engine: {e}"))?;
         Ok(CudaEngine(b, st))
     }
@@ -364,7 +617,7 @@ impl Backend for CudaEngine {
         s: &Sampling,
         on_event: &mut dyn FnMut(GenEvent),
     ) -> Result<End> {
-        use micrinf_cuda::backend as cb;
+        use micrinf_engine_cuda::backend as cb;
         let from = match from {
             From::Live => cb::From::Live,
             From::Snap => cb::From::Snap,
@@ -444,7 +697,7 @@ impl Backend for CudaEngine {
         }))
     }
     fn submit(&mut self, j: BatchJob) -> Result<()> {
-        use micrinf_cuda::backend as cb;
+        use micrinf_engine_cuda::backend as cb;
         let s = &j.sampling;
         let sampling = cb::Sampling {
             temperature: s.temperature,

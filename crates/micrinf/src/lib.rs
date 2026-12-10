@@ -3,7 +3,7 @@
 //! `micrinf-server` library.
 // The native engine: Metal on macOS, CUDA elsewhere (see micrinf-server's lib.rs).
 #[cfg(not(target_os = "macos"))]
-extern crate micrinf_cuda as micrinf_engine;
+extern crate micrinf_engine_cuda as micrinf_engine;
 
 pub mod chat;
 pub mod cli;

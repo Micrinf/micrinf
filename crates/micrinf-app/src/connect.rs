@@ -70,6 +70,24 @@ pub fn claude_env(t: &Target) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Claude Code's sandbox and permission settings (`claude --settings` file, next to `env`): shell commands run in
+/// the macOS sandbox (Seatbelt: writes only inside the project, network only to the listed package registries)
+/// without a prompt, edits in the project are accepted, and auto mode is off (its safety check needs a Claude
+/// model). A command that has to leave the sandbox still asks.
+pub fn claude_guard() -> Value {
+    json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": true,
+            "network": {"allowedDomains": [
+                "crates.io", "index.crates.io", "static.crates.io",
+                "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"
+            ]}
+        },
+        "permissions": {"defaultMode": "acceptEdits", "disableAutoMode": "disable"}
+    })
+}
+
 /// `v` as one shell word (single-quoted when it has anything but [A-Za-z0-9_./:@%+=,-]).
 fn shell_word(v: &str) -> String {
     if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c)) {

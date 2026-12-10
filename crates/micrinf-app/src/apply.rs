@@ -4,7 +4,8 @@
 //! - Zed: `~/.config/zed/settings.json`, key `language_models.openai_compatible.micrinf` (and, when asked,
 //!   `agent.default_model.provider` / `.model`).
 //! - Claude Code: never `~/.claude/settings.json` (that would send every Claude Code session to the local model);
-//!   `~/.micrinf/claude-code.json` (`{"env": {...}}`) for `claude --settings ~/.micrinf/claude-code.json`.
+//!   `~/.micrinf/claude-code.json` (`{"env": {...}, "sandbox": {...}, "permissions": {...}}`, see
+//!   `connect::claude_guard`) for `claude --settings ~/.micrinf/claude-code.json`.
 //!
 //! Edits go through `jsonc::set`, which replaces or inserts only that key's text (comments and formatting elsewhere
 //! stay byte for byte). Before writing: a timestamped backup next to the file (`<name>.micrinf-backup-<time>`), the
@@ -107,8 +108,17 @@ pub fn status(p: &Paths, id: &str, t: &Target) -> Value {
             let pinned = s(jsonc::get(&doc, &["env", "ANTHROPIC_CUSTOM_HEADERS"]))
                 .map(|h| h.contains("x-micrinf-effort"))
                 .unwrap_or(false);
+            // the sandbox / permission settings as Micrinf writes them (auto mode off, sandboxed commands allowed)
+            let guard = connect::claude_guard();
+            let guarded = jsonc::get(&doc, &["sandbox"]) == Some(&guard["sandbox"])
+                && jsonc::get(&doc, &["permissions"]) == Some(&guard["permissions"]);
             match url {
-                Some(u) if same && model.as_deref() == Some(t.model.as_str()) && pinned => ("applied", u, false),
+                Some(u) if same && model.as_deref() == Some(t.model.as_str()) && pinned && guarded => {
+                    ("applied", u, false)
+                }
+                Some(u) if same && model.as_deref() == Some(t.model.as_str()) && pinned => {
+                    ("outdated", format!("{u}, sandbox not set"), false)
+                }
                 Some(u) if same && model.as_deref() == Some(t.model.as_str()) => {
                     ("outdated", format!("{u}, effort not pinned"), false)
                 }
@@ -142,9 +152,14 @@ pub fn edited(id: &str, text: &str, t: &Target, make_default: bool) -> Result<St
         CLAUDE => {
             let env: serde_json::Map<String, Value> =
                 connect::claude_env(t).into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-            let doc = json!({"env": env});
+            let guard = connect::claude_guard();
+            let doc = json!({"env": env, "sandbox": guard["sandbox"], "permissions": guard["permissions"]});
             out = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
-            checks = vec![(vec!["env"], doc["env"].clone())];
+            checks = vec![
+                (vec!["env"], doc["env"].clone()),
+                (vec!["sandbox"], doc["sandbox"].clone()),
+                (vec!["permissions"], doc["permissions"].clone()),
+            ];
         }
         _ => return Err(format!("unknown app {id}")),
     }
@@ -405,6 +420,15 @@ mod tests {
         assert_eq!(doc["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8484");
         assert_eq!(doc["env"]["ANTHROPIC_AUTH_TOKEN"], "local");
         assert_eq!(doc["env"]["ANTHROPIC_CUSTOM_HEADERS"], "x-micrinf-effort: low");
+        assert_eq!(doc["sandbox"]["enabled"], true);
+        assert_eq!(doc["sandbox"]["autoAllowBashIfSandboxed"], true);
+        assert_eq!(doc["permissions"]["disableAutoMode"], "disable");
+        // a file from before the sandbox settings: outdated until applied again
+        let mut nosb = doc.clone();
+        nosb.as_object_mut().unwrap().remove("sandbox");
+        std::fs::write(&p.claude, serde_json::to_string(&nosb).unwrap()).unwrap();
+        assert_eq!(status(&p, CLAUDE, &target(8484))["state"], "outdated");
+        std::fs::write(&p.claude, &a.written).unwrap();
         // a file from before the effort pin: outdated until applied again
         let mut old = doc.clone();
         old["env"].as_object_mut().unwrap().remove("ANTHROPIC_CUSTOM_HEADERS");

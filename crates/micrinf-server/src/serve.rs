@@ -115,6 +115,14 @@ pub struct ServeArgs {
     /// max_tokens when a request has none
     #[arg(long, default_value_t = 32768)]
     pub default_max_tokens: u32,
+    /// Requests served at once, 1..4: each holds a sequence of the engine (its own conversation state) and their work
+    /// is interleaved (prefill chunks, decode steps) by priority (x-micrinf-priority: interactive | main | side);
+    /// the KV capacity (--max-context) is shared by them. More requests wait in the queue
+    #[arg(long, default_value_t = DEFAULT_CONCURRENCY, value_parser = clap::value_parser!(u16).range(1..=4))]
+    pub max_concurrency: u16,
+    /// Prefill chunk rows while other requests run (smaller: they stall less; larger: faster prefill)
+    #[arg(long, default_value_t = 512)]
+    pub interleave_rows: usize,
     /// Number of saved conversation states (LRU; each conversation's prefix stays warm)
     #[arg(long, default_value_t = 4)]
     pub slots: usize,
@@ -150,6 +158,12 @@ pub struct ServeArgs {
     /// State directory (server.json, server.log); default $MICRINF_STATE_DIR or ~/.micrinf
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// Contexts beyond what fits in memory (opt-in, experimental): "ssd" keeps the attention KV of a conversation that
+    /// does not fit the RAM pool in a file on the SSD (next to the state dir, or $TMPDIR with --no-state-file) and
+    /// decodes with the pages it needs in RAM (approximate: each step attends to the best resident tokens). One
+    /// request at a time; --max-context up to 1048576. Needs free disk space: ~11 GB per 1M tokens, plus 3 GB kept free
+    #[arg(long, default_value = "off", value_parser = ["off", "ssd"])]
+    pub kv_tier: String,
     /// Collect usage statistics (n-gram RAM / SSD lookups and row demand, expert routing; no text, but the n-gram row
     /// file can reveal which phrases occurred: keep it private) into <state dir>/stats/ (also MICRINF_STATS=1);
     /// `micrinf stats` shows them
@@ -177,6 +191,76 @@ fn init_tracing() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .try_init();
+}
+
+/// `--max-concurrency` default.
+pub const DEFAULT_CONCURRENCY: u16 = 4;
+
+/// Requests at once through the scheduler: --max-concurrency on macOS and with the fake backend; 1 with the CUDA engine
+/// (its batching is --max-batch).
+fn concurrency(a: &ServeArgs, kind: &str) -> usize {
+    if cfg!(target_os = "macos") || kind == "fake" {
+        a.max_concurrency as usize
+    } else {
+        1
+    }
+}
+
+/// Bytes of the SSD tier's file at `tokens` (Metal engine; 0 elsewhere).
+fn tier_file_bytes(tokens: usize, kv: micrinf_engine::kv::KvCache) -> u64 {
+    #[cfg(target_os = "macos")]
+    return micrinf_engine::engine::longseq::file_bytes(tokens, kv.row_bytes()) as u64;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (tokens, kv);
+        0
+    }
+}
+
+/// macOS: the SSD tier's RAM pool (`--kv-tier ssd`, None: off or everything fits) and the KV pool the requests share
+/// (at least 128K with several at once, memory::pool_tokens; each request stays within --max-context).
+#[cfg(target_os = "macos")]
+fn metal_pool(
+    mut a: ServeArgs,
+    kind: &str,
+    paths: &model::ModelPaths,
+    max_context: usize,
+) -> Result<(ServeArgs, Option<usize>, usize)> {
+    let tier = a.kv_tier == "ssd" && kind == "metal";
+    if tier && a.max_concurrency != 1 {
+        eprintln!("note: --kv-tier ssd serves one request at a time (--max-concurrency 1)");
+        a.max_concurrency = 1;
+    }
+    // with the SSD tier: the RAM pool that leaves room for the tier's buffers at --max-context
+    let long_pool = if tier {
+        let files = crate::memory::Files::read(&paths.model_dir);
+        let lim = model::memory_limits();
+        let budget =
+            if lim.working_set > 0 { lim.working_set.saturating_sub(crate::memory::GPU_MARGIN) } else { u64::MAX };
+        // MICRINF_KV_TIER_POOL=<tokens>: a smaller RAM pool (tests and measurements)
+        let forced = std::env::var("MICRINF_KV_TIER_POOL").ok().and_then(|v| v.parse::<usize>().ok());
+        let planned = crate::memory::long_pool(&files, max_context, a.kv_cache, a.mtp > 0, budget);
+        match forced.filter(|&f| f < max_context).map(|f| Some(f.div_ceil(8192) * 8192)).unwrap_or(planned) {
+            Some(p) if p >= max_context => None, // fits in memory: no tier
+            Some(p) => Some(p),
+            None => bail!(
+                "--kv-tier ssd: no room for a KV pool next to the tier's buffers at --max-context {}",
+                max_context
+            ),
+        }
+    } else {
+        None
+    };
+    let pool = if let Some(p) = long_pool {
+        p
+    } else if kind == "metal" {
+        let files = crate::memory::Files::read(&paths.model_dir);
+        let lim = model::memory_limits();
+        crate::memory::pool_for(&files, max_context, a.max_concurrency as usize, a.kv_cache, a.mtp > 0, &lim)
+    } else {
+        max_context
+    };
+    Ok((a, long_pool, pool))
 }
 
 type MakeBackend = Box<dyn FnOnce() -> Result<Box<dyn Backend>> + Send>;
@@ -214,10 +298,30 @@ pub fn run(a: ServeArgs) -> Result<()> {
     if max_context == 0 || max_context > crate::memory::MAX_CONTEXT_LIMIT {
         bail!("--max-context must be between 1 and {}, got {}", crate::memory::MAX_CONTEXT_LIMIT, max_context);
     }
+    // macOS (Metal engine): the SSD tier and the KV pool shared by --max-concurrency requests; Linux (CUDA engine):
+    // the KV capacity is --max-context and requests run one at a time or batched (--max-batch)
+    #[cfg(target_os = "macos")]
+    let (a, long_pool, pool) = metal_pool(a, kind, &paths, max_context)?;
+    #[cfg(not(target_os = "macos"))]
+    if a.kv_tier != "off" && kind != "fake" {
+        bail!("--kv-tier ssd needs the Metal engine (macOS)");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let (long_pool, pool): (Option<usize>, usize) = (None, max_context);
     let estimate = if kind == "metal" {
-        let e = model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, true)?;
+        let e = model::check_memory(&paths.model_dir, pool, a.kv_cache, a.mtp > 0, a.skip_checks, true)?;
         if max_context > 131072 {
             eprintln!("note: contexts above 131072 tokens are experimental (not validated on the real model)");
+        }
+        if let Some(p) = long_pool {
+            let files = crate::memory::Files::read(&paths.model_dir);
+            let peak = crate::memory::long_peak(&files, p, max_context, a.kv_cache, a.mtp > 0) as f64 / 1e9;
+            eprintln!(
+                "SSD KV tier on: contexts up to {max_context} tokens; RAM pool {p} tokens ({:.0} % of the largest \
+                 context), GPU peak {peak:.1} GB; up to {:.1} GB on the disk; one request at a time",
+                100.0 * p as f64 / max_context as f64,
+                tier_file_bytes(max_context, a.kv_cache) as f64 / 1e9
+            );
         }
         Some(e.total())
     } else {
@@ -236,27 +340,41 @@ pub fn run(a: ServeArgs) -> Result<()> {
     let tok = Arc::new(Tok::load(&paths.tokenizer_json())?);
     let tpl = Arc::new(ChatTemplate::load(&paths.chat_template())?);
     let label = crate::brand::engine_label(kind);
-    tracing::info!("model {} (engine {label}, KV capacity {})", paths.model_dir.display(), max_context);
+    tracing::info!(
+        "model {} (engine {label}, context {max_context} per request, KV pool {pool} tokens, {} at once)",
+        paths.model_dir.display(),
+        concurrency(&a, kind)
+    );
 
     let make: MakeBackend = match kind {
         "fake" => {
             let t = tok.clone();
-            Box::new(move || Ok(Box::new(FakeBackend::new(t, FakeConfig::from_env())) as Box<dyn Backend>))
+            let n = a.max_concurrency as usize;
+            Box::new(move || {
+                let mut c = FakeConfig::from_env();
+                c.seqs = c.seqs.max(n);
+                Ok(Box::new(FakeBackend::new(t, c)) as Box<dyn Backend>)
+            })
         }
         _ => {
-            let mut opts = model::engine_opts(&paths, max_context, a.mtp, &state_dir);
-            #[cfg(not(target_os = "macos"))]
-            {
-                opts.capacity_auto = a.max_context == 0;
-            }
+            let mut opts = model::engine_opts(&paths, pool, a.mtp, &state_dir);
             opts.kv_cache = a.kv_cache;
             opts.token_bytes = Some(tok.token_bytes());
             #[cfg(not(target_os = "macos"))]
-            let (mb, bc) = (a.max_batch, a.batch_context);
-            #[cfg(not(target_os = "macos"))]
-            let spawn = move || crate::backend::NativeEngine::spawn_batched(opts, mb, bc);
+            let spawn = {
+                opts.capacity_auto = a.max_context == 0;
+                let (mb, bc) = (a.max_batch, a.batch_context);
+                move || crate::backend::NativeEngine::spawn_batched(opts, mb, bc)
+            };
             #[cfg(target_os = "macos")]
-            let spawn = move || crate::backend::NativeEngine::spawn(opts);
+            let spawn = {
+                opts.seqs = a.max_concurrency as usize;
+                if long_pool.is_some() {
+                    let dir = if a.no_state_file { std::env::temp_dir() } else { state_dir.join("longctx") };
+                    opts.long = Some(micrinf_engine::engine::LongCfg { dir, max_tokens: max_context });
+                }
+                move || crate::backend::NativeEngine::spawn(opts)
+            };
             Box::new(move || Ok(Box::new(spawn()?) as Box<dyn Backend>))
         }
     };
@@ -278,8 +396,15 @@ pub fn run(a: ServeArgs) -> Result<()> {
             std::env::var_os("MICRINF_LOG_PROMPTS").is_some_and(|v| v == "1"),
         )
         .with_text(TextMatch::new(tok.clone()))
-        .with_capacity(max_context);
-    let (engine, _worker) = Engine::start_with_status(make, cache, move |r| match r {
+        .with_capacity(if long_pool.is_some() { max_context } else { pool });
+    let sched = crate::engine::SchedConfig {
+        max_concurrency: a.max_concurrency as usize,
+        interleave_rows: a.interleave_rows,
+        alone_rows: std::env::var("MICRINF_ALONE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        slice_units: std::env::var("MICRINF_SLICE_UNITS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+        persist: if a.no_state_file { None } else { crate::engine::PersistConfig::from_env(&state_dir) },
+    };
+    let (engine, _worker) = Engine::start_sched(make, cache, sched, move |r| match r {
         Ok(()) => tracing::info!("model ready"),
         Err(e) => {
             tracing::error!("the model failed to load: {e}");
@@ -325,6 +450,7 @@ pub fn run(a: ServeArgs) -> Result<()> {
         mtp: a.mtp > 0,
         skip_checks: a.skip_checks,
         state_dir: (!a.no_state_file).then(|| state_dir.clone()),
+        max_concurrency: concurrency(&a, kind),
     };
     let state = Arc::new(AppState::new(cfg, tok, tpl, engine, info));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -362,6 +488,11 @@ pub fn run(a: ServeArgs) -> Result<()> {
                 _ = st2.shutdown.notified() => {}
             }
             tracing::info!("shutting down");
+            // persistent prefix cache: the idle sequences' conversations for the next start (bounded wait)
+            match tokio::time::timeout(Duration::from_secs(30), st2.engine.persist()).await {
+                Ok(r) => tracing::info!("persistent prefix cache: {r}"),
+                Err(_) => tracing::warn!("persistent prefix cache: not saved (busy for 30 s)"),
+            }
             save_stats(stats_dir.clone()).await;
             // streams of cancelled jobs end at once; do not wait long for anything else
             tokio::spawn(async move {

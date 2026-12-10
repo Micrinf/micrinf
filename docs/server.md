@@ -8,10 +8,10 @@ The HTTP APIs and how to connect Zed and Claude Code are in [api.md](api.md).
 ```sh
 micrinf                          # chat in the terminal (starts the server in the background if needed)
 micrinf -p "What is a B-tree?"   # one answer on stdout; `-p -` reads the prompt from stdin
-micrinf start                    # start the server in the background (loads the model, about 22 GB)
+micrinf start                    # start the server in the background (loads the model, about 24 GB)
 micrinf start -- --port 9000     # ... with serve options after --
 micrinf stop                     # stop it and free the memory
-micrinf status                   # running? url, model, memory, context, last reply's speed
+micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
 micrinf download                 # the model (about 42 GB, resumable)
 micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac   # the optional 4-bit model (about 44 GB)
 micrinf context 128K             # change the running server's context size, keeping the conversation
@@ -38,11 +38,44 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | by mode | Server defaults when a request sets none. |
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). |
+| `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only. |
+| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)). The app starts the server with its setting (4 by default). Mac only; on Linux see `--max-batch` in [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
 | `--no-mlock` | | Do not pin the model in memory (it may then be slow after idling). |
 
 `micrinf serve --help` lists every option.
+
+## Several requests at once
+
+With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
+that many requests are answered side by side and the rest wait in a queue. Prompts are read in turns, so a short
+question no longer waits for a long one to finish, and answers being written are computed together in one pass: the
+total speed is higher than one at a time, but each answer is slower while several run. Each request may use up to
+`--max-context` tokens; together they share room for `--max-context` tokens, at least 128K when several run at once.
+Requests that start with the same text (Claude Code's subagents and side requests share a ~20K-token system prompt)
+share that part instead of holding a copy each. When the room is full, a new request waits, and an idle conversation
+is moved to the SSD ([below](#conversations-on-disk)).
+
+The header `x-micrinf-priority` sets a request's place:
+
+| Value | | Without the header |
+|---|---|---|
+| `interactive` | first, and the largest share | chat requests without tools (the app's chat) |
+| `main` | next | requests with tools (Claude Code, Zed's agent), `/v1/completions` |
+| `side` | last | Claude Code's short requests without tools (titles, summaries) |
+
+`micrinf status` and `GET /engine/v1/status` ([api.md](api.md#status)) list the requests being answered.
+
+## Conversations on disk
+
+- **Moved out:** when the shared room is full, an idle conversation is written to the SSD (`$TMPDIR`, up to 8 GB in
+  total, only while at least 3 GB of disk stays free) and read back when its next request comes, instead of being
+  read again from the start. `MICRINF_KV_SWAP=0` turns this off.
+- **Kept across restarts:** at a clean stop (`micrinf stop`, quitting the app) the server saves recent conversations
+  in `~/.micrinf/kvcache` (up to 4 GB; conversations of 4K tokens or more), so they continue after a restart without
+  being read again. Start the server with `MICRINF_PERSIST_KV_GB=0` (for example
+  `MICRINF_PERSIST_KV_GB=0 micrinf start`) to turn it off; delete the folder to clear it.
 
 ## Files
 
@@ -54,6 +87,8 @@ Everything lives in `~/.micrinf` (`$MICRINF_HOME` moves it):
 ~/.micrinf/server.log    log of the background server
 ~/.micrinf/app.json      the app's settings (model, context size, ...)
 ~/.micrinf/claude-code.json   Claude Code settings written by the app
+~/.micrinf/kvcache/      saved conversations (above)
+~/.micrinf/longctx/      the attention cache of a conversation beyond memory, while it runs
 ~/.micrinf/cache/, stats/     derived files and usage statistics
 ```
 
@@ -63,16 +98,33 @@ Memory used by the server (default 3.8-bit model, estimates):
 
 | Context | Memory | Smallest Mac |
 |---|---|---|
-| 64K (default) | about 22 GB | 32 GB |
+| 64K (default) | about 24 GB (23 GB with `--max-concurrency 1`) | 32 GB |
 | 128K | about 24 GB | 32 GB |
-| 240K (largest on 32 GB) | about 26 GB | 32 GB |
-| 256K | about 26 GB | 36 GB |
-| 512K | about 31 GB | 48 GB |
-| 1M | about 40 GB | 64 GB |
+| 256K | about 26 GB | 32 GB |
+| 288K (largest on 32 GB) | about 26 GB | 32 GB |
+| 512K | about 30 GB | 36 GB |
+| 1M | about 37 GB | 48 GB |
 
 Contexts above 128K are experimental. The server refuses a context that does not fit and names the largest one that
 does. `micrinf context N` (or the app's Settings › Context size) changes it without a restart; the next restart uses
 `--max-context` or the app's setting again. The 4-bit model needs about 1.5 GB more.
+
+## Contexts beyond memory (experimental)
+
+`micrinf serve --kv-tier ssd --max-context 524288` (or 1048576; the app's **Settings › Beyond memory (SSD)**, then
+512K / 1M / Custom) serves contexts that do not fit in memory. Off by default; nothing changes for contexts that fit.
+
+- A conversation larger than the memory's share keeps its attention cache in a file on the SSD (about 5.7 GB at
+  512K, 11 GB at 1M, in `~/.micrinf/longctx`, deleted when the conversation ends or the server stops; refused when
+  less than 3 GB of disk would stay free). Memory holds the most useful part of it (about half at 512K, a quarter at
+  1M on a 32 GB Mac).
+- One request at a time (`--max-concurrency 1`); other clients wait. Switching to another long conversation drops
+  the first one (it is read again later), and long conversations are not kept across restarts.
+- Reading a long prompt is slow: about 20 minutes for 512K tokens on a 32 GB M5 (measured; 1M: about 45-55 minutes,
+  estimated). Answers then come at about 20 tokens/s at 512K (measured; 1M: about 17-19, estimated), and a follow-up
+  question starts within a few seconds.
+- Approximate: each answer token attends to the best parts of the document that are in memory, not always to all of
+  them (see the measured quality in the release notes); results can differ slightly from a Mac with enough memory.
 
 ## Troubleshooting
 
@@ -81,5 +133,6 @@ does. `micrinf context N` (or the app's Settings › Context size) changes it wi
   macOS 26; `--skip-checks` starts anyway.
 - **Out of memory:** use a smaller context (`micrinf context 64K`) or close other apps.
 - **Slow answers after a long session:** the Mac is hot; `micrinf status` shows the thermal state.
-- **A client waits:** requests run one at a time; another client's reply is still being generated.
+- **A client waits:** all request slots are busy (`--max-concurrency`; `micrinf status` lists the active requests),
+  or the context is full with other conversations: wait, or use a larger context.
 - **Port in use:** `micrinf start -- --port 9000`, and use that port in your clients.

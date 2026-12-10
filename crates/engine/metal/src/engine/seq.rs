@@ -1,0 +1,605 @@
+//! Several sequences on one engine (time slicing: one sequence runs a work unit at a time).
+//!
+//! A sequence is everything that belongs to one conversation: the KV rows of the attention layers and of the MTP
+//! layer (a region of the shared KV pool, below), the indexer keys and pooled group keys, the DeltaNet recurrent and
+//! conv states, the PLE conv state, the position and conv parity, the n-gram context, and the penalty state (presence
+//! bitmap, ban list, script-switch state, DRY history). The selected sequence's state lives in the engine's usual
+//! fields (`state`, `act.ple`, `pos`, `par`, `ngram.ctx`, `pen`), so the decode, prefill and verify code is unchanged;
+//! the others are parked. [`Engine::select`] swaps handles (no copies). The recorded command lists (decode ICBs,
+//! verify lists, the prefill head) bind the per-sequence buffers, so they are keyed by sequence.
+//!
+//! KV pool (paged): every attention layer keeps ONE K / V buffer laid out [NKV][CAP][row] (CAP = the pool capacity,
+//! the kernels' head stride) and a pooled group key buffer [CAP / 4][128]; the MTP layer's K / V are laid out the same
+//! way. The pool is cut into pages of P = [`crate::kv::page_tokens`] tokens (physical page p = rows [p P, p P + P) of
+//! every one of these buffers). Each sequence has one page table (logical page -> physical page, shared by all
+//! layers), mirrored in a GPU buffer the kernels read (`kv_row` / `kv_grp` in kernels/engine_header.metal), so no
+//! region ever moves: [`Engine::reserve`] maps free pages, any free page serves any sequence. Pages are refcounted:
+//! a prefix can be shared between sequences ([`Engine::copy_prefix`] maps the source's pages instead of copying
+//! rows); a page with more than one owner is copied before it is written (copy-on-write: only the partial last page
+//! of a shared prefix is ever written, by whichever sequence appends there first). With one sequence the table is
+//! the identity over the whole pool (the v0.1 layout).
+use super::*;
+
+/// Region of the KV pool as the callers see it: with pages, `base` is 0 and `len` the rows the sequence has mapped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Region {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// Occupancy of the KV pool.
+#[derive(Clone, Debug, Default)]
+pub struct PoolInfo {
+    /// pool capacity (tokens)
+    pub capacity: usize,
+    /// per sequence: (rows mapped, tokens in use)
+    pub seqs: Vec<(Region, usize)>,
+    /// free rows (free pages x page size): rows mapped by several sequences count once
+    pub free_rows: usize,
+    /// rows of pages mapped by more than one sequence (counted once)
+    pub shared_rows: usize,
+    /// page size (tokens)
+    pub page: usize,
+    /// pages copied on write so far
+    pub cow_pages: usize,
+}
+
+impl PoolInfo {
+    pub fn free(&self) -> usize {
+        self.free_rows
+    }
+}
+
+/// The paged KV pool: refcounts, free list, page tables (host mirror + GPU buffer per sequence).
+pub(crate) struct KvPages {
+    /// log2 of the page size (tokens)
+    pub(super) lp: usize,
+    /// owners of every physical page
+    pub(super) refc: Vec<u32>,
+    /// free physical pages (a stack: the lowest id on top)
+    pub(super) free: Vec<u32>,
+    /// per sequence: logical page -> physical page
+    pub(super) tabs: Vec<Vec<u32>>,
+    /// per sequence: the same as an int32 GPU buffer (shared storage; bound by every attention kernel)
+    pub(super) bufs: Vec<Buffer>,
+    /// entries of each GPU table
+    pub(super) tab_cap: usize,
+    /// pages copied on write (statistics)
+    pub(super) cow: usize,
+}
+
+impl KvPages {
+    /// A pool of `cap` tokens for `seqs` sequences; one sequence maps the whole pool (identity table).
+    pub(super) fn new(gpu: &Gpu, cap: usize, seqs: usize) -> Result<KvPages> {
+        let lp = crate::kv::page_log();
+        let np = cap >> lp;
+        // the GPU tables are sized for 1M tokens (or the pool, if larger): resizing below that keeps their buffers
+        let tab_cap = np.max((1 << 20) >> lp);
+        let mut bufs = Vec::with_capacity(seqs);
+        for _ in 0..seqs {
+            bufs.push(gpu.buffer_from(&vec![0i32; tab_cap])?);
+        }
+        let mut k = KvPages {
+            lp,
+            refc: vec![0; np],
+            free: (0..np as u32).rev().collect(),
+            tabs: vec![Vec::new(); seqs],
+            bufs,
+            tab_cap,
+            cow: 0,
+        };
+        if seqs == 1 {
+            k.map(0, np);
+        }
+        Ok(k)
+    }
+
+    pub(super) fn page(&self) -> usize {
+        1 << self.lp
+    }
+
+    /// Rows sequence `i` has mapped.
+    pub(super) fn rows(&self, i: usize) -> usize {
+        self.tabs[i].len() << self.lp
+    }
+
+    /// Maps logical pages of sequence `i` up to `pages` from the free list. false: not enough free pages (nothing
+    /// mapped).
+    pub(super) fn map(&mut self, i: usize, pages: usize) -> bool {
+        let have = self.tabs[i].len();
+        if pages <= have {
+            return true;
+        }
+        if pages - have > self.free.len() || pages > self.tab_cap {
+            return false;
+        }
+        // SAFETY: entries past the sequence's mapped pages are not read by the GPU (kernels stay below the length)
+        let t = unsafe { self.bufs[i].as_mut_slice::<i32>() };
+        for l in have..pages {
+            let p = self.free.pop().unwrap();
+            self.refc[p as usize] = 1;
+            self.tabs[i].push(p);
+            t[l] = p as i32;
+        }
+        true
+    }
+
+    /// Drops sequence `i`'s logical pages from `keep` on (their pages return to the free list at refcount 0).
+    pub(super) fn unmap_from(&mut self, i: usize, keep: usize) {
+        while self.tabs[i].len() > keep {
+            let p = self.tabs[i].pop().unwrap() as usize;
+            self.refc[p] -= 1;
+            if self.refc[p] == 0 {
+                self.free.push(p as u32);
+            }
+        }
+    }
+
+    /// Sequence `dst` maps `src`'s first `pages` pages (its own pages there are dropped first).
+    pub(super) fn share(&mut self, src: usize, dst: usize, pages: usize) {
+        let pages = pages.min(self.tabs[src].len());
+        // keep dst's pages past the shared ones (it may have reserved room)
+        let rest: Vec<u32> = if self.tabs[dst].len() > pages { self.tabs[dst][pages..].to_vec() } else { Vec::new() };
+        let mine: Vec<u32> = self.tabs[dst].iter().take(pages).copied().collect();
+        self.tabs[dst].clear();
+        for p in mine {
+            self.refc[p as usize] -= 1;
+            if self.refc[p as usize] == 0 {
+                self.free.push(p);
+            }
+        }
+        let shared: Vec<u32> = self.tabs[src][..pages].to_vec();
+        for &p in &shared {
+            self.refc[p as usize] += 1;
+        }
+        self.tabs[dst] = shared;
+        self.tabs[dst].extend(rest);
+        let n = self.tabs[dst].len();
+        // SAFETY: the caller settled the GPU
+        let t = unsafe { self.bufs[dst].as_mut_slice::<i32>() };
+        for (l, &p) in self.tabs[dst].iter().enumerate().take(n) {
+            t[l] = p as i32;
+        }
+    }
+
+    /// Free rows of the pool.
+    pub(super) fn free_rows(&self) -> usize {
+        self.free.len() << self.lp
+    }
+
+    /// Pages in use (shared pages once).
+    pub(super) fn used_pages(&self) -> usize {
+        self.refc.iter().filter(|&&r| r > 0).count()
+    }
+
+    /// A pool of `np` pages (live resizing; the used pages are below `np`: `Engine::pack_pages`). The GPU tables
+    /// grow if needed (their old contents copied).
+    pub(super) fn set_pages(&mut self, gpu: &Gpu, np: usize) -> Result<()> {
+        self.refc.resize(np, 0);
+        self.free = (0..np as u32).rev().filter(|&p| self.refc[p as usize] == 0).collect();
+        if np > self.tab_cap {
+            for (i, b) in self.bufs.iter_mut().enumerate() {
+                let mut t = vec![0i32; np];
+                for (l, &p) in self.tabs[i].iter().enumerate() {
+                    t[l] = p as i32;
+                }
+                *b = gpu.buffer_from(&t)?;
+            }
+            self.tab_cap = np;
+        }
+        Ok(())
+    }
+}
+
+/// Runs of consecutive physical rows for the logical rows [from, from + n) of a table `pt` whose pages hold `ppr`
+/// rows: (offset from `from`, physical row, rows).
+pub(crate) fn phys_runs(pt: &[u32], ppr: usize, from: usize, n: usize) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    let mut r = from;
+    while r < from + n {
+        let l = r / ppr;
+        let off = r % ppr;
+        let take = (ppr - off).min(from + n - r);
+        let ph = pt[l] as usize * ppr + off;
+        match out.last_mut() {
+            Some(last) if last.1 + last.2 == ph => last.2 += take,
+            _ => out.push((r - from, ph, take)),
+        }
+        r += take;
+    }
+    out
+}
+
+/// Copies the logical rows [from, from + n) of block `blk` of a `[blocks][stride][rb]` buffer to the host.
+pub(crate) fn gather_rows(
+    b: &Buffer,
+    blk: usize,
+    stride: usize,
+    rb: usize,
+    pt: &[u32],
+    ppr: usize,
+    from: usize,
+    n: usize,
+) -> Vec<u8> {
+    // SAFETY: the GPU is idle (callers settle)
+    let s = unsafe { b.as_slice::<u8>() };
+    let mut v = vec![0u8; n * rb];
+    let o = blk * stride * rb;
+    for (d, ph, k) in phys_runs(pt, ppr, from, n) {
+        v[d * rb..(d + k) * rb].copy_from_slice(&s[o + ph * rb..o + (ph + k) * rb]);
+    }
+    v
+}
+
+/// Writes host rows (`data`: whole rows) at the logical rows from `from` of block `blk` of a `[blocks][stride][rb]`
+/// buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scatter_rows(
+    b: &Buffer,
+    blk: usize,
+    stride: usize,
+    rb: usize,
+    pt: &[u32],
+    ppr: usize,
+    from: usize,
+    data: &[u8],
+) {
+    // SAFETY: the GPU is idle (callers settle)
+    let s = unsafe { b.as_mut_slice::<u8>() };
+    let n = data.len() / rb;
+    let o = blk * stride * rb;
+    for (d, ph, k) in phys_runs(pt, ppr, from, n) {
+        s[o + ph * rb..o + (ph + k) * rb].copy_from_slice(&data[d * rb..(d + k) * rb]);
+    }
+}
+
+/// The state of a sequence that is not selected.
+pub(crate) struct Parked {
+    /// per layer: DeltaNet + conv state (attention layers: the pool buffers are not parked, they stay with the
+    /// selected sequence's `state`)
+    pub(super) state: Vec<LayerState>,
+    pub(super) ple: [Buffer; 2],
+    pub(super) pos: usize,
+    pub(super) par: usize,
+    pub(super) ctx: Vec<i64>,
+    pub(super) pen: penalty::Penalty,
+}
+
+impl Engine {
+    /// Number of sequences ([`EngineOpts::seqs`]).
+    pub fn seqs(&self) -> usize {
+        self.kvp.tabs.len()
+    }
+
+    /// The selected sequence.
+    pub fn selected(&self) -> usize {
+        self.slot
+    }
+
+    /// KV page size (tokens).
+    pub fn kv_page(&self) -> usize {
+        self.kvp.page()
+    }
+
+    /// The selected sequence's KV rows (base 0: pages are mapped through its table).
+    pub fn region(&self) -> Region {
+        Region { base: 0, len: self.kvp.rows(self.slot) }
+    }
+
+    /// Rows sequence `i` has mapped.
+    pub(super) fn mapped(&self, i: usize) -> usize {
+        self.kvp.rows(i)
+    }
+
+    /// Position of sequence `i`.
+    pub(super) fn pos_of(&self, i: usize) -> usize {
+        if i == self.slot {
+            self.pos
+        } else {
+            self.parked[i].as_ref().map_or(0, |p| p.pos)
+        }
+    }
+
+    /// KV pool occupancy (tokens in use = position of each sequence).
+    pub fn pool(&self) -> PoolInfo {
+        // (a swapped-out sequence reports no rows: the scheduler does not pick it for eviction again)
+        let seqs = (0..self.seqs())
+            .map(|i| {
+                let len = if self.swapped.get(i).is_some_and(|s| s.is_some()) { 0 } else { self.kvp.rows(i) };
+                (Region { base: 0, len }, self.pos_of(i))
+            })
+            .collect();
+        let shared = self.kvp.refc.iter().filter(|&&r| r > 1).count() << self.kvp.lp;
+        PoolInfo {
+            capacity: self.capacity,
+            seqs,
+            free_rows: self.kvp.free_rows(),
+            shared_rows: shared,
+            page: self.kvp.page(),
+            cow_pages: self.kvp.cow,
+        }
+    }
+
+    /// Pages copied on write so far.
+    pub fn kv_cow_pages(&self) -> usize {
+        self.kvp.cow
+    }
+
+    /// Sequence `i`'s page table (int32 GPU buffer, logical page -> physical page): what the MTP cache binds.
+    pub fn page_table(&self, i: usize) -> &Buffer {
+        &self.kvp.bufs[i]
+    }
+
+    /// Physical pages of sequence `i` (logical order).
+    pub fn pages_of(&self, i: usize) -> &[u32] {
+        &self.kvp.tabs[i]
+    }
+
+    /// Byte offset of the selected sequence's raw indexer key ring (one ring of `kv::IK_RING` rows per sequence).
+    pub(crate) fn ik_offset(&self) -> usize {
+        self.slot * crate::kv::IK_RING * 256
+    }
+
+    /// K, V, indexer keys, group keys of attention layer state `s` and the selected sequence's page table.
+    pub(super) fn kv_args<'a>(&'a self, s: &'a LayerState) -> [Arg<'a>; 5] {
+        [
+            Arg { buf: s.kc.as_ref().unwrap(), offset: 0 },
+            Arg { buf: s.vc.as_ref().unwrap(), offset: 0 },
+            Arg { buf: s.ik.as_ref().unwrap(), offset: self.ik_offset() },
+            Arg { buf: s.kg.as_ref().unwrap(), offset: 0 },
+            Arg { buf: &self.kvp.bufs[self.slot], offset: 0 },
+        ]
+    }
+
+    /// The MTP layer's K / V buffers (owned by the backend's MTP cache): paged with the sequences' tables.
+    pub fn attach_mtp_kv(&mut self, kc: &Buffer, vc: &Buffer) {
+        self.mtp_kv = Some([kc.clone(), vc.clone()]);
+    }
+
+    fn new_parked(&self) -> Result<Parked> {
+        let cfg = &self.cfg;
+        let mut state = Vec::with_capacity(cfg.layers);
+        for li in 0..cfg.layers {
+            if cfg.linear[li] {
+                let cd = 2 * cfg.lin_nk * cfg.lin_dk + cfg.lin_nv * cfg.lin_dv;
+                let pr = crate::mlock::Prio::State;
+                state.push(LayerState {
+                    st: Some(self.gpu.buffer_prio(cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4, pr)?),
+                    conv: Some([
+                        self.gpu.buffer_prio((cfg.conv_k - 1) * cd * 2, pr)?,
+                        self.gpu.buffer_prio((cfg.conv_k - 1) * cd * 2, pr)?,
+                    ]),
+                    kc: None,
+                    vc: None,
+                    ik: None,
+                    kg: None,
+                });
+            } else {
+                state.push(LayerState { st: None, conv: None, kc: None, vc: None, ik: None, kg: None });
+            }
+        }
+        let ple = [self.gpu.buffer(9 * HC * 2)?, self.gpu.buffer(9 * HC * 2)?];
+        let pen = self.pen.fresh(&self.gpu)?;
+        Ok(Parked { state, ple, pos: 0, par: 0, ctx: Vec::new(), pen })
+    }
+
+    /// Makes `slot` the selected sequence: the decode / prefill / verify calls and snapshot / restore / reset act on
+    /// it. Cheap (handles are swapped; the first selection of a sequence allocates its recurrent state, ~64 MB).
+    pub fn select(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.seqs() {
+            return Err(Error(format!("sequence {slot} of {}", self.seqs())));
+        }
+        if slot == self.slot {
+            return Ok(());
+        }
+        // (no settle: a pending commit copy writes the outgoing sequence's buffers on the GPU, ordered before the
+        // next pass in the queue; CPU readers settle as before)
+        let mut inc = match self.parked[slot].take() {
+            Some(p) => p,
+            None => self.new_parked()?,
+        };
+        for (a, b) in self.state.iter_mut().zip(inc.state.iter_mut()) {
+            // the pool buffers stay with the selected sequence
+            b.kc = a.kc.take();
+            b.vc = a.vc.take();
+            b.ik = a.ik.take();
+            b.kg = a.kg.take();
+        }
+        std::mem::swap(&mut self.state, &mut inc.state);
+        std::mem::swap(&mut self.act.ple, &mut inc.ple);
+        std::mem::swap(&mut self.pos, &mut inc.pos);
+        std::mem::swap(&mut self.par, &mut inc.par);
+        std::mem::swap(&mut self.ngram.ctx, &mut inc.ctx);
+        std::mem::swap(&mut self.pen, &mut inc.pen);
+        self.parked[self.slot] = Some(inc);
+        self.slot = slot;
+        self.clear_spec();
+        Ok(())
+    }
+
+    /// Makes the selected sequence hold at least `tokens` rows: maps free pages (no row ever moves), then copies the
+    /// shared pages it is about to write (copy-on-write). Ok(false): the pool has no room (the caller frees another
+    /// sequence's pages or waits). (Public entry: [`Engine::reserve`], which first brings a swapped-out sequence
+    /// back, engine/swap.rs.)
+    pub(super) fn reserve_region(&mut self, tokens: usize) -> Result<bool> {
+        // (asks past the pool are capped: the decode / prefill calls refuse what does not fit, "context full")
+        let tokens = tokens.min(self.capacity);
+        let slot = self.slot;
+        let pages = tokens.div_ceil(self.kvp.page());
+        if !self.kvp.map(slot, pages) {
+            return Ok(false);
+        }
+        // rows the next units write: from the position (- 1: the MTP layer's row lags one position) on
+        let from = self.pos.saturating_sub(1);
+        self.make_private(slot, from, tokens.max(from))
+    }
+
+    /// Copies the pages of sequence `i` that hold rows [from, to) and have other owners (copy-on-write; GPU idle).
+    /// Ok(false): no free page for a copy.
+    pub(super) fn make_private(&mut self, i: usize, from: usize, to: usize) -> Result<bool> {
+        let lp = self.kvp.lp;
+        let (p0, p1) = (from >> lp, to.div_ceil(1 << lp).min(self.kvp.tabs[i].len()));
+        for l in p0..p1 {
+            let old = self.kvp.tabs[i][l] as usize;
+            if self.kvp.refc[old] <= 1 {
+                continue;
+            }
+            let Some(new) = self.kvp.free.pop() else { return Ok(false) };
+            self.settle()?;
+            self.copy_page(old, new as usize);
+            self.kvp.refc[old] -= 1;
+            self.kvp.refc[new as usize] = 1;
+            self.kvp.tabs[i][l] = new;
+            // SAFETY: GPU idle (settled)
+            unsafe { self.kvp.bufs[i].as_mut_slice::<i32>()[l] = new as i32 };
+            self.kvp.cow += 1;
+        }
+        Ok(true)
+    }
+
+    /// Makes the selected sequence's pages holding rows [from, to) its own (copy-on-write of shared ones). Ok(false):
+    /// no free page for a copy.
+    pub fn privatize(&mut self, from: usize, to: usize) -> Result<bool> {
+        self.make_private(self.slot, from, to)
+    }
+
+    /// Copies physical page `from` to `to` in every pool buffer (K / V of both heads, group keys, MTP K / V).
+    pub(super) fn copy_page(&self, from: usize, to: usize) {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let p = self.kvp.page();
+        let cp = |b: &Buffer, blocks: usize, stride: usize, rb: usize, ppr: usize| {
+            // SAFETY: the GPU is idle (settled)
+            let s = unsafe { b.as_mut_slice::<u8>() };
+            for k in 0..blocks {
+                let o = k * stride * rb;
+                s.copy_within(o + from * ppr * rb..o + (from + 1) * ppr * rb, o + to * ppr * rb);
+            }
+        };
+        for s in &self.state {
+            if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
+                cp(kc, 2, cap, row, p);
+                cp(vc, 2, cap, row, p);
+                cp(kg, 1, cap / 4, 256, p / 4);
+            }
+        }
+        if let Some([kc, vc]) = &self.mtp_kv {
+            cp(kc, 2, cap, row, p);
+            cp(vc, 2, cap, row, p);
+        }
+    }
+
+    /// Makes the selected sequence's rows [0, rows) the same as sequence `src`'s by sharing its pages (refcounted, no
+    /// copy; the MTP layer's rows come with them). `rows` <= `src`'s position. The selected sequence's recurrent
+    /// state is not touched (restore a light checkpoint of `src`'s prefix next). The partial last page is shared too
+    /// and copied when either sequence writes it. A swapped-out source's rows are read from its file instead.
+    pub fn copy_prefix(&mut self, src: usize, rows: usize) -> Result<()> {
+        if src >= self.seqs() || src == self.slot || rows > self.pos_of(src) {
+            return Err(Error(format!("copy_prefix: sequence {src} does not hold {rows} rows")));
+        }
+        self.settle()?;
+        if let Some(r) = self.swapped_prefix(src, rows) {
+            // the source is swapped out: its rows come from its file
+            let saved = r?;
+            if !self.kvp.map(self.slot, rows.div_ceil(self.kvp.page())) || !self.make_private(self.slot, 0, rows)? {
+                return Err(Error("copy_prefix: the KV pool is full".into()));
+            }
+            self.put_rows(self.slot, saved);
+            return Ok(());
+        }
+        let pages = rows.div_ceil(self.kvp.page());
+        self.kvp.share(src, self.slot, pages);
+        Ok(())
+    }
+
+    /// Frees the selected sequence's pages (its context becomes empty, as after [`Engine::reset`]).
+    pub fn release(&mut self) {
+        self.reset();
+        if self.seqs() > 1 {
+            self.kvp.unmap_from(self.slot, 0);
+        }
+    }
+
+    /// The logical rows [0, rows) of sequence `i` in every pool buffer, to the host (K / V of both heads and the
+    /// group keys per attention layer, then the MTP K / V): the swap / persist file layout. GPU idle.
+    pub(super) fn save_rows(&self, i: usize, rows: usize) -> Vec<Vec<u8>> {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let p = self.kvp.page();
+        let pt = &self.kvp.tabs[i];
+        let mut out = Vec::new();
+        for s in &self.state {
+            if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
+                for b in [kc, vc] {
+                    for h in 0..2 {
+                        out.push(gather_rows(b, h, cap, row, pt, p, 0, rows));
+                    }
+                }
+                out.push(gather_rows(kg, 0, cap / 4, 256, pt, p / 4, 0, rows.div_ceil(4)));
+            }
+        }
+        if let Some([kc, vc]) = &self.mtp_kv {
+            for b in [kc, vc] {
+                for h in 0..2 {
+                    out.push(gather_rows(b, h, cap, row, pt, p, 0, rows));
+                }
+            }
+        }
+        out
+    }
+
+    /// Writes rows saved by [`Engine::save_rows`] at the logical rows from 0 of sequence `i` (mapped and private).
+    pub(super) fn put_rows(&self, i: usize, saved: Vec<Vec<u8>>) {
+        self.put_rows_from(i, saved, 0);
+    }
+
+    /// As [`Engine::put_rows`], skipping the first `skip` rows (a multiple of the page size: pages kept mapped).
+    pub(super) fn put_rows_from(&self, i: usize, saved: Vec<Vec<u8>>, skip: usize) {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let p = self.kvp.page();
+        let pt = &self.kvp.tabs[i];
+        let mut it = saved.into_iter();
+        let put = |b: &Buffer, blk: usize, stride: usize, rb: usize, ppr: usize, d: Vec<u8>| {
+            let k = if ppr == p { skip } else { skip / 4 };
+            if d.len() > k * rb {
+                scatter_rows(b, blk, stride, rb, pt, ppr, k, &d[k * rb..]);
+            }
+        };
+        for s in &self.state {
+            if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
+                for b in [kc, vc] {
+                    for h in 0..2 {
+                        put(b, h, cap, row, p, it.next().unwrap());
+                    }
+                }
+                put(kg, 0, cap / 4, 256, p / 4, it.next().unwrap());
+            }
+        }
+        if let Some([kc, vc]) = &self.mtp_kv {
+            for b in [kc, vc] {
+                for h in 0..2 {
+                    put(b, h, cap, row, p, it.next().unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::phys_runs;
+
+    #[test]
+    fn runs_through_a_page_table() {
+        // pages of 4 rows: logical pages 0..4 at physical 2, 3, 0, 7
+        let pt = [2u32, 3, 0, 7];
+        // whole pages 0-1 are physically adjacent (one run), then page 2, then page 3
+        assert_eq!(phys_runs(&pt, 4, 0, 16), vec![(0, 8, 8), (8, 0, 4), (12, 28, 4)]);
+        // partial first and last pages
+        assert_eq!(phys_runs(&pt, 4, 3, 7), vec![(0, 11, 5), (5, 0, 2)]);
+        assert_eq!(phys_runs(&pt, 4, 5, 0), vec![]);
+        // group keys: pages of 1 group
+        assert_eq!(phys_runs(&pt, 1, 1, 2), vec![(0, 3, 1), (1, 0, 1)]);
+    }
+}

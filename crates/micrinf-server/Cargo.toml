@@ -9,12 +9,12 @@ authors.workspace = true
 publish = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
-micrinf-engine = { path = "../micrinf-engine" }
+micrinf-engine = { package = "micrinf-engine-metal", path = "../engine/metal" }
 objc2-foundation = { workspace = true }
 
 # Linux: the CUDA engine (Jetson Thor, RTX GPUs); the server reaches it under the name `micrinf_engine` (src/lib.rs)
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-micrinf-cuda = { path = "../micrinf-cuda" }
+micrinf-engine-cuda = { path = "../engine/cuda" }
 
 [dependencies]
 anyhow = "1.0.105"

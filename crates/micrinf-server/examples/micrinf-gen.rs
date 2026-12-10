@@ -223,6 +223,6 @@ fn run_mtp(
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("micrinf-gen drives the Metal engine; on Linux / CUDA use micrinf-cuda-gen (crates/micrinf-cuda)");
+    eprintln!("micrinf-gen drives the Metal engine; on Linux / CUDA use micrinf-cuda-gen (crates/engine/cuda)");
     std::process::exit(2);
 }

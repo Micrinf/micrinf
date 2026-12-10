@@ -14,6 +14,10 @@ pub const DEFAULT_PORT: u16 = 8484;
 const OLD_DEFAULT_PORT: u16 = 8080;
 /// Bumped when a saved default changes meaning: 2 = the port default moved from 8080 to 8484.
 pub const SETTINGS_VERSION: u32 = 2;
+/// Requests the server the app starts serves at once (`serve --max-concurrency`, 1..=4): the app's chat, Claude Code
+/// and Zed are answered side by side (each more slowly while several run).
+pub const DEFAULT_CONCURRENCY: u16 = 4;
+pub const MAX_CONCURRENCY: u16 = 4;
 /// effort choices (sent as reasoning_effort none / low / high / xhigh)
 pub const EFFORTS: &[&str] = &["off", "low", "high", "xhigh"];
 
@@ -47,12 +51,16 @@ pub struct Settings {
     pub port: u16,
     /// empty = no key
     pub api_key: String,
+    /// requests answered at once (1..=MAX_CONCURRENCY; files without it get the default)
+    pub max_concurrency: u16,
     /// on quit, for a server the app started: "ask", "keep" or "stop"
     pub on_quit: String,
     /// `micrinf start` in a terminal opens this app as a menu bar item only (read by the CLI too)
     pub menubar_with_cli: bool,
     /// summarize the conversation before a message that would take it over [`crate::chat::COMPACT_AT`] of the context
     pub auto_compact: bool,
+    /// contexts beyond memory with the KV on the SSD (`serve --kv-tier ssd`; experimental, off by default)
+    pub kv_tier: bool,
     /// see SETTINGS_VERSION (files without it are older)
     pub settings_version: u32,
 }
@@ -69,9 +77,11 @@ impl Default for Settings {
             kv_cache: "int8".into(),
             port: DEFAULT_PORT,
             api_key: String::new(),
+            max_concurrency: DEFAULT_CONCURRENCY,
             on_quit: "ask".into(),
             menubar_with_cli: true,
             auto_compact: true,
+            kv_tier: false,
             settings_version: SETTINGS_VERSION,
         }
     }
@@ -136,6 +146,8 @@ fn from_json(v: &Value) -> Settings {
         s.port = DEFAULT_PORT;
     }
     s.settings_version = SETTINGS_VERSION;
+    // a server would refuse to start with a value out of range
+    s.max_concurrency = s.max_concurrency.clamp(1, MAX_CONCURRENCY);
     s
 }
 
@@ -218,6 +230,9 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
     if !s.api_key.is_empty() && !s.api_key.chars().all(|c| c.is_ascii_graphic()) {
         err("api_key", "only printable ASCII without spaces".into());
     }
+    if !(1..=MAX_CONCURRENCY).contains(&s.max_concurrency) {
+        err("max_concurrency", format!("must be between 1 and {MAX_CONCURRENCY}"));
+    }
     if !["ask", "keep", "stop"].contains(&s.on_quit.as_str()) {
         err("on_quit", "must be ask, keep or stop".into());
     }
@@ -226,7 +241,8 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
 
 /// Settings that only take effect when the server (re)starts (the context size also changes live, see
 /// `daemon::set_context`).
-pub const RESTART_FIELDS: &[&str] = &["model_dir", "max_context", "kv_cache", "port", "api_key"];
+pub const RESTART_FIELDS: &[&str] =
+    &["model_dir", "max_context", "kv_cache", "port", "api_key", "max_concurrency", "kv_tier"];
 
 /// What a running server was started with, as far as the app knows.
 #[derive(Clone, Debug, Default)]
@@ -236,6 +252,8 @@ pub struct Applied {
     pub kv_cache: Option<String>,
     pub port: Option<u16>,
     pub api_key: Option<String>,
+    pub max_concurrency: Option<u16>,
+    pub kv_tier: Option<bool>,
 }
 
 impl Applied {
@@ -247,6 +265,8 @@ impl Applied {
             kv_cache: Some(s.kv_cache.clone()),
             port: Some(s.port),
             api_key: Some(s.api_key.clone()),
+            max_concurrency: Some(s.max_concurrency),
+            kv_tier: Some(s.kv_tier),
         }
     }
 
@@ -272,6 +292,12 @@ impl Applied {
         if self.api_key.as_ref().is_some_and(|k| *k != s.api_key) {
             d.push("api_key");
         }
+        if self.max_concurrency.is_some_and(|c| c != s.max_concurrency) {
+            d.push("max_concurrency");
+        }
+        if self.kv_tier.is_some_and(|t| t != s.kv_tier) {
+            d.push("kv_tier");
+        }
         d
     }
 }
@@ -289,6 +315,10 @@ pub fn serve_args(s: &Settings) -> Vec<String> {
     push("--port", s.port.to_string());
     if !s.api_key.is_empty() {
         push("--api-key", s.api_key.clone());
+    }
+    push("--max-concurrency", s.max_concurrency.to_string());
+    if s.kv_tier {
+        push("--kv-tier", "ssd".into());
     }
     a
 }
@@ -361,10 +391,11 @@ impl Files {
     /// GPU bytes of the engine with MTP (micrinf-server `memory::estimate(..).gpu()`; KV bytes per token from
     /// micrinf-engine `kv.rs`).
     pub fn gpu(&self, context: usize, kv_cache: &str) -> u64 {
-        let kv: u64 = if kv_cache == "f16" { 25_728 } else { 15_168 };
+        // raw indexer keys: fixed rings (4 sequences x 10 layers x 8192 rows x 256 B), not per token
+        let kv: u64 = if kv_cache == "f16" { 23_168 } else { 12_608 };
         let per_token = kv + 2048 + 1 + 8;
         let cap = context.div_ceil(2048) * 2048;
-        self.experts + self.dense + self.lm4 + self.mtp + per_token * cap as u64
+        self.experts + self.dense + self.lm4 + self.mtp + 83_886_080 + per_token * cap as u64
     }
 
     pub fn total(&self, context: usize, kv_cache: &str) -> u64 {
@@ -375,6 +406,29 @@ impl Files {
     /// not checked, as the server does without a Metal device).
     pub fn fits(&self, context: usize, kv_cache: &str, working_set: Option<u64>) -> bool {
         working_set.is_none_or(|ws| self.gpu(context, kv_cache) <= ws.saturating_sub(GPU_MARGIN))
+    }
+
+    /// The RAM pool with the SSD tier at `context` (micrinf-server `memory::long_pool`): the largest pool (a multiple
+    /// of 8192, at least 32K) that fits next to the tier's buffers (group keys of the whole context, the prefill window
+    /// and score matrix); None when it does not fit or is not needed.
+    pub fn tier_pool(&self, context: usize, kv_cache: &str, working_set: Option<u64>) -> Option<usize> {
+        let ws = working_set?;
+        if self.fits(context, kv_cache, Some(ws)) {
+            return None;
+        }
+        let row: u64 = if kv_cache == "f16" { 512 } else { 272 };
+        let pf_rows: u64 = if context > 524_288 { 1024 } else { 2048 };
+        // decode: pool + the context's group keys; prefill: the pool's K / V and score matrix are freed, the window,
+        // the context-sized score matrix and the group keys take their place
+        let budget = ws.saturating_sub(GPU_MARGIN);
+        let fixed = self.gpu(0, kv_cache);
+        let per = self.gpu(2048, kv_cache).saturating_sub(fixed) / 2048;
+        let kv: u64 = if kv_cache == "f16" { 23_168 } else { 12_608 };
+        let kept = per - kv - 2048;
+        let decode = budget.checked_sub(fixed + 651 * context as u64)? / per;
+        let prefill = budget.checked_sub(fixed + (640 + 4 * row + pf_rows + 11) * context as u64)? / kept.max(1);
+        let n = (decode.min(prefill) as usize / 8192 * 8192).min(context);
+        (n >= 32768).then_some(n)
     }
 
     /// Largest context (a multiple of 2048) that passes the check.
@@ -411,11 +465,58 @@ impl Mac {
     }
 }
 
-/// One context size in Settings: its memory, the extra memory compared with the default, and whether it fits on this Mac
-/// (`tight`: it passes the check with little to spare; `needs_gb`: the smallest Mac memory it would fit in).
-pub fn context_option(context: usize, kv_cache: &str, files: &Files, mac: Mac) -> Value {
-    let gpu = files.gpu(context, kv_cache);
-    let total = files.total(context, kv_cache);
+/// Smallest KV pool when several requests run at once (micrinf-server `memory::SHARED_POOL`).
+pub const SHARED_POOL: usize = 131072;
+
+/// The KV pool the server allocates for a per-request context (micrinf-server `memory::pool_tokens`): with several
+/// requests at once at least [`SHARED_POOL`] tokens when that fits, else the context.
+pub fn pool_tokens(context: usize, concurrency: u16, files: &Files, kv_cache: &str, working_set: Option<u64>) -> usize {
+    let c = context.div_ceil(2048) * 2048;
+    if concurrency <= 1 || c >= SHARED_POOL || !files.fits(SHARED_POOL, kv_cache, working_set) {
+        c
+    } else {
+        SHARED_POOL
+    }
+}
+
+/// One context size in Settings: its memory (with the KV pool for `concurrency` requests at once), the extra memory
+/// compared with the default, and whether it fits on this Mac (`tight`: it passes the check with little to spare;
+/// `needs_gb`: the smallest Mac memory it would fit in).
+#[cfg(test)]
+pub fn context_option(context: usize, concurrency: u16, kv_cache: &str, files: &Files, mac: Mac) -> Value {
+    context_option_tier(context, concurrency, kv_cache, files, mac, false)
+}
+
+/// [`context_option`]; `tier`: the SSD tier is on (a size beyond memory then fits with a RAM pool, `ssd` says how).
+pub fn context_option_tier(
+    context: usize,
+    concurrency: u16,
+    kv_cache: &str,
+    files: &Files,
+    mac: Mac,
+    tier: bool,
+) -> Value {
+    let tpool = if tier { files.tier_pool(context, kv_cache, mac.working_set) } else { None };
+    if let Some(p) = tpool {
+        let row: u64 = if kv_cache == "f16" { 512 } else { 272 };
+        let total = files.total(p, kv_cache);
+        return json!({
+            "context": context,
+            "total_bytes": total,
+            "extra_bytes": total as i64 - files.total(pool_tokens(DEFAULT_CONTEXT, concurrency, files, kv_cache, mac.working_set), kv_cache) as i64,
+            "fits": true,
+            "tight": false,
+            "needs_gb": null,
+            "ssd": {
+                "pool": p,
+                "resident_percent": (100 * p / context.max(1)),
+                "disk_bytes": 10 * 4 * row * context.div_ceil(16) as u64 * 16,
+            },
+        });
+    }
+    let pool = |c: usize| pool_tokens(c, concurrency, files, kv_cache, mac.working_set);
+    let gpu = files.gpu(pool(context), kv_cache);
+    let total = files.total(pool(context), kv_cache);
     let fits = files.fits(context, kv_cache, mac.working_set);
     let tight = fits
         && (mac.working_set.is_some_and(|ws| gpu + TIGHT_GPU > ws.saturating_sub(GPU_MARGIN))
@@ -432,7 +533,7 @@ pub fn context_option(context: usize, kv_cache: &str, files: &Files, mac: Mac) -
     json!({
         "context": context,
         "total_bytes": total,
-        "extra_bytes": total as i64 - files.total(DEFAULT_CONTEXT, kv_cache) as i64,
+        "extra_bytes": total as i64 - files.total(pool(DEFAULT_CONTEXT), kv_cache) as i64,
         "fits": fits,
         "tight": tight,
         "needs_gb": needs_gb.flatten(),
@@ -441,8 +542,21 @@ pub fn context_option(context: usize, kv_cache: &str, files: &Files, mac: Mac) -
 
 /// The context choices for Settings (and a custom size as typed, if any): each [`context_option`], the largest size
 /// that fits (and as "Max for this Mac", [`mac_max`]), and this Mac's memory.
-pub fn context_plan(kv_cache: &str, files: &Files, mac: Mac, custom: Option<&str>) -> Value {
-    let option = |c: usize| context_option(c, kv_cache, files, mac);
+#[cfg(test)]
+pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, custom: Option<&str>) -> Value {
+    context_plan_tier(kv_cache, concurrency, files, mac, custom, false)
+}
+
+/// [`context_plan`] with the SSD tier setting.
+pub fn context_plan_tier(
+    kv_cache: &str,
+    concurrency: u16,
+    files: &Files,
+    mac: Mac,
+    custom: Option<&str>,
+    tier: bool,
+) -> Value {
+    let option = |c: usize| context_option_tier(c, concurrency, kv_cache, files, mac, tier);
     let (custom, custom_error) = match custom.map(str::trim).filter(|t| !t.is_empty()) {
         None => (Value::Null, Value::Null),
         Some(t) => match parse_context(t) {
@@ -507,8 +621,20 @@ pub fn merge_server_plan(plan: &mut Value, server: &Value) {
 
 /// Why the server would refuse this context at start-up (its memory check; it never gets `--skip-checks`), with
 /// the largest size that fits.
+#[cfg(test)]
 pub fn context_refusal(context: usize, kv_cache: &str, files: &Files, ws: Option<u64>) -> Option<(String, usize)> {
-    if files.fits(context, kv_cache, ws) {
+    context_refusal_tier(context, kv_cache, files, ws, false)
+}
+
+/// [`context_refusal`]; with the SSD tier a size beyond memory is refused only when no RAM pool fits beside it.
+pub fn context_refusal_tier(
+    context: usize,
+    kv_cache: &str,
+    files: &Files,
+    ws: Option<u64>,
+    tier: bool,
+) -> Option<(String, usize)> {
+    if files.fits(context, kv_cache, ws) || (tier && files.tier_pool(context, kv_cache, ws).is_some()) {
         return None;
     }
     let max = files.max_context(kv_cache, ws).unwrap_or(0);
@@ -529,12 +655,17 @@ pub fn estimate(s: &Settings, model: Option<&Path>) -> Value {
 }
 
 fn estimate_with(s: &Settings, files: &Files, mac: Mac) -> Value {
+    // with the SSD tier a context beyond memory runs with a RAM pool (and the rest on the disk)
+    let tier = if s.kv_tier { files.tier_pool(s.max_context, &s.kv_cache, mac.working_set) } else { None };
+    let pool =
+        tier.unwrap_or_else(|| pool_tokens(s.max_context, s.max_concurrency, files, &s.kv_cache, mac.working_set));
     json!({
-        "gpu_bytes": files.gpu(s.max_context, &s.kv_cache),
-        "total_bytes": files.total(s.max_context, &s.kv_cache),
+        "gpu_bytes": files.gpu(pool, &s.kv_cache),
+        "total_bytes": files.total(pool, &s.kv_cache),
         "physical_bytes": mac.physical,
         "working_set": mac.working_set,
-        "fits": files.fits(s.max_context, &s.kv_cache, mac.working_set),
+        "ssd_pool": tier,
+        "fits": tier.is_some() || files.fits(s.max_context, &s.kv_cache, mac.working_set),
         "max_fits": files.max_context(&s.kv_cache, mac.working_set),
     })
 }
@@ -555,12 +686,26 @@ mod tests {
     fn defaults_validate_and_args() {
         let s = Settings::default();
         assert!(validate(&s).is_empty(), "{:?}", validate(&s));
-        assert_eq!(serve_args(&s), ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484"]);
+        assert_eq!(
+            serve_args(&s),
+            ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--max-concurrency", "4"]
+        );
         assert!(s.menubar_with_cli && s.auto_compact);
-        let s2 = Settings { api_key: "k".into(), ..s.clone() };
+        let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
         assert_eq!(
             serve_args(&s2),
-            ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--api-key", "k"]
+            [
+                "--max-context",
+                "65536",
+                "--kv-cache",
+                "int8",
+                "--port",
+                "8484",
+                "--api-key",
+                "k",
+                "--max-concurrency",
+                "1"
+            ]
         );
     }
 
@@ -575,7 +720,7 @@ mod tests {
         assert!(serde_json::to_value(&s).unwrap().get("mtp").is_none());
         // the estimate includes the MTP head
         let f = Files::read(None);
-        assert_eq!(f.gpu(131072, "int8") - f.gpu(0, "int8"), (15_168 + 2048 + 1 + 8) * 131072);
+        assert_eq!(f.gpu(131072, "int8") - f.gpu(0, "int8"), (12_608 + 2048 + 1 + 8) * 131072);
         assert!(f.gpu(0, "int8") > f.experts + f.dense + f.lm4 + f.mtp - 1);
         // a server that runs without MTP (started with --mtp 0 elsewhere) is not a restart difference
         assert!(!RESTART_FIELDS.contains(&"mtp"));
@@ -599,6 +744,28 @@ mod tests {
         assert_eq!(explicit(r#"{"port": 8080}"#), None);
         assert_eq!(explicit(r#"{"port": 8080, "settings_version": 2}"#), Some(8080));
         assert_eq!(explicit(r#"{"port": 9000}"#), Some(9000));
+    }
+
+    /// Requests at once: older files get the default, a bad value is kept out by the lenient reader or refused on save,
+    /// and a change needs a restart.
+    #[test]
+    fn max_concurrency_setting() {
+        let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+        assert_eq!(read(r#"{"port": 9000, "settings_version": 2}"#).max_concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(read(r#"{"max_concurrency": 2}"#).max_concurrency, 2);
+        assert_eq!(read(r#"{"max_concurrency": 9}"#).max_concurrency, MAX_CONCURRENCY);
+        assert_eq!(read(r#"{"max_concurrency": 0}"#).max_concurrency, 1);
+        let s = read(r#"{"max_concurrency": "many", "port": 9000}"#);
+        assert_eq!((s.max_concurrency, s.port), (DEFAULT_CONCURRENCY, 9000), "the other fields are kept");
+        for (n, ok) in [(0, false), (1, true), (4, true), (5, false)] {
+            let s = Settings { max_concurrency: n, ..Settings::default() };
+            assert_eq!(validate(&s).is_empty(), ok, "{n}: {:?}", validate(&s));
+        }
+        assert!(RESTART_FIELDS.contains(&"max_concurrency"));
+        let a = Applied { max_concurrency: Some(1), ..Applied::default() };
+        assert_eq!(a.differs(&Settings::default()), ["max_concurrency"]);
+        // unknown (an older server without `sequences`): no difference
+        assert!(Applied::default().differs(&Settings::default()).is_empty());
     }
 
     #[test]
@@ -630,13 +797,34 @@ mod tests {
     const M5_32: Mac = Mac { working_set: Some(26_800_603_136), physical: Some(32 << 30) };
 
     #[test]
+    fn ssd_tier_options() {
+        let f = Files::read(None);
+        let tier = |c: usize| context_option_tier(c, 1, "int8", &f, M5_32, true);
+        // sizes that fit are unchanged; 512K and 1M fit with a RAM pool and say so
+        assert!(tier(131072)["ssd"].is_null());
+        for c in [524288usize, 1 << 20] {
+            let o = tier(c);
+            assert_eq!(o["fits"], true, "{c}");
+            let pool = o["ssd"]["pool"].as_u64().unwrap() as usize;
+            assert!((32768..c).contains(&pool), "{c}: {pool}");
+            assert_eq!(o["ssd"]["disk_bytes"], 10 * 4 * 272 * c as u64);
+            assert!(!context_option(c, 1, "int8", &f, M5_32)["fits"].as_bool().unwrap());
+        }
+        assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, true).is_none());
+        assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, false).is_some());
+        let s = Settings { kv_tier: true, ..Settings::default() };
+        assert!(serve_args(&s).ends_with(&["--kv-tier".to_string(), "ssd".to_string()]));
+        assert!(!serve_args(&Settings::default()).contains(&"--kv-tier".to_string()));
+    }
+
+    #[test]
     fn published_model_limits() {
-        // the server's limit on a 32 GB M5 with INT8 KV and MTP (memory.rs: 253952; 8192 steps there)
+        // the server's limit on a 32 GB M5 with INT8 KV and MTP (memory.rs: 294912; 8192 steps there)
         let f = Files::read(None); // the published sizes
         let with = f.max_context("int8", M5_32.working_set).unwrap();
-        assert!((253_952..253_952 + 8192).contains(&with), "{with}");
+        assert!((294_912..294_912 + 8192).contains(&with), "{with}");
         assert!(context_refusal(131072, "int8", &f, M5_32.working_set).is_none());
-        let (msg, max) = context_refusal(262144, "int8", &f, M5_32.working_set).unwrap();
+        let (msg, max) = context_refusal(327680, "int8", &f, M5_32.working_set).unwrap();
         assert_eq!(max, with);
         assert!(msg.contains("too large"), "{msg}");
         // unknown working set (no Metal device): not checked, as the server skips the check
@@ -675,16 +863,16 @@ mod tests {
     }
 
     /// The Settings choices on a 32 GB M5 with the published model: the extra memory compared with the default (64K)
-    /// and the caution for the sizes that do not fit (README: 256K needs 36 GB, 512K 48 GB, 1M 64 GB), and the largest
-    /// for this Mac (240K); a custom size typed as text gets the same.
+    /// and the caution for the sizes that do not fit (512K needs 36 GB, 1M 48 GB), and the largest for this Mac (288K);
+    /// a custom size typed as text gets the same.
     #[test]
     fn context_plan_per_option() {
         let f = Files::read(None);
-        let p = context_plan("int8", &f, M5_32, Some("300K"));
+        let p = context_plan("int8", 1, &f, M5_32, Some("300K"));
         let o = p["options"].as_array().unwrap();
         let ctx: Vec<u64> = o.iter().map(|x| x["context"].as_u64().unwrap()).collect();
         assert_eq!(ctx, [65536, 131072, 262144, 524288, 1 << 20]);
-        let per_token = (15_168 + 2048 + 1 + 8) as i64;
+        let per_token = (12_608 + 2048 + 1 + 8) as i64;
         let extra = |x: &Value| x["extra_bytes"].as_i64().unwrap();
         assert_eq!(extra(&o[0]), 0);
         assert_eq!(extra(&o[1]), per_token * 65536); // about 1.1 GB
@@ -692,37 +880,38 @@ mod tests {
         let fit = |x: &Value| (x["fits"].as_bool().unwrap(), x["tight"].as_bool().unwrap(), x["needs_gb"].as_u64());
         assert_eq!(fit(&o[0]), (true, false, None));
         assert_eq!(fit(&o[1]), (true, false, None));
-        assert_eq!(fit(&o[2]), (false, false, Some(36)));
-        assert_eq!(fit(&o[3]), (false, false, Some(48)));
-        assert_eq!(fit(&o[4]), (false, false, Some(64)));
+        // 256K fits since the raw indexer keys are per-sequence rings (it needed a 36 GB Mac before)
+        assert_eq!(fit(&o[2]), (true, true, None));
+        assert_eq!(fit(&o[3]), (false, false, Some(36)));
+        assert_eq!(fit(&o[4]), (false, false, Some(48)));
         assert_eq!(p["physical_gb"], 32);
         let max = p["max_fits"].as_u64().unwrap();
-        assert!((253_952..253_952 + 8192).contains(&max), "{max}");
-        // "Max for this Mac": rounded down to 16K
-        assert_eq!(p["mac_max"], 245_760);
-        assert!(context_plan("int8", &f, Mac::default(), None)["mac_max"].is_null());
+        assert!((294_912..294_912 + 8192).contains(&max), "{max}");
+        // "Max for this Mac": rounded down to 16K (240K before the indexer key rings)
+        assert_eq!(p["mac_max"], 294_912);
+        assert!(context_plan("int8", 1, &f, Mac::default(), None)["mac_max"].is_null());
         // custom: parsed and estimated like the others
         assert_eq!(p["custom"]["context"], 307_200);
         assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
-        assert_eq!(context_plan("int8", &f, M5_32, Some("1M"))["custom"]["context"], 1 << 20);
-        let c = context_plan("int8", &f, M5_32, Some("180K"))["custom"].clone();
+        assert_eq!(context_plan("int8", 1, &f, M5_32, Some("1M"))["custom"]["context"], 1 << 20);
+        let c = context_plan("int8", 1, &f, M5_32, Some("180K"))["custom"].clone();
         assert_eq!((c["context"].as_u64(), fit(&c)), (Some(184_320), (true, false, None)), "{c}");
         // less than 1 GB of the GPU working set to spare: tight
-        let c = context_plan("int8", &f, M5_32, Some("200000"))["custom"].clone();
-        assert_eq!((c["context"].as_u64(), fit(&c)), (Some(200_000), (true, true, None)), "{c}");
+        let c = context_plan("int8", 1, &f, M5_32, Some("250000"))["custom"].clone();
+        assert_eq!((c["context"].as_u64(), fit(&c)), (Some(250_000), (true, true, None)), "{c}");
         // just below the largest size that fits: tight
-        let c = context_plan("int8", &f, M5_32, Some(&max.to_string()))["custom"].clone();
+        let c = context_plan("int8", 1, &f, M5_32, Some(&max.to_string()))["custom"].clone();
         assert_eq!(fit(&c), (true, true, None));
         // smaller than the default: less memory
-        assert!(extra(&context_plan("int8", &f, M5_32, Some("32K"))["custom"]) < 0);
+        assert!(extra(&context_plan("int8", 1, &f, M5_32, Some("32K"))["custom"]) < 0);
         // out of range or not a size
-        let p = context_plan("int8", &f, M5_32, Some("2M"));
+        let p = context_plan("int8", 1, &f, M5_32, Some("2M"));
         assert!(p["custom"].is_null() && p["custom_error"].is_string());
-        assert!(context_plan("int8", &f, M5_32, Some("lots"))["custom_error"].is_string());
-        assert!(context_plan("int8", &f, M5_32, None)["custom"].is_null());
+        assert!(context_plan("int8", 1, &f, M5_32, Some("lots"))["custom_error"].is_string());
+        assert!(context_plan("int8", 1, &f, M5_32, None)["custom"].is_null());
         // a 64 GB Mac holds them all
         let m64 = Mac { working_set: Some(51_539_607_552), physical: Some(64 << 30) };
-        let p = context_plan("int8", &f, m64, None);
+        let p = context_plan("int8", 1, &f, m64, None);
         assert!(p["options"].as_array().unwrap().iter().all(|x| x["fits"] == true), "{p}");
     }
 
@@ -731,7 +920,7 @@ mod tests {
     #[test]
     fn server_plan_replaces_the_estimate() {
         let f = Files::read(None);
-        let mut p = context_plan("int8", &f, M5_32, Some("300K"));
+        let mut p = context_plan("int8", 1, &f, M5_32, Some("300K"));
         let cand = |n: u64, total: u64, peak: u64, fits: bool| json!({"max_context": n, "total_bytes": total, "gpu_bytes": total - 900_000_000, "peak_bytes": peak, "fits": fits});
         let server = json!({
             "max_context": 131072, "kv_cache": "int8", "mtp": true, "available_bytes": 25_300_000_000u64,
@@ -748,21 +937,42 @@ mod tests {
         assert_eq!(fit(&o[0]), (true, false, None));
         assert_eq!(fit(&o[1]), (true, false, None));
         assert_eq!(fit(&o[2]), (true, true, None));
-        assert_eq!(fit(&o[3]), (false, false, Some(48)));
+        assert_eq!(fit(&o[3]), (false, false, Some(36)));
         assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
         assert_eq!((p["max_fits"].as_u64(), p["source"].as_str()), (Some(270336), Some("server")));
         assert_eq!(p["mac_max"], 262_144);
         // an answer without candidates (another server) changes nothing
-        let mut q = context_plan("int8", &f, M5_32, None);
+        let mut q = context_plan("int8", 1, &f, M5_32, None);
         let before = q.clone();
         merge_server_plan(&mut q, &json!({"error": "x"}));
         assert_eq!(q, before);
     }
 
+    /// With several requests at once the server's KV pool is at least 128K (micrinf-server `memory::pool_tokens`):
+    /// the 64K default is estimated at 128K's memory, one at a time at 64K's; 256K is unchanged.
+    #[test]
+    fn shared_pool_estimate() {
+        let f = Files::read(None);
+        let s = Settings::default();
+        assert_eq!((s.max_context, s.max_concurrency), (65536, 4));
+        let gb = |s: &Settings| estimate_with(s, &f, M5_32)["total_bytes"].as_u64().unwrap();
+        assert_eq!(gb(&s), f.total(131072, "int8"));
+        assert_eq!(gb(&Settings { max_concurrency: 1, ..s.clone() }), f.total(65536, "int8"));
+        assert!(gb(&s) < 24_000_000_000, "{}", gb(&s));
+        let big = Settings { max_context: 262144, ..s.clone() };
+        assert_eq!(gb(&big), f.total(262144, "int8"));
+        // the Settings choices: 64K and 128K cost the same with 4 at once; extra memory counts from the default's pool
+        let p = context_plan("int8", 4, &f, M5_32, None);
+        assert_eq!(p["options"][0]["total_bytes"], p["options"][1]["total_bytes"]);
+        assert_eq!(p["options"][1]["extra_bytes"], 0);
+        assert_eq!(pool_tokens(65536, 4, &f, "int8", Some(16_000_000_000)), 65536, "128K does not fit");
+    }
+
     #[test]
     fn estimate_matches_server_calibration() {
         // micrinf-server memory.rs: the larger build (experts 18.3 GB, n-gram tiers 2.5 GB) at 131072 tokens, f16
-        // KV, MTP on -> about 29.2 GB
+        // KV, MTP on -> about 29.2 GB measured with capacity-sized raw indexer keys; the per-sequence rings take
+        // 0.25 GB off (335 MB of keys, 84 MB of rings)
         let larger = Files {
             experts: 18_274_793_984,
             dense: 3_277_197_792,
@@ -776,6 +986,6 @@ mod tests {
             Mac::default(),
         );
         let gb = e["total_bytes"].as_u64().unwrap() as f64 / 1e9;
-        assert!((gb - 29.2).abs() < 0.2, "{gb}");
+        assert!((gb - 28.95).abs() < 0.2, "{gb}");
     }
 }

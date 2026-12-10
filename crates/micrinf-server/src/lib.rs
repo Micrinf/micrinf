@@ -5,7 +5,7 @@
 // (`backend::TokenMask`, `engine::{EngineOpts, TokenBytes, DEFAULT_MTP}`, `kv`, `gpu::recommended_working_set`,
 // `mlock`, `stats`, `npy`).
 #[cfg(not(target_os = "macos"))]
-extern crate micrinf_cuda as micrinf_engine;
+extern crate micrinf_engine_cuda as micrinf_engine;
 
 pub mod backend;
 pub mod brand;

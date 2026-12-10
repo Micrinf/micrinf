@@ -21,7 +21,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::backend::{End, EndReason};
-use crate::engine::{Job, WorkerEvent};
+use crate::engine::{Job, Priority, WorkerEvent};
 use crate::parser::{held_back, random_id};
 use crate::server::{check_auth, sampling_from, AppState, JobGuard};
 use crate::tokenizer::{is_eos, IncrementalDecoder, Tok};
@@ -176,6 +176,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let job = Job {
         req_id,
+        priority: crate::server::request_priority(&headers, Priority::Main),
         label: "completions".into(),
         ids,
         max_new,

@@ -39,7 +39,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::backend::{Backend, End, EndReason, From, GenEvent, KvSource, Resized, Sampling, TokenMask};
+use crate::backend::{
+    Backend, End, EndReason, From, GenEvent, KvSource, PoolStatus, Quota, Resized, RunOut, Sampling, TokenMask,
+};
 use crate::tokenizer::Tok;
 
 const EOS: u32 = 248046;
@@ -89,6 +91,12 @@ pub struct FakeConfig {
     pub chunk_delay: Duration,
     /// apply the loop stop (`Sampling::repeat`)
     pub loop_stop: bool,
+    /// sequences (MICRINF_FAKE_SEQS, default 1)
+    pub seqs: usize,
+    /// KV pool in tokens shared by the sequences (MICRINF_FAKE_KV_TOKENS; 0 = unlimited)
+    pub kv_tokens: usize,
+    /// idle sequences can be swapped out to the SSD (MICRINF_FAKE_SWAP=1; as the Metal engine's engine/swap.rs)
+    pub swap: bool,
 }
 
 impl FakeConfig {
@@ -108,6 +116,9 @@ impl FakeConfig {
                 "MICRINF_FAKE_TOKEN_DELAY_MS" => c.token_delay = ms(),
                 "MICRINF_FAKE_CHUNK_DELAY_MS" => c.chunk_delay = ms(),
                 "MICRINF_FAKE_LOOP_STOP" => c.loop_stop = v == "1",
+                "MICRINF_FAKE_SEQS" => c.seqs = v.parse().unwrap_or(1),
+                "MICRINF_FAKE_KV_TOKENS" => c.kv_tokens = v.parse().unwrap_or(0),
+                "MICRINF_FAKE_SWAP" => c.swap = v == "1",
                 _ => {}
             }
         }
@@ -153,6 +164,34 @@ pub fn choose_reply(prompt: &str) -> String {
     reply
 }
 
+/// One sequence's state while another one is selected.
+#[derive(Default)]
+struct FakeSeq {
+    live: Vec<u32>,
+    snap: Vec<u32>,
+    kv: Vec<u32>,
+}
+
+/// A generation in progress (stepwise: `start` + `run`).
+struct FakeTask {
+    ids: Vec<u32>,
+    max_new: u32,
+    s: Sampling,
+    mask: Option<Box<dyn TokenMask>>,
+    cps: Vec<(usize, String)>,
+    /// prompt tokens prefilled (the prompt is consumed at the end of the prefill)
+    done: usize,
+    /// the reply (set at the end of the prefill)
+    gen_ids: Option<Vec<u32>>,
+    emitted: Vec<u32>,
+    fail: bool,
+    history: Option<micrinf_engine::engine::repeat::History>,
+    looped: bool,
+    t0: Instant,
+    t1: Option<Instant>,
+    prefill_s: f64,
+}
+
 pub struct FakeBackend {
     tok: Arc<Tok>,
     cfg: FakeConfig,
@@ -166,11 +205,20 @@ pub struct FakeBackend {
     checkpoints: HashMap<String, Vec<u32>>,
     next_checkpoints: Vec<(usize, String)>,
     saved: Vec<(String, u64)>,
+    /// selected sequence; the others parked
+    sel: usize,
+    parked: Vec<FakeSeq>,
+    tasks: Vec<Option<FakeTask>>,
+    /// KV rows reserved per sequence (`reserve`)
+    res: Vec<usize>,
+    /// KV swapped out per sequence (`swap_out`): back on its next `reserve`
+    swapped: Vec<bool>,
 }
 
 impl FakeBackend {
     pub fn new(tok: Arc<Tok>, cfg: FakeConfig) -> Self {
         tracing::info!("fake model ready (no weights)");
+        let n = cfg.seqs.max(1);
         Self {
             tok,
             cfg,
@@ -183,6 +231,11 @@ impl FakeBackend {
             checkpoints: HashMap::new(),
             next_checkpoints: vec![],
             saved: vec![],
+            sel: 0,
+            parked: (0..n).map(|_| FakeSeq::default()).collect(),
+            tasks: (0..n).map(|_| None).collect(),
+            res: vec![0; n],
+            swapped: vec![false; n],
         }
     }
 
@@ -197,6 +250,224 @@ impl FakeBackend {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+
+    /// Ok(false): the KV pool cannot give the selected sequence `tokens` rows.
+    fn grow(&mut self, tokens: usize) -> bool {
+        if self.swapped[self.sel] {
+            // swapped out: its rows come back first (as the Metal engine's reserve)
+            let rows = self.kv.len().max(tokens);
+            self.swapped[self.sel] = false;
+            if !self.grow(rows) {
+                self.swapped[self.sel] = true;
+                return false;
+            }
+            self.log(json!({"cmd": "swap_in", "seq": self.sel, "rows": self.kv.len()}));
+            return true;
+        }
+        let tokens = tokens.min(self.cfg.kv_tokens);
+        if self.cfg.kv_tokens == 0 || tokens <= self.res[self.sel] {
+            return true;
+        }
+        let others: usize = (0..self.res.len()).filter(|&i| i != self.sel).map(|i| self.res[i]).sum();
+        let want = tokens.div_ceil(256) * 256;
+        if others + want <= self.cfg.kv_tokens {
+            self.res[self.sel] = want;
+            true
+        } else if others + tokens <= self.cfg.kv_tokens {
+            self.res[self.sel] = tokens;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_prefill(&mut self, t: &FakeTask) -> End {
+        // state unknown after a cancelled prefill (the server's cache invalidates it)
+        self.live.clear();
+        self.snap.clear();
+        self.kv.clear();
+        self.log(json!({"cmd": "end", "reason": "cancelled", "n_gen": 0}));
+        End {
+            reason: EndReason::Cancelled,
+            n_prompt: t.ids.len(),
+            n_gen: 0,
+            prefill_s: t.t0.elapsed().as_secs_f64(),
+            decode_s: 0.0,
+            context: 0,
+        }
+    }
+
+    /// The end of the prefill: checkpoints, live / snap, the reply.
+    fn finish_prefill(&mut self, t: &mut FakeTask) -> Result<()> {
+        for (at, name) in std::mem::take(&mut t.cps) {
+            if at > 0 && at < t.ids.len() {
+                let mut c = self.live.clone();
+                c.extend_from_slice(&t.ids[..at]);
+                self.log(json!({"cmd": "checkpoint", "name": name, "at": c.len()}));
+                self.checkpoints.insert(name.clone(), c);
+                self.saved.push((name, CHECKPOINT_BYTES));
+            }
+        }
+        self.live.extend_from_slice(&t.ids);
+        self.snap = self.live.clone();
+        {
+            let _p = micrinf_engine::stats::prefill_scope();
+            fake_stats(&t.ids);
+        }
+        t.prefill_s = t.t0.elapsed().as_secs_f64();
+        let prompt = self.tok.decode(&self.live);
+        t.fail = prompt.contains("FAKE_FAIL");
+        if prompt.contains("FAKE_PANIC") {
+            panic!("fake panic");
+        }
+        let mut gen_ids = Vec::new();
+        for piece in choose_reply(&prompt).split(SPLIT) {
+            gen_ids.extend(self.tok.encode(piece)?);
+        }
+        // banned tokens have probability 0: left out of the reply (the once token after its first use)
+        let mut once_used = false;
+        let s = &t.s;
+        gen_ids.retain(|&x| {
+            let once = s.ban.once == Some(x);
+            let keep = !s.ban.ids.contains(&x) && !(once && once_used);
+            once_used |= once;
+            keep
+        });
+        gen_ids.push(EOS);
+        t.gen_ids = Some(gen_ids);
+        t.t1 = Some(Instant::now());
+        // as the engine: no loop stop in constrained generations
+        t.history = (self.cfg.loop_stop && t.s.repeat.loop_stop > 0 && t.mask.is_none())
+            .then(micrinf_engine::engine::repeat::History::default);
+        Ok(())
+    }
+
+    fn end_task(&mut self, t: FakeTask, cancelled: bool) -> End {
+        let emitted = &t.emitted;
+        let n = emitted.len();
+        let reason = if cancelled {
+            EndReason::Cancelled
+        } else if t.looped {
+            EndReason::Loop
+        } else if emitted.last() == Some(&EOS) {
+            EndReason::Eos
+        } else {
+            EndReason::Length
+        };
+        if n > 1 {
+            self.live.extend_from_slice(&emitted[..n - 1]);
+        }
+        self.kv = self.live.clone();
+        self.log(json!({"cmd": "end", "reason": reason.as_str(), "n_gen": n}));
+        End {
+            reason,
+            n_prompt: t.ids.len(),
+            n_gen: n,
+            prefill_s: t.prefill_s,
+            decode_s: t.t1.map_or(0.0, |t1| t1.elapsed().as_secs_f64()),
+            context: self.live.len(),
+        }
+    }
+
+    /// Runs the selected sequence's task: units (prefill chunk / one token) until it ends, the quota is used or
+    /// `cancel()`.
+    fn run_task(
+        &mut self,
+        quota: &Quota,
+        cancel: &dyn Fn(&Self) -> bool,
+        on_event: &mut dyn FnMut(GenEvent),
+    ) -> Result<RunOut> {
+        let Some(mut t) = self.tasks[self.sel].take() else { bail!("no generation on sequence {}", self.sel) };
+        let mut units = 0;
+        loop {
+            let stop = quota.cancel || cancel(self);
+            if t.gen_ids.is_none() {
+                // prefill: chunks of 2048 (or the quota's) rows
+                let rows = if quota.prefill_rows > 0 { quota.prefill_rows } else { 2048 };
+                let n = t.ids.len();
+                let s1 = (t.done + rows).min(n);
+                if stop {
+                    return Ok(RunOut::Done(self.cancel_prefill(&t)));
+                }
+                if !self.grow(self.live.len() + s1) {
+                    self.tasks[self.sel] = Some(t);
+                    return Ok(RunOut::Blocked { need: self.live.len() + s1 });
+                }
+                // one chunk delay per (partial) chunk of 2048 rows, scaled for smaller chunks
+                std::thread::sleep(self.cfg.chunk_delay.mul_f64(rows.min(2048) as f64 / 2048.0));
+                if stop || cancel(self) {
+                    return Ok(RunOut::Done(self.cancel_prefill(&t)));
+                }
+                t.done = s1;
+                if s1 < n {
+                    on_event(GenEvent::Progress(s1, n));
+                } else {
+                    self.finish_prefill(&mut t)?;
+                    for (n, b) in self.saved.clone() {
+                        on_event(GenEvent::Checkpoint(n, b));
+                    }
+                }
+            } else {
+                // the first token comes out of the prefill pass: a cancel stops after at least one token
+                if stop && !t.emitted.is_empty() {
+                    return Ok(RunOut::Done(self.end_task(t, true)));
+                }
+                if !self.grow(self.live.len() + t.emitted.len() + 1) {
+                    let need = self.live.len() + t.emitted.len() + 1;
+                    self.tasks[self.sel] = Some(t);
+                    return Ok(RunOut::Blocked { need });
+                }
+                std::thread::sleep(self.cfg.token_delay);
+                if !t.emitted.is_empty() && cancel(self) {
+                    return Ok(RunOut::Done(self.end_task(t, true)));
+                }
+                // as a cancel flag noticed during the step: the token in progress is not emitted (a scheduler
+                // that set the yield flag for a cancel ends the generation with the next call)
+                if !t.emitted.is_empty() && quota.yield_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    self.tasks[self.sel] = Some(t);
+                    return Ok(RunOut::Yield);
+                }
+                if t.fail && t.emitted.len() == 2 {
+                    self.log(json!({"cmd": "end", "reason": "error"}));
+                    bail!("command buffer status Error: Insufficient Memory (fake)");
+                }
+                let want = t.gen_ids.as_ref().and_then(|g| g.get(t.emitted.len()).copied()).unwrap_or(EOS);
+                let x = match t.mask.as_mut().and_then(|m| m.allowed()) {
+                    Some(a) if (a.get(want as usize / 32).copied().unwrap_or(0) >> (want % 32)) & 1 == 0 => {
+                        let first = a.iter().position(|&w| w != 0).unwrap_or(EOS as usize / 32);
+                        (first * 32) as u32 + a.get(first).map(|w| w.trailing_zeros()).unwrap_or(EOS % 32)
+                    }
+                    _ => want,
+                };
+                if let Some(m) = t.mask.as_mut() {
+                    m.push(x);
+                }
+                on_event(GenEvent::Token(x));
+                fake_stats(&[x]);
+                t.emitted.push(x);
+                if let Some(h) = t.history.as_mut().filter(|_| x != EOS) {
+                    h.push(x, self.tok.decode(&[x]).as_bytes());
+                    if let Some(p) = h.looped(t.s.repeat.loop_stop) {
+                        eprintln!(
+                            "loop stop: the response ends in a {p}-token pattern repeated {} times",
+                            t.s.repeat.loop_stop
+                        );
+                        t.looped = true;
+                    }
+                }
+                if t.looped || t.emitted.len() >= t.max_new as usize || x == EOS {
+                    return Ok(RunOut::Done(self.end_task(t, false)));
+                }
+            }
+            units += 1;
+            if (quota.units > 0 && units >= quota.units)
+                || quota.yield_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                self.tasks[self.sel] = Some(t);
+                return Ok(RunOut::Yield);
+            }
+        }
+    }
 }
 
 impl Backend for FakeBackend {
@@ -208,6 +479,41 @@ impl Backend for FakeBackend {
         s: &Sampling,
         on_event: &mut dyn FnMut(GenEvent),
     ) -> Result<End> {
+        self.start(from, ids, max_new, s)?;
+        match self.run_task(&Quota::default(), &|me: &Self| me.cancelled(), on_event)? {
+            RunOut::Done(e) => Ok(e),
+            r => bail!("fake: generation stopped: {r:?}"),
+        }
+    }
+
+    fn sequences(&self) -> usize {
+        self.parked.len()
+    }
+
+    fn stepwise(&self) -> bool {
+        true
+    }
+
+    fn select(&mut self, seq: usize) -> Result<()> {
+        if seq >= self.parked.len() {
+            bail!("sequence {seq} of {}", self.parked.len());
+        }
+        if seq != self.sel {
+            let p = &mut self.parked[self.sel];
+            p.live = std::mem::take(&mut self.live);
+            p.snap = std::mem::take(&mut self.snap);
+            p.kv = std::mem::take(&mut self.kv);
+            let q = std::mem::take(&mut self.parked[seq]);
+            self.live = q.live;
+            self.snap = q.snap;
+            self.kv = q.kv;
+            self.sel = seq;
+            self.log(json!({"cmd": "select", "seq": seq}));
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling) -> Result<()> {
         let from_s = if from == From::Snap { "snap" } else { "live" };
         let mut opts = vec![
             format!("temp={}", s.temperature),
@@ -221,7 +527,7 @@ impl Backend for FakeBackend {
             opts.push(format!("seed={seed}"));
         }
         self.log(json!({"cmd": "gen", "from": from_s, "max_new": max_new, "n_ids": ids.len(), "ids": ids,
-                        "opts": opts, "ban": s.ban.ids, "ban_once": s.ban.once,
+                        "opts": opts, "ban": s.ban.ids, "ban_once": s.ban.once, "seq": self.sel,
                         "live_before": self.live.len(), "snap_before": self.snap.len()}));
         let cps = std::mem::take(&mut self.next_checkpoints);
         self.saved.clear();
@@ -232,137 +538,111 @@ impl Backend for FakeBackend {
             self.live = self.snap.clone();
             self.kv = kv_write(&self.kv, &self.snap);
         }
-        let t0 = Instant::now();
-        let cancel_prefill = |me: &mut Self| {
-            // state unknown after a cancelled prefill (the server's cache invalidates it)
-            me.live.clear();
-            me.snap.clear();
-            me.kv.clear();
-            me.log(json!({"cmd": "end", "reason": "cancelled", "n_gen": 0}));
-            End {
-                reason: EndReason::Cancelled,
-                n_prompt: ids.len(),
-                n_gen: 0,
-                prefill_s: t0.elapsed().as_secs_f64(),
-                decode_s: 0.0,
-                context: 0,
-            }
-        };
-        for done in (2048..ids.len()).step_by(2048) {
-            std::thread::sleep(self.cfg.chunk_delay);
-            if self.cancelled() {
-                return Ok(cancel_prefill(self));
-            }
-            on_event(GenEvent::Progress(done, ids.len()));
-        }
-        std::thread::sleep(self.cfg.chunk_delay);
-        if self.cancelled() {
-            return Ok(cancel_prefill(self));
-        }
-        for (at, name) in cps {
-            if at > 0 && at < ids.len() {
-                let mut t = self.live.clone();
-                t.extend_from_slice(&ids[..at]);
-                self.log(json!({"cmd": "checkpoint", "name": name, "at": t.len()}));
-                self.checkpoints.insert(name.clone(), t);
-                self.saved.push((name, CHECKPOINT_BYTES));
-            }
-        }
-        self.live.extend_from_slice(ids);
-        self.snap = self.live.clone();
-        {
-            let _p = micrinf_engine::stats::prefill_scope();
-            fake_stats(ids);
-        }
-        let prefill_s = t0.elapsed().as_secs_f64();
-        let prompt = self.tok.decode(&self.live);
-        let fail = prompt.contains("FAKE_FAIL");
-        if prompt.contains("FAKE_PANIC") {
-            panic!("fake panic");
-        }
-        let mut gen_ids = Vec::new();
-        for piece in choose_reply(&prompt).split(SPLIT) {
-            gen_ids.extend(self.tok.encode(piece)?);
-        }
-        // banned tokens have probability 0: left out of the reply (the once token after its first use)
-        let mut once_used = false;
-        gen_ids.retain(|&t| {
-            let once = s.ban.once == Some(t);
-            let keep = !s.ban.ids.contains(&t) && !(once && once_used);
-            once_used |= once;
-            keep
+        self.tasks[self.sel] = Some(FakeTask {
+            ids: ids.to_vec(),
+            max_new,
+            s: s.clone(),
+            mask: self.mask.take(),
+            cps,
+            done: 0,
+            gen_ids: None,
+            emitted: vec![],
+            fail: false,
+            history: None,
+            looped: false,
+            t0: Instant::now(),
+            t1: None,
+            prefill_s: 0.0,
         });
-        gen_ids.push(EOS);
-        let t1 = Instant::now();
-        let mut mask = self.mask.take();
-        let mut emitted = Vec::new();
-        let mut cancelled = false;
-        // as the engine: no loop stop in constrained generations
-        let mut history = (self.cfg.loop_stop && s.repeat.loop_stop > 0 && mask.is_none())
-            .then(micrinf_engine::engine::repeat::History::default);
-        let mut looped = false;
-        while emitted.len() < max_new as usize && emitted.last() != Some(&EOS) {
-            std::thread::sleep(self.cfg.token_delay);
-            // the first token comes out of the prefill pass: a cancel stops after at least one token
-            if !emitted.is_empty() && self.cancelled() {
-                cancelled = true;
-                break;
-            }
-            if fail && emitted.len() == 2 {
-                self.log(json!({"cmd": "end", "reason": "error"}));
-                bail!("command buffer status Error: Insufficient Memory (fake)");
-            }
-            let want = gen_ids.get(emitted.len()).copied().unwrap_or(EOS);
-            let t = match mask.as_mut().and_then(|m| m.allowed()) {
-                Some(a) if (a.get(want as usize / 32).copied().unwrap_or(0) >> (want % 32)) & 1 == 0 => {
-                    let first = a.iter().position(|&w| w != 0).unwrap_or(EOS as usize / 32);
-                    (first * 32) as u32 + a.get(first).map(|w| w.trailing_zeros()).unwrap_or(EOS % 32)
-                }
-                _ => want,
-            };
-            if let Some(m) = mask.as_mut() {
-                m.push(t);
-            }
-            on_event(GenEvent::Token(t));
-            fake_stats(&[t]);
-            emitted.push(t);
-            if let Some(h) = history.as_mut().filter(|_| t != EOS) {
-                h.push(t, self.tok.decode(&[t]).as_bytes());
-                if let Some(p) = h.looped(s.repeat.loop_stop) {
-                    eprintln!(
-                        "loop stop: the response ends in a {p}-token pattern repeated {} times",
-                        s.repeat.loop_stop
-                    );
-                    looped = true;
-                    break;
-                }
-            }
-        }
-        let n = emitted.len();
-        let reason = if cancelled {
-            EndReason::Cancelled
-        } else if looped {
-            EndReason::Loop
-        } else if emitted.last() == Some(&EOS) {
-            EndReason::Eos
-        } else {
-            EndReason::Length
-        };
-        if n > 1 {
-            self.live.extend_from_slice(&emitted[..n - 1]);
-        }
-        self.kv = self.live.clone();
-        self.log(json!({"cmd": "end", "reason": reason.as_str(), "n_gen": n}));
-        Ok(End {
-            reason,
-            n_prompt: ids.len(),
-            n_gen: n,
-            prefill_s,
-            decode_s: t1.elapsed().as_secs_f64(),
-            context: self.live.len(),
-        })
+        Ok(())
     }
 
+    fn run(&mut self, seq: usize, quota: Quota, on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
+        self.select(seq)?;
+        let r = self.run_task(&quota, &|_| false, on_event);
+        if r.is_err() {
+            self.tasks[seq] = None;
+        }
+        r
+    }
+
+    fn reserve(&mut self, tokens: usize) -> Result<bool> {
+        Ok(self.grow(tokens))
+    }
+
+    fn merged(&self) -> bool {
+        // MICRINF_MERGED=0: interleaved single-sequence units only (as the Metal engine)
+        std::env::var("MICRINF_MERGED").map_or(true, |v| v != "0")
+    }
+
+    /// One token of each sequence (one unit each); logged as one `merged` command.
+    fn run_merged(&mut self, seqs: &[usize], on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
+        self.log(json!({"cmd": "merged", "seqs": seqs}));
+        let mut out = Vec::new();
+        for &q in seqs {
+            self.select(q)?;
+            let quota = Quota { units: 1, ..Quota::default() };
+            let r = self.run_task(&quota, &|_| false, &mut |e| on_event(q, e));
+            if r.is_err() {
+                self.tasks[q] = None;
+            }
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn swap_out(&mut self) -> Result<bool> {
+        if !self.cfg.swap || self.parked.len() < 2 || self.res[self.sel] == 0 || self.kv.is_empty() {
+            return Ok(false);
+        }
+        self.log(json!({"cmd": "swap_out", "seq": self.sel, "rows": self.kv.len()}));
+        self.res[self.sel] = 0;
+        self.swapped[self.sel] = true;
+        Ok(true)
+    }
+
+    fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
+        if self.kv.is_empty() {
+            return Ok(None);
+        }
+        self.log(json!({"cmd": "persist", "seq": self.sel, "rows": self.kv.len()}));
+        let s: Vec<String> = self.kv.iter().map(|t| t.to_string()).collect();
+        std::fs::write(path.with_extension("fake"), s.join(","))?;
+        Ok(Some(self.kv.len() as u64 * 4))
+    }
+
+    fn load_persisted(&mut self, path: &std::path::Path) -> Result<Option<usize>> {
+        let Ok(s) = std::fs::read_to_string(path.with_extension("fake")) else { return Ok(None) };
+        let ids: Vec<u32> = s.split(',').filter_map(|x| x.parse().ok()).collect();
+        self.live.clear();
+        self.snap.clear();
+        self.kv.clear();
+        if ids.is_empty() || !self.grow(ids.len() + 1) {
+            return Ok(None);
+        }
+        self.log(json!({"cmd": "load_persisted", "seq": self.sel, "rows": ids.len()}));
+        self.live = ids.clone();
+        self.kv = ids;
+        Ok(Some(self.kv.len()))
+    }
+
+    fn release(&mut self) -> Result<()> {
+        self.swapped[self.sel] = false;
+        self.log(json!({"cmd": "release", "seq": self.sel}));
+        self.live.clear();
+        self.snap.clear();
+        self.kv.clear();
+        self.tasks[self.sel] = None;
+        self.res[self.sel] = 0;
+        Ok(())
+    }
+
+    fn pool(&self) -> Option<PoolStatus> {
+        let seqs = (0..self.parked.len())
+            .map(|i| (self.res[i], if i == self.sel { self.live.len() } else { self.parked[i].live.len() }))
+            .collect();
+        Some(PoolStatus { capacity: self.cfg.kv_tokens, seqs, ..Default::default() })
+    }
     fn save(&mut self, name: &str) -> Result<()> {
         self.log(json!({"cmd": "save", "name": name, "live": self.live.len()}));
         self.slots.insert(name.to_string(), self.live.clone());
@@ -395,6 +675,7 @@ impl Backend for FakeBackend {
             KvSource::Live => "live".to_string(),
             KvSource::Slot(n) => format!("slot:{n}"),
             KvSource::Snap => "snap".to_string(),
+            KvSource::Seq(n) => format!("seq:{n}"),
         };
         self.log(json!({"cmd": "load_checkpoint", "name": name, "kv": src}));
         let Some(cp) = self.checkpoints.get(name).cloned() else { bail!("no such checkpoint {name}") };
@@ -402,6 +683,8 @@ impl Backend for FakeBackend {
             KvSource::Live => Some(&self.kv),
             KvSource::Slot(n) => self.slots.get(n),
             KvSource::Snap => Some(&self.snap),
+            KvSource::Seq(n) if *n == self.sel => None,
+            KvSource::Seq(n) => self.parked.get(*n).map(|p| &p.kv),
         };
         if !rows.map(|r| r.len() >= cp.len() && r[..cp.len()] == cp[..]).unwrap_or(false) {
             bail!("checkpoint {name}: the KV source {src} does not hold its {} tokens", cp.len());
@@ -439,8 +722,9 @@ impl Backend for FakeBackend {
     fn resize(&mut self, tokens: usize) -> Result<Resized> {
         let cap = tokens.div_ceil(2048) * 2048;
         self.log(json!({"cmd": "resize", "capacity": cap, "live": self.live.len()}));
-        if cap == 0 || cap < self.live.len() {
-            bail!("capacity {cap} is below the {} tokens of the live context", self.live.len());
+        let most = self.parked.iter().map(|p| p.live.len()).chain([self.live.len()]).max().unwrap_or(0);
+        if cap == 0 || cap < most {
+            bail!("capacity {cap} is below the {most} tokens of the live context");
         }
         self.kv.truncate(self.live.len());
         if self.snap.len() > cap {

@@ -3,7 +3,8 @@
 //! ```text
 //! gpu(cap)   = gpu_fixed + per_token x cap          (every engine buffer is GPU memory, mlocked: micrinf_engine::mlock)
 //! gpu_fixed  = experts.bin + dense-remote.safetensors + lm_head-q4.bin (+ mtp-int8.safetensors with MTP)
-//! per_token  = K + V of the 10 attention layers + indexer keys + pooled group keys (+ MTP layer K + V)
+//!              + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
+//! per_token  = K + V of the 10 attention layers + pooled indexer group keys (+ MTP layer K + V)
 //!              (micrinf_engine::kv::kv_bytes_per_token) + the prefill chunk's long-context score matrix
 //!              (PREFILL_ROWS x cap / 4 f32 = 2,048 bytes per token) + indexer score rows (decode 1, verify 4)
 //! total(cap) = gpu(cap) + n-gram tiers resident on the CPU (0.4 GB) + CPU_OVERHEAD
@@ -44,6 +45,18 @@ pub const CAP_STEP: usize = 2048;
 pub const CUDA_PREFILL: u64 = 5_000_000_000;
 #[cfg(target_os = "macos")]
 pub const CUDA_PREFILL: u64 = 0;
+/// sequences whose raw indexer key rings are counted (the largest --max-concurrency)
+#[cfg(target_os = "macos")]
+const RING_SEQS: usize = 4;
+/// the raw indexer key rings of `RING_SEQS` sequences (Metal engine; the CUDA engine keeps none)
+#[cfg(target_os = "macos")]
+fn ring_bytes() -> u64 {
+    micrinf_engine::kv::ik_ring_bytes(RING_SEQS) as u64
+}
+#[cfg(not(target_os = "macos"))]
+fn ring_bytes() -> u64 {
+    0
+}
 
 /// Weight files read at load (bytes); the published model's sizes when a file is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,7 +168,12 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
         capacity,
         kv,
         mtp,
-        gpu_fixed: files.experts + files.dense + files.lm4 + CUDA_PREFILL + if mtp { files.mtp } else { 0 },
+        gpu_fixed: files.experts
+            + files.dense
+            + files.lm4
+            + CUDA_PREFILL
+            + if mtp { files.mtp } else { 0 }
+            + ring_bytes(),
         cpu_fixed: files.ngram_resident + CPU_OVERHEAD,
         per_token: per_token(kv, mtp),
         snapshot: kv_bytes_per_token(kv, mtp) as u64 * capacity as u64,
@@ -193,6 +211,67 @@ pub fn max_resize_context(files: &Files, from: usize, kv: KvCache, mtp: bool, bu
     let per = e.per_token + 2 * kv.row_bytes() as u64;
     let grow = ((budget.saturating_sub(e.gpu_fixed) / per) as usize / 8192 * 8192).min(MAX_CONTEXT_LIMIT);
     grow.max(e.capacity)
+}
+
+/// GPU bytes per token of a beyond-RAM context (SSD KV tier, micrinf_engine engine/longseq.rs) on top of the RAM
+/// pool, while its prefill runs: the pooled group keys of the whole context (640), the prefill window holding one
+/// layer's K and V (4 rows), the prefill's long-context score matrix (`pf_rows` x 1 f32 per 4 tokens) and the decode
+/// scores (10 layers + 1, 1 f32 per 4 tokens). During decoding only the group keys and scores remain.
+pub fn long_per_token(kv: KvCache, lcap: usize) -> u64 {
+    let pf_rows: u64 = if lcap > 524_288 { 1024 } else { 2048 };
+    640 + 4 * kv.row_bytes() as u64 + pf_rows + 11
+}
+
+/// GPU bytes per token of a beyond-RAM context while decoding: its group keys and the decode scores.
+pub const LONG_DECODE_PER_TOKEN: u64 = 640 + 11;
+
+/// The RAM KV pool of a server with the SSD tier for contexts up to `lcap` tokens: the largest pool (a multiple of
+/// 8192) such that the decode (pool + the context's group keys) fits `budget`, and so does a long prefill (the pool's
+/// K / V and score matrix are freed while it runs; the window, the lcap-sized score matrix and the group keys take
+/// their place); `lcap` itself when that fits (no tier needed). None: not even a minimal pool fits.
+pub fn long_pool(files: &Files, lcap: usize, kv: KvCache, mtp: bool, budget: u64) -> Option<usize> {
+    let lcap = lcap.div_ceil(CAP_STEP) * CAP_STEP;
+    let full = max_fitting_context(files, kv, mtp, budget);
+    if full >= lcap {
+        return Some(lcap);
+    }
+    let e = estimate(files, 0, kv, mtp);
+    let kept = e.per_token - kv_bytes_per_token(kv, mtp) as u64 - PREFILL_ROWS;
+    let decode = budget.checked_sub(e.gpu_fixed + LONG_DECODE_PER_TOKEN * lcap as u64)? / e.per_token;
+    let prefill = budget.checked_sub(e.gpu_fixed + long_per_token(kv, lcap) * lcap as u64)? / kept.max(1);
+    let n = (decode.min(prefill) as usize / 8192 * 8192).min(lcap);
+    (n >= 32768).then_some(n)
+}
+
+/// Peak GPU bytes of a server with the SSD tier: the larger of the decode and the long prefill (see [`long_pool`]).
+pub fn long_peak(files: &Files, pool: usize, lcap: usize, kv: KvCache, mtp: bool) -> u64 {
+    let e = estimate(files, pool, kv, mtp);
+    let kept = e.per_token - kv_bytes_per_token(kv, mtp) as u64 - PREFILL_ROWS;
+    let decode = e.gpu() + LONG_DECODE_PER_TOKEN * lcap as u64;
+    let prefill = e.gpu_fixed + kept * pool as u64 + long_per_token(kv, lcap) * lcap as u64;
+    decode.max(prefill)
+}
+
+/// Smallest KV pool when several requests run at once ([`pool_tokens`]).
+pub const SHARED_POOL: usize = 131072;
+
+/// KV pool of a server whose requests may each use up to `context` tokens, `concurrency` of them at once. One at a
+/// time: the context itself. Several: at least [`SHARED_POOL`] tokens when that fits (`fits`), so a few agent-sized
+/// conversations (Claude Code's ~21K-token prompts) stay side by side instead of being swapped out or read again;
+/// the per-request limit stays `context`. A multiple of [`CAP_STEP`].
+pub fn pool_tokens(context: usize, concurrency: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let c = context.div_ceil(CAP_STEP) * CAP_STEP;
+    if concurrency <= 1 || c >= SHARED_POOL || !fits(SHARED_POOL) {
+        c
+    } else {
+        SHARED_POOL
+    }
+}
+
+/// [`pool_tokens`] with the start-up check's budget (GPU working set minus [`GPU_MARGIN`]; unknown: fits).
+pub fn pool_for(files: &Files, context: usize, concurrency: usize, kv: KvCache, mtp: bool, lim: &Limits) -> usize {
+    let budget = (lim.working_set > 0).then(|| lim.working_set.saturating_sub(GPU_MARGIN));
+    pool_tokens(context, concurrency, |n| budget.is_none_or(|b| estimate(files, n, kv, mtp).gpu() <= b))
 }
 
 /// What the machine offers (0 = unknown: not checked).
@@ -341,6 +420,46 @@ mod tests {
     }
 
     #[test]
+    fn shared_pool() {
+        let f = Files::PUBLISHED;
+        let kv = KvCache::Int8;
+        // one request at a time: the context; several: at least 128K when it fits, never below the context
+        assert_eq!(pool_for(&f, 65536, 1, kv, true, &M5_32), 65536);
+        assert_eq!(pool_for(&f, 65536, 4, kv, true, &M5_32), 131072);
+        assert_eq!(pool_for(&f, 65537, 2, kv, true, &M5_32), 131072);
+        assert_eq!(pool_for(&f, 262144, 4, kv, true, &M5_32), 262144);
+        assert_eq!(pool_for(&f, 100_000, 4, kv, true, &M5_32), 131072);
+        assert_eq!(pool_tokens(65536, 4, |_| false), 65536);
+        assert_eq!(pool_for(&f, 65536, 4, kv, true, &Limits::default()), 131072);
+        // the default with 4 at once stays below 24 GB (128K: about 0.8 GB more than 64K)
+        let e = estimate(&f, pool_for(&f, 65536, 4, kv, true, &M5_32), kv, true);
+        assert!(e.total() < 24_000_000_000, "{}", e.describe());
+    }
+
+    #[test]
+    fn ssd_tier_pool_on_a_32gb_m5() {
+        let f = Files::PUBLISHED;
+        let kv = KvCache::Int8;
+        let budget = M5_32.working_set - GPU_MARGIN;
+        // fits in memory: the context itself (no tier)
+        assert_eq!(long_pool(&f, 262144, kv, true, budget), Some(262144));
+        // 512K / 1M: a RAM pool beside the tier's buffers, the whole within the budget
+        for lcap in [524288usize, 1 << 20] {
+            let p = long_pool(&f, lcap, kv, true, budget).unwrap();
+            assert!((32768..lcap).contains(&p), "{lcap}: {p}");
+            let gpu = long_peak(&f, p, lcap, kv, true);
+            eprintln!(
+                "{lcap}: pool {p} ({:.0} %), peak GPU {:.2} GB",
+                100.0 * p as f64 / lcap as f64,
+                gpu as f64 / 1e9
+            );
+            assert!(gpu <= budget, "{lcap}: {gpu}");
+        }
+        // no room at all
+        assert_eq!(long_pool(&f, 1 << 20, kv, true, 21_000_000_000), None);
+    }
+
+    #[test]
     fn resize_on_a_32gb_m5() {
         let f = Files::PUBLISHED;
         let budget = M5_32.working_set - GPU_MARGIN;
@@ -349,7 +468,7 @@ mod tests {
         let peak = resize_peak(&f, 131072, 262144, kv, true);
         assert_eq!(peak, estimate(&f, 262144, kv, true).gpu() + 2 * 272 * 262144);
         let max = max_resize_context(&f, 131072, kv, true, budget);
-        assert!(max > 131072 && max < 253952, "{max}");
+        assert!(max > 131072 && max < 294912, "{max}"); // 278528 (raw indexer keys in rings)
         assert!(resize_peak(&f, 131072, max, kv, true) <= budget);
         assert!(resize_peak(&f, 131072, max + 8192, kv, true) > budget);
         // shrinking frees memory: never more than now
@@ -368,10 +487,11 @@ mod tests {
         let err = check(dir, 262144, KvCache::F16, true, &M5_32).unwrap_err();
         assert!(err.contains("use --max-context") && err.contains("--kv-cache int8"), "{err}");
         let err = check(dir, 1 << 20, KvCache::Int8, true, &M5_32).unwrap_err();
-        assert!(err.contains("use --max-context 253952 or less"), "{err}");
+        // 253952 before the raw indexer keys became per-sequence rings (2,560 bytes per token less)
+        assert!(err.contains("use --max-context 294912 or less"), "{err}");
         // the larger build's limit (the fp16 KV at 128K that failed with out-of-memory is refused there)
         let budget = M5_32.working_set - GPU_MARGIN;
-        assert_eq!(max_fitting_context(&LARGER, KvCache::Int8, true, budget), 155648);
+        assert_eq!(max_fitting_context(&LARGER, KvCache::Int8, true, budget), 172032); // 155648 with capacity-sized raw indexer keys
         assert!(estimate(&LARGER, 131072, KvCache::F16, true).gpu() > budget);
         assert!(check(dir, 32768, KvCache::F16, true, &M5_32).is_ok());
         assert!(check(dir, (1 << 20) + 1, KvCache::Int8, true, &Limits::default()).is_err());

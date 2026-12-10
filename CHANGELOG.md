@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0 - 2026-12-10
+
+- **Several requests at once:** up to 4 requests (the app, Claude Code, Zed) are answered side by side instead of
+  one after another (`serve --max-concurrency`; the app's **Settings › Requests at once**, 4 by default). The app's
+  chat goes first (header `x-micrinf-priority`), a short question no longer waits for a long prompt, and each answer
+  is slower while several run. The app's Settings, `micrinf status` and `/engine/v1/status` list the active
+  requests; the menu bar shows how many. With several at once the conversations share room for at least 128K
+  tokens (each request still up to the context size), so a few Claude Code agents fit side by side; at the 64K
+  default this takes about 1 GB more memory (about 24 GB).
+- **Faster together:** answers being written at the same time are computed in one pass, so the total speed with
+  several requests is higher than one at a time (with 2 requests each also uses speculative drafts, as it does alone).
+- **Shared prompts:** requests that start with the same text (Claude Code's subagents and side requests share a
+  ~20K-token system prompt) share that part of the context memory instead of holding a copy each.
+- **Longer context:** up to about 288K tokens on a 32 GB Mac (was about 240K): the attention indexer keeps only
+  recent keys per conversation.
+- **Beyond memory (experimental, off by default):** `serve --kv-tier ssd` (the app's **Settings › Beyond memory
+  (SSD)**) serves 512K or 1M contexts on a 32 GB Mac with part of the context on the SSD (about 5.7 GB of disk at
+  512K, 11 GB at 1M). One request at a time; reading a 512K prompt takes about 20 minutes, then answers come at about
+  20 tokens/s (1M: about 45-55 minutes and 17-19 tokens/s, estimated).
+- **Conversations kept on disk:** an idle conversation pushed out by others is moved to the SSD instead of dropped,
+  and recent conversations are saved in `~/.micrinf/kvcache` at shutdown, so they resume without re-reading
+  (`MICRINF_PERSIST_KV_GB=0` turns the saving off).
+- **Faster prompt reading:** 3-8 % faster prefill, same output.
+- **Claude Code settings:** the file the app writes for `claude --settings` runs shell commands in the macOS sandbox
+  without a prompt (writes inside the project, network only to package registries), accepts edits in the project,
+  and turns auto mode off (it needs a Claude model). A file written by 0.1 shows as outdated in **Settings › Connect
+  other apps**; Apply updates it.
+- These changes are for the Mac; on Linux (CUDA) 0.2.0 works as 0.1.2. The source now keeps the engines in
+  `crates/engine/metal` and `crates/engine/cuda`.
+
 ## 0.1.2 - 2026-12-10
 
 - **Linux and NVIDIA GPUs:** the 3.8-bit model now runs on Jetson Thor and on RTX 30xx or later GPUs with 10 GB of

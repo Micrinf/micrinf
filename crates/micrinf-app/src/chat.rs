@@ -26,6 +26,13 @@ pub struct Active {
     pub job: Option<ServerJob>,
 }
 
+impl Active {
+    /// The server's number of the running reply (`x-micrinf-job`), once its stream is open.
+    pub fn job_id(&self) -> Option<u64> {
+        self.job.as_ref().map(|j| j.job)
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerJob {
     server: Server,
@@ -33,6 +40,10 @@ pub struct ServerJob {
     /// the stream is still being read
     open: Arc<AtomicBool>,
 }
+
+/// The app's chat goes first when the server answers several requests at once (micrinf-server
+/// `engine::PRIORITY_HEADER`: interactive | main | side).
+pub const PRIORITY: (&str, &str) = ("x-micrinf-priority", "interactive");
 
 /// How long Stop waits for the server to end the stream before it closes the connection.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -112,6 +123,7 @@ pub fn stream(
         "POST",
         "/v1/chat/completions",
         server.api_key.as_deref(),
+        &[PRIORITY],
         Some(body),
         Duration::from_secs(5),
         None,
@@ -795,6 +807,66 @@ mod turn_tests {
         assert!(prefilled < answer, "only the new messages are prefilled: {u}");
     }
 
+    /// Two requests at once (`--max-concurrency 2`): the status lists both; the app's reply is interactive (its
+    /// header) and named as this app's, another request keeps the priority it asks for.
+    #[test]
+    fn active_requests_in_the_status() {
+        use crate::daemon::{active_requests, probe, Rates};
+        let d = tmp("conc");
+        let Some(fake) = start_fake(&d, &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]) else {
+            return;
+        };
+        let server = Server { url: fake.url.clone(), api_key: None };
+        let long = format!("FAKE_REPLY<<{}>>", "word after word, ".repeat(150));
+        // another client's request, asking for the side priority
+        let body = json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": long}]});
+        let (resp, other) = http::request(
+            &server.url,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            &[("x-micrinf-priority", "side")],
+            Some(&body),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let reader = std::thread::spawn(move || resp.read_all().unwrap_or_default());
+        let active = Mutex::new(Active::default());
+        let mut seen = vec![];
+        std::thread::scope(|sc| {
+            let t = Turn {
+                server: server.clone(),
+                id: 1,
+                history: vec![json!({"role": "user", "content": long.clone()})],
+                effort: "off".into(),
+                settings: Settings::default(),
+            };
+            let a = &active;
+            sc.spawn(move || turn(t, a, &|_| {}));
+            let mut rates = Rates::default();
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(15) {
+                let own = active.lock().unwrap().job_id();
+                let st = probe(&server).unwrap();
+                seen = active_requests(&st, own, &mut rates, t0.elapsed().as_secs_f64());
+                if own.is_some() && seen.len() == 2 && seen.iter().all(|r| r.state == "decode") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            stop(&active);
+        });
+        http::abort(&other);
+        let _ = reader.join();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let mine = seen.iter().find(|r| r.priority == "interactive").expect("no interactive request");
+        assert_eq!(mine.client, "app");
+        let side = seen.iter().find(|r| r.priority == "side").expect("no side request");
+        assert_eq!(side.client, "app", "named by the server from the User-Agent");
+        assert_ne!(mine.req_id, side.req_id);
+    }
+
     fn run(f: impl FnOnce(&Mutex<Active>, &dyn Fn(Value))) -> Vec<Value> {
         let events = Mutex::new(vec![]);
         let active = Mutex::new(Active::default());
@@ -818,7 +890,7 @@ mod turn_tests {
                 let sp = context_plan(&server, Some(307_200)).expect("no plan");
                 let f = crate::settings::Files::read(None);
                 let mac = crate::settings::Mac::this();
-                let mut plan = crate::settings::context_plan("int8", &f, mac, Some("300K"));
+                let mut plan = crate::settings::context_plan("int8", 1, &f, mac, Some("300K"));
                 crate::settings::merge_server_plan(&mut plan, &sp);
                 assert_eq!(plan["source"], "server");
                 assert_eq!(plan["options"].as_array().unwrap().len(), 5);

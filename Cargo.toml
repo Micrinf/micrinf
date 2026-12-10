@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/micrinf-engine", "crates/micrinf-server", "crates/micrinf", "crates/micrinf-app", "crates/micrinf-cuda", "crates/micrinf-cuda-kernels"]
+members = ["crates/engine/metal", "crates/engine/cuda", "crates/micrinf-server", "crates/micrinf", "crates/micrinf-app"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.2"
+version = "0.2.0"
 license = "Apache-2.0"
 repository = "https://github.com/Micrinf/micrinf"
 authors = ["guswns531 <https://github.com/guswns531>"]

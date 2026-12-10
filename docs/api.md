@@ -13,7 +13,7 @@ are refused.
 | POST | `/v1/chat/completions` | OpenAI chat completions, with tools and `response_format` (JSON schema) |
 | POST | `/v1/completions` | OpenAI text completions; `suffix` for fill-in-the-middle |
 | GET | `/v1/models` | the model id |
-| GET | `/engine/v1/status` | server, model, memory and the last reply's speed |
+| GET | `/engine/v1/status` | server, model, memory, the requests being answered and the last reply's speed ([below](#status)) |
 | POST | `/engine/v1/context`, GET `/engine/v1/context/plan` | change the context size live; memory per size |
 | GET | `/engine/v1/stats` | usage statistics (`serve --stats`) |
 | POST | `/engine/v1/generate`, `/engine/v1/cancel`, `/engine/v1/shutdown` | used by the `micrinf` chat |
@@ -25,8 +25,10 @@ curl -s http://127.0.0.1:8484/v1/chat/completions -H 'content-type: application/
 }'
 ```
 
-**Requests run one at a time.** Others wait in a queue. The last 4 conversations are cached, so switching between
-clients does not re-read them from the start. Images and audio are not supported (text-only model).
+**Several requests at once:** up to `--max-concurrency` requests (1-4, default 4) are answered side by side and
+the rest wait in a queue. The header `x-micrinf-priority: interactive | main | side` sets which goes first
+([server.md](server.md#several-requests-at-once)). Recent conversations are cached (and kept on disk across restarts,
+[server.md](server.md#conversations-on-disk)), so switching between clients does not re-read them from the start. Images and audio are not supported (text-only model).
 
 ## Zed
 
@@ -77,6 +79,31 @@ claude
 - The `x-micrinf-effort` header pins the thinking effort; changing it between requests would re-read the whole
   conversation.
 - Using Claude Code with a model other than Claude is not supported by Anthropic and may break with its updates.
+
+## Status
+
+`GET /engine/v1/status` (also what `micrinf status` shows):
+
+| Field | |
+|---|---|
+| `state` | `loading`, `ready` or `failed` (`error` says why) |
+| `busy`, `queued` | a request is being answered; requests waiting for their turn |
+| `max_context`, `live_tokens` | context size; tokens of the current conversation |
+| `memory_bytes`, `thermal_state` | the server's memory; the Mac's thermal state (`nominal`, `fair`, `serious`, `critical`) |
+| `last` | the last finished reply: `gen_tokens`, `decode_tok_s`, `prefill_tokens`, `prefill_tok_s`, `reused_tokens`, `end` |
+| `sequences` | one entry per request slot (`--max-concurrency`), below |
+| `kv_pool` | `capacity` and `reserved`: context tokens shared by the slots |
+
+Each entry of `sequences`:
+
+| Field | |
+|---|---|
+| `state` | `idle`, `prefill` (reading the prompt), `decode` (answering) or `blocked` (waiting for context memory) |
+| `req_id` | the request's number (for a streamed chat completion, its `x-micrinf-job` header) |
+| `label` | the client: `app`, `claude-code`, `zed` (from the User-Agent), `chat` (the `micrinf` chat), else the API (`openai`, `-`) |
+| `priority` | `interactive`, `main` or `side` |
+| `prompt_tokens`, `reused_tokens`, `prefilled_tokens` | prompt size; tokens reused from the cache; tokens read so far |
+| `gen_tokens`, `elapsed_s` | tokens generated; seconds since the request started |
 
 ## Sampling defaults
 

@@ -249,6 +249,9 @@ function serverLine() {
     const pct = max ? Math.round((S.ctx / max) * 100) : 0;
     bits.push(`ctx ${kfmt(S.ctx)}/${kfmt(max)}` + (pct >= 50 ? ` (${pct}%)` : ''));
     if (st.memory_bytes) bits.push(gb(st.memory_bytes));
+    // other clients' requests answered at the same time (this reply is slower meanwhile)
+    const others = (st.active || []).filter((r) => r.client !== 'app').length;
+    if (others) bits.push(tr(`${others} other request${others > 1 ? 's' : ''}`, `다른 요청 ${others}개`));
     if (st.queued) bits.push(`${st.queued} waiting on server`);
     return bits.join(' · ');
   }
@@ -638,7 +641,7 @@ function confirmBox(title, text, buttons) {
 
 // ---------------------------------------------------------------- settings page
 
-const FIELD_LABEL = { model_dir: 'model folder', max_context: 'context size', kv_cache: 'KV cache', port: 'port', api_key: 'API key' };
+const FIELD_LABEL = { model_dir: 'model folder', max_context: 'context size', kv_cache: 'KV cache', port: 'port', api_key: 'API key', max_concurrency: 'requests at once', kv_tier: 'beyond memory (SSD)' };
 const SET = { data: null, saved: null, plan: null };
 
 function openSettings() {
@@ -664,6 +667,16 @@ function showSettings(d) {
   if (!S.ctxChanging) ctxStatus('');
   renderCtxOptions(d.plan, 'open');
   $('s-kv').value = s.kv_cache;
+  $('s-conc').value = String(s.max_concurrency || 4);
+  $('s-conc-label').textContent = tr('Requests at once', '동시 요청');
+  $('s-conc-hint').textContent = tr('The app, Claude Code and Zed are answered at the same time, up to this many; the rest wait. This app\'s chat goes first, and each answer is slower while several run. 1: one at a time.',
+    '앱·Claude Code·Zed의 요청을 이 개수까지 동시에 답하고, 나머지는 기다립니다. 이 앱의 채팅이 먼저이며, 여러 개가 함께 돌면 각 답변은 느려집니다. 1: 한 번에 하나씩.');
+  $('s-tier').checked = !!s.kv_tier;
+  $('s-tier').onchange = () => requestEstimate();
+  $('s-tier-label').textContent = tr('Beyond memory (SSD)', '메모리 초과 (SSD)');
+  $('s-tier-text').textContent = tr('Contexts larger than memory, with the KV on the SSD (experimental)', '메모리보다 큰 문맥: KV를 SSD에 둠 (실험적)');
+  $('s-tier-hint').textContent = tr('Used only for sizes that do not fit in memory (512K, 1M, custom). The server then answers one request at a time; a long conversation keeps up to ~5.7 GB (512K) or ~11 GB (1M) on the SSD, deleted when it ends; reading a full 512K prompt takes ~20 minutes (1M: ~50), then answers come at ~20 tokens/s and follow-up questions start within seconds. Each answer token looks at the parts of the document held in memory (about half at 512K), so results can differ slightly from a Mac with enough memory. Off by default.',
+    '메모리에 맞지 않는 크기(512K, 1M, 직접 입력)에만 쓰입니다. 이때 서버는 한 번에 요청 하나만 답하고, 긴 대화는 SSD에 최대 약 5.7 GB(512K)·11 GB(1M)를 쓰며 대화가 끝나면 지웁니다. 512K 프롬프트를 처음 읽는 데 약 20분(1M: 약 50분)이 걸리고, 그 뒤 답변은 약 20 tok/s, 이어지는 질문은 몇 초 안에 시작합니다. 답변은 메모리에 있는 문서 부분(512K에서 약 절반)을 보고 만들므로 메모리가 충분한 Mac과 결과가 조금 다를 수 있습니다. 기본은 꺼짐.');
   $('s-port').value = s.port;
   $('s-key').value = s.api_key || '';
   $('s-quit').value = s.on_quit;
@@ -700,10 +713,28 @@ function showSettings(d) {
     setTimeout(() => row.classList.remove('flash'), 1500);
   } else document.querySelector('.set-inner').scrollTop = 0;
 }
+// the requests the server is answering (status.active, from the app: daemon::Request)
+const REQ_CLIENT = { app: ['this app', '이 앱'], 'claude-code': ['Claude Code', 'Claude Code'], zed: ['Zed', 'Zed'],
+  terminal: ['terminal', '터미널'], other: ['other', '기타'] };
+const REQ_STATE = { prefill: ['reading the prompt', '프롬프트 읽는 중'], decode: ['answering', '답변 중'],
+  waiting: ['waiting for memory', '메모리 대기 중'] };
+const REQ_PRIO = { interactive: ['interactive', '대화형'], main: ['main', '기본'], side: ['side', '보조'] };
+function reqLine(r) {
+  const pick = (m, k) => (m[k] ? tr(m[k][0], m[k][1]) : k);
+  let what = pick(REQ_STATE, r.state);
+  if (r.state === 'prefill' && r.prompt_tokens) {
+    what += ` ${Math.floor((r.read_tokens / r.prompt_tokens) * 100)}% / ${kfmt(r.prompt_tokens)}`;
+  } else if (r.state === 'decode') {
+    what += ` · ${r.gen_tokens} tok` + (r.tok_s != null ? `, ${r.tok_s.toFixed(1)} tok/s` : '');
+  }
+  return `${pick(REQ_CLIENT, r.client)}: ${what}` + (r.priority ? ` · ${pick(REQ_PRIO, r.priority)}` : '');
+}
 // the server's figures at the bottom of the settings (from /engine/v1/status, polled every 2 s while ready)
 function renderStats() {
   const c = S.conn, st = c && c.state === 'ready' && c.status;
-  if (!st) { $('s-stats').textContent = ''; return; }
+  const box = $('s-stats');
+  box.textContent = '';
+  if (!st) return;
   const n = (x) => Math.round(x || 0).toLocaleString('en-US');
   const bits = [];
   const l = st.last;
@@ -711,7 +742,15 @@ function renderStats() {
   if (st.max_context) bits.push(`context ${kfmt(st.live_tokens || 0)} / ${kfmt(st.max_context)}`);
   if (st.memory_bytes) bits.push(`memory ${gb(st.memory_bytes)}` + (st.resident_bytes ? ` (resident ${gb(st.resident_bytes)})` : ''));
   if (st.thermal_state) bits.push(`thermal ${st.thermal_state}`);
-  $('s-stats').textContent = bits.join(' · ');
+  box.append(el('div', null, bits.join(' · ')));
+  const reqs = st.active || [];
+  if (!reqs.length && !st.queued) return;
+  const slots = (st.sequences || []).length;
+  const count = slots ? `${reqs.length}/${slots}` : String(reqs.length);
+  let head = tr(`requests ${count}`, `처리 중인 요청 ${count}`);
+  if (st.queued) head += tr(` · ${st.queued} waiting`, ` · ${st.queued}개 대기`);
+  box.append(el('div', 'reqs-head', head));
+  for (const r of reqs) box.append(el('div', 'req', reqLine(r)));
 }
 function num(id) {
   const v = $(id).value.trim();
@@ -729,6 +768,8 @@ function buildSettings() {
   s.model_dir = $('s-model').value.trim() || null;
   // max_context is not part of the form: a choice applies at once (setContext)
   s.kv_cache = $('s-kv').value;
+  s.max_concurrency = Number($('s-conc').value);
+  s.kv_tier = $('s-tier').checked;
   s.port = n('s-port', 'port', true);
   s.api_key = $('s-key').value.trim();
   s.on_quit = $('s-quit').value;
@@ -833,11 +874,17 @@ function ctxNote(o, plan) {
   if (!o) return '';
   const bits = [o.context === DEFAULT_CTX ? tr('default', '기본') : (o.extra_bytes < 0 ? '−' : '+') + gb(Math.abs(o.extra_bytes))];
   const mac = plan.physical_gb;
-  if (!o.fits) bits.push(o.needs_gb ? tr(`needs ${o.needs_gb} GB or more`, `${o.needs_gb} GB 이상 필요`) : tr('does not fit on this Mac', '이 Mac에는 맞지 않음'));
+  if (o.ssd) {
+    // measured on a 32 GB M5 at 512K: ~20 min to read the prompt, ~20 tok/s answers; longer contexts read more slowly
+    const r = o.context / 524288, mins = Math.round(20 * r * Math.pow(r, 0.25)), tps = o.context > 524288 ? '17-19' : '20';
+    bits.push(tr(`SSD: ${gb(o.ssd.disk_bytes)} of disk while in use · one request at a time · a full prompt takes ~${mins} min to read, answers ~${tps} tok/s`,
+      `SSD: 사용 중 디스크 ${gb(o.ssd.disk_bytes)} · 한 번에 요청 하나 · 가득 찬 프롬프트 읽기 약 ${mins}분, 답변 약 ${tps} tok/s`));
+  }
+  else if (!o.fits) bits.push(o.needs_gb ? tr(`needs ${o.needs_gb} GB or more`, `${o.needs_gb} GB 이상 필요`) : tr('does not fit on this Mac', '이 Mac에는 맞지 않음'));
   else if (o.tight) bits.push(mac ? tr(`tight on this ${mac} GB Mac`, `이 Mac(${mac} GB)에서 빠듯함`) : tr('tight on this Mac', '이 Mac에서 빠듯함'));
   return bits.join(' · ');
 }
-// "240K · 이 Mac(32 GB) 최대": the largest size that fits (rounded down to 16K)
+// "288K · 이 Mac(32 GB) 최대": the largest size that fits (rounded down to 16K)
 function ctxMaxNote(plan) {
   const mac = plan.physical_gb;
   return mac ? tr(`max for this ${mac} GB Mac · recommended for long chats and Claude Code`, `이 Mac(${mac} GB) 최대 · 긴 대화·Claude Code에 추천`)

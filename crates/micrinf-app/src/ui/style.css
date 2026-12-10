@@ -161,6 +161,8 @@ input.num { width: 110px; }
 .check { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; margin-right: 12px; }
 .set-stats { border-top: 1px solid var(--line); padding: 6px 24px; font-size: 11.5px; color: var(--dim); }
 .set-stats:empty { display: none; }
+.set-stats .reqs-head { margin-top: 3px; }
+.set-stats .req { padding-left: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .set-foot { border-top: 1px solid var(--line); padding: 8px 24px; display: flex; gap: 8px; align-items: center; justify-content: flex-end; }
 .set-msg { flex: 1; font-size: 12.5px; color: var(--dim); }
 .set-msg.err { color: var(--danger); }

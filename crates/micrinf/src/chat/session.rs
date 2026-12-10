@@ -901,6 +901,7 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         let job = Job {
             req_id: self.req_counter.fetch_add(1, Ordering::Relaxed) + 1,
+            priority: micrinf_server::engine::Priority::Interactive,
             label: if compact.is_some() { "compact".into() } else { "chat".into() },
             ids: ids.clone(),
             max_new,

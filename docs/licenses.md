@@ -8,25 +8,25 @@ in `NOTICE`. This page summarizes what applies to which part of the repository a
 | part | license | notes |
 |---|---|---|
 | everything under `crates/`, `tools/`, `docs/`, `docker/` | Apache-2.0, Copyright The Micrinf Authors | `LICENSE`; kernel sources carry an SPDX header |
-| Metal kernels ported from Apple MLX (`crates/micrinf-engine/...`, listed in NOTICE) | MIT (Apple Inc.) for the ported portions | the MLX notice is in NOTICE and in each file |
-| `crates/micrinf-engine/kernels/nax.metal` | MIT (Apple Inc.), verbatim MLX header | |
-| CUDA kernels ported from those Metal kernels (`crates/micrinf-cuda-kernels/cuda/kernels.cu`, `common.cuh`) | Apache-2.0, with the MLX-derived portions under MIT | listed in NOTICE |
-| CUDA routed-expert kernels (`crates/micrinf-cuda-kernels/cuda/trellis.cuh`) | Apache-2.0 | Micrinf's own code (trellis codebook, rows4 layout, format kernels) |
+| Metal kernels ported from Apple MLX (`crates/engine/metal/...`, listed in NOTICE) | MIT (Apple Inc.) for the ported portions | the MLX notice is in NOTICE and in each file |
+| `crates/engine/metal/kernels/nax.metal` | MIT (Apple Inc.), verbatim MLX header | |
+| CUDA kernels ported from those Metal kernels (`crates/engine/cuda/kernels/kernels.cu`, `common.cuh`) | Apache-2.0, with the MLX-derived portions under MIT | listed in NOTICE |
+| CUDA routed-expert kernels (`crates/engine/cuda/kernels/trellis.cuh`) | Apache-2.0 | Micrinf's own code (trellis codebook, rows4 layout, format kernels) |
 
 No code from TensorRT, TensorRT-LLM, CUTLASS / CuTe DSL or any prebuilt NVIDIA binary (cubins, static libraries) is
 included. The CUDA kernels are compiled from source at build time.
 
 The trellis weight code (bitshift trellis with a hashed codebook, random Hadamard incoherence processing) follows
 the published QTIP / QuIP# methods; no code from their implementations is included. The CPU trellis kernel of the RTX
-30xx Offload strategy (`crates/micrinf-cuda/csrc/trellis_cpu.cpp`) follows the method of ExLlamaV3 (MIT; credited in
+30xx Offload strategy (`crates/engine/cuda/csrc/trellis_cpu.cpp`) follows the method of ExLlamaV3 (MIT; credited in
 NOTICE); no ExLlamaV3 code is included.
 
 ## Rust dependencies
 
 All crates are permissively licensed (MIT, Apache-2.0, BSD, Zlib, Unicode-3.0 and similar; `cargo tree` /
 `cargo license` list them). Additions for the CUDA engine: `libc` (MIT OR Apache-2.0) and, as a build dependency, `cc` (MIT OR Apache-2.0, to
-compile the CPU expert kernels in `crates/micrinf-cuda/csrc`); the CUDA driver API is
-bound by hand (`crates/micrinf-cuda/src/cuda.rs`) and loaded with `dlopen("libcuda.so.1")` at run time. On Linux the
+compile the CPU expert kernels in `crates/engine/cuda/csrc`); the CUDA driver API is
+bound by hand (`crates/engine/cuda/src/cuda.rs`) and loaded with `dlopen("libcuda.so.1")` at run time. On Linux the
 HTTP client's native TLS links the system OpenSSL 3 (Apache-2.0; `libssl3` of the CUDA base image in the container
 images).
 

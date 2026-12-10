@@ -1,7 +1,16 @@
-//! One worker thread owns the backend and the prefix cache; jobs are served strictly one at a time (FIFO).
-//! Events go back to the submitter over an unbounded channel. Every job has a cancel handle: a job cancelled
-//! while queued is skipped; a running job is stopped through the backend's cancel flag (when the backend has
-//! one; otherwise the worker keeps consuming the output until `end`, as protocol v2 requires).
+//! One worker thread owns the backend and the prefix cache. Events go back to the submitter over an unbounded
+//! channel. Every job has a cancel handle: a job cancelled while queued is skipped; a running job is stopped.
+//!
+//! With a stepwise backend (`Backend::stepwise`: the Metal engine and the fake) the worker is a scheduler
+//! ([`scheduler`]): up to `max_concurrency` jobs are active at once, one per backend sequence (each with its own
+//! prefix cache), and their work units (a prefill chunk, a decode step or an MTP cycle) are interleaved: weighted
+//! fair sharing of the GPU time by priority (interactive 8 : main 2 : side 1; a new job starts at the current
+//! minimum, so it runs next), preemption only between work units, smaller prefill chunks
+//! (`SchedConfig::interleave_rows`) while other jobs run. A job alone runs to its end in one backend call (no
+//! per-unit overhead; a new job or a cancel interrupts it at the next unit boundary). Admission: a job waits for a
+//! free sequence and for KV room (idle sequences' KV is released, least recently used first). A backend with
+//! continuous batching (`Backend::batching`: the CUDA engine with `--max-batch`) gets every job at once
+//! ([`worker_batched`]). Other backends: jobs one at a time (FIFO), as before.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -9,12 +18,114 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::backend::{
-    Backend, BatchJob, BatchStatus, BatchStatusFn, End, EndReason, From, GenEvent, Resized, Sampling, TokenMask,
+    Backend, BatchJob, BatchStatus, BatchStatusFn, End, EndReason, From, GenEvent, Quota, Resized, RunOut, Sampling,
+    TokenMask,
 };
 use crate::cache::{Base, Op, Plan, StateCache};
 
+/// Scheduling class of a job (crate::engine scheduler): lower runs first / gets more GPU time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    /// the app's chat, an interactive client
+    Interactive,
+    /// an agent's main conversation (Claude Code with tools)
+    #[default]
+    Main,
+    /// short auxiliary requests (titles, summaries, quota checks)
+    Side,
+}
+
+impl Priority {
+    /// `x-micrinf-priority` values: interactive | main | side (also 0 | 1 | 2, chat, agent, background).
+    pub fn parse(s: &str) -> Option<Priority> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "interactive" | "chat" | "high" | "0" => Some(Priority::Interactive),
+            "main" | "agent" | "normal" | "1" => Some(Priority::Main),
+            "side" | "background" | "low" | "aux" | "2" => Some(Priority::Side),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Interactive => "interactive",
+            Priority::Main => "main",
+            Priority::Side => "side",
+        }
+    }
+    /// share of the GPU time while jobs of several classes run
+    fn weight(self) -> f64 {
+        match self {
+            Priority::Interactive => 8.0,
+            Priority::Main => 2.0,
+            Priority::Side => 1.0,
+        }
+    }
+}
+
+/// Header that sets a request's priority.
+pub const PRIORITY_HEADER: &str = "x-micrinf-priority";
+
+/// Scheduler settings.
+#[derive(Debug, Clone)]
+pub struct SchedConfig {
+    /// jobs active at once (capped by the backend's sequences)
+    pub max_concurrency: usize,
+    /// prefill chunk rows while other jobs are active (0: the backend's chunk)
+    pub interleave_rows: usize,
+    /// prefill chunk rows otherwise (0: the backend's chunk; measurements: MICRINF_ALONE_ROWS)
+    pub alone_rows: usize,
+    /// work units a job runs per turn while others are active (MICRINF_SLICE_UNITS; default 1)
+    pub slice_units: usize,
+    /// persistent prefix cache (conversations saved at shutdown, loaded at start; None: off)
+    pub persist: Option<PersistConfig>,
+}
+
+impl Default for SchedConfig {
+    fn default() -> Self {
+        SchedConfig { max_concurrency: 1, interleave_rows: 512, alone_rows: 0, slice_units: 1, persist: None }
+    }
+}
+
+/// Persistent prefix cache across restarts: at shutdown the idle sequences' conversations (most recently used first,
+/// at least `min_tokens` each) are saved to `dir` (Backend::persist) while the total stays within `max_bytes` and the
+/// disk keeps `min_free` bytes free; at start they are loaded back into the sequences (and the files deleted), so the
+/// next turn of a long conversation needs no prefill.
+#[derive(Debug, Clone)]
+pub struct PersistConfig {
+    pub dir: std::path::PathBuf,
+    pub max_bytes: u64,
+    pub min_tokens: usize,
+    pub min_free: u64,
+}
+
+impl PersistConfig {
+    /// `<state dir>/kvcache`, MICRINF_PERSIST_KV_GB (default 4; 0 = off), MICRINF_PERSIST_MIN_TOKENS (default 4096).
+    pub fn from_env(state_dir: &std::path::Path) -> Option<PersistConfig> {
+        let gb: f64 = std::env::var("MICRINF_PERSIST_KV_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0);
+        (gb > 0.0).then(|| PersistConfig {
+            dir: state_dir.join("kvcache"),
+            max_bytes: (gb * 1e9) as u64,
+            min_tokens: std::env::var("MICRINF_PERSIST_MIN_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
+            min_free: 3_000_000_000,
+        })
+    }
+}
+
+/// Free bytes on the file system of `dir` (None: unknown).
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statvfs on a valid C string into a zeroed struct
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
 pub struct Job {
     pub req_id: u64,
+    /// scheduling class
+    pub priority: Priority,
     /// for the log line (e.g. x-claude-code-request-class)
     pub label: String,
     pub ids: Vec<u32>,
@@ -88,6 +199,31 @@ pub struct EngineStatus {
     pub last: Option<LastJob>,
     /// continuous batching (None: one generation at a time)
     pub batch: Option<BatchStatus>,
+    /// per backend sequence (scheduler)
+    pub sequences: Vec<SeqStatus>,
+    /// KV pool: capacity and tokens reserved (scheduler with a backend that reports it)
+    pub kv_pool: Option<(usize, usize)>,
+}
+
+/// One backend sequence (status endpoints).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SeqStatus {
+    pub seq: usize,
+    /// idle | prefill | decode | blocked
+    pub state: &'static str,
+    pub req_id: Option<u64>,
+    pub label: Option<String>,
+    pub priority: Option<Priority>,
+    pub prompt_tokens: usize,
+    pub reused_tokens: usize,
+    pub prefilled_tokens: usize,
+    pub gen_tokens: usize,
+    /// tokens of the conversation the sequence holds (prefix cache)
+    pub live_tokens: usize,
+    /// KV rows reserved
+    pub kv_tokens: usize,
+    pub queue_s: f64,
+    pub elapsed_s: f64,
 }
 
 /// Figures of a finished generation (status endpoints / UIs).
@@ -121,6 +257,12 @@ struct Shared {
     last: Mutex<Option<LastJob>>,
     /// the backend's continuous batching (set once it started)
     batch: OnceLock<Option<BatchStatusFn>>,
+    /// set by submit / cancel / resize: the scheduler returns from a long backend run at the next unit boundary
+    wake: Arc<AtomicBool>,
+    seqs: Mutex<Vec<SeqStatus>>,
+    pool: Mutex<Option<(usize, usize)>>,
+    /// running jobs (scheduler)
+    running: AtomicUsize,
 }
 
 struct Queued {
@@ -142,6 +284,8 @@ pub enum ResizeError {
 enum Msg {
     Job(Queued),
     Resize(usize, tokio::sync::oneshot::Sender<Result<Resized, ResizeError>>),
+    /// save the conversations for the next start (persistent prefix cache), when no job runs
+    Persist(tokio::sync::oneshot::Sender<String>),
 }
 
 #[derive(Clone)]
@@ -179,6 +323,20 @@ impl Engine {
         F: FnOnce() -> anyhow::Result<Box<dyn Backend>> + Send + 'static,
         S: FnOnce(Result<(), String>) + Send + 'static,
     {
+        Self::start_sched(make_backend, cache, SchedConfig::default(), on_status)
+    }
+
+    /// As `start_with_status`, with the scheduler settings (concurrency).
+    pub fn start_sched<F, S>(
+        make_backend: F,
+        cache: StateCache,
+        sched: SchedConfig,
+        on_status: S,
+    ) -> (Self, std::thread::JoinHandle<()>)
+    where
+        F: FnOnce() -> anyhow::Result<Box<dyn Backend>> + Send + 'static,
+        S: FnOnce(Result<(), String>) + Send + 'static,
+    {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::new((LoadState::Loading, None)),
@@ -190,6 +348,10 @@ impl Engine {
             live_tokens: Mutex::new(Some(0)),
             last: Mutex::new(None),
             batch: OnceLock::new(),
+            wake: Arc::new(AtomicBool::new(false)),
+            seqs: Mutex::new(Vec::new()),
+            pool: Mutex::new(None),
+            running: AtomicUsize::new(0),
         });
         let sh = shared.clone();
         let handle = std::thread::Builder::new()
@@ -217,6 +379,7 @@ impl Engine {
                         *sh.live_tokens.lock().unwrap() = None;
                         worker_batched(backend, rx, sh, b)
                     }
+                    None if backend.stepwise() => scheduler(backend, cache, rx, sh, sched),
                     None => worker(backend, cache, rx, sh),
                 }
             })
@@ -234,9 +397,11 @@ impl Engine {
             self.shared.queued.fetch_sub(1, Ordering::Relaxed);
             return Err("model worker is not running".to_string());
         }
+        self.shared.wake.store(true, Ordering::Relaxed);
         let shared = self.shared.clone();
         Ok(CancelHandle::new(move || {
             cancelled.store(true, Ordering::Relaxed);
+            shared.wake.store(true, Ordering::Relaxed);
             // the worker sets `current` before it checks the job flag (both under this lock), so either it sees
             // the flag and skips the job, or we see the job running and stop the backend
             let cur = shared.current.lock().unwrap();
@@ -254,7 +419,19 @@ impl Engine {
     pub async fn resize(&self, tokens: usize) -> Result<Resized, ResizeError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tx.send(Msg::Resize(tokens, tx)).map_err(|_| ResizeError::Failed("model worker is not running".into()))?;
+        self.shared.wake.store(true, Ordering::Relaxed);
         rx.await.map_err(|_| ResizeError::Failed("model worker stopped".into()))?
+    }
+
+    /// Saves the idle sequences' conversations for the next start (`SchedConfig::persist`), after the running jobs;
+    /// a summary for the log.
+    pub async fn persist(&self) -> String {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(Msg::Persist(tx)).is_err() {
+            return "model worker is not running".into();
+        }
+        self.shared.wake.store(true, Ordering::Relaxed);
+        rx.await.unwrap_or_else(|_| "model worker stopped".into())
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -264,12 +441,16 @@ impl Engine {
             state,
             load_s,
             can_cancel: matches!(self.shared.backend_cancel.get(), Some(Some(_))) || batch.is_some(),
-            busy: self.shared.current.lock().unwrap().is_some() || batch.as_ref().is_some_and(|b| b.active > 0),
+            busy: self.shared.current.lock().unwrap().is_some()
+                || self.shared.running.load(Ordering::Relaxed) > 0
+                || batch.as_ref().is_some_and(|b| b.active > 0),
             queued: self.shared.queued.load(Ordering::Relaxed) + batch.as_ref().map_or(0, |b| b.waiting),
             batch,
             jobs_done: self.shared.done.load(Ordering::Relaxed),
             live_tokens: *self.shared.live_tokens.lock().unwrap(),
             last: self.shared.last.lock().unwrap().clone(),
+            sequences: self.shared.seqs.lock().unwrap().clone(),
+            kv_pool: *self.shared.pool.lock().unwrap(),
         }
     }
 }
@@ -283,6 +464,10 @@ fn worker(
     while let Some(m) = rx.blocking_recv() {
         let q = match m {
             Msg::Job(q) => q,
+            Msg::Persist(reply) => {
+                let _ = reply.send("not supported by this backend".into());
+                continue;
+            }
             Msg::Resize(tokens, reply) => {
                 // busy meanwhile (seq 0 is no job's: cancels do not reach the backend)
                 *shared.current.lock().unwrap() = Some(0);
@@ -359,6 +544,10 @@ fn worker_batched(
     while let Some(m) = rx.blocking_recv() {
         let q = match m {
             Msg::Job(q) => q,
+            Msg::Persist(reply) => {
+                let _ = reply.send("not supported by this backend".into());
+                continue;
+            }
             Msg::Resize(_, reply) => {
                 let _ = reply.send(Err(ResizeError::Invalid(
                     "the context size cannot change while the server batches (--max-batch 1 runs single-stream)".into(),
@@ -368,7 +557,7 @@ fn worker_batched(
         };
         shared.queued.fetch_sub(1, Ordering::Relaxed);
         let Queued { job, cancelled, .. } = q;
-        let Job { req_id, label, ids, max_new, sampling, mask, events, enqueued } = job;
+        let Job { req_id, priority: _, label, ids, max_new, sampling, mask, events, enqueued } = job;
         let end_now = |ev: WorkerEvent| {
             let _ = events.send(ev);
             shared.done.fetch_add(1, Ordering::Relaxed);
@@ -396,6 +585,8 @@ fn worker_batched(
             let _ = ev.send(match e {
                 GenEvent::Token(t) => WorkerEvent::Token(t),
                 GenEvent::Progress(d, n) => WorkerEvent::Progress(d, n),
+                // light checkpoints are not requested from a batching backend
+                GenEvent::Checkpoint(..) => return,
             });
         });
         let (sh, st, ev) = (shared.clone(), status.clone(), events.clone());
@@ -494,17 +685,24 @@ fn recover(backend: &mut dyn Backend, cache: &mut StateCache) {
     }
 }
 
-/// Runs one job; returns its figures when it ended without an error.
-fn run_job(
-    backend: &mut dyn Backend,
-    cache: &mut StateCache,
-    mut job: Job,
-    cancelled: &AtomicBool,
-    bc: Option<&AtomicBool>,
-) -> Option<LastJob> {
-    let send = |ev: WorkerEvent| {
-        let _ = job.events.send(ev);
-    };
+/// A job after its prefix-cache plan: what the backend generates and what the end needs.
+struct Prepared {
+    job: Job,
+    plan: Plan,
+    source: String,
+    queue_s: f64,
+    t0: Instant,
+    generated: Vec<u32>,
+}
+
+impl Prepared {
+    fn remainder(&self) -> &[u32] {
+        &self.job.ids[self.plan.reused..]
+    }
+}
+
+/// Plans the job's prefix reuse, issues the backend ops and sends `Started`.
+fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) -> Prepared {
     let queue_s = job.enqueued.elapsed().as_secs_f64();
     // the prompt length as the client counted it
     let n_prompt = job.ids.len();
@@ -562,32 +760,26 @@ fn run_job(
             plan.checkpoints.clear();
         }
     }
-    let remainder = &job.ids[plan.reused..];
+    let remainder = job.ids.len() - plan.reused;
     // cached = the client's prompt tokens minus those prefilled (with a text match the prompt's tokens differ)
-    send(WorkerEvent::Started { reused: n_prompt.saturating_sub(remainder.len()), base: source.clone() });
-    let mut generated: Vec<u32> = Vec::new();
-    let t0 = Instant::now();
-    // a cancel that raced with the start of `generate` (a backend may clear its flag there) is re-applied here
-    let reassert = || {
-        if let Some(b) = bc {
-            if cancelled.load(Ordering::Relaxed) && !b.load(Ordering::Relaxed) {
-                b.store(true, Ordering::Relaxed);
-            }
-        }
+    let _ = job.events.send(WorkerEvent::Started { reused: n_prompt.saturating_sub(remainder), base: source.clone() });
+    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new() }
+}
+
+/// The end of a job's generation: prefix-cache bookkeeping, checkpoints, the log line, `End` / `Error`. Returns its
+/// figures when it ended without an error.
+fn finish_job(
+    backend: &mut dyn Backend,
+    cache: &mut StateCache,
+    p: Prepared,
+    result: anyhow::Result<End>,
+    extra: &str,
+) -> Option<LastJob> {
+    let Prepared { job, plan, source, queue_s, t0, generated, .. } = p;
+    let send = |ev: WorkerEvent| {
+        let _ = job.events.send(ev);
     };
-    let masked = job.mask.take().map_or(Ok(()), |m| backend.set_mask(m));
-    let result = masked.and_then(|()| {
-        backend.generate(plan.from, remainder, job.max_new, &job.sampling, &mut |ev| {
-            reassert();
-            match ev {
-                GenEvent::Token(t) => {
-                    generated.push(t);
-                    send(WorkerEvent::Token(t));
-                }
-                GenEvent::Progress(d, n) => send(WorkerEvent::Progress(d, n)),
-            }
-        })
-    });
+    let remainder = &job.ids[plan.reused..];
     match result {
         Ok(end) => {
             if end.reason == EndReason::Cancelled && generated.is_empty() {
@@ -627,7 +819,7 @@ fn run_job(
                 thermal_state: crate::model::thermal_state(),
             };
             tracing::info!(
-                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue={:.2}s total={:.2}s ctx={} thermal={}",
+                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue={:.2}s total={:.2}s ctx={} thermal={}{}",
                 job.req_id,
                 job.label,
                 last.prompt_tokens,
@@ -644,6 +836,7 @@ fn run_job(
                 total,
                 end.context,
                 last.thermal_state,
+                extra,
             );
             send(WorkerEvent::End(end));
             Some(last)
@@ -659,6 +852,852 @@ fn run_job(
             None
         }
     }
+}
+
+/// Runs one job; returns its figures when it ended without an error.
+fn run_job(
+    backend: &mut dyn Backend,
+    cache: &mut StateCache,
+    mut job: Job,
+    cancelled: &AtomicBool,
+    bc: Option<&AtomicBool>,
+) -> Option<LastJob> {
+    let mask = job.mask.take();
+    let mut p = prepare_job(backend, cache, job);
+    // a cancel that raced with the start of `generate` (a backend may clear its flag there) is re-applied here
+    let reassert = || {
+        if let Some(b) = bc {
+            if cancelled.load(Ordering::Relaxed) && !b.load(Ordering::Relaxed) {
+                b.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    let masked = mask.map_or(Ok(()), |m| backend.set_mask(m));
+    let mut generated = Vec::new();
+    let result = masked.and_then(|()| {
+        let ev = p.job.events.clone();
+        backend.generate(p.plan.from, p.remainder(), p.job.max_new, &p.job.sampling, &mut |e| {
+            reassert();
+            match e {
+                GenEvent::Token(t) => {
+                    generated.push(t);
+                    let _ = ev.send(WorkerEvent::Token(t));
+                }
+                GenEvent::Progress(d, n) => {
+                    let _ = ev.send(WorkerEvent::Progress(d, n));
+                }
+                GenEvent::Checkpoint(..) => {}
+            }
+        })
+    });
+    p.generated = generated;
+    finish_job(backend, cache, p, result, "")
+}
+
+// ------------------------------------------------------------------------------------------------- scheduler
+
+/// An active job of the scheduler (one per backend sequence).
+struct Active {
+    p: Prepared,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+    priority: Priority,
+    /// weighted GPU time received (stride scheduling: the smallest runs next)
+    vtime: f64,
+    /// the KV pool has no room for its next unit
+    blocked: bool,
+    /// prompt tokens prefilled so far (progress)
+    prefilled: usize,
+    /// GPU seconds of this job's work units, and of the other jobs' while it was active (interleaving cost)
+    busy_s: f64,
+    waited_s: f64,
+    /// constrained decoding (structured outputs): not in merged passes
+    masked: bool,
+    /// tokens it got from merged passes
+    merged: usize,
+}
+
+/// Prompt tokens still to prefill above which a job's prefill is split into `SchedConfig::interleave_rows` chunks
+/// while other jobs decode.
+const LONG_PREFILL: usize = 2048;
+
+/// Decoding jobs per merged decode pass (engine/multi.rs: up to SMAX sequences; the backend adds MTP draft rows
+/// within its row budget, `MICRINF_MERGED_ROWS`).
+const MERGED_ROWS: usize = 4;
+
+/// Rows of KV a new job asks for beyond its prompt before it starts (the rest grows on demand).
+const ADMIT_MARGIN: usize = 256;
+
+struct Sched {
+    backend: Box<dyn Backend>,
+    caches: Vec<StateCache>,
+    acts: Vec<Option<Active>>,
+    /// last use of each sequence (LRU eviction / placement)
+    used: Vec<u64>,
+    tick: u64,
+    queue: Vec<Queued>,
+    shared: Arc<Shared>,
+    cfg: SchedConfig,
+    /// last status update
+    published: Instant,
+}
+
+impl Sched {
+    fn n(&self) -> usize {
+        self.acts.len()
+    }
+
+    fn select(&mut self, slot: usize) -> anyhow::Result<()> {
+        self.backend.select(slot)
+    }
+
+    /// Ends a queued job that was cancelled.
+    fn skip(&mut self, q: Queued) {
+        tracing::info!("req#{} [{}] cancelled while queued", q.job.req_id, q.job.label);
+        let _ = q.job.events.send(WorkerEvent::End(End {
+            reason: EndReason::Cancelled,
+            n_prompt: 0,
+            n_gen: 0,
+            prefill_s: 0.0,
+            decode_s: 0.0,
+            context: 0,
+        }));
+        self.shared.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Saves the conversations for the next start (`SchedConfig::persist`): idle sequences, most recently used first.
+    fn persist_all(&mut self) -> String {
+        let Some(pc) = self.cfg.persist.clone() else { return "off".into() };
+        let _ = std::fs::remove_dir_all(&pc.dir);
+        if let Err(e) = std::fs::create_dir_all(&pc.dir) {
+            return format!("{}: {e}", pc.dir.display());
+        }
+        let mut order: Vec<usize> =
+            (0..self.n()).filter(|&i| self.acts[i].is_none() && self.caches[i].live_len() >= pc.min_tokens).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.used[i]));
+        let (mut total, mut index, mut notes) = (0u64, Vec::new(), Vec::new());
+        for i in order {
+            let ids = self.caches[i].live().unwrap_or_default().to_vec();
+            // what it will take (about 13 KB per token with INT8 KV and MTP), against the cap and the free space
+            let est = ids.len() as u64 * 13_000;
+            if total + est > pc.max_bytes {
+                notes.push(format!(
+                    "sequence {i} ({} tokens) over the {} GB cap",
+                    ids.len(),
+                    pc.max_bytes as f64 / 1e9
+                ));
+                continue;
+            }
+            if free_bytes(&pc.dir).is_none_or(|f| f < est + pc.min_free) {
+                notes.push(format!("sequence {i}: not enough free disk space"));
+                break;
+            }
+            let path = pc.dir.join(format!("seq{i}"));
+            match self.select(i).and_then(|_| self.backend.persist(&path)) {
+                Ok(Some(bytes)) => {
+                    total += bytes;
+                    index.push(serde_json::json!({"file": format!("seq{i}"), "tokens": ids}));
+                    notes.push(format!("sequence {i}: {} tokens, {:.2} GB", ids.len(), bytes as f64 / 1e9));
+                }
+                Ok(None) => {}
+                Err(e) => notes.push(format!("sequence {i}: {e:#}")),
+            }
+        }
+        if index.is_empty() {
+            let _ = std::fs::remove_dir_all(&pc.dir);
+            return format!("nothing saved {notes:?}");
+        }
+        let n = index.len();
+        if let Err(e) = std::fs::write(pc.dir.join("index.json"), serde_json::Value::Array(index).to_string()) {
+            return format!("index: {e}");
+        }
+        format!("{n} conversations saved to {} ({:.2} GB): {}", pc.dir.display(), total as f64 / 1e9, notes.join("; "))
+    }
+
+    /// Loads the conversations saved by `persist_all` (at start; the files are deleted afterwards).
+    fn load_persisted(&mut self) {
+        let Some(pc) = self.cfg.persist.clone() else { return };
+        let Ok(text) = std::fs::read_to_string(pc.dir.join("index.json")) else { return };
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
+        let mut loaded = 0;
+        for (i, en) in entries.iter().take(self.n()).enumerate() {
+            let (Some(file), Some(tokens)) = (en["file"].as_str(), en["tokens"].as_array()) else { continue };
+            let ids: Vec<u32> = tokens.iter().filter_map(|t| t.as_u64().map(|t| t as u32)).collect();
+            let t = Instant::now();
+            match self.select(i).and_then(|_| self.backend.load_persisted(&pc.dir.join(file))) {
+                Ok(Some(pos)) if pos == ids.len() => {
+                    self.caches[i].adopt(&ids);
+                    self.tick += 1;
+                    self.used[i] = self.tick;
+                    loaded += 1;
+                    tracing::info!(
+                        "sequence {i}: conversation of {pos} tokens restored from disk in {:.2} s",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                Ok(other) => {
+                    tracing::warn!("sequence {i}: saved conversation not restored ({other:?} of {} tokens)", ids.len());
+                    let _ = self.select(i).and_then(|_| self.backend.release());
+                    self.caches[i].did_reset();
+                }
+                Err(e) => {
+                    tracing::warn!("sequence {i}: saved conversation not restored: {e:#}");
+                    let _ = self.select(i).and_then(|_| self.backend.release());
+                    self.caches[i].did_reset();
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&pc.dir);
+        if loaded > 0 {
+            tracing::info!("persistent prefix cache: {loaded} conversations restored");
+        }
+    }
+
+    /// Frees the KV of an idle sequence other than `keep` (least recently used first). The sequence's live state is
+    /// lost (its checkpoints and slots stay). Returns whether one was freed.
+    fn evict_idle(&mut self, keep: usize) -> bool {
+        let pool = self.backend.pool();
+        let holds = |i: usize| match &pool {
+            Some(p) => p.seqs.get(i).is_some_and(|s| s.0 > 0),
+            // unknown occupancy: only sequences holding a conversation (a no-op release must not count)
+            None => self.caches[i].live_len() > 0,
+        };
+        let mut cands: Vec<usize> =
+            (0..self.n()).filter(|&i| i != keep && self.acts[i].is_none() && holds(i)).collect();
+        cands.sort_by_key(|&i| self.used[i]);
+        let Some(&j) = cands.first() else { return false };
+        // SSD-tiered KV (track E) keeps the conversation; otherwise its KV is dropped
+        match self.select(j).and_then(|_| self.backend.swap_out()) {
+            Ok(true) => {
+                tracing::info!("sequence {j}: KV swapped out (pool short)");
+                return true;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("sequence {j}: swap out failed: {e:#}"),
+        }
+        let r = self.select(j).and_then(|_| self.backend.release());
+        match r {
+            Ok(()) => {
+                self.caches[j].did_reset();
+                tracing::info!("sequence {j}: KV released (pool short)");
+            }
+            Err(e) => {
+                tracing::error!("sequence {j}: release failed: {e:#}");
+                self.caches[j].invalidate();
+            }
+        }
+        true
+    }
+
+    /// The free sequence for `ids`: most prompt tokens reused (its own cache, or a prefix another sequence holds:
+    /// copied, see `borrow_prefix`), then one whose conversation is not displaced (empty, or continued by `ids`),
+    /// then the least recently used.
+    fn place(&self, ids: &[u32]) -> Option<usize> {
+        let shared: Vec<usize> = (0..self.n()).map(|j| self.shared_from(j, ids).map_or(0, |c| c.1.len())).collect();
+        (0..self.n()).filter(|&i| self.acts[i].is_none()).max_by_key(|&i| {
+            let own = self.caches[i].reusable(ids);
+            let other = (0..self.n()).filter(|&j| j != i).map(|j| shared[j]).max().unwrap_or(0);
+            let live = self.caches[i].live_len();
+            let keeps = live == 0 || own == live;
+            (own.max(other), keeps, std::cmp::Reverse(self.used[i]), std::cmp::Reverse(i))
+        })
+    }
+
+    /// A checkpoint of sequence `j` whose KV rows it holds now and keeps until the copy: below its running job's
+    /// reused prefix when it is busy (the job's prefill overwrites the rows past it).
+    fn shared_from(&self, j: usize, ids: &[u32]) -> Option<(String, Vec<u32>)> {
+        match &self.acts[j] {
+            // rows [0, reused + prefilled) of the running job's prompt are written and stay
+            Some(a) => {
+                let job = &a.p.job.ids;
+                let written = if a.p.generated.is_empty() { a.p.plan.reused + a.prefilled } else { job.len() };
+                self.caches[j].checkpoint_where(ids, |cp| cp.len() <= written && job.starts_with(cp))
+            }
+            None => self.caches[j].shared_checkpoint(ids),
+        }
+    }
+
+    /// `ids` shares a long prefix with a running job that is still prefilling it: better to wait for that job's
+    /// checkpoint (the next admission copies the prefix) than to prefill the same tokens twice at once (agents'
+    /// subagents: one ~20K system prompt + tools).
+    fn waits_for_prefix(&self, ids: &[u32]) -> bool {
+        self.acts.iter().flatten().any(|a| {
+            let job = &a.p.job.ids;
+            let shared = ids.iter().zip(job.iter()).take_while(|(x, y)| x == y).count();
+            let written = a.p.plan.reused + a.prefilled;
+            a.p.generated.is_empty() && shared >= LONG_PREFILL && written + LONG_PREFILL / 2 < shared
+        })
+    }
+
+    /// `ids` continues the conversation of a running job (its prompt is a proper prefix of `ids`).
+    fn continues_running(&self, ids: &[u32]) -> bool {
+        self.acts.iter().flatten().any(|a| {
+            let p = &a.p.job.ids;
+            p.len() >= 64 && ids.len() > p.len() && ids[..p.len()] == p[..]
+        })
+    }
+
+    /// Starts queued jobs on free sequences while the KV pool has room (best priority first, FIFO within one).
+    fn admit(&mut self) {
+        loop {
+            let cancelled: Vec<usize> =
+                (0..self.queue.len()).filter(|&i| self.queue[i].cancelled.load(Ordering::Relaxed)).collect();
+            for i in cancelled.into_iter().rev() {
+                let q = self.queue.remove(i);
+                self.shared.queued.fetch_sub(1, Ordering::Relaxed);
+                self.skip(q);
+            }
+            if self.queue.is_empty() {
+                return;
+            }
+            // best priority first, FIFO within one; a job that continues a running job's conversation (its prompt
+            // starts with that job's whole prompt: the next turn, e.g. after a stop) waits for that sequence
+            let mut order: Vec<usize> = (0..self.queue.len()).collect();
+            order.sort_by_key(|&i| (self.queue[i].job.priority, self.queue[i].seq));
+            let Some(qi) = order.into_iter().find(|&i| {
+                let ids = &self.queue[i].job.ids;
+                !self.continues_running(ids) && !self.waits_for_prefix(ids)
+            }) else {
+                return;
+            };
+            let Some(slot) = self.place(&self.queue[qi].job.ids) else { return };
+            if let Err(e) = self.select(slot) {
+                tracing::error!("sequence {slot}: select failed: {e:#}");
+                return;
+            }
+            // a prefix another sequence holds is mapped first (paged KV: its pages are shared, not copied), so the
+            // reservation below only needs the rows that are new
+            let (ids, req_id) = (self.queue[qi].job.ids.clone(), self.queue[qi].job.req_id);
+            self.borrow_prefix(slot, &ids, req_id);
+            if self.select(slot).is_err() {
+                return;
+            }
+            let mut need = self.queue[qi].job.ids.len().max(self.caches[slot].live_len()) + ADMIT_MARGIN;
+            if let Some(p) = self.backend.pool().filter(|p| p.capacity > 0) {
+                need = need.min(p.capacity);
+            }
+            let fits = loop {
+                match self.backend.reserve(need) {
+                    Ok(true) => break true,
+                    Ok(false) => {
+                        if !self.evict_idle(slot) {
+                            break false;
+                        }
+                        if self.select(slot).is_err() {
+                            break false;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("sequence {slot}: reserve failed: {e:#}");
+                        break false;
+                    }
+                }
+            };
+            if !fits {
+                if self.acts.iter().all(|a| a.is_none()) {
+                    // nothing will free memory: the prompt does not fit the pool at all; let the backend refuse it
+                    tracing::warn!("req#{}: {need} KV rows do not fit the pool", self.queue[qi].job.req_id);
+                } else {
+                    return;
+                }
+            }
+            let q = self.queue.remove(qi);
+            self.shared.queued.fetch_sub(1, Ordering::Relaxed);
+            self.start(slot, q);
+        }
+    }
+
+    /// A prefix of `ids` that another sequence holds (a checkpoint of its conversation over its KV rows, e.g. the
+    /// system prompt and tools shared by an agent's subagents) and that reuses more than the sequence's own cache:
+    /// the checkpoint is restored on `slot` over the other sequence's KV pages (shared, refcounted; the partial last
+    /// page is copied when written).
+    fn borrow_prefix(&mut self, slot: usize, ids: &[u32], req_id: u64) {
+        const MIN_GAIN: usize = 64;
+        let local = self.caches[slot].reusable(ids);
+        let best = (0..self.n())
+            .filter(|&j| j != slot)
+            .filter_map(|j| self.shared_from(j, ids).map(|(name, cp)| (j, name, cp)))
+            .max_by_key(|c| c.2.len());
+        let Some((j, name, cp)) = best.filter(|c| c.2.len() >= local + MIN_GAIN) else { return };
+        let r = self.select(slot).and_then(|_| self.backend.load_checkpoint(&name, crate::backend::KvSource::Seq(j)));
+        match r {
+            Ok(()) => {
+                tracing::info!(
+                    "req#{req_id} sequence {slot}: {} prompt tokens from sequence {j} (checkpoint {name}, KV pages shared)",
+                    cp.len()
+                );
+                self.caches[slot].adopt(&cp);
+            }
+            Err(e) => {
+                tracing::warn!("req#{req_id} sequence {slot}: prefix copy from sequence {j} failed: {e:#}");
+                self.caches[slot].invalidate();
+            }
+        }
+    }
+
+    fn start(&mut self, slot: usize, q: Queued) {
+        self.borrow_prefix(slot, &q.job.ids, q.job.req_id);
+        let Queued { mut job, seq, cancelled } = q;
+        let (events, req_id) = (job.events.clone(), job.req_id);
+        let priority = job.priority;
+        let mask = job.mask.take();
+        let masked = mask.is_some();
+        let backend = self.backend.as_mut();
+        let cache = &mut self.caches[slot];
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = prepare_job(backend, cache, job);
+            let r = mask
+                .map_or(Ok(()), |m| backend.set_mask(m))
+                .and_then(|()| backend.start(p.plan.from, p.remainder(), p.job.max_new, &p.job.sampling));
+            (p, r)
+        }));
+        self.tick += 1;
+        self.used[slot] = self.tick;
+        match r {
+            Ok((p, Ok(()))) => {
+                let vtime = self.acts.iter().flatten().map(|a| a.vtime).fold(f64::INFINITY, f64::min);
+                // just below the running jobs: the new job runs next (its first token does not wait for their turns)
+                let vtime = if vtime.is_finite() { vtime - 1e-3 } else { 0.0 };
+                self.shared.running.fetch_add(1, Ordering::Relaxed);
+                self.acts[slot] = Some(Active {
+                    p,
+                    seq,
+                    cancelled,
+                    priority,
+                    vtime,
+                    blocked: false,
+                    prefilled: 0,
+                    busy_s: 0.0,
+                    waited_s: 0.0,
+                    masked,
+                    merged: 0,
+                });
+            }
+            Ok((p, Err(e))) => {
+                finish_job(self.backend.as_mut(), &mut self.caches[slot], p, Err(e), "");
+                self.shared.done.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(p) => {
+                let msg =
+                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                let msg = format!("model worker panicked: {}", msg.unwrap_or_default());
+                tracing::error!("req#{req_id} {msg}");
+                recover(self.backend.as_mut(), &mut self.caches[slot]);
+                let _ = events.send(WorkerEvent::Error(msg));
+                self.shared.done.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The next job to run: not blocked (unless cancelled: it ends now), smallest weighted time.
+    fn pick(&self) -> Option<usize> {
+        let runnable = |a: &Active| !a.blocked || a.cancelled.load(Ordering::Relaxed);
+        (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(runnable)).min_by(|&a, &b| {
+            let (x, y) = (self.acts[a].as_ref().unwrap(), self.acts[b].as_ref().unwrap());
+            x.vtime.total_cmp(&y.vtime).then(x.priority.cmp(&y.priority)).then(x.seq.cmp(&y.seq))
+        })
+    }
+
+    /// The next work for the picked job on `slot`: if it decodes and other jobs decode too, one merged pass over up
+    /// to 4 decoding jobs (one row each, smallest weighted time first; track C2), else its own unit(s).
+    fn step(&mut self, slot: usize) {
+        let merging =
+            |a: &Active| !a.blocked && !a.masked && !a.p.generated.is_empty() && !a.cancelled.load(Ordering::Relaxed);
+        if self.backend.merged() && self.acts[slot].as_ref().is_some_and(merging) {
+            let mut group: Vec<usize> = (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(merging)).collect();
+            if group.len() >= 2 {
+                group.sort_by(|&x, &y| {
+                    let (a, b) = (self.acts[x].as_ref().unwrap(), self.acts[y].as_ref().unwrap());
+                    a.vtime.total_cmp(&b.vtime).then(a.priority.cmp(&b.priority))
+                });
+                group.truncate(MERGED_ROWS);
+                if !group.contains(&slot) {
+                    group[MERGED_ROWS - 1] = slot;
+                }
+                group.sort_unstable();
+                return self.run_merged(group);
+            }
+        }
+        self.run(slot)
+    }
+
+    /// One merged decode pass over the jobs on `group`.
+    fn run_merged(&mut self, group: Vec<usize>) {
+        let mut acts: Vec<Active> = group.iter().map(|&q| self.acts[q].take().unwrap()).collect();
+        let t = Instant::now();
+        let backend = self.backend.as_mut();
+        let r = {
+            let mut sinks: Vec<(usize, &mut Vec<u32>, mpsc::UnboundedSender<WorkerEvent>)> = group
+                .iter()
+                .zip(acts.iter_mut())
+                .map(|(&q, a)| (q, &mut a.p.generated, a.p.job.events.clone()))
+                .collect();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.run_merged(&group, &mut |q, e| {
+                    if let (Some((_, gen, ev)), GenEvent::Token(t)) = (sinks.iter_mut().find(|s| s.0 == q), e) {
+                        gen.push(t);
+                        let _ = ev.send(WorkerEvent::Token(t));
+                    }
+                })
+            }))
+            .unwrap_or_else(|p| {
+                let msg =
+                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                Err(anyhow::anyhow!("model worker panicked: {}", msg.unwrap_or_default()))
+            })
+        };
+        let dt = t.elapsed().as_secs_f64();
+        for o in self.acts.iter_mut().flatten() {
+            o.waited_s += dt;
+        }
+        self.tick += 1;
+        let outs: Vec<anyhow::Result<RunOut>> = match r {
+            Ok(v) if v.len() == group.len() => v.into_iter().map(Ok).collect(),
+            Ok(v) => group.iter().map(|_| Err(anyhow::anyhow!("merged pass returned {} results", v.len()))).collect(),
+            Err(e) => group.iter().map(|_| Err(anyhow::anyhow!("{e:#}"))).collect(),
+        };
+        for ((q, mut a), o) in group.into_iter().zip(acts.drain(..)).zip(outs) {
+            a.busy_s += dt;
+            a.vtime += dt / a.priority.weight();
+            a.merged += 1;
+            self.used[q] = self.tick;
+            match o {
+                Ok(RunOut::Yield) => self.acts[q] = Some(a),
+                Ok(RunOut::Blocked { need }) => {
+                    if !self.evict_idle(q) {
+                        tracing::info!("req#{} sequence {q}: waiting for KV room ({need} rows)", a.p.job.req_id);
+                        a.blocked = true;
+                    }
+                    self.acts[q] = Some(a);
+                }
+                Ok(RunOut::Done(end)) => self.finish(q, a, Ok(end)),
+                Err(e) => self.finish(q, a, Err(e)),
+            }
+        }
+        self.resolve_deadlock();
+    }
+
+    /// Runs work units of the job on `slot`.
+    fn run(&mut self, slot: usize) {
+        let others = (0..self.n()).any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked));
+        // smaller prefill chunks only for a long prompt while another job decodes (its tokens would stall behind a
+        // long chunk); a short prompt (one chunk) goes at once: its first token matters more than a short stall
+        let decoding = (0..self.n())
+            .any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked && !a.p.generated.is_empty()));
+        let a = self.acts[slot].as_ref().unwrap();
+        let left = a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled);
+        let decoding = decoding && left > LONG_PREFILL;
+        let mut a = self.acts[slot].take().unwrap();
+        let cancel = a.cancelled.load(Ordering::Relaxed);
+        let quota = Quota {
+            // alone: until the end (a new job or a cancel sets the wake flag: back at the next unit boundary)
+            units: if others { self.cfg.slice_units.max(1) } else { 0 },
+            prefill_rows: if decoding { self.cfg.interleave_rows } else { self.cfg.alone_rows },
+            yield_flag: Some(self.shared.wake.clone()),
+            cancel,
+        };
+        let t = Instant::now();
+        let ev = a.p.job.events.clone();
+        let (gen, pre) = (&mut a.p.generated, &mut a.prefilled);
+        let backend = self.backend.as_mut();
+        let mut cps: Vec<(String, u64)> = Vec::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.run(slot, quota, &mut |e| match e {
+                GenEvent::Token(t) => {
+                    gen.push(t);
+                    let _ = ev.send(WorkerEvent::Token(t));
+                }
+                GenEvent::Progress(d, n) => {
+                    *pre = d;
+                    let _ = ev.send(WorkerEvent::Progress(d, n));
+                }
+                GenEvent::Checkpoint(n, b) => cps.push((n, b)),
+            })
+        }))
+        .unwrap_or_else(|p| {
+            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+            Err(anyhow::anyhow!("model worker panicked: {}", msg.unwrap_or_default()))
+        });
+        for (n, b) in cps {
+            self.caches[slot].checkpoint_saved_now(&a.p.job.ids, &n, b);
+        }
+        let dt = t.elapsed().as_secs_f64();
+        a.busy_s += dt;
+        a.vtime += dt / a.priority.weight();
+        for o in self.acts.iter_mut().flatten() {
+            o.waited_s += dt;
+        }
+        self.tick += 1;
+        self.used[slot] = self.tick;
+        match r {
+            Ok(RunOut::Yield) => self.acts[slot] = Some(a),
+            Ok(RunOut::Blocked { need }) => {
+                if self.evict_idle(slot) {
+                    // retried at the next turn
+                } else {
+                    tracing::info!("req#{} sequence {slot}: waiting for KV room ({need} rows)", a.p.job.req_id);
+                    a.blocked = true;
+                }
+                self.acts[slot] = Some(a);
+                self.resolve_deadlock();
+            }
+            Ok(RunOut::Done(end)) => self.finish(slot, a, Ok(end)),
+            Err(e) => self.finish(slot, a, Err(e)),
+        }
+    }
+
+    fn finish(&mut self, slot: usize, a: Active, r: anyhow::Result<End>) {
+        let extra = if a.waited_s > 0.0 {
+            format!(
+                " seq={slot} prio={} interleaved={:.2}s engine={:.2}s merged={}",
+                a.priority.as_str(),
+                a.waited_s,
+                a.busy_s,
+                a.merged
+            )
+        } else {
+            format!(" seq={slot} prio={}", a.priority.as_str())
+        };
+        let last = finish_job(self.backend.as_mut(), &mut self.caches[slot], a.p, r, &extra);
+        if let Some(l) = last {
+            *self.shared.last.lock().unwrap() = Some(l);
+        }
+        self.shared.running.fetch_sub(1, Ordering::Relaxed);
+        self.shared.done.fetch_add(1, Ordering::Relaxed);
+        // memory may have been freed
+        for o in self.acts.iter_mut().flatten() {
+            o.blocked = false;
+        }
+    }
+
+    /// Every active job waits for KV room and nothing else can free it: the lowest-priority, newest one ends (as if
+    /// its max_tokens were reached) and its KV is released.
+    fn resolve_deadlock(&mut self) {
+        if self.acts.iter().flatten().any(|a| !a.blocked) || self.acts.iter().all(|a| a.is_none()) {
+            return;
+        }
+        let victim = (0..self.n())
+            .filter(|&i| self.acts[i].is_some())
+            .max_by_key(|&i| {
+                let a = self.acts[i].as_ref().unwrap();
+                (a.priority, a.seq)
+            })
+            .unwrap();
+        let mut a = self.acts[victim].take().unwrap();
+        tracing::warn!(
+            "req#{}: KV pool full with every job waiting: ending it at {} tokens",
+            a.p.job.req_id,
+            a.p.generated.len()
+        );
+        let q = Quota { cancel: true, ..Quota::default() };
+        let r = self.backend.run(victim, q, &mut |_| {});
+        let r = match r {
+            Ok(RunOut::Done(mut end)) => {
+                if end.reason == EndReason::Cancelled && !a.p.generated.is_empty() {
+                    end.reason = EndReason::Length;
+                }
+                Ok(end)
+            }
+            Ok(o) => Err(anyhow::anyhow!("unexpected run result {o:?}")),
+            Err(e) => Err(e),
+        };
+        a.blocked = false;
+        self.finish(victim, a, r);
+        if self.select(victim).and_then(|_| self.backend.release()).is_ok() {
+            self.caches[victim].did_reset();
+        }
+    }
+
+    /// Status for the endpoints, at most every 100 ms while jobs run (it asks the backend for the KV pool).
+    fn publish(&mut self) {
+        let busy = self.acts.iter().any(|a| a.is_some());
+        if busy && self.published.elapsed() < std::time::Duration::from_millis(100) {
+            return;
+        }
+        self.published = Instant::now();
+        let pool = self.backend.pool();
+        let seqs = (0..self.n())
+            .map(|i| {
+                let mut s =
+                    SeqStatus { seq: i, state: "idle", live_tokens: self.caches[i].live_len(), ..Default::default() };
+                if let Some(p) = &pool {
+                    s.kv_tokens = p.seqs.get(i).map_or(0, |x| x.0);
+                }
+                if let Some(a) = &self.acts[i] {
+                    let j = &a.p.job;
+                    s.state = if a.blocked {
+                        "blocked"
+                    } else if a.p.generated.is_empty() {
+                        "prefill"
+                    } else {
+                        "decode"
+                    };
+                    s.req_id = Some(j.req_id);
+                    s.label = Some(j.label.clone());
+                    s.priority = Some(a.priority);
+                    s.prompt_tokens = j.ids.len();
+                    s.reused_tokens = a.p.plan.reused;
+                    s.prefilled_tokens = a.prefilled;
+                    s.gen_tokens = a.p.generated.len();
+                    s.queue_s = a.p.queue_s;
+                    s.elapsed_s = a.p.t0.elapsed().as_secs_f64();
+                }
+                s
+            })
+            .collect();
+        *self.shared.seqs.lock().unwrap() = seqs;
+        *self.shared.pool.lock().unwrap() = pool.map(|p| (p.capacity, p.reserved()));
+        *self.shared.live_tokens.lock().unwrap() = Some(self.recent_live());
+    }
+
+    /// Tokens of the most recently used sequence's conversation (status `live_tokens`).
+    fn recent_live(&self) -> usize {
+        (0..self.n())
+            .filter(|&i| self.caches[i].live_len() > 0)
+            .max_by_key(|&i| self.used[i])
+            .map_or(0, |i| self.caches[i].live_len())
+    }
+
+    /// Live context resizing with several sequences: every idle sequence's KV is released first (their
+    /// conversations re-prefill), then the pool is resized.
+    fn resize(&mut self, tokens: usize) -> Result<Resized, ResizeError> {
+        if self.n() == 1 {
+            self.select(0).map_err(|e| ResizeError::Failed(format!("{e:#}")))?;
+            return resize(self.backend.as_mut(), &mut self.caches[0], tokens);
+        }
+        let most = self.caches.iter().map(|c| c.live_len()).max().unwrap_or(0);
+        if tokens < most {
+            return Err(ResizeError::Invalid(format!(
+                "max_context {tokens} is below the {most} tokens of a current conversation"
+            )));
+        }
+        // every sequence keeps its conversation when the regions fit the new size; otherwise they are released
+        let mut released = false;
+        let r = match self.backend.resize(tokens) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::info!("context resize keeping every sequence failed ({e:#}); releasing them");
+                for i in 0..self.n() {
+                    if self.select(i).and_then(|_| self.backend.release()).is_ok() {
+                        self.caches[i].did_reset();
+                    } else {
+                        self.caches[i].invalidate();
+                    }
+                }
+                released = true;
+                self.backend.resize(tokens).map_err(|e| ResizeError::Failed(format!("{e:#}")))?
+            }
+        };
+        for c in self.caches.iter_mut() {
+            let kept = c.live_len();
+            for n in c.resized(r.capacity, kept) {
+                let _ = self.backend.drop_slot(&n);
+            }
+        }
+        let r = Resized { kept: self.recent_live(), ..r };
+        tracing::info!(
+            "context resized to {} tokens in {:.2} s ({})",
+            r.capacity,
+            r.seconds,
+            if released { "all sequences released" } else { "every sequence kept" }
+        );
+        Ok(r)
+    }
+}
+
+/// The worker of a stepwise backend: up to `cfg.max_concurrency` jobs at once (see the module doc).
+fn scheduler(
+    backend: Box<dyn Backend>,
+    cache: StateCache,
+    mut rx: mpsc::UnboundedReceiver<Msg>,
+    shared: Arc<Shared>,
+    cfg: SchedConfig,
+) {
+    let n = cfg.max_concurrency.clamp(1, backend.sequences().max(1));
+    tracing::info!("scheduler: up to {n} concurrent requests (backend sequences: {})", backend.sequences());
+    let mut s = Sched {
+        backend,
+        caches: (0..n).map(|i| cache.for_sequence(i, n)).collect(),
+        acts: (0..n).map(|_| None).collect(),
+        used: vec![0; n],
+        tick: 0,
+        queue: Vec::new(),
+        shared,
+        cfg,
+        published: Instant::now(),
+    };
+    if n == 1 {
+        // one sequence: the cache as configured (names unchanged)
+        s.caches[0] = cache;
+    }
+    s.load_persisted();
+    let mut resizes: Vec<(usize, tokio::sync::oneshot::Sender<Result<Resized, ResizeError>>)> = Vec::new();
+    let mut persists: Vec<tokio::sync::oneshot::Sender<String>> = Vec::new();
+    let mut open = true;
+    loop {
+        let idle = s.acts.iter().all(|a| a.is_none());
+        let mut take = |m: Msg, s: &mut Sched| match m {
+            Msg::Job(q) => s.queue.push(q),
+            Msg::Resize(t, r) => resizes.push((t, r)),
+            Msg::Persist(r) => persists.push(r),
+        };
+        // cleared before the queue is read: a job or cancel that comes later sets it again (a backend run returns)
+        s.shared.wake.store(false, Ordering::Relaxed);
+        if idle && s.queue.is_empty() && open {
+            s.publish();
+            match rx.blocking_recv() {
+                Some(m) => take(m, &mut s),
+                None => open = false,
+            }
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(m) => take(m, &mut s),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        if s.acts.iter().all(|a| a.is_none()) {
+            for reply in persists.drain(..) {
+                let r = s.persist_all();
+                tracing::info!("persistent prefix cache: {r}");
+                let _ = reply.send(r);
+            }
+            for (t, reply) in resizes.drain(..) {
+                *s.shared.current.lock().unwrap() = Some(0);
+                let r = s.resize(t);
+                let _ = reply.send(r);
+                *s.shared.current.lock().unwrap() = None;
+            }
+        }
+        if resizes.is_empty() {
+            s.admit();
+        }
+        s.publish();
+        match s.pick() {
+            Some(slot) => s.step(slot),
+            None => {
+                if s.acts.iter().all(|a| a.is_none()) && s.queue.is_empty() && resizes.is_empty() && !open {
+                    break;
+                }
+                if s.acts.iter().any(|a| a.is_some()) {
+                    // every active job is blocked and nothing was freed
+                    s.resolve_deadlock();
+                } else if !s.queue.is_empty() && resizes.is_empty() {
+                    // queued jobs that cannot start (no room even with every sequence free): start the first anyway,
+                    // the backend refuses it
+                    let q = s.queue.remove(0);
+                    s.shared.queued.fetch_sub(1, Ordering::Relaxed);
+                    let _ = s.select(0);
+                    s.start(0, q);
+                }
+            }
+        }
+    }
+    s.publish();
 }
 
 #[cfg(test)]
@@ -740,6 +1779,7 @@ mod tests {
         };
         let j = Job {
             req_id: id,
+            priority: Priority::default(),
             label: "-".into(),
             ids: vec![1, 2, 3],
             max_new,

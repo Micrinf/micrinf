@@ -44,13 +44,16 @@ impl Response {
     }
 }
 
-/// Send one request. `timeout` bounds connecting and each read (None = reads may block forever, for streams).
-/// Returns the response and a clone of the socket (shut it down to abort the request from another thread).
+/// Send one request (`headers`: extra headers). `timeout` bounds connecting and each read (None = reads may block
+/// forever, for streams). Returns the response and a clone of the socket (shut it down to abort the request from
+/// another thread).
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     base: &str,
     method: &str,
     path: &str,
     api_key: Option<&str>,
+    headers: &[(&str, &str)],
     body: Option<&Value>,
     connect_timeout: Duration,
     read_timeout: Option<Duration>,
@@ -61,16 +64,7 @@ pub fn request(
     s.set_nodelay(true)?;
     s.set_read_timeout(read_timeout)?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let payload = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: micrinf-app\r\nConnection: close\r\nAccept: */*\r\n");
-    if let Some(k) = api_key {
-        req.push_str(&format!("Authorization: Bearer {k}\r\n"));
-    }
-    if body.is_some() {
-        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
-    }
-    req.push_str("\r\n");
-    req.push_str(&payload);
+    let req = encode(method, path, &format!("{host}:{port}"), api_key, headers, body);
     s.write_all(req.as_bytes())?;
     let handle = s.try_clone()?;
     let mut r = BufReader::new(s);
@@ -106,6 +100,33 @@ pub fn request(
     Ok((Response { status, headers, body }, handle))
 }
 
+/// The request's bytes. The server names the client from `User-Agent: micrinf-app` (its status shows "app").
+fn encode(
+    method: &str,
+    path: &str,
+    host: &str,
+    api_key: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> String {
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: micrinf-app\r\nConnection: close\r\nAccept: */*\r\n"
+    );
+    if let Some(k) = api_key {
+        req.push_str(&format!("Authorization: Bearer {k}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    req
+}
+
 /// GET or POST with a JSON answer (short timeouts; for status / shutdown).
 pub fn json(
     base: &str,
@@ -115,7 +136,7 @@ pub fn json(
     body: Option<&Value>,
     timeout: Duration,
 ) -> io::Result<(u16, Value)> {
-    let (resp, _) = request(base, method, path, api_key, body, timeout, Some(timeout))?;
+    let (resp, _) = request(base, method, path, api_key, &[], body, timeout, Some(timeout))?;
     let status = resp.status;
     let text = resp.read_all()?;
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::String(text))))
@@ -178,6 +199,26 @@ mod tests {
         assert_eq!(host_port("http://127.0.0.1:8484").unwrap(), ("127.0.0.1".into(), 8484));
         assert_eq!(host_port("http://localhost:9/").unwrap(), ("localhost".into(), 9));
         assert!(host_port("https://x").is_err());
+    }
+
+    #[test]
+    fn encodes_requests() {
+        let body = serde_json::json!({"a": 1});
+        let r = encode(
+            "POST",
+            "/v1/chat/completions",
+            "127.0.0.1:8484",
+            Some("k"),
+            &[("x-micrinf-priority", "interactive")],
+            Some(&body),
+        );
+        assert_eq!(
+            r,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8484\r\nUser-Agent: micrinf-app\r\nConnection: close\r\n\
+             Accept: */*\r\nAuthorization: Bearer k\r\nx-micrinf-priority: interactive\r\nContent-Type: application/json\r\n\
+             Content-Length: 7\r\n\r\n{\"a\":1}"
+        );
+        assert!(encode("GET", "/x", "h:1", None, &[], None).ends_with("Accept: */*\r\n\r\n"));
     }
 
     #[test]
