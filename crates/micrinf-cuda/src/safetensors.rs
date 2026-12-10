@@ -1,0 +1,186 @@
+//! Minimal safetensors header reader (no full-file load): tensor name -> dtype, shape, absolute byte range.
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+
+use crate::util::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    /// absolute file offsets [begin, end)
+    pub begin: u64,
+    pub end: u64,
+}
+
+pub struct SafeTensors {
+    pub file: File,
+    pub tensors: BTreeMap<String, TensorInfo>,
+    /// absolute offset of the data section (8 + header length)
+    pub data_start: u64,
+}
+
+impl SafeTensors {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let mut n = [0u8; 8];
+        file.read_exact(&mut n)?;
+        let n = u64::from_le_bytes(n);
+        let mut hdr = vec![0u8; n as usize];
+        file.read_exact(&mut hdr)?;
+        let text = std::str::from_utf8(&hdr).map_err(|_| Error("safetensors header utf8".into()))?;
+        let data_start = 8 + n;
+        let mut tensors = BTreeMap::new();
+        let Json::Obj(top) = Parser { s: text.as_bytes(), i: 0 }.value()? else {
+            return Err(Error("safetensors header is not an object".into()));
+        };
+        for (name, v) in top {
+            if name == "__metadata__" {
+                continue;
+            }
+            let Json::Obj(f) = v else { return Err(Error(format!("{name}: not an object"))) };
+            let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            let (Some(Json::Str(dtype)), Some(Json::Arr(shape)), Some(Json::Arr(off))) =
+                (get("dtype"), get("shape"), get("data_offsets"))
+            else {
+                return Err(Error(format!("{name}: missing fields")));
+            };
+            let num = |j: &Json| if let Json::Num(v) = j { Ok(*v) } else { Err(Error(format!("{name}: bad number"))) };
+            let shape = shape.iter().map(|j| num(j).map(|v| v as usize)).collect::<Result<Vec<_>>>()?;
+            let (a, b) = (num(&off[0])?, num(&off[1])?);
+            tensors
+                .insert(name, TensorInfo { dtype: dtype.clone(), shape, begin: data_start + a, end: data_start + b });
+        }
+        Ok(SafeTensors { file, tensors, data_start })
+    }
+
+    pub fn info(&self, name: &str) -> Result<&TensorInfo> {
+        self.tensors.get(name).ok_or_else(|| Error(format!("tensor {name} not found")))
+    }
+}
+
+enum Json {
+    Obj(Vec<(String, Json)>),
+    Arr(Vec<Json>),
+    Str(String),
+    Num(u64),
+    Other,
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn err(&self, m: &str) -> Error {
+        Error(format!("safetensors header: {m} at byte {}", self.i))
+    }
+    fn eat(&mut self, c: u8) -> Result<()> {
+        self.ws();
+        if self.s.get(self.i) == Some(&c) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(self.err(&format!("expected '{}'", c as char)))
+        }
+    }
+    fn string(&mut self) -> Result<String> {
+        self.eat(b'"')?;
+        let mut out = Vec::new();
+        while let Some(&c) = self.s.get(self.i) {
+            self.i += 1;
+            match c {
+                b'"' => return String::from_utf8(out).map_err(|_| self.err("utf8")),
+                b'\\' => {
+                    let e = *self.s.get(self.i).ok_or_else(|| self.err("escape"))?;
+                    self.i += 1;
+                    match e {
+                        b'u' => {
+                            let h = std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| self.err("\\u"))?;
+                            let cp = u32::from_str_radix(h, 16).map_err(|_| self.err("\\u"))?;
+                            self.i += 4;
+                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                            out.extend_from_slice(ch.to_string().as_bytes());
+                        }
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        other => out.push(other),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        Err(self.err("unterminated string"))
+    }
+    fn value(&mut self) -> Result<Json> {
+        self.ws();
+        match self.s.get(self.i) {
+            Some(b'{') => {
+                self.i += 1;
+                let mut v = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return Ok(Json::Obj(v));
+                }
+                loop {
+                    let k = self.string()?;
+                    self.eat(b':')?;
+                    v.push((k, self.value()?));
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(Json::Obj(v));
+                        }
+                        _ => return Err(self.err("expected ',' or '}'")),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.i += 1;
+                let mut v = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Ok(Json::Arr(v));
+                }
+                loop {
+                    v.push(self.value()?);
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(Json::Arr(v));
+                        }
+                        _ => return Err(self.err("expected ',' or ']'")),
+                    }
+                }
+            }
+            Some(b'"') => Ok(Json::Str(self.string()?)),
+            Some(c) if c.is_ascii_digit() => {
+                let st = self.i;
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                let t = std::str::from_utf8(&self.s[st..self.i]).unwrap();
+                Ok(Json::Num(t.parse().map_err(|_| self.err("number"))?))
+            }
+            Some(_) => {
+                // true / false / null / negative or float numbers: only appear in __metadata__ values, if at all
+                while self.i < self.s.len() && !matches!(self.s[self.i], b',' | b'}' | b']') {
+                    self.i += 1;
+                }
+                Ok(Json::Other)
+            }
+            None => Err(self.err("unexpected end")),
+        }
+    }
+}

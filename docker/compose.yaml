@@ -1,0 +1,43 @@
+# Micrinf API server with the CUDA engine (docs/cuda.md). `install.sh --docker` sets this up (it writes .env next to
+# this file with your user and directories, creates them, and records the mode so that `micrinf` starts this container
+# on demand and `micrinf stop` stops it); by hand:
+#
+#   curl -fsSLO https://raw.githubusercontent.com/Micrinf/micrinf/main/docker/compose.yaml
+#   mkdir -p ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Cuda ~/.micrinf/docker
+#   docker compose --profile rtx up -d       # RTX 30xx or later (Jetson Thor: --profile thor)
+#   docker logs -f micrinf                   # first start: the model download (about 43 GB), then "model ready"
+#
+# The same host directories as a native install: the model in $MICRINF_MODELS_DIR (default ~/.micrinf/models; one
+# download serves both), the server's state in ~/.micrinf/docker. The server runs as your user (MICRINF_UID /
+# MICRINF_GID, default 1000) and listens on 127.0.0.1:8484 of the host. MICRINF_IMAGE picks another image (e.g. one
+# built with `docker build -f docker/Dockerfile.cuda -t micrinf:cuda .`). The server takes 20-30 GB of memory and the
+# GPU, so it does not start with Docker after a reboot: MICRINF_RESTART=unless-stopped in .env makes it always-on.
+x-micrinf: &micrinf
+  image: ${MICRINF_IMAGE:-ghcr.io/micrinf/micrinf:cuda}
+  container_name: micrinf
+  user: "${MICRINF_UID:-1000}:${MICRINF_GID:-1000}"
+  init: true
+  restart: ${MICRINF_RESTART:-no}
+  ports:
+    - "127.0.0.1:8484:8484"
+  volumes:
+    - ${MICRINF_MODELS_DIR:-${HOME}/.micrinf/models}/Qwen4-35B-A3B-Trellis-3.8bit-Cuda:/model
+    - ${MICRINF_HOME:-${HOME}/.micrinf}/docker:/state
+
+services:
+  thor:
+    <<: *micrinf
+    profiles: [thor]
+    runtime: nvidia
+  rtx:
+    <<: *micrinf
+    profiles: [rtx]
+    ulimits:
+      memlock: -1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

@@ -23,10 +23,18 @@ use crate::tokenizer::Tok;
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
     /// Model directory (laid out like the Hugging Face download: tokenizer/, d4p-rows4/, dense-remote.safetensors, ...);
-    /// default $MICRINF_MODEL or ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac
+    #[cfg_attr(
+        target_os = "macos",
+        doc = " default $MICRINF_MODEL or ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac"
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = " default $MICRINF_MODEL or ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Cuda"
+    )]
     #[arg(long)]
     pub model: Option<PathBuf>,
     /// Compute engine: metal (in-process Rust Metal engine) or fake (canned replies, no weights)
+    #[cfg_attr(not(target_os = "macos"), doc = " (Linux: metal, alias cuda, is the in-process CUDA engine)")]
     #[arg(long, default_value = "metal")]
     pub engine: String,
     /// Same as --engine fake
@@ -83,11 +91,27 @@ pub struct ServeArgs {
     #[arg(long)]
     pub force_sampling: bool,
     /// KV capacity in tokens (preallocated; prompt + output must fit)
-    #[arg(long, alias = "capacity", default_value_t = crate::brand::DEFAULT_MAX_CONTEXT)]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
+    )]
+    #[arg(long, alias = "capacity", default_value_t = crate::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
+    /// Continuous batching (CUDA engine): up to this many requests decoded together, admitted and finished between
+    /// decode passes (at most the engine's rows per pass); "auto" = by the load plan (the engine's rows per pass with
+    /// the Resident strategy, 1 with Offload). 1 = one request at a time: the single-stream path with MTP and the
+    /// prefix cache (batched requests are prefilled whole, without the prefix cache, and decoded without MTP)
+    #[cfg(not(target_os = "macos"))]
+    #[arg(long, default_value = "1", value_parser = parse_max_batch)]
+    pub max_batch: usize,
+    /// Tokens per batched sequence (prompt + output; 0 = the KV capacity, down to 36864 when the memory is short; then
+    /// fewer slots). An explicit value stays: fewer slots when the memory is short
+    #[cfg(not(target_os = "macos"))]
+    #[arg(long, default_value_t = 0)]
+    pub batch_context: usize,
     /// max_tokens when a request has none
     #[arg(long, default_value_t = 32768)]
     pub default_max_tokens: u32,
@@ -140,6 +164,7 @@ impl ServeArgs {
         }
         match self.engine.as_str() {
             "metal" | "local" => Ok("metal"),
+            "cuda" if cfg!(not(target_os = "macos")) => Ok("metal"),
             "fake" => Ok("fake"),
             e => bail!("--engine must be metal or fake, got {e:?}"),
         }
@@ -180,12 +205,18 @@ pub fn run(a: ServeArgs) -> Result<()> {
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;
     }
-    if a.max_context == 0 || a.max_context > crate::memory::MAX_CONTEXT_LIMIT {
-        bail!("--max-context must be between 1 and {}, got {}", crate::memory::MAX_CONTEXT_LIMIT, a.max_context);
+    let max_context = model::resolve_context(
+        a.max_context,
+        (kind == "metal").then_some(paths.model_dir.as_path()),
+        a.kv_cache,
+        a.mtp,
+    );
+    if max_context == 0 || max_context > crate::memory::MAX_CONTEXT_LIMIT {
+        bail!("--max-context must be between 1 and {}, got {}", crate::memory::MAX_CONTEXT_LIMIT, max_context);
     }
     let estimate = if kind == "metal" {
-        let e = model::check_memory(&paths.model_dir, a.max_context, a.kv_cache, a.mtp > 0, a.skip_checks, true)?;
-        if a.max_context > 131072 {
+        let e = model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, true)?;
+        if max_context > 131072 {
             eprintln!("note: contexts above 131072 tokens are experimental (not validated on the real model)");
         }
         Some(e.total())
@@ -204,7 +235,8 @@ pub fn run(a: ServeArgs) -> Result<()> {
     }
     let tok = Arc::new(Tok::load(&paths.tokenizer_json())?);
     let tpl = Arc::new(ChatTemplate::load(&paths.chat_template())?);
-    tracing::info!("model {} (engine {kind}, KV capacity {})", paths.model_dir.display(), a.max_context);
+    let label = crate::brand::engine_label(kind);
+    tracing::info!("model {} (engine {label}, KV capacity {})", paths.model_dir.display(), max_context);
 
     let make: MakeBackend = match kind {
         "fake" => {
@@ -212,10 +244,20 @@ pub fn run(a: ServeArgs) -> Result<()> {
             Box::new(move || Ok(Box::new(FakeBackend::new(t, FakeConfig::from_env())) as Box<dyn Backend>))
         }
         _ => {
-            let mut opts = model::engine_opts(&paths, a.max_context, a.mtp, &state_dir);
+            let mut opts = model::engine_opts(&paths, max_context, a.mtp, &state_dir);
+            #[cfg(not(target_os = "macos"))]
+            {
+                opts.capacity_auto = a.max_context == 0;
+            }
             opts.kv_cache = a.kv_cache;
             opts.token_bytes = Some(tok.token_bytes());
-            Box::new(move || Ok(Box::new(crate::backend::MetalEngine::spawn(opts)?) as Box<dyn Backend>))
+            #[cfg(not(target_os = "macos"))]
+            let (mb, bc) = (a.max_batch, a.batch_context);
+            #[cfg(not(target_os = "macos"))]
+            let spawn = move || crate::backend::NativeEngine::spawn_batched(opts, mb, bc);
+            #[cfg(target_os = "macos")]
+            let spawn = move || crate::backend::NativeEngine::spawn(opts);
+            Box::new(move || Ok(Box::new(spawn()?) as Box<dyn Backend>))
         }
     };
     let (sd, write_state) = (state_dir.clone(), !a.no_state_file);
@@ -236,7 +278,7 @@ pub fn run(a: ServeArgs) -> Result<()> {
             std::env::var_os("MICRINF_LOG_PROMPTS").is_some_and(|v| v == "1"),
         )
         .with_text(TextMatch::new(tok.clone()))
-        .with_capacity(a.max_context);
+        .with_capacity(max_context);
     let (engine, _worker) = Engine::start_with_status(make, cache, move |r| match r {
         Ok(()) => tracing::info!("model ready"),
         Err(e) => {
@@ -268,7 +310,7 @@ pub fn run(a: ServeArgs) -> Result<()> {
         script_penalty: a.script_penalty,
         repeat: a.repeat.get(),
         system_hint: !a.no_system_hint,
-        max_context: a.max_context,
+        max_context,
         default_max_tokens: a.default_max_tokens,
         usage_full_input: a.usage_input == "full",
         ping_interval: Duration::from_secs_f64(a.ping_secs.max(0.05)),
@@ -302,8 +344,8 @@ pub fn run(a: ServeArgs) -> Result<()> {
                     url: format!("http://{addr}"),
                     model_id: a.model_id.clone(),
                     model_dir: Some(paths.model_dir.clone()),
-                    engine: kind.to_string(),
-                    max_context: a.max_context,
+                    engine: crate::brand::engine_label(kind).to_string(),
+                    max_context,
                     started_unix: daemon::now_unix(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     api_key: a.api_key.clone(),
@@ -427,6 +469,18 @@ pub fn parse_dry_allowed_length(s: &str) -> std::result::Result<u32, String> {
 pub fn parse_loop_stop(s: &str) -> std::result::Result<u32, String> {
     let n: u32 = s.parse().map_err(|_| format!("expected an integer, got {s:?}"))?;
     crate::sampling::check_repeat(crate::backend::Repeat { loop_stop: n, ..Default::default() }).map(|r| r.loop_stop)
+}
+
+/// `--max-batch`: 1..=32 (the engine caps it at its max rows per pass), or "auto" (0: by the load plan).
+#[cfg(not(target_os = "macos"))]
+pub fn parse_max_batch(s: &str) -> std::result::Result<usize, String> {
+    if s == "auto" {
+        return Ok(0);
+    }
+    match s.parse::<usize>() {
+        Ok(n) if (1..=32).contains(&n) => Ok(n),
+        _ => Err(format!("expected 1..32 or auto, got {s:?}")),
+    }
 }
 
 /// `--presence-penalty`: a number in 0..=2

@@ -1,0 +1,534 @@
+// Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
+//! The MTP draft head on CUDA (micrinf-engine's mtp/head.rs): one decoder layer with its own dense KV cache over the
+//! base model's pre-mixer residual bus.
+//!
+//! ```text
+//! e    = fc_embedding(rms(embed(next id), pre_fc_norm_embedding))                       [2048]
+//! h    = fc_hidden(rms(bus, pre_fc_norm_hidden)) per 2048 stream + e                     [4 x 2048] (one RMS over 8192)
+//! h    = h + attn(attn_hyper(h)) * inj        full attention over the MTP cache (row t = base position t)
+//! h    = h + moe(mlp_hyper(h)) * inj2         256 affine-INT8 experts, top 8, + shared expert
+//! bus' = h;  draft = argmax lm_head(mixer(h)) (the base two-stage lm_head with the presence penalty)
+//! ```
+//! A step of n rows appends the K/V of every row (cache rows offset .. offset + n) and runs the attention, MoE and
+//! lm_head for the last row only (its output bus row feeds chained drafts). Each step is one CUDA graph per
+//! (rows, input bus). Prompt rows go through cuBLAS GEMMs (K/V only, [`Engine::mtp_prefill_rows`]); the last row of a
+//! chunk (whose next token is not known yet) stays pending until it is.
+use super::*;
+
+/// Where the input bus rows of an MTP step come from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Src {
+    /// the base pass's bus rows (act.hx row 0 ..)
+    Base,
+    /// row `r` of the head's previous step output
+    Out(usize),
+    /// the pending prompt row
+    Pend,
+}
+
+struct MtpW {
+    fc_e: QLin,
+    fc_h: QLin,
+    pre_e: u64,
+    pre_h: u64,
+    attn_hc: HyperW,
+    mlp_hc: HyperW,
+    mixer: HyperW,
+    q: QLin,
+    kv: QLin,
+    o: QLin,
+    qn: u64,
+    kn: u64,
+    router: HLin,
+    sgu: QLin,
+    sdown: QLin,
+    egu: QLin,
+    edn: QLin,
+}
+
+pub struct Mtp {
+    _arena: DevBuf,
+    _router_buf: DevBuf,
+    w: MtpW,
+    kc: DevBuf,
+    vc: DevBuf,
+    /// cache rows filled (= base positions with an MTP row)
+    pub offset: usize,
+    /// the bus of base position `offset` waits for its next token (prompt rows)
+    pub pending: bool,
+    /// per step row r: prm i32 x 8 at 32 r; embedding rows fp16 [H] at 256
+    inp: DevBuf,
+    inp_h: HostBuf,
+    en: DevBuf,
+    e: DevBuf,
+    hb: DevBuf,
+    bus: DevBuf,
+    pend: DevBuf,
+    gu: DevBuf,
+    ye: DevBuf,
+    graphs: HashMap<(usize, Src), Graph>,
+    /// rows of the last step (its last row's output bus is row rows - 1)
+    pub last_rows: usize,
+    /// draft vocabulary: the first `vocab` rows of vocabulary A (MICRINF_MTP_VOCAB; default all)
+    pub vocab: usize,
+}
+
+/// Loading plan of mtp/mtp-int8.safetensors (read with the dense weights).
+pub struct MtpLoad {
+    arena: DevBuf,
+    map: HashMap<String, (usize, Vec<usize>)>,
+}
+
+impl MtpLoad {
+    pub fn plan(plan: &mut crate::loader::Plan, path: &std::path::Path) -> Result<MtpLoad> {
+        let st = SafeTensors::open(path)?;
+        let f = plan.open(path)?;
+        let mut names: Vec<String> = st.tensors.keys().filter(|n| n.as_str() != "__metadata__").cloned().collect();
+        names.sort();
+        // fused pairs contiguous: k | v, shared gate | up (weights, then scales, then biases)
+        let pairs = [
+            ("layers.0.self_attn.k_proj", "layers.0.self_attn.v_proj"),
+            ("layers.0.mlp.shared_expert.gate_proj", "layers.0.mlp.shared_expert.up_proj"),
+        ];
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for (a, b) in pairs {
+            let mut g = Vec::new();
+            for suf in ["weight", "scales", "biases"] {
+                g.push(format!("{a}.{suf}"));
+                g.push(format!("{b}.{suf}"));
+            }
+            used.extend(g.iter().cloned());
+            groups.push(g);
+        }
+        for n in names {
+            if !used.contains(&n) {
+                groups.push(vec![n]);
+            }
+        }
+        let mut map = HashMap::new();
+        let mut off = 0usize;
+        let mut jobs = Vec::new();
+        for g in &groups {
+            off = off.div_ceil(256) * 256;
+            for n in g {
+                let t = st.info(n)?;
+                let len = (t.end - t.begin) as usize;
+                map.insert(n.clone(), (off, t.shape.clone()));
+                jobs.push((t.begin, off, len));
+                off += len;
+            }
+        }
+        let arena = DevBuf::new(off.div_ceil(256) * 256)?;
+        for (fo, ao, len) in jobs {
+            plan.add_dev(f, fo, arena.at(ao), len);
+        }
+        Ok(MtpLoad { arena, map })
+    }
+}
+
+impl Mtp {
+    /// The head over the loaded weights; cache of `cap` rows in the base KV format.
+    pub fn new(l: MtpLoad, cap: usize, kv: KvCache, vocab_a: usize) -> Result<Mtp> {
+        let arena = l.arena;
+        let map = l.map;
+        let q = |p: &str| ql(&arena, &map, p);
+        let q2 = |a: &str, b: &str| -> Result<QLin> {
+            let x = q(a)?;
+            let y = q(b)?;
+            Ok(QLin { n: x.n + y.n, ..x })
+        };
+        let off = |n: &str| -> Result<u64> {
+            map.get(n).map(|e| arena.at(e.0)).ok_or_else(|| Error(format!("MTP weight {n} missing")))
+        };
+        let hyper = |p: &str, comb: bool| -> Result<HyperW> {
+            Ok(HyperW {
+                norm: off(&format!("{p}hc_norm.weight"))?,
+                down: q(&format!("{p}input_mix_weight_down"))?,
+                up: q(&format!("{p}input_mix_weight_up"))?,
+                inject: if comb {
+                    Some(HLin { w: off(&format!("{p}block_inject_weight.weight"))?, n: 4, k: HC })
+                } else {
+                    None
+                },
+            })
+        };
+        // expert tensors [256][rows][..]: one expert's slice as a QLin (eidx offsets in the kernel)
+        let ex = |p: &str| -> Result<QLin> {
+            let (w, shp) = map.get(&format!("{p}.weight")).ok_or_else(|| Error(format!("MTP weight {p} missing")))?;
+            Ok(QLin {
+                w: arena.at(*w),
+                s: off(&format!("{p}.scales"))?,
+                b: off(&format!("{p}.biases"))?,
+                n: shp[1],
+                k: shp[2] * 4,
+            })
+        };
+        let p = "layers.0.";
+        let rb = DevBuf::zeroed(260 * H * 2)?;
+        crate::cuda::copy_d2d(rb.ptr, off(&format!("{p}mlp.gate.weight"))?, 256 * H * 2)?;
+        crate::cuda::copy_d2d(rb.at(256 * H * 2), off(&format!("{p}mlp.shared_expert_gate.weight"))?, H * 2)?;
+        let w = MtpW {
+            fc_e: q("fc_embedding")?,
+            fc_h: q("fc_hidden")?,
+            pre_e: off("pre_fc_norm_embedding.weight")?,
+            pre_h: off("pre_fc_norm_hidden.weight")?,
+            attn_hc: hyper(&format!("{p}attn_hyper_connection."), true)?,
+            mlp_hc: hyper(&format!("{p}mlp_hyper_connection."), true)?,
+            mixer: hyper("hyper_connection_mixer.", false)?,
+            q: q(&format!("{p}self_attn.q_proj"))?,
+            kv: q2(&format!("{p}self_attn.k_proj"), &format!("{p}self_attn.v_proj"))?,
+            o: q(&format!("{p}self_attn.o_proj"))?,
+            qn: off(&format!("{p}self_attn.q_norm.weight"))?,
+            kn: off(&format!("{p}self_attn.k_norm.weight"))?,
+            router: HLin { w: rb.ptr, n: 257, k: H },
+            sgu: q2(&format!("{p}mlp.shared_expert.gate_proj"), &format!("{p}mlp.shared_expert.up_proj"))?,
+            sdown: q(&format!("{p}mlp.shared_expert.down_proj"))?,
+            egu: ex(&format!("{p}mlp.experts.gate_up"))?,
+            edn: ex(&format!("{p}mlp.experts.down"))?,
+        };
+        if w.egu.n != 1024 || w.egu.k != H || w.edn.n != H || w.edn.k != 512 || w.kv.n != 1024 || w.q.n != 8192 {
+            return Err(Error("unexpected MTP weight shapes".into()));
+        }
+        let f16b = |n: usize| DevBuf::zeroed(n * 2);
+        let n = 2 * cap * kv.row_bytes();
+        Ok(Mtp {
+            kc: DevBuf::zeroed(n)?,
+            vc: DevBuf::zeroed(n)?,
+            offset: 0,
+            pending: false,
+            inp: DevBuf::zeroed(256 + RM * H * 2)?,
+            inp_h: HostBuf::new(256 + RM * H * 2)?,
+            en: f16b(RM * H)?,
+            e: f16b(RM * H)?,
+            hb: f16b(RM * HC)?,
+            bus: f16b(RM * HC)?,
+            pend: f16b(HC)?,
+            gu: f16b(8 * 1024)?,
+            ye: f16b(8 * H)?,
+            graphs: HashMap::new(),
+            last_rows: 0,
+            vocab: std::env::var("MICRINF_MTP_VOCAB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| (v.div_ceil(32) * 32).clamp(2048, vocab_a))
+                .unwrap_or(vocab_a),
+            _arena: arena,
+            _router_buf: rb,
+            w,
+        })
+    }
+
+    /// INT8 projections with FP16 copies for the prompt GEMMs.
+    pub(super) fn gemm_lins(&self) -> Vec<QLin> {
+        vec![self.w.fc_e, self.w.fc_h, self.w.attn_hc.down, self.w.attn_hc.up, self.w.kv]
+    }
+
+    pub fn bytes(&self) -> usize {
+        self._arena.len + self.kc.len * 2
+    }
+}
+
+impl Engine {
+    fn mtp_src(&self, m: &Mtp, src: Src) -> u64 {
+        match src {
+            Src::Base => self.act.hx.ptr,
+            Src::Out(r) => m.bus.at(r * HC * 2),
+            Src::Pend => m.pend.ptr,
+        }
+    }
+
+    /// Encodes an MTP step of `n` rows (inputs in m.inp, bus rows at `bin`).
+    fn mtp_encode(&self, m: &Mtp, n: usize, bin: u64) -> Result<()> {
+        let a = &self.act;
+        let w = &m.w;
+        let last = n - 1;
+        let lbus = m.bus.at(last * HC * 2);
+        self.rms(m.inp.at(256), w.pre_e, m.en.ptr, n, H, 1)?;
+        self.rms(bin, w.pre_h, m.hb.ptr, n, HC, 1)?;
+        self.qmv(
+            "plain",
+            &w.fc_e,
+            QmvP { x: m.en.ptr, y: m.e.ptr, xrs: H as i32, yrs: H as i32, ..Default::default() },
+            n,
+        )?;
+        for t in 0..n {
+            // 4 stream rows of token t: fc_hidden + e
+            let p = QmvP {
+                x: m.hb.at(t * HC * 2),
+                hx: m.e.at(t * H * 2),
+                y: m.bus.at(t * HC * 2),
+                xrs: H as i32,
+                yrs: H as i32,
+                ers: 0,
+                ..Default::default()
+            };
+            self.qmv("adde", &w.fc_h, p, 4)?;
+        }
+        // attention: K/V of every row, the query of the last
+        self.hyper(&w.attn_hc, m.bus.ptr, n)?;
+        self.qmv(
+            "plain",
+            &w.kv,
+            QmvP { x: a.mixed.ptr, y: a.kv.ptr, xrs: H as i32, yrs: 1024, ..Default::default() },
+            n,
+        )?;
+        self.qmv("plain", &w.q, QmvP { x: a.mixed.at(last * H * 2), y: a.qg.ptr, ..Default::default() }, 1)?;
+        let cap = self.capacity;
+        let rb = self.cfg.rope_theta.log2();
+        let q8 = self.kv.kq() != 0;
+        for r in 0..n {
+            let p = AttnPrepP {
+                qg: a.qg.ptr,
+                kv: a.kv.at(r * 1024 * 2),
+                qk: 0,
+                qn: w.qn,
+                kn: w.kn,
+                prm: m.inp.at(r * 32),
+                q: a.q.ptr,
+                kc: m.kc.ptr,
+                vc: m.vc.ptr,
+                ik: 0,
+                rb,
+                eps: self.cfg.eps,
+                cap: cap as i32,
+                tab: 0,
+            };
+            self.k(if q8 { "attn_prep_q8" } else { "attn_prep_f16" }, [18, 1, 1], [64, 1, 1], 0, &p)?;
+        }
+        self.sdpa(a.q.ptr, m.kc.ptr, m.vc.ptr, m.inp.at(last * 32), false, a.qg.ptr, a.og.ptr, cap)?;
+        let p = QmvP { x: a.og.ptr, inj: a.inj.at(last * 4 * 2), y: lbus, ..Default::default() };
+        self.qmv("inject", &w.o, p, 1)?;
+        // MoE of the last row
+        self.hyper(&w.mlp_hc, lbus, 1)?;
+        self.gemv(&w.router, a.mixed.ptr, a.rl.ptr, Some(256), 1, H, 260)?;
+        self.k("router_topk", [1, 1, 1], [256, 1, 1], 0, &RouterP { logits: a.rl.ptr, idx: a.idx.ptr, w: a.w.ptr })?;
+        let (eg, ed) = (&w.egu, &w.edn);
+        let p = QmvP {
+            x: a.mixed.ptr,
+            y: m.gu.ptr,
+            eidx: a.idx.ptr,
+            ew: (eg.n * eg.k) as i64,
+            es: (eg.n * eg.k / 128) as i32,
+            xdiv: 8,
+            yrs: 1024,
+            ..Default::default()
+        };
+        self.qmv("plain", eg, p, 1)?;
+        let p = QmvP {
+            x: m.gu.ptr,
+            y: m.ye.ptr,
+            eidx: a.idx.ptr,
+            ew: (ed.n * ed.k) as i64,
+            es: (ed.n * ed.k / 128) as i32,
+            xdiv: 1,
+            xrs: 1024,
+            yrs: H as i32,
+            ..Default::default()
+        };
+        self.qmv("swiglu", ed, p, 1)?;
+        self.qmv("plain", &w.sgu, QmvP { x: a.mixed.ptr, y: a.sgu.ptr, ..Default::default() }, 1)?;
+        self.qmv("swiglu", &w.sdown, QmvP { x: a.sgu.ptr, y: a.sh.ptr, ..Default::default() }, 1)?;
+        let p = CombineP {
+            y: m.ye.ptr,
+            w: a.w.ptr,
+            sh: a.sh.ptr,
+            sg: a.rl.at(256 * 2),
+            inj: a.inj.ptr,
+            hx: lbus,
+            ..Default::default()
+        };
+        self.k("moe_combine", [(H / 256) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+        // draft
+        self.hyper(&w.mixer, lbus, 1)?;
+        self.enc_lm_v(1, m.vocab)
+    }
+
+    /// One MTP step: row r takes bus row r of `src` and `ids[r]`, the token that followed it, and appends cache row
+    /// offset + r; returns the draft after the last row (its greedy pick with the base lm_head).
+    pub fn mtp_step(&mut self, ids: &[u32], src: Src) -> Result<Step> {
+        let t0 = Instant::now();
+        let n = ids.len();
+        let mut m = self.mtp.take().ok_or_else(|| Error("no MTP head".into()))?;
+        let r = (|| -> Result<Step> {
+            if n == 0 || n > RM || m.offset + n > self.capacity {
+                return Err(Error(format!("MTP step of {n} rows at {} (capacity {})", m.offset, self.capacity)));
+            }
+            for (r, &id) in ids.iter().enumerate() {
+                if id as usize >= self.cfg.vocab {
+                    return Err(Error(format!("token {id} out of range")));
+                }
+                let p = (m.offset + r) as i32;
+                m.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&[p, p + 1, -1, 0, p + 1, 0, 0, 0]);
+                read_embedding(&self.st, id as usize, m.inp_h.slice::<u16>(256 + r * H * 2, H))?;
+            }
+            self.cuda.stream.h2d(m.inp.ptr, m.inp_h.ptr, 256 + n * H * 2)?;
+            self.pen_sync()?;
+            let s = &self.cuda.stream;
+            let bin = self.mtp_src(&m, src);
+            let key = (n, src);
+            if self.use_graph {
+                if !m.graphs.contains_key(&key) {
+                    s.begin_capture()?;
+                    let r = self.mtp_encode(&m, n, bin);
+                    let g = s.end_capture();
+                    r?;
+                    m.graphs.insert(key, g?);
+                }
+                m.graphs[&key].launch(s)?;
+            } else {
+                self.mtp_encode(&m, n, bin)?;
+            }
+            s.d2h(self.out_h.ptr, self.act.out.ptr, 8)?;
+            s.sync()?;
+            self.prof_collect()?;
+            m.offset += n;
+            m.last_rows = n;
+            let out = self.out_h.slice::<i32>(0, 2);
+            Ok(Step { token: out[1] as u32, index: out[0] as u32, gpu_s: 0.0, wall_s: t0.elapsed().as_secs_f64() })
+        })();
+        self.mtp = Some(m);
+        r
+    }
+
+    /// Chained draft: an MTP step on the last step's last output row with `token`.
+    pub fn mtp_chain(&mut self, token: u32) -> Result<Step> {
+        let r = self.mtp.as_ref().map(|m| m.last_rows).unwrap_or(0);
+        if r == 0 {
+            return Err(Error("MTP chain without a previous step".into()));
+        }
+        self.mtp_step(&[token], Src::Out(r - 1))
+    }
+
+    pub fn mtp_offset(&self) -> usize {
+        self.mtp.as_ref().map(|m| m.offset).unwrap_or(0)
+    }
+
+    /// Drops MTP cache rows >= `offset`.
+    pub fn mtp_rewind(&mut self, offset: usize) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.offset = m.offset.min(offset);
+        }
+    }
+
+    /// The pending prompt row with its next token `next` (the first generated token after the prompt, or the first
+    /// id of the next prompt piece): returns the draft.
+    pub fn mtp_resolve(&mut self, next: u32) -> Result<Option<Step>> {
+        match self.mtp.as_ref() {
+            Some(m) if m.pending => {}
+            _ => return Ok(None),
+        }
+        let st = self.mtp_step(&[next], Src::Pend)?;
+        self.mtp.as_mut().unwrap().pending = false;
+        Ok(Some(st))
+    }
+
+    /// Keeps bus row `row` of the last base pass (decode step: 0) as the pending row of the current last position.
+    pub(super) fn mtp_pend(&mut self, bus: u64) -> Result<()> {
+        let Some(m) = self.mtp.as_mut() else { return Ok(()) };
+        if m.offset + 1 != self.pos {
+            // rows missing (e.g. the MTP head was off for part of the context): drafts start from here
+            m.offset = self.pos - 1;
+        }
+        self.cuda.stream.d2d(m.pend.ptr, bus, HC * 2)?;
+        m.pending = true;
+        Ok(())
+    }
+
+    /// MTP K/V rows of prompt positions p0 .. p0 + rows through the prefill GEMMs: bus rows from b.hx, next tokens'
+    /// embeddings from b.emb_rows rows 1 ..= rows (positions inside the chunk).
+    pub(super) fn mtp_prefill_rows(&self, pf: &prefill::Pf, p0: usize, rows: usize) -> Result<()> {
+        let Some(m) = self.mtp.as_ref() else { return Ok(()) };
+        if rows == 0 {
+            return Ok(());
+        }
+        let b = &pf.b;
+        let w = &m.w;
+        let su = rows as u32;
+        // scratch: en -> b.sh, e -> b.val, hb -> b.kn, MTP bus -> b.qn
+        self.rms(b.emb_rows.at(H * 2), w.pre_e, b.sh.ptr, rows, H, 1)?;
+        self.g(pf, b.sh.ptr, &w.fc_e, b.val.ptr, rows)?;
+        self.rms(b.hx.ptr, w.pre_h, b.kn.ptr, rows, HC, 1)?;
+        self.k("pf_embed", [(H / 256) as u32, su, 1], [256, 1, 1], 0, &PfEmbedP { rows: b.val.ptr, hx: b.qn.ptr })?;
+        let wf = self.w16(pf, &w.fc_h)?;
+        self.timed("mtp_fc_hidden", &|| pf.blas.gemm_beta(b.kn.ptr, wf, b.qn.ptr, 4 * rows, H, H, H, false, 1.0))?;
+        self.pf_hyper_on(pf, &w.attn_hc, b.qn.ptr, rows)?;
+        self.g(pf, b.mixed.ptr, &w.kv, b.kv.ptr, rows)?;
+        let a = AttnPrepP {
+            qg: b.qg.ptr,
+            kv: b.kv.ptr,
+            qk: 0,
+            qn: w.qn,
+            kn: w.kn,
+            prm: 0,
+            q: b.q.ptr,
+            kc: m.kc.ptr,
+            vc: m.vc.ptr,
+            ik: 0,
+            rb: self.cfg.rope_theta.log2(),
+            eps: self.cfg.eps,
+            cap: self.capacity as i32,
+            tab: 0,
+        };
+        let q8 = self.kv.kq() != 0;
+        self.k(
+            if q8 { "pf_attn_prep_q8" } else { "pf_attn_prep_f16" },
+            [18, su, 1],
+            [64, 1, 1],
+            0,
+            &PfAttnPrepP { a, p0: p0 as i32 },
+        )
+    }
+
+    /// The MTP cache at capacity `to` (live context resizing, engine_resize.rs): rows [0, offset) of each KV head kept;
+    /// the captured steps are dropped.
+    pub(super) fn mtp_set_capacity(&mut self, from: usize, to: usize) -> Result<()> {
+        let row = self.kv.row_bytes();
+        let Some(m) = self.mtp.as_mut() else { return Ok(()) };
+        if m.offset > to {
+            return Err(Error(format!("MTP cache holds {} rows, more than {to}", m.offset)));
+        }
+        m.graphs.clear();
+        m.kc = super::resize::regrow(&m.kc, 2, from, to, row, m.offset)?;
+        m.vc = super::resize::regrow(&m.vc, 2, from, to, row, m.offset)?;
+        Ok(())
+    }
+
+    /// Drops the captured MTP steps (they hold the capacity and the base buffers).
+    pub(super) fn mtp_clear_graphs(&mut self) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.graphs.clear();
+        }
+    }
+
+    /// Saved MTP rows (cache rows 0..offset per kv head, the pending bus).
+    pub(super) fn mtp_snapshot(&self, bufs: &mut Vec<Vec<u8>>) -> Result<(usize, bool)> {
+        let Some(m) = self.mtp.as_ref() else { return Ok((0, false)) };
+        let row = self.kv.row_bytes();
+        for h in 0..2 {
+            bufs.push(m.kc.bytes(h * self.capacity * row, m.offset * row)?);
+            bufs.push(m.vc.bytes(h * self.capacity * row, m.offset * row)?);
+        }
+        bufs.push(m.pend.bytes(0, HC * 2)?);
+        Ok((m.offset, m.pending))
+    }
+
+    pub(super) fn mtp_restore(
+        &mut self,
+        it: &mut std::slice::Iter<Vec<u8>>,
+        offset: usize,
+        pending: bool,
+    ) -> Result<()> {
+        let row = self.kv.row_bytes();
+        let cap = self.capacity;
+        let Some(m) = self.mtp.as_mut() else { return Ok(()) };
+        for h in 0..2 {
+            m.kc.write(h * cap * row, it.next().unwrap())?;
+            m.vc.write(h * cap * row, it.next().unwrap())?;
+        }
+        m.pend.write(0, it.next().unwrap())?;
+        m.offset = offset;
+        m.pending = pending;
+        Ok(())
+    }
+}

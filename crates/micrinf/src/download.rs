@@ -33,6 +33,7 @@ pub struct DownloadArgs {
     #[arg(long, default_value = brand::MODEL_REPO, value_parser = known_repos())]
     pub repo: String,
     /// Target directory [default: ~/.micrinf/models/<repo name>, or $MICRINF_HOME/models/<repo name>]
+    #[cfg_attr(not(target_os = "macos"), doc = " (Linux: $MICRINF_MODELS_DIR/<repo name> when set)")]
     #[arg(long)]
     pub dir: Option<PathBuf>,
     /// Connections at the same time: whole files, and 64 MB ranges of files over 256 MB
@@ -57,7 +58,7 @@ fn known_repos() -> clap::builder::PossibleValuesParser {
 
 /// `<home>/models/<repo name>`
 fn default_dir(repo: &str) -> PathBuf {
-    micrinf_server::daemon::home_dir().join("models").join(repo.rsplit('/').next().unwrap_or(repo))
+    micrinf_server::daemon::models_dir().join(repo.rsplit('/').next().unwrap_or(repo))
 }
 
 struct RemoteFile {
@@ -593,10 +594,13 @@ mod tests {
             a: DownloadArgs,
         }
         assert_eq!(T::parse_from(["t"]).a.repo, brand::MODEL_REPO);
-        let four = "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac";
-        assert_eq!(T::parse_from(["t", "--repo", four]).a.repo, four);
         assert!(T::try_parse_from(["t", "--repo", "someone/other-model"]).is_err());
         assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
-        assert_eq!(default_dir(four).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-4bit-Mac");
+        #[cfg(target_os = "macos")]
+        {
+            let four = "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac";
+            assert_eq!(T::parse_from(["t", "--repo", four]).a.repo, four);
+            assert_eq!(default_dir(four).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-4bit-Mac");
+        }
     }
 }

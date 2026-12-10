@@ -10,14 +10,20 @@
 //! entry (0 = plain decode, k = MTP speculative decoding with k drafts per cycle), in order, each compared with the
 //! first k = 0 run (greedy output must be identical). `--kv-cache`: KV cache format (default int8). With
 //! MICRINF_STATS=1 the usage statistics (micrinf_engine::stats) are collected and their summary printed at the end.
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use micrinf_engine::engine::{Engine, EngineOpts};
+#[cfg(target_os = "macos")]
 use micrinf_server::tokenizer::Tok;
 
+#[cfg(target_os = "macos")]
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(target_os = "macos")]
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
@@ -25,6 +31,7 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn usage() -> String {
     let src = include_str!("micrinf-gen.rs");
     src.lines()
@@ -34,6 +41,7 @@ fn usage() -> String {
         .join("\n")
 }
 
+#[cfg(target_os = "macos")]
 fn run() -> Res<()> {
     let mut model: Option<PathBuf> =
         std::env::var_os(micrinf_server::model::MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -101,6 +109,7 @@ fn run() -> Res<()> {
     r
 }
 
+#[cfg(target_os = "macos")]
 fn gen(o: &EngineOpts, tok: Option<&Tok>, text: bool, ids: &[u32], max_tokens: usize, mtp: &[usize]) -> Res<()> {
     let mut e = Engine::new(o)?;
     let print = |out: &[u32]| match &tok {
@@ -136,6 +145,7 @@ fn gen(o: &EngineOpts, tok: Option<&Tok>, text: bool, ids: &[u32], max_tokens: u
 
 /// Greedy generation with and without MTP speculative decoding, one run per entry of `ks` (0 = plain decode steps):
 /// output identity vs the first k = 0 run, decode tok/s, tokens per cycle.
+#[cfg(target_os = "macos")]
 fn run_mtp(
     e: &mut Engine,
     o: &EngineOpts,
@@ -209,4 +219,10 @@ fn run_mtp(
         );
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("micrinf-gen drives the Metal engine; on Linux / CUDA use micrinf-cuda-gen (crates/micrinf-cuda)");
+    std::process::exit(2);
 }

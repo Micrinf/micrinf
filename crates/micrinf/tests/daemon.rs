@@ -226,7 +226,7 @@ fn start_uses_the_app_model_choice() {
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/Qwen4-35B-A3B-Trellis-4bit-Mac"}"#)
         .unwrap();
     let o = e.cmd(&["status"]).env_remove("MICRINF_MODEL").env("MICRINF_HOME", &e.state).output().unwrap();
-    assert!(text(&o.stdout).contains("Qwen4-35B-A3B-Trellis-3.8bit-Mac"), "{}", text(&o.stdout));
+    assert!(text(&o.stdout).contains(micrinf_server::brand::MODEL_DIR_NAME), "{}", text(&o.stdout));
 }
 
 /// `micrinf start` opens the app as a menu bar item (`--menubar-only --state-dir <dir>`) unless it runs already

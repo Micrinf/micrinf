@@ -8,7 +8,9 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, End, EndReason, From, GenEvent, Resized, Sampling, TokenMask};
+use crate::backend::{
+    Backend, BatchJob, BatchStatus, BatchStatusFn, End, EndReason, From, GenEvent, Resized, Sampling, TokenMask,
+};
 use crate::cache::{Base, Op, Plan, StateCache};
 
 pub struct Job {
@@ -84,6 +86,8 @@ pub struct EngineStatus {
     pub live_tokens: Option<usize>,
     /// the last finished generation
     pub last: Option<LastJob>,
+    /// continuous batching (None: one generation at a time)
+    pub batch: Option<BatchStatus>,
 }
 
 /// Figures of a finished generation (status endpoints / UIs).
@@ -115,6 +119,8 @@ struct Shared {
     done: AtomicU64,
     live_tokens: Mutex<Option<usize>>,
     last: Mutex<Option<LastJob>>,
+    /// the backend's continuous batching (set once it started)
+    batch: OnceLock<Option<BatchStatusFn>>,
 }
 
 struct Queued {
@@ -183,6 +189,7 @@ impl Engine {
             done: AtomicU64::new(0),
             live_tokens: Mutex::new(Some(0)),
             last: Mutex::new(None),
+            batch: OnceLock::new(),
         });
         let sh = shared.clone();
         let handle = std::thread::Builder::new()
@@ -200,9 +207,18 @@ impl Engine {
                     }
                 };
                 let _ = sh.backend_cancel.set(backend.cancel_handle());
+                let batching = backend.batching();
+                let _ = sh.batch.set(batching.clone());
                 *sh.state.lock().unwrap() = (LoadState::Ready, Some(t0.elapsed().as_secs_f64()));
                 on_status(Ok(()));
-                worker(backend, cache, rx, sh)
+                match batching {
+                    Some(b) => {
+                        drop(cache);
+                        *sh.live_tokens.lock().unwrap() = None;
+                        worker_batched(backend, rx, sh, b)
+                    }
+                    None => worker(backend, cache, rx, sh),
+                }
             })
             .expect("spawning worker thread");
         (Self { tx, shared }, handle)
@@ -243,12 +259,14 @@ impl Engine {
 
     pub fn status(&self) -> EngineStatus {
         let (state, load_s) = self.shared.state.lock().unwrap().clone();
+        let batch = self.shared.batch.get().cloned().flatten().map(|f| f());
         EngineStatus {
             state,
             load_s,
-            can_cancel: matches!(self.shared.backend_cancel.get(), Some(Some(_))),
-            busy: self.shared.current.lock().unwrap().is_some(),
-            queued: self.shared.queued.load(Ordering::Relaxed),
+            can_cancel: matches!(self.shared.backend_cancel.get(), Some(Some(_))) || batch.is_some(),
+            busy: self.shared.current.lock().unwrap().is_some() || batch.as_ref().is_some_and(|b| b.active > 0),
+            queued: self.shared.queued.load(Ordering::Relaxed) + batch.as_ref().map_or(0, |b| b.waiting),
+            batch,
             jobs_done: self.shared.done.load(Ordering::Relaxed),
             live_tokens: *self.shared.live_tokens.lock().unwrap(),
             last: self.shared.last.lock().unwrap().clone(),
@@ -326,6 +344,110 @@ fn worker(
             b.store(false, Ordering::Relaxed);
         }
         shared.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The worker of a batching backend: every job goes to the backend's scheduler as it arrives (no prefix cache: each
+/// prompt is prefilled whole); the backend reports each job's events and end through the job's channel. A job's
+/// cancel flag reaches the scheduler directly (waiting, prefilling or decoding).
+fn worker_batched(
+    mut backend: Box<dyn Backend>,
+    mut rx: mpsc::UnboundedReceiver<Msg>,
+    shared: Arc<Shared>,
+    status: BatchStatusFn,
+) {
+    while let Some(m) = rx.blocking_recv() {
+        let q = match m {
+            Msg::Job(q) => q,
+            Msg::Resize(_, reply) => {
+                let _ = reply.send(Err(ResizeError::Invalid(
+                    "the context size cannot change while the server batches (--max-batch 1 runs single-stream)".into(),
+                )));
+                continue;
+            }
+        };
+        shared.queued.fetch_sub(1, Ordering::Relaxed);
+        let Queued { job, cancelled, .. } = q;
+        let Job { req_id, label, ids, max_new, sampling, mask, events, enqueued } = job;
+        let end_now = |ev: WorkerEvent| {
+            let _ = events.send(ev);
+            shared.done.fetch_add(1, Ordering::Relaxed);
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            tracing::info!("req#{req_id} [{label}] cancelled while queued");
+            end_now(WorkerEvent::End(End {
+                reason: EndReason::Cancelled,
+                n_prompt: 0,
+                n_gen: 0,
+                prefill_s: 0.0,
+                decode_s: 0.0,
+                context: 0,
+            }));
+            continue;
+        }
+        if mask.is_some() {
+            end_now(WorkerEvent::Error("structured outputs are not supported with continuous batching".into()));
+            continue;
+        }
+        let _ = events.send(WorkerEvent::Started { reused: 0, base: "batch".into() });
+        let n_prompt = ids.len();
+        let ev = events.clone();
+        let on_event = Box::new(move |e: GenEvent| {
+            let _ = ev.send(match e {
+                GenEvent::Token(t) => WorkerEvent::Token(t),
+                GenEvent::Progress(d, n) => WorkerEvent::Progress(d, n),
+            });
+        });
+        let (sh, st, ev) = (shared.clone(), status.clone(), events.clone());
+        let on_end = Box::new(move |r: anyhow::Result<End>| {
+            match r {
+                Ok(end) => {
+                    let b = st();
+                    let last = LastJob {
+                        prompt_tokens: n_prompt,
+                        reused_tokens: 0,
+                        prefill_tokens: n_prompt,
+                        gen_tokens: end.n_gen,
+                        prefill_s: end.prefill_s,
+                        decode_s: end.decode_s,
+                        prefill_tok_s: n_prompt as f64 / end.prefill_s.max(1e-9),
+                        decode_tok_s: end.n_gen.saturating_sub(1) as f64 / end.decode_s.max(1e-9),
+                        end: end.reason.as_str(),
+                        thermal_state: crate::model::thermal_state(),
+                    };
+                    tracing::info!(
+                        "req#{req_id} [{label}] prompt={} reused=0 (batch) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue+total={:.2}s ctx={} batch: active={} waiting={} agg={:.1} tok/s rows/pass={:.2}",
+                        n_prompt,
+                        n_prompt,
+                        end.n_gen,
+                        last.end,
+                        last.prefill_s,
+                        last.prefill_tok_s,
+                        last.decode_s,
+                        last.decode_tok_s,
+                        enqueued.elapsed().as_secs_f64(),
+                        end.context,
+                        b.active,
+                        b.waiting,
+                        b.tok_s,
+                        b.mean_rows,
+                    );
+                    *sh.last.lock().unwrap() = Some(last);
+                    let _ = ev.send(WorkerEvent::End(end));
+                }
+                Err(e) => {
+                    tracing::error!("req#{req_id} [{label}] generation failed: {e:#}");
+                    let _ = ev.send(WorkerEvent::Error(format!("model backend error: {e:#}")));
+                }
+            }
+            sh.done.fetch_add(1, Ordering::Relaxed);
+        });
+        let job = BatchJob { ids, max_new, sampling, cancel: cancelled, on_event, on_end };
+        if let Err(e) = backend.submit(job) {
+            // on_end was dropped with the job: report here
+            tracing::error!("req#{req_id} submit failed: {e:#}");
+            end_now(WorkerEvent::Error(format!("model backend error: {e:#}")));
+        }
     }
 }
 
@@ -536,5 +658,149 @@ fn run_job(
             send(WorkerEvent::Error(format!("model backend error: {e:#}")));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    /// A batching backend: every submitted job runs on a thread of its own, one token per 5 ms (`max_new` tokens of
+    /// id 7), stopping at its cancel flag.
+    struct Batching(Arc<AtomicUsize>);
+
+    impl Backend for Batching {
+        fn generate(
+            &mut self,
+            _: From,
+            _: &[u32],
+            _: u32,
+            _: &Sampling,
+            _: &mut dyn FnMut(GenEvent),
+        ) -> anyhow::Result<End> {
+            anyhow::bail!("batching only")
+        }
+        fn save(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn load(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn drop_slot(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn batching(&self) -> Option<BatchStatusFn> {
+            let a = self.0.clone();
+            Some(Arc::new(move || BatchStatus { max_batch: 4, active: a.load(Ordering::SeqCst), ..Default::default() }))
+        }
+        fn submit(&mut self, mut j: BatchJob) -> anyhow::Result<()> {
+            let a = self.0.clone();
+            a.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut end = End {
+                    reason: EndReason::Length,
+                    n_prompt: j.ids.len(),
+                    n_gen: 0,
+                    prefill_s: 0.0,
+                    decode_s: 0.0,
+                    context: j.ids.len(),
+                };
+                for _ in 0..j.max_new {
+                    if j.cancel.load(Ordering::SeqCst) {
+                        end.reason = EndReason::Cancelled;
+                        break;
+                    }
+                    (j.on_event)(GenEvent::Token(7));
+                    end.n_gen += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                a.fetch_sub(1, Ordering::SeqCst);
+                (j.on_end)(Ok(end));
+            });
+            Ok(())
+        }
+    }
+
+    fn job(id: u64, max_new: u32) -> (Job, mpsc::UnboundedReceiver<WorkerEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sampling = Sampling {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            script_penalty: 0.0,
+            ban: Default::default(),
+            repeat: Default::default(),
+            seed: None,
+        };
+        let j = Job {
+            req_id: id,
+            label: "-".into(),
+            ids: vec![1, 2, 3],
+            max_new,
+            sampling,
+            mask: None,
+            events: tx,
+            enqueued: Instant::now(),
+        };
+        (j, rx)
+    }
+
+    fn drain(mut rx: mpsc::UnboundedReceiver<WorkerEvent>) -> (usize, Option<End>) {
+        let mut n = 0;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                WorkerEvent::Token(_) => n += 1,
+                WorkerEvent::End(e) => return (n, Some(e)),
+                WorkerEvent::Error(e) => panic!("error {e}"),
+                _ => {}
+            }
+        }
+        (n, None)
+    }
+
+    #[test]
+    fn batched_jobs_run_concurrently_and_cancel() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let a2 = active.clone();
+        let (engine, _w) = Engine::start_with_status(
+            move || Ok(Box::new(Batching(a2)) as Box<dyn Backend>),
+            StateCache::new(2, 0),
+            |_| {},
+        );
+        let (j1, r1) = job(1, 100);
+        let (j2, r2) = job(2, 100);
+        let (j3, r3) = job(3, 100_000);
+        engine.submit(j1).unwrap();
+        engine.submit(j2).unwrap();
+        let c3 = engine.submit(j3).unwrap();
+        // concurrent: all three are active at once (the third runs until cancelled)
+        let t0 = Instant::now();
+        let mut st = engine.status();
+        while !st.batch.as_ref().is_some_and(|b| b.active == 3) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+            st = engine.status();
+        }
+        assert!(st.busy && st.batch.as_ref().is_some_and(|b| b.active == 3), "{:?}", st.batch);
+        let (n1, e1) = drain(r1);
+        let (n2, e2) = drain(r2);
+        c3.cancel();
+        let (n3, e3) = drain(r3);
+        assert_eq!((n1, e1.unwrap().reason), (100, EndReason::Length));
+        assert_eq!((n2, e2.unwrap().reason), (100, EndReason::Length));
+        assert_eq!(e3.unwrap().reason, EndReason::Cancelled);
+        assert!(n3 < 100_000);
+        let t0 = Instant::now();
+        while engine.status().jobs_done < 3 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let st = engine.status();
+        assert_eq!(st.live_tokens, None);
+        assert_eq!(st.jobs_done, 3);
     }
 }

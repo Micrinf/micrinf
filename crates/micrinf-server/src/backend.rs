@@ -1,5 +1,6 @@
-//! Model backends behind one trait: the in-process Rust Metal engine (`MetalEngine`, micrinf-engine) and the
-//! in-process fake (`crate::fake::FakeBackend`, tests and UI trials).
+//! Model backends behind one trait: the in-process native engine (`NativeEngine`: `MetalEngine` on macOS,
+//! micrinf-engine; `CudaEngine` on Linux, micrinf-cuda) and the in-process fake (`crate::fake::FakeBackend`, tests
+//! and UI trials).
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -93,8 +94,53 @@ pub enum GenEvent {
     Progress(usize, usize),
 }
 
+/// A request for a backend's continuous batching (`Backend::submit`): the whole prompt (no prefix cache), its own
+/// sampling / penalties / repetition guard. `on_event` / `on_end` run on the backend's thread; `on_end` exactly once.
+pub struct BatchJob {
+    pub ids: Vec<u32>,
+    pub max_new: u32,
+    pub sampling: Sampling,
+    /// set to stop the request wherever it is (waiting, prefilling, decoding): it ends `Cancelled`
+    pub cancel: Arc<AtomicBool>,
+    pub on_event: Box<dyn FnMut(GenEvent) + Send>,
+    pub on_end: Box<dyn FnOnce(Result<End>) + Send>,
+}
+
+/// Counters of a batching backend (status endpoint, log lines).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BatchStatus {
+    /// sequence slots (max concurrent sequences) and the positions of each
+    pub max_batch: usize,
+    pub slot_context: usize,
+    /// sequences holding a slot (prefilling or decoding), decoding, waiting for a slot
+    pub active: usize,
+    pub decoding: usize,
+    pub waiting: usize,
+    /// generated tokens per second, all sequences, over the last few seconds
+    pub tok_s: f64,
+    /// generated tokens, batched passes, mean rows per pass (since start)
+    pub tokens: u64,
+    pub passes: u64,
+    pub mean_rows: f64,
+    /// seconds (since start) in batched passes, in sampling / penalties of their rows, in prompt prefill
+    pub pass_s: f64,
+    pub host_s: f64,
+    pub prefill_s: f64,
+}
+
+pub type BatchStatusFn = Arc<dyn Fn() -> BatchStatus + Send + Sync>;
+
 /// A model that keeps decoding state between calls (live / snap / named slots).
 pub trait Backend: Send {
+    /// Continuous batching: Some(counters) when the backend serves `submit` (several sequences decoded together)
+    /// instead of `generate`. Called once after the backend started.
+    fn batching(&self) -> Option<BatchStatusFn> {
+        None
+    }
+    /// Queues a request for continuous batching (only when `batching` is Some).
+    fn submit(&mut self, _job: BatchJob) -> Result<()> {
+        bail!("continuous batching is not supported by this backend")
+    }
     /// Append `ids` to live (after restoring snap if `from == Snap`), prefill, then generate up to `max_new` tokens,
     /// reporting each through `on_event`. After the call live has consumed ids + every generated id but the last.
     fn generate(
@@ -151,16 +197,25 @@ pub trait Backend: Send {
 
 // ---------------------------------------------------------------------------------------------------------------
 
+/// The native engine of this platform.
+#[cfg(target_os = "macos")]
+pub type NativeEngine = MetalEngine;
+#[cfg(not(target_os = "macos"))]
+pub type NativeEngine = CudaEngine;
+
 /// The native Rust Metal engine (micrinf-engine) in-process.
+#[cfg(target_os = "macos")]
 pub struct MetalEngine(micrinf_engine::backend::MetalBackend, Option<Box<dyn TokenMask>>, CheckpointState);
 
 /// Checkpoints requested for the next generate / saved by the last one.
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct CheckpointState {
     next: Vec<(usize, String)>,
     saved: Vec<(String, u64)>,
 }
 
+#[cfg(target_os = "macos")]
 impl MetalEngine {
     /// Loads the model (expert banks, dense arena, n-gram tiers) on the engine thread; returns when ready.
     pub fn spawn(opts: micrinf_engine::engine::EngineOpts) -> Result<Self> {
@@ -169,6 +224,7 @@ impl MetalEngine {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Backend for MetalEngine {
     fn generate(
         &mut self,
@@ -266,5 +322,170 @@ impl Backend for MetalEngine {
     fn resize(&mut self, tokens: usize) -> Result<Resized> {
         let r = self.0.resize(tokens).map_err(|e| anyhow!("metal engine: {e}"))?;
         Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The Rust CUDA engine (micrinf-cuda) in-process. No constrained decoding and no light checkpoints yet: `set_mask`
+/// and `set_checkpoints` keep the trait's defaults (structured-output requests fail; the prefix cache runs without
+/// checkpoints).
+#[cfg(not(target_os = "macos"))]
+pub struct CudaEngine(micrinf_cuda::backend::CudaBackend, Option<Arc<micrinf_cuda::backend::BatchStats>>);
+
+#[cfg(not(target_os = "macos"))]
+impl CudaEngine {
+    /// Loads the model (expert records, dense arena, n-gram tiers) on the engine thread; returns when ready.
+    pub fn spawn(opts: micrinf_cuda::engine::EngineOpts) -> Result<Self> {
+        let b = micrinf_cuda::backend::CudaBackend::spawn(opts).map_err(|e| anyhow!("cuda engine: {e}"))?;
+        Ok(CudaEngine(b, None))
+    }
+
+    /// Loads the model with continuous batching of up to `max_batch` sequences (0 = by the load plan; 1 = the
+    /// single-stream path with MTP and the prefix cache) of `slot_context` tokens each (0 = the KV capacity).
+    pub fn spawn_batched(
+        opts: micrinf_cuda::engine::EngineOpts,
+        max_batch: usize,
+        slot_context: usize,
+    ) -> Result<Self> {
+        let (b, st) = micrinf_cuda::backend::CudaBackend::spawn_batched(opts, max_batch, slot_context)
+            .map_err(|e| anyhow!("cuda engine: {e}"))?;
+        Ok(CudaEngine(b, st))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Backend for CudaEngine {
+    fn generate(
+        &mut self,
+        from: From,
+        ids: &[u32],
+        max_new: u32,
+        s: &Sampling,
+        on_event: &mut dyn FnMut(GenEvent),
+    ) -> Result<End> {
+        use micrinf_cuda::backend as cb;
+        let from = match from {
+            From::Live => cb::From::Live,
+            From::Snap => cb::From::Snap,
+        };
+        let s = cb::Sampling {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            presence_penalty: s.presence_penalty,
+            script_penalty: s.script_penalty,
+            ban: s.ban.clone(),
+            repeat: s.repeat,
+            seed: s.seed,
+        };
+        let e = self
+            .0
+            .generate(from, ids, max_new, &s, &mut |ev| {
+                on_event(match ev {
+                    cb::GenEvent::Token(t) => GenEvent::Token(t),
+                    cb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+                })
+            })
+            .map_err(|e| anyhow!("cuda engine: {e}"))?;
+        let reason = match e.reason {
+            cb::EndReason::Eos => EndReason::Eos,
+            cb::EndReason::Length => EndReason::Length,
+            cb::EndReason::Cancelled => EndReason::Cancelled,
+            cb::EndReason::Loop => EndReason::Loop,
+        };
+        Ok(End {
+            reason,
+            n_prompt: e.n_prompt,
+            n_gen: e.n_gen,
+            prefill_s: e.prefill_s,
+            decode_s: e.decode_s,
+            context: e.context,
+        })
+    }
+    fn save(&mut self, n: &str) -> Result<()> {
+        self.0.save(n).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn load(&mut self, n: &str) -> Result<()> {
+        self.0.load(n).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn drop_slot(&mut self, n: &str) -> Result<()> {
+        self.0.drop_slot(n).map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.0.reset().map_err(|e| anyhow!("cuda engine: {e}"))
+    }
+    fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.0.cancel_handle())
+    }
+    fn resize(&mut self, tokens: usize) -> Result<Resized> {
+        let r = self.0.resize(tokens).map_err(|e| anyhow!("cuda engine: {e}"))?;
+        Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
+    }
+    fn batching(&self) -> Option<BatchStatusFn> {
+        let st = self.1.clone()?;
+        Some(Arc::new(move || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (passes, rows) = (st.passes.load(Relaxed), st.rows.load(Relaxed));
+            BatchStatus {
+                max_batch: st.slots.load(Relaxed),
+                slot_context: st.slot_cap.load(Relaxed),
+                active: st.active.load(Relaxed),
+                decoding: st.decoding.load(Relaxed),
+                waiting: st.waiting.load(Relaxed),
+                tok_s: st.tok_s(),
+                tokens: st.tokens.load(Relaxed),
+                passes,
+                mean_rows: if passes > 0 { rows as f64 / passes as f64 } else { 0.0 },
+                pass_s: st.pass_ns.load(Relaxed) as f64 / 1e9,
+                host_s: st.host_ns.load(Relaxed) as f64 / 1e9,
+                prefill_s: st.prefill_ns.load(Relaxed) as f64 / 1e9,
+            }
+        }))
+    }
+    fn submit(&mut self, j: BatchJob) -> Result<()> {
+        use micrinf_cuda::backend as cb;
+        let s = &j.sampling;
+        let sampling = cb::Sampling {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            presence_penalty: s.presence_penalty,
+            script_penalty: s.script_penalty,
+            ban: s.ban.clone(),
+            repeat: s.repeat,
+            seed: s.seed,
+        };
+        let mut on_event = j.on_event;
+        let on_end = j.on_end;
+        self.0
+            .submit(cb::BatchReq {
+                ids: j.ids,
+                max_new: j.max_new,
+                sampling,
+                cancel: j.cancel,
+                on_event: Box::new(move |ev| {
+                    on_event(match ev {
+                        cb::GenEvent::Token(t) => GenEvent::Token(t),
+                        cb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+                    })
+                }),
+                on_end: Box::new(move |r| {
+                    on_end(r.map_err(|e| anyhow!("cuda engine: {e}")).map(|e| End {
+                        reason: match e.reason {
+                            cb::EndReason::Eos => EndReason::Eos,
+                            cb::EndReason::Length => EndReason::Length,
+                            cb::EndReason::Cancelled => EndReason::Cancelled,
+                            cb::EndReason::Loop => EndReason::Loop,
+                        },
+                        n_prompt: e.n_prompt,
+                        n_gen: e.n_gen,
+                        prefill_s: e.prefill_s,
+                        decode_s: e.decode_s,
+                        context: e.context,
+                    }))
+                }),
+            })
+            .map_err(|e| anyhow!("cuda engine: {e}"))
     }
 }

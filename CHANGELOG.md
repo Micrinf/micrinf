@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.2 - 2026-12-10
+
+- **Linux and NVIDIA GPUs:** the 3.8-bit model now runs on Jetson Thor and on RTX 30xx or later GPUs with 10 GB of
+  VRAM or more (experts kept in RAM), with the same `micrinf` command and server as on the Mac. Memory use and the
+  context size are set from the detected hardware. See [docs/cuda.md](docs/cuda.md).
+- **Several requests at once on Jetson Thor:** `micrinf serve --max-batch auto` answers up to 32 requests together.
+- **One-line install on Linux:** `curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh`
+  checks the machine, installs into `~/.micrinf` without root, and downloads the model. The x86_64 build runs on
+  NVIDIA drivers for CUDA 12 or later (525+).
+- **Docker server:** `docker compose --profile rtx up -d` (or `--profile thor`) with the image
+  `ghcr.io/micrinf/micrinf:cuda`; it downloads the model on the first start. `MICRINF_SERVER` points `micrinf` on
+  the host at it.
+- **`micrinf connect claude-code`** (Linux) writes `~/.micrinf/claude-code.json` for `claude --settings`.
+- Nothing changes on the Mac.
+
 ## 0.1.1 - 2026-12-10
 
 - **Repetition guard fixed:** it penalized any repeat in an answer, so answers that copy earlier text (such as

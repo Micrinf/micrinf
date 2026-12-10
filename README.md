@@ -109,6 +109,8 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
 </details>
 
+**Linux · NVIDIA (Jetson Thor, RTX)에서도 실행됩니다:** [docs/cuda.md](docs/cuda.md)
+
 [서버·CLI](docs/server.md) · [API·연결](docs/api.md) · [소스에서 빌드](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · 만든 사람: [guswns531](https://github.com/guswns531) · 모델: Qwen 팀 · Claude (Anthropic)의 도움을 받아 개발
 
 ---
@@ -203,5 +205,7 @@ On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessi
 - Longer contexts need more memory (estimates): 256K needs 36 GB, 512K 48 GB, 1M 64 GB or more.
 
 </details>
+
+**Also runs on Linux · NVIDIA (Jetson Thor, RTX):** [docs/cuda.md](docs/cuda.md)
 
 [Server & CLI](docs/server.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Made by [guswns531](https://github.com/guswns531) · Model by the Qwen team · Developed with assistance from Claude (Anthropic)

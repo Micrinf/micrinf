@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const REPO: &str = "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac";
+const REPO: &str = micrinf_server::brand::MODEL_REPO;
 
 struct Fixture {
     files: Vec<(String, Vec<u8>, bool)>,

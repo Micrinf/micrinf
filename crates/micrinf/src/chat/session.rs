@@ -547,7 +547,7 @@ impl Session {
         Self::with_backend(
             tok,
             tpl,
-            move || Ok(Box::new(micrinf_server::backend::MetalEngine::spawn(opts)?) as Box<dyn Backend>),
+            move || Ok(Box::new(micrinf_server::backend::NativeEngine::spawn(opts)?) as Box<dyn Backend>),
             cfg,
             StateCache::new(slots, slot_min_tokens),
         )
@@ -1364,6 +1364,20 @@ impl Session {
         s
     }
 
+    /// Linux: the hardware and load plan of the CUDA engine (`hardware` / `plan` as in `/engine/v1/status`), the
+    /// in-process engine's or the attached server's.
+    #[cfg(not(target_os = "macos"))]
+    fn engine_info(&self) -> Option<serde_json::Value> {
+        match self.client.as_ref()? {
+            Client::Local(_) => Some(micrinf_engine::hw::info()),
+            Client::Remote(r) => {
+                let st = r.status().ok()?;
+                st.get("hardware").filter(|h| h.is_object())?;
+                Some(serde_json::json!({"hardware": st["hardware"], "plan": st["plan"]}))
+            }
+        }
+    }
+
     /// Multi-line summary for /stats.
     pub fn stats_text(&self) -> String {
         let mut s = String::new();
@@ -1381,6 +1395,16 @@ impl Session {
             self.context_used,
             self.cfg.max_context
         ));
+        #[cfg(not(target_os = "macos"))]
+        if let Some(info) = self.engine_info() {
+            let t = micrinf_engine::hw::info_text(&info);
+            if !t.is_empty() {
+                s.push_str("engine:\n");
+                for l in t.lines() {
+                    s.push_str(&format!("  {l}\n"));
+                }
+            }
+        }
         let turns = self.messages.iter().filter(|m| m.role == Role::Assistant).count();
         s.push_str(&format!("conversation: {turns} turns\n"));
         if let Some(l) = &self.last {

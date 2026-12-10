@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Micrinf API server with the CUDA engine (Linux, NVIDIA GPUs); see docs/cuda.md. Multi-stage: the kernels are compiled
+# with nvcc and the Rust binaries built in a CUDA toolkit image; the runtime stage is the small CUDA base image plus
+# the binaries and cuBLAS (the only CUDA library the engine loads; the driver comes from the host through the NVIDIA
+# container runtime). Published as ghcr.io/micrinf/micrinf:<version>-cuda (linux/amd64 + linux/arm64).
+#
+#   docker build -f docker/Dockerfile.cuda -t micrinf:cuda .
+#
+# The CUDA version follows the target: amd64 CUDA 12.9 on Ubuntu 22.04 (runs on any driver for CUDA 12 or later),
+# arm64 CUDA 13.2 on Ubuntu 24.04 (Jetson Thor, JetPack 7). CUDA_ARCHS: the kernel architectures
+# (MICRINF_CUDA_ARCHS); default by the target: amd64 86,89,120,compute_120 (RTX 30xx / 40xx / 50xx, PTX for later
+# GPUs), arm64 110a (Jetson Thor).
+#
+#   run:  docker compose -f docker/compose.yaml --profile rtx up -d     (or --profile thor; see docs/cuda.md)
+#   The entry point downloads the model into /model on the first start, then runs micrinf-server.
+ARG AMD64_CUDA=12.9.1
+ARG AMD64_UBUNTU=ubuntu22.04
+ARG ARM64_CUDA=13.2.0
+ARG ARM64_UBUNTU=ubuntu24.04
+
+FROM nvcr.io/nvidia/cuda:${AMD64_CUDA}-devel-${AMD64_UBUNTU} AS build-amd64
+FROM nvcr.io/nvidia/cuda:${ARM64_CUDA}-devel-${ARM64_UBUNTU} AS build-arm64
+FROM nvcr.io/nvidia/cuda:${AMD64_CUDA}-base-${AMD64_UBUNTU} AS runtime-amd64
+FROM nvcr.io/nvidia/cuda:${ARM64_CUDA}-base-${ARM64_UBUNTU} AS runtime-arm64
+
+FROM build-${TARGETARCH} AS build
+ARG CUDA_ARCHS=
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+ENV PATH=/opt/cargo/bin:/usr/local/cuda/bin:${PATH}
+WORKDIR /src
+COPY . .
+# cuBLAS of the toolkit's major version (libcublas.so.12 or .13) goes into the image
+RUN MICRINF_CUDA_ARCHS="$CUDA_ARCHS" cargo build --release --locked -p micrinf-server -p micrinf --bins \
+    && mkdir -p /out/bin /out/lib \
+    && cp target/release/micrinf target/release/micrinf-server /out/bin/ \
+    && strip /out/bin/* \
+    && m="$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')" \
+    && cp -L /usr/local/cuda/lib64/libcublas.so.$m /usr/local/cuda/lib64/libcublasLt.so.$m /out/lib/ \
+    && rm -rf target /opt/cargo/registry
+
+FROM runtime-${TARGETARCH}
+LABEL org.opencontainers.image.source="https://github.com/Micrinf/micrinf" \
+      org.opencontainers.image.title="Micrinf (CUDA)" \
+      org.opencontainers.image.description="Micrinf API server with the CUDA engine: Qwen4-35B-A3B on Jetson Thor and RTX GPUs" \
+      org.opencontainers.image.licenses="Apache-2.0"
+# TLS for `micrinf download` (OpenSSL 3, CA certificates)
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/bin/ /usr/local/bin/
+COPY docker/entrypoint.sh /usr/local/bin/micrinf-entrypoint
+COPY --from=build /out/lib/ /usr/local/lib/micrinf/
+COPY LICENSE NOTICE /usr/share/doc/micrinf/
+# the model directory and the state directory (server.json, derived files) are mounted from the host (compose.yaml);
+# any uid can run the image (compose runs it as the host user): HOME is the state directory
+ENV LD_LIBRARY_PATH=/usr/local/lib/micrinf \
+    MICRINF_MODEL=/model \
+    MICRINF_STATE_DIR=/state \
+    HOME=/state \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+RUN chmod 755 /usr/local/bin/micrinf-entrypoint && mkdir -p /model /state && chmod 1777 /model /state
+VOLUME ["/model", "/state"]
+EXPOSE 8484
+# healthy while the server answers (`micrinf status` reads /state/server.json: any port or --api-key); the start
+# period covers the first start's model download
+HEALTHCHECK --interval=30s --timeout=10s --start-period=2h CMD micrinf status >/dev/null || exit 1
+ENTRYPOINT ["micrinf-entrypoint"]
+CMD ["--host", "0.0.0.0", "--port", "8484"]

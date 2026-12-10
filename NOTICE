@@ -44,6 +44,16 @@ MLX copyright and license notice below):
 The trellis expert kernels (kernels/trellis.metal) and the long-context kernels (kernels/longctx_prefill.metal)
 are Micrinf's own code; kGroupedNax2 and kLcPfScoreNax use the NAX tile types of nax.metal.
 
+The CUDA engine's kernels are ports of the Metal kernels above (same op sequences and fp16 rounding points, CUDA
+reductions), so the MLX-derived portions carry over:
+  crates/micrinf-cuda-kernels/cuda/common.cuh        Sigmoid / silu functors (unary_ops.h)
+  crates/micrinf-cuda-kernels/cuda/kernels.cu        affine quantized matrix-vector products (quantized.h
+                                                     qmv_fast), fp16 GEMV, RMSNorm (rms_norm.metal), RoPE
+                                                     (rope.metal), one-query attention (sdpa_vector.h), Gated DeltaNet
+                                                     step (gated_delta_update semantics), affine quantize (quantized.h),
+                                                     argmax order
+The routed-expert kernels of the CUDA engine (crates/micrinf-cuda-kernels/cuda/trellis.cuh) are Micrinf's own code.
+
 MIT License
 
 Copyright © 2023 Apple Inc.
@@ -74,6 +84,17 @@ The trellis (bitshift-trellis code) quantization of the routed expert weights, d
 kernels, follows the QTIP / QuIP# line of work ("QuIP#: Even Better LLM Quantization with Hadamard Incoherence and
 Lattice Codebooks", 2024; "QTIP: Quantization with Trellises and Incoherence Processing", 2024). No code from those
 projects is included.
+
+--------------------------------------------------------------------------------------------------------------------
+ExLlamaV3 (MIT License)
+--------------------------------------------------------------------------------------------------------------------
+
+The CPU trellis kernels of the CUDA engine's Offload strategy (crates/micrinf-cuda/csrc/trellis_cpu.cpp) follow the
+method of ExLlamaV3's CPU MoE kernel for the mul1 codebook (exllamav3_ext/cpu/moe_mul1.cpp, MIT License, Copyright
+(c) 2025 Turboderp): the mul1 value of a trellis state is affine in the byte sum of the state times a constant, so
+with int8 activations a dot product reduces to byte sums (vpmaddubsw / vpmaddwd on AVX2), and rows that int8 would
+quantize too coarsely are carried as two int8 rows. The kernels are Micrinf's own code for its record layout; no
+ExLlamaV3 code is included.
 
 --------------------------------------------------------------------------------------------------------------------
 Model
