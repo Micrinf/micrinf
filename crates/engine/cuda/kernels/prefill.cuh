@@ -510,6 +510,7 @@ struct PfAttnPrepP
 {
     AttnPrepP a; // qg / kv / qk / q at row 0; prm unused
     int p0;
+    const int* pt; // page table of the KV rows (nullptr: contiguous)
 };
 template <int KQ>
 __device__ __forceinline__ void pf_attn_prep(const PfAttnPrepP& pp)
@@ -567,15 +568,16 @@ __device__ __forceinline__ void pf_attn_prep(const PfAttnPrepP& pp)
             p.q[((size_t)r * NH + hh) * HD + lid * 4 + i] = __float2half(o[i]);
         return;
     }
-    kv_put4<HD, KQ>(p.kc + ((size_t)j * p.cap + pos) * ROW, lid, o);
+    const size_t pr = kv_row(pp.pt, pos);
+    kv_put4<HD, KQ>(p.kc + ((size_t)j * p.cap + pr) * ROW, lid, o);
     float vv[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
         vv[i] = __half2float(kv[NKV * HD + j * HD + lid * 4 + i]);
-    kv_put4<HD, KQ>(p.vc + ((size_t)j * p.cap + pos) * ROW, lid, vv);
+    kv_put4<HD, KQ>(p.vc + ((size_t)j * p.cap + pr) * ROW, lid, vv);
     if (j == 0 && p.ik != nullptr)
         for (int d = lid; d < ID; d += blockDim.x)
-            p.ik[(size_t)pos * ID + d] = p.qk[(size_t)r * 640 + IH * ID + d];
+            p.ik[ik_row(pos) * ID + d] = p.qk[(size_t)r * 640 + IH * ID + d]; // ring (IK_RING)
 }
 KERNEL void __launch_bounds__(64) pf_attn_prep_f16(PfAttnPrepP p)
 {
@@ -593,6 +595,7 @@ struct PfGroupP
 {
     IdxGroupP a;
     int g0;
+    const int* pt; // page table (nullptr: contiguous)
 };
 KERNEL void __launch_bounds__(32) pf_group_key(PfGroupP pp)
 {
@@ -608,7 +611,7 @@ KERNEL void __launch_bounds__(32) pf_group_key(PfGroupP pp)
         int d = lid * 4 + i;
         float t = 0.0f;
         for (int r = 0; r < 4; ++r)
-            t = __half2float(p.ik[(size_t)(g * 4 + r) * ID + d]) + t;
+            t = __half2float(p.ik[ik_row(g * 4 + r) * ID + d]) + t; // ring (IK_RING)
         tx[i] = __half2float(__float2half(t * 0.25f));
         acc += tx[i] * tx[i];
     }
@@ -633,7 +636,7 @@ KERNEL void __launch_bounds__(32) pf_group_key(PfGroupP pp)
         }
         else
             rv = normed[d];
-        p.kg[(size_t)g * ID + d] = __float2half(rv);
+        p.kg[kv_grp(pp.pt, g) * ID + d] = __float2half(rv);
     }
 }
 
@@ -830,6 +833,8 @@ struct PfAttnP
     int cap;
     int p0;
     int S;
+    const int* pt; // page table of the KV rows (nullptr: contiguous)
+    int ctx;       // tokens a row may see at most (group bitmaps; 0: cap)
 };
 // dense rows: block (kv head, tile of AR rows), warp = query head; the K / V of a key are loaded once for the AR
 // rows (causal: row r only takes keys <= its position). Rows past 2051 tokens (QSA): one row per block iteration.
@@ -885,8 +890,9 @@ __device__ __forceinline__ void pf_attn(const PfAttnP& p, int S)
         for (int i = 0; i <= last; ++i)
         {
             float kk[8], vv[8];
-            kv_get8<KQ>(kb + (size_t)i * ROW, lane * 8, kk);
-            kv_get8<KQ>(vb + (size_t)i * ROW, lane * 8, vv);
+            const size_t pi = kv_row(p.pt, i);
+            kv_get8<KQ>(kb + pi * ROW, lane * 8, kk);
+            kv_get8<KQ>(vb + pi * ROW, lane * 8, vv);
             float sc[AR];
 #pragma unroll
             for (int a = 0; a < AR; ++a)
@@ -932,10 +938,10 @@ __device__ __forceinline__ void pf_attn(const PfAttnP& p, int S)
         float mm = -INFINITY, ll = 0.0f, oo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int i = 0; i < n; ++i)
         {
-            int ps = toks[i];
+            const size_t ps = kv_row(p.pt, toks[i]);
             float kk[8], vv[8];
-            kv_get8<KQ>(kb + (size_t)ps * ROW, lane * 8, kk);
-            kv_get8<KQ>(vb + (size_t)ps * ROW, lane * 8, vv);
+            kv_get8<KQ>(kb + ps * ROW, lane * 8, kk);
+            kv_get8<KQ>(vb + ps * ROW, lane * 8, vv);
             float sc = 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j)
@@ -1558,9 +1564,9 @@ __device__ __forceinline__ void pf_attn_tc(const PfAttnP& p)
             half* vd = &sm.v[kk * TA_LD + c];
             if (kk < kn)
             {
-                int ps = sparse ? toks[k0 + kk] : k0 + kk;
-                const uint8_t* kr = kb + (size_t)ps * ROW;
-                const uint8_t* vr = vb + (size_t)ps * ROW;
+                const size_t ps = kv_row(p.pt, sparse ? toks[k0 + kk] : k0 + kk);
+                const uint8_t* kr = kb + ps * ROW;
+                const uint8_t* vr = vb + ps * ROW;
                 if constexpr (KQ == 0)
                 {
 #pragma unroll
@@ -1697,7 +1703,7 @@ __device__ __forceinline__ bool ta_member(int t, int pos, bool sparse, int ng, c
 }
 template <int KQ, int NT, int TK>
 __device__ __forceinline__ void ta_gather(half* smk, half* smv, const uint8_t* kb, const uint8_t* vb, const int* keys,
-    int k0, int kn, int tid)
+    int k0, int kn, int tid, const int* pt)
 {
     constexpr int D = 256, ROW = kv_row_bytes<D, KQ>();
     for (int e = tid; e < TK * 8; e += NT)
@@ -1707,9 +1713,9 @@ __device__ __forceinline__ void ta_gather(half* smk, half* smv, const uint8_t* k
         half* vd = &smv[kk * TA_LD + c];
         if (kk < kn)
         {
-            int ps = keys != nullptr ? keys[k0 + kk] : k0 + kk;
-            const uint8_t* kr = kb + (size_t)ps * ROW;
-            const uint8_t* vr = vb + (size_t)ps * ROW;
+            const size_t ps = kv_row(pt, keys != nullptr ? keys[k0 + kk] : k0 + kk);
+            const uint8_t* kr = kb + ps * ROW;
+            const uint8_t* vr = vb + ps * ROW;
             if constexpr (KQ == 0)
             {
 #pragma unroll
@@ -1776,7 +1782,7 @@ __device__ __forceinline__ void pf_attn_tcr(const PfAttnP& p)
     constexpr int D = 256, ROW = kv_row_bytes<D, KQ>(), KG = 512, QR = 8 * R, MT = QR / 16, NW = NT / 32;
     extern __shared__ __align__(32) uint8_t smraw[];
     TaSmemR<R, TK>& sm = *reinterpret_cast<TaSmemR<R, TK>*>(smraw);
-    const int gw = (p.cap / 4 + 31) / 32;
+    const int gw = ((p.ctx > 0 ? p.ctx : p.cap) / 4 + 31) / 32;
     uint32_t* bm = reinterpret_cast<uint32_t*>(smraw + sizeof(TaSmemR<R, TK>));
     int* extra = reinterpret_cast<int*>(bm + R * gw);
     __shared__ unsigned char mk[R][TK];
@@ -1888,7 +1894,7 @@ __device__ __forceinline__ void pf_attn_tcr(const PfAttnP& p)
         {
             const int kn = min(TK, n - k0);
             __syncthreads();
-            ta_gather<KQ, NT, TK>(sm.k, sm.v, kb, vb, keys, k0, kn, tid);
+            ta_gather<KQ, NT, TK>(sm.k, sm.v, kb, vb, keys, k0, kn, tid, p.pt);
             for (int kk = tid; kk < TK; kk += NT)
             {
                 bool in = kk < kn;

@@ -45,17 +45,12 @@ pub const CAP_STEP: usize = 2048;
 pub const CUDA_PREFILL: u64 = 5_000_000_000;
 #[cfg(target_os = "macos")]
 pub const CUDA_PREFILL: u64 = 0;
-/// sequences whose raw indexer key rings are counted (the largest --max-concurrency)
-#[cfg(target_os = "macos")]
+/// sequences whose raw indexer key rings are counted (the largest --max-concurrency on the Mac; the CUDA engine's
+/// default on Thor)
 const RING_SEQS: usize = 4;
-/// the raw indexer key rings of `RING_SEQS` sequences (Metal engine; the CUDA engine keeps none)
-#[cfg(target_os = "macos")]
+/// the raw indexer key rings of `RING_SEQS` sequences (both engines keep one ring per sequence)
 fn ring_bytes() -> u64 {
     micrinf_engine::kv::ik_ring_bytes(RING_SEQS) as u64
-}
-#[cfg(not(target_os = "macos"))]
-fn ring_bytes() -> u64 {
-    0
 }
 
 /// Weight files read at load (bytes); the published model's sizes when a file is missing.

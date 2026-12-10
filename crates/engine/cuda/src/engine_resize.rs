@@ -3,13 +3,13 @@
 //! capacity without reloading the model, keeping the context.
 //!
 //! Everything sized by the capacity is replaced one buffer at a time while the GPU is idle: the K / V caches
-//! ([2 heads][cap][row]) and indexer keys of the 10 attention layers and the MTP layer's K / V (rows [0, pos) copied,
-//! the rest zero), the pooled group keys (groups [0, pos / 4)), the decode indexer scores and the prefill chunk's score
-//! matrix (no state: rebuilt). The kernels take the capacity as an argument, so the captured decode / MTP graphs are
-//! dropped (re-captured on first use). DeltaNet, conv and PLE states, the n-gram context and the penalty words do not
-//! depend on the capacity. Elastic KV (Offload): the K / V / indexer ranges are reserved anew for the new capacity and
-//! backed for the positions backed before (VRAM taken from the expert slots when needed); the backing keeps growing
-//! with the context as before.
+//! ([2 heads][cap][row]) of the 10 attention layers and the MTP layer's K / V (rows [0, pos) copied, the rest zero),
+//! the pooled group keys (groups [0, pos / 4)), the decode indexer scores and the prefill chunk's score matrix (no
+//! state: rebuilt). The raw indexer keys are a fixed ring (kv::IK_RING rows) and stay as they are. The kernels take
+//! the capacity as an argument, so the captured decode / MTP graphs are dropped (re-captured on first use). DeltaNet,
+//! conv and PLE states, the n-gram context and the penalty words do not depend on the capacity. Elastic KV (Offload):
+//! the K / V ranges are reserved anew for the new capacity and backed for the positions backed before (VRAM taken from
+//! the expert slots when needed); the backing keeps growing with the context as before.
 //!
 //! Memory: Resident needs the growth plus the largest new buffer free (each old buffer is freed right after its copy);
 //! Offload re-runs the load-time rule (policy.rs: the full KV cache of the new capacity plus the smallest expert slot
@@ -19,10 +19,9 @@ use super::*;
 /// One capacity-sized buffer.
 #[derive(Clone, Copy, Debug)]
 enum Item {
-    /// attention layer `li`'s K, V, indexer keys, pooled group keys
+    /// attention layer `li`'s K, V, pooled group keys
     K(usize),
     V(usize),
-    Ik(usize),
     Kg(usize),
     /// decode indexer scores
     Sc,
@@ -42,6 +41,18 @@ impl Engine {
         if cap == 0 || cap < self.pos {
             return Err(Error(format!("capacity {cap} is below the {} tokens of the live context", self.pos)));
         }
+        let smem_cap = prefill::max_capacity_for_smem(self.cuda.max_smem.max(0) as usize);
+        if self.pf.is_some() && cap > smem_cap {
+            return Err(Error(format!(
+                "capacity {cap}: the prefill attention needs more shared memory than this GPU has: {smem_cap} at most"
+            )));
+        }
+        if cap > crate::policy::MAX_CONTEXT {
+            return Err(Error(format!(
+                "capacity {cap} is above the model's maximum of {} tokens",
+                crate::policy::MAX_CONTEXT
+            )));
+        }
         if self.spec.is_some() {
             return Err(Error("resize during a speculative verify pass".into()));
         }
@@ -49,8 +60,22 @@ impl Engine {
         if cap == old {
             return Ok(cap);
         }
+        if self.kv_seqs() > 1 {
+            return Err(Error(
+                "resize: the paged KV pool of several sequences keeps its size (MICRINF_KV_PAGED=0 \
+                              gives each sequence a region that resizes)"
+                    .into(),
+            ));
+        }
+        // several sequences (engine_seq.rs): the others must be empty; their regions are made anew
+        let held: Vec<usize> = (0..self.seqs()).filter(|&i| i != self.selected() && self.pos_of(i) > 0).collect();
+        if !held.is_empty() {
+            return Err(Error(format!("resize: sequences {held:?} hold conversations (release them first)")));
+        }
         self.resize_check(old, cap)?;
         self.cuda.stream.sync()?;
+        // paged KV pool: the pages in use below the new size first
+        self.kv_pages_resize_begin(cap)?;
         let items = self.resize_items();
         for (k, &it) in items.iter().enumerate() {
             if let Err(e) = self.resize_item(it, old, cap) {
@@ -61,14 +86,19 @@ impl Engine {
                     }
                 }
                 self.capacity = old;
+                self.kv_pages_resize_end(old)?;
                 return Err(e);
             }
         }
         self.capacity = cap;
+        self.kv_cap = cap;
         self.plan.capacity = cap;
+        self.kv_pages_resize_end(cap)?;
         // captured graphs hold the old buffers and the old capacity
         self.graphs.clear();
         self.mtp_clear_graphs();
+        self.merged_scratch_drop();
+        self.seq_regions_renew()?;
         if let Some(kv) = self.kv_el.as_mut() {
             kv.tokens = kv.tokens.min(cap);
         }
@@ -94,7 +124,7 @@ impl Engine {
         }
         let row = self.kv.row_bytes();
         let na = self.state.iter().filter(|s| s.kc.is_some()).count();
-        let per_layer = |c: usize| 2 * (2 * c * row) + c * 256 + c / 4 * 256;
+        let per_layer = |c: usize| 2 * (2 * c * row) + c / 4 * 256;
         let mtp = |c: usize| if self.mtp.is_some() { 2 * (2 * c * row) } else { 0 };
         let pf = |c: usize| {
             if self.pf.is_some() {
@@ -129,7 +159,7 @@ impl Engine {
         let mut v = Vec::new();
         for (li, s) in self.state.iter().enumerate() {
             if s.kc.is_some() {
-                v.extend([Item::K(li), Item::V(li), Item::Ik(li), Item::Kg(li)]);
+                v.extend([Item::K(li), Item::V(li), Item::Kg(li)]);
             }
         }
         v.push(Item::Sc);
@@ -145,27 +175,21 @@ impl Engine {
     /// Converts one buffer from capacity `from` to `to` (rows [0, pos) kept).
     fn resize_item(&mut self, it: Item, from: usize, to: usize) -> Result<()> {
         let row = self.kv.row_bytes();
-        let pos = self.pos;
+        // (paged KV pool: the physical rows in use)
+        let pos = self.kv_keep_rows();
         match it {
-            Item::K(li) | Item::V(li) | Item::Ik(li) => {
-                let (blocks, rb, j) = match it {
-                    Item::K(_) => (2, row, 0),
-                    Item::V(_) => (2, row, 1),
-                    _ => (1, 256, 2),
-                };
+            Item::K(li) | Item::V(li) => {
+                let j = if matches!(it, Item::K(_)) { 0 } else { 1 };
                 if self.kv_el.is_some() {
-                    return self.resize_elastic(li, j, blocks, rb, from, to);
+                    return self.resize_elastic(li, j, 2, row, from, to);
                 }
                 let s = &mut self.state[li];
-                let b = match j {
-                    0 => &mut s.kc,
-                    1 => &mut s.vc,
-                    _ => &mut s.ik,
-                };
+                let b = if j == 0 { &mut s.kc } else { &mut s.vc };
                 let old = b.as_ref().unwrap();
-                let new = regrow(old, blocks, from, to, rb, pos)?;
+                let new = regrow(old, 2, from, to, row, pos)?;
                 *b = Some(new);
             }
+            Item::Kg(li) if self.kv_el.is_some() => return self.resize_groups(li, from, to),
             Item::Kg(li) => {
                 let s = &mut self.state[li];
                 let new = regrow(s.kg.as_ref().unwrap(), 1, from / 4, to / 4, 256, pos / 4)?;
@@ -182,7 +206,29 @@ impl Engine {
         Ok(())
     }
 
-    /// Elastic KV range `j` (0 K, 1 V, 2 indexer keys) of attention layer `li`: a new reservation for capacity `to`,
+    /// Elastic group-key range of attention layer `li` (Offload): a new reservation for capacity `to`, backed for the
+    /// positions backed now, the groups of rows [0, pos) copied.
+    fn resize_groups(&mut self, li: usize, from: usize, to: usize) -> Result<()> {
+        let a = self.state[..li].iter().filter(|s| s.kc.is_some()).count();
+        let t = self.kv_el.as_ref().unwrap().tokens.min(to);
+        let mut na = crate::cuda::VmmArena::reserve(self.cuda.dev, to / 4 * 256)?;
+        let want = (t / 4 * 256).div_ceil(na.gran) * na.gran + (64 << 20);
+        let (free, _) = self.cuda.mem_info()?;
+        if free < want {
+            self.slots_yield(want - free)?;
+        }
+        na.back(0, t / 4 * 256)?;
+        let keep = (self.kv_keep_rows().min(t).min(from) / 4) * 256;
+        let kv = self.kv_el.as_mut().unwrap();
+        crate::cuda::copy_d2d(na.ptr, kv.groups[a].ptr, keep)?;
+        let view = na.view();
+        // the old range is unmapped and freed here
+        kv.groups[a] = na;
+        self.state[li].kg = Some(view);
+        Ok(())
+    }
+
+    /// Elastic KV range `j` (0 K, 1 V) of attention layer `li`: a new reservation for capacity `to`,
     /// backed for the positions backed now, rows [0, pos) copied.
     fn resize_elastic(&mut self, li: usize, j: usize, blocks: usize, rb: usize, from: usize, to: usize) -> Result<()> {
         let a = self.state[..li].iter().filter(|s| s.kc.is_some()).count();
@@ -196,20 +242,20 @@ impl Engine {
         for k in 0..blocks {
             na.back(k * to * rb, t * rb)?;
         }
-        let keep = self.pos.min(t) * rb;
+        let keep = self.kv_keep_rows().min(t) * rb;
         let kv = self.kv_el.as_mut().unwrap();
-        let old = &kv.arenas[3 * a + j];
+        let old = &kv.arenas[2 * a + j];
         for k in 0..blocks {
             crate::cuda::copy_d2d(na.ptr + (k * to * rb) as u64, old.ptr + (k * from * rb) as u64, keep)?;
         }
         let view = na.view();
         // the old range is unmapped and freed here
-        kv.arenas[3 * a + j] = na;
+        kv.arenas[2 * a + j] = na;
         let s = &mut self.state[li];
-        match j {
-            0 => s.kc = Some(view),
-            1 => s.vc = Some(view),
-            _ => s.ik = Some(view),
+        if j == 0 {
+            s.kc = Some(view);
+        } else {
+            s.vc = Some(view);
         }
         Ok(())
     }

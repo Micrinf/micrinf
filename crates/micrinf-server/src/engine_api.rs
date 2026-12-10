@@ -214,11 +214,10 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         // a conversation beyond memory (SSD tier) makes the requests run one at a time for now
         "one_at_a_time": es.one_at_a_time.map(|o| serde_json::json!({"state": o, "reason": "ssd", "note": o.note()})),
     });
-    // Linux: the continuous batching counters, the hardware detected and the CUDA engine's load plan
+    // Linux: the hardware detected and the CUDA engine's load plan
     #[cfg(not(target_os = "macos"))]
     {
         let info = (st.info.engine == "metal").then(micrinf_engine::hw::info);
-        v["batch"] = json!(es.batch);
         v["hardware"] = info.as_ref().map_or(Value::Null, |i| i["hardware"].clone());
         v["plan"] = info.as_ref().and_then(|i| i.get("plan").cloned()).unwrap_or(Value::Null);
     }

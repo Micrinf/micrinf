@@ -2,6 +2,8 @@
 //! micrinf-cuda-gen: development driver of the CUDA engine (gen.rs). Linux only; elsewhere a stub that exits.
 #[cfg(target_os = "linux")]
 mod gen;
+#[cfg(target_os = "linux")]
+mod merged;
 
 #[cfg(target_os = "linux")]
 fn main() {

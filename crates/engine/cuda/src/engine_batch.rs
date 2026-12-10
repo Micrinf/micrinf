@@ -3,20 +3,20 @@
 //! its own position (continuous batching; the scheduler is the caller's).
 //!
 //! Every sequence lives in a slot of its own ([`Engine::batch_init`]): DeltaNet state, conv and PLE states (two each,
-//! alternating per token), the KV cache of the attention layers (K, V, indexer keys, group keys) for `slot_cap`
-//! positions, the n-gram context, and the response state of the penalties (presence bitmap, script-switch text state,
-//! banned tokens and the repetition guard: the engine's own fields, swapped in for the host-side updates, so the rules
-//! stay those of engine.rs / engine_guard.rs). A pass reads everything per row from device memory: the row parameters
-//! (position, keys, group), the state table (per layer [DeltaNet state, same, conv in, conv out], per attention layer
-//! [kc, vc, ik, kg] of the row's slot, PLE [in, out]) and the row's penalty words. One CUDA graph per row count is
-//! captured once and replayed whatever the slots and positions of the rows (the attention kernels take every row in
-//! one launch and pick the QSA selection per row from its parameters).
+//! alternating per token), the KV cache of the attention layers (K, V, group keys) for `slot_cap` positions and the
+//! ring of raw indexer keys (kv::IK_RING rows), the n-gram context, and the response state of the penalties (presence
+//! bitmap, script-switch text state, banned tokens and the repetition guard: the engine's own fields, swapped in for
+//! the host-side updates, so the rules stay those of engine.rs / engine_guard.rs). A pass reads everything per row
+//! from device memory: the row parameters (position, keys, group), the state table (per layer [DeltaNet state, same,
+//! conv in, conv out], per attention layer [kc, vc, ik, kg] of the row's slot, PLE [in, out]) and the row's penalty
+//! words. One CUDA graph per row count is captured once and replayed whatever the slots and positions of the rows (the
+//! attention kernels take every row in one launch and pick the QSA selection per row from its parameters).
 //!
 //! Per row the arithmetic is the single-stream decode step's: the dense projections run the R-row GEMV variants
 //! (weights read once for up to 16 rows; each row's sums in the one-row order), the routed experts one block per
 //! (row, expert) pair, attention / indexer / DeltaNet per row. So a sequence decoded in a batch gives the tokens of
 //! the single-stream path (the same kernels, the same summation order). Passes of MICRINF_BATCH_GEMM_MIN rows or more
-//! (default 4) run the dense projections as cuBLAS GEMMs on the prefill's fp16 weight copies instead (faster, the
+//! (default [`GEMM_MIN`] = 5: up to 4 rows stay bit-identical to single-stream decoding) run the dense projections as cuBLAS GEMMs on the prefill's fp16 weight copies instead (faster, the
 //! prefill's arithmetic: tokens may drift from the single-stream ones; docs/cuda.md).
 //!
 //! Prompts: [`Engine::seq_prefill`] runs the chunked prefill in the engine's own (single-stream) state, copied from
@@ -24,6 +24,22 @@
 //! single-stream state is scratch afterwards (call [`Engine::reset`] before using [`Engine::step`] again). MTP stays off
 //! in batched decoding.
 use super::*;
+
+/// Rows from which a batched or merged pass runs the dense projections as GEMMs (decision D5, as the Mac: up to 4
+/// rows are bit-identical to single-stream decode steps; from 5 rows the throughput of the GEMMs).
+pub const GEMM_MIN: usize = 5;
+
+/// [`GEMM_MIN`], or MICRINF_BATCH_GEMM_MIN (0: never).
+fn gemm_min() -> usize {
+    match std::env::var("MICRINF_BATCH_GEMM_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(m) => m,
+        None => GEMM_MIN,
+    }
+}
+
+#[path = "engine_multi.rs"]
+pub mod multi;
 
 /// Index of a sequence slot.
 pub type SeqId = usize;
@@ -49,7 +65,7 @@ pub(super) struct Resp {
 }
 
 impl Resp {
-    fn new(words: usize) -> Resp {
+    pub(super) fn new(words: usize) -> Resp {
         let mut pen_h = vec![0u32; PEN_HEAD + words];
         pen_h[1..PEN_HEAD].fill(u32::MAX);
         let mut guard = guard::Guard::new(words);
@@ -88,7 +104,7 @@ pub(super) struct Batch {
     pub(super) toks: DevBuf,
     pub(super) part: DevBuf,
     /// passes of at least this many rows run the dense projections as cuBLAS GEMMs on the fp16 copies
-    /// (MICRINF_BATCH_GEMM_MIN; default 4; 0 = never); their scratch rows
+    /// (MICRINF_BATCH_GEMM_MIN; default [`GEMM_MIN`]; 0 = never); their scratch rows
     pub(super) gemm_from: usize,
     pub(super) gt: DevBuf,
     pub(super) gup: DevBuf,
@@ -97,9 +113,18 @@ pub(super) struct Batch {
     /// MICRINF_BATCH_LM16_MIN, default 12, 0 = never)
     pub(super) lm16: Option<DevBuf>,
     pub(super) lm16_from: usize,
+    /// merged passes with drafts (engine_multi.rs): the pending pass of each sequence, its rows (first, count) in the
+    /// last pass, the GEMM threshold of such passes
+    mpend: Vec<Option<multi::MPend>>,
+    mlast: Vec<Option<(usize, usize)>>,
+    gemm_multi: usize,
 }
 
 impl Batch {
+    /// Sequence slots of their own (batch_init); none: the scratch of merged passes over the engine's sequences.
+    pub(super) fn has_slots(&self) -> bool {
+        !self.bufs.is_empty()
+    }
     fn scr_off(&self) -> usize {
         PEN_HEAD + self.vw
     }
@@ -124,7 +149,7 @@ pub fn slot_bytes(cfg: &Config, kv: KvCache, slot_cap: usize) -> usize {
     let lin = cfg.linear.iter().filter(|&&l| l).count();
     let attn = cfg.layers - lin;
     lin * (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4 + 2 * (cfg.conv_k - 1) * cd * 2)
-        + attn * (2 * 2 * slot_cap * kv.row_bytes() + slot_cap * 128 * 2 + slot_cap / 4 * 128 * 2)
+        + attn * (2 * 2 * slot_cap * kv.row_bytes() + crate::kv::IK_RING * 128 * 2 + slot_cap / 4 * 128 * 2)
         + 2 * 9 * HC * 2
 }
 
@@ -136,6 +161,9 @@ impl Engine {
             return Err(Error(
                 "batched decoding needs the Resident strategy (the Offload strategy is single-stream)".into(),
             ));
+        }
+        if self.kv_seqs() > 1 {
+            return Err(Error("batched decoding and the paged KV pool of several sequences exclude each other".into()));
         }
         let slot_cap = slot_cap.div_ceil(4) * 4;
         if slots == 0 || slot_cap == 0 || slot_cap > self.capacity {
@@ -185,7 +213,7 @@ impl Engine {
                     b.kv.push(Some([
                         DevBuf::zeroed(2 * slot_cap * row)?,
                         DevBuf::zeroed(2 * slot_cap * row)?,
-                        DevBuf::zeroed(slot_cap * 128 * 2)?,
+                        DevBuf::zeroed(crate::kv::IK_RING * 128 * 2)?,
                         DevBuf::zeroed(slot_cap / 4 * 128 * 2)?,
                     ]));
                 }
@@ -224,11 +252,7 @@ impl Engine {
             sc: DevBuf::zeroed(BM * slot_cap / 4 * 4)?,
             toks: DevBuf::zeroed(BM * B_TOKS * 4)?,
             part: DevBuf::zeroed(BM * 16 * SDPA_SPLITS * (2 + 256) * 4)?,
-            gemm_from: match std::env::var("MICRINF_BATCH_GEMM_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
-                Some(0) => usize::MAX,
-                Some(m) => m,
-                None => 4,
-            },
+            gemm_from: gemm_min(),
             gt: DevBuf::zeroed(BM * 512 * 2)?,
             gup: DevBuf::zeroed(BM * HC * 2)?,
             gy: DevBuf::zeroed(BM * H * 2)?,
@@ -238,7 +262,16 @@ impl Engine {
                 Some(m) => m,
                 None => 12,
             },
+            mpend: Vec::new(),
+            mlast: Vec::new(),
+            gemm_multi: multi::gemm_multi_from_env(),
         });
+        self.batch_lm16()?;
+        Ok(())
+    }
+
+    /// The fp16 copy of the 4-bit lm_head for GEMM passes of `lm16_from` rows or more (when the memory holds it).
+    fn batch_lm16(&mut self) -> Result<()> {
         let b = self.batch.as_mut().unwrap();
         if b.lm16_from <= BM && b.gemm_from <= BM && self.pf.is_some() {
             let n = self.vocab_a * H;
@@ -265,6 +298,91 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The scratch of merged passes over the engine's sequences (engine_seq.rs `multi_step`): a batch without slots
+    /// whose rows address caches of the engine's capacity. Kept until a resize or `batch_init`.
+    pub(super) fn merged_scratch(&mut self) -> Result<()> {
+        if self.batch.as_ref().is_some_and(|b| b.slot_cap == self.capacity && b.bufs.is_empty()) {
+            return Ok(());
+        }
+        if self.batch.as_ref().is_some_and(|b| !b.bufs.is_empty()) {
+            return Err(Error("merged passes and batch slots are exclusive".into()));
+        }
+        let cap = self.capacity;
+        let vw = self.vocab_a.div_ceil(32);
+        let rw = PEN_HEAD + vw + 1 + SCR_ROWS + vw + guard::GD_HEAD + vw;
+        let words_h = HostBuf::new(BM * rw * 4)?;
+        let latin: Vec<u32> = self.act.scr.to_vec()?;
+        let gd0 = guard::Guard::new(vw).words();
+        for r in 0..BM {
+            let w = words_h.slice::<u32>(r * rw * 4, rw);
+            w.fill(0);
+            w[1..PEN_HEAD].fill(u32::MAX);
+            let so = PEN_HEAD + vw;
+            w[so + 1 + SCR_ROWS..so + 1 + SCR_ROWS + vw].copy_from_slice(&latin[1 + SCR_ROWS..1 + SCR_ROWS + vw]);
+            w[so + 1 + SCR_ROWS + vw..].copy_from_slice(&gd0);
+        }
+        let words = DevBuf::new(BM * rw * 4)?;
+        self.cuda.stream.h2d(words.ptr, words_h.ptr, BM * rw * 4)?;
+        self.cuda.stream.sync()?;
+        self.batch = Some(Batch {
+            slot_cap: cap,
+            bufs: Vec::new(),
+            seqs: Vec::new(),
+            words,
+            words_h,
+            rw,
+            vw,
+            owner: [0; BM],
+            gen: 0,
+            iq: DevBuf::zeroed(BM * 512 * 2)?,
+            sc: DevBuf::zeroed(BM * cap / 4 * 4)?,
+            toks: DevBuf::zeroed(BM * B_TOKS * 4)?,
+            part: DevBuf::zeroed(BM * 16 * SDPA_SPLITS * (2 + 256) * 4)?,
+            gemm_from: gemm_min(),
+            gt: DevBuf::zeroed(BM * 512 * 2)?,
+            gup: DevBuf::zeroed(BM * HC * 2)?,
+            gy: DevBuf::zeroed(BM * H * 2)?,
+            lm16: None,
+            // the fp16 lm_head copy for GEMM passes of 12+ rows, as batch_init (MICRINF_BATCH_LM16_MIN; 0 = never)
+            lm16_from: match std::env::var("MICRINF_BATCH_LM16_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(0) => usize::MAX,
+                Some(m) => m,
+                None => 12,
+            },
+            mpend: Vec::new(),
+            mlast: Vec::new(),
+            gemm_multi: multi::gemm_multi_from_env(),
+        });
+        self.batch_lm16()
+    }
+
+    /// Drops the merged-pass scratch (its rows address caches of the old capacity).
+    pub(super) fn merged_scratch_drop(&mut self) {
+        if self.batch.as_ref().is_some_and(|b| b.bufs.is_empty()) {
+            self.batch = None;
+        }
+    }
+
+    /// The penalty words of row `r` of the next merged pass: the selected sequence's (the engine's own penalty
+    /// fields; their dirty flags stay for the single-stream buffers).
+    pub(super) fn words_from_selected(&mut self, r: usize) {
+        let b = self.batch.as_mut().unwrap();
+        let (rw, so, go) = (b.rw, b.scr_off(), b.gd_off());
+        let w = b.words_h.slice::<u32>(r * rw * 4, rw);
+        w[..PEN_HEAD + b.vw].copy_from_slice(&self.pen_h);
+        w[so..so + 1 + SCR_ROWS].copy_from_slice(&self.scr_h);
+        let (head, map, _, _) = self.guard.parts();
+        w[go..go + head.len()].copy_from_slice(head);
+        w[go + guard::GD_HEAD..go + guard::GD_HEAD + map.len()].copy_from_slice(map);
+        b.owner[r] = 0;
+    }
+
+    /// Uploads the penalty words of the first `n` rows (merged passes).
+    pub(super) fn words_upload(&mut self, n: usize) -> Result<()> {
+        let b = self.batch.as_ref().unwrap();
+        self.cuda.stream.h2d(b.words.ptr, b.words_h.ptr, n * b.rw * 4)
     }
 
     /// Sequence slots (0 before [`Engine::batch_init`]) and the positions of each.
@@ -318,7 +436,7 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    fn swap_resp(&mut self, r: &mut Resp) {
+    pub(super) fn swap_resp(&mut self, r: &mut Resp) {
         std::mem::swap(&mut self.pen_h, &mut r.pen_h);
         std::mem::swap(&mut self.pen_on, &mut r.pen_on);
         std::mem::swap(&mut self.pen_dirty, &mut r.pen_dirty);
@@ -377,7 +495,15 @@ impl Engine {
                 cp(kc.at((h * cap + a) * row), k[0].at((h * scap + a) * row), (b - a) * row)?;
                 cp(vc.at((h * cap + a) * row), k[1].at((h * scap + a) * row), (b - a) * row)?;
             }
-            cp(ik.at(a * 256), k[2].at(a * 256), (b - a) * 256)?;
+            // raw indexer keys: the ring rows of positions [a, b) (the last IK_RING of them)
+            let ring = crate::kv::IK_RING;
+            let mut t = a.max(b.saturating_sub(ring));
+            while t < b {
+                let r = t % ring;
+                let n = (ring - r).min(b - t);
+                cp(ik.at(r * 256), k[2].at(r * 256), n * 256)?;
+                t += n;
+            }
             let (g0, g1) = (a / 4, b / 4);
             if g1 > g0 {
                 cp(kg.at(g0 * 256), k[3].at(g0 * 256), (g1 - g0) * 256)?;
@@ -584,6 +710,12 @@ impl Engine {
             resp.pen_dirty = false;
             resp.scr_dirty = false;
             resp.guard.set_dirty(false);
+            // the dirty flags are clear now: another row holding this sequence's words is stale
+            for (x, o) in b.owner.iter_mut().enumerate() {
+                if x != r && *o == q.gen {
+                    *o = 0;
+                }
+            }
             b.owner[r] = q.gen;
             if changed {
                 lo = lo.min(r);
@@ -888,7 +1020,7 @@ impl Engine {
             [18, n as u32, 1],
             [64, 1, 1],
             0,
-            &PfAttnPrepP { a, p0: p0 as i32 },
+            &PfAttnPrepP { a, p0: p0 as i32, pt: 0 },
         )?;
         let g0 = (p0 + 3) / 4;
         let g1 = (p0 + n) / 4;
@@ -902,7 +1034,7 @@ impl Engine {
                 eps: self.cfg.eps,
                 tab: 0,
             };
-            self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32 })?;
+            self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32, pt: 0 })?;
         }
         let toks = b.toks.at(r0 * (KG * 4 + 4) * 4);
         if (p0 + n) / 4 > KG {
@@ -941,19 +1073,13 @@ impl Engine {
             cap: cap as i32,
             p0: p0 as i32,
             s: n as i32,
+            pt: 0,
+            ctx: 0,
         };
         // tensor-core attention, 2 rows per block (prefill_chunk's default)
         let r = 2usize;
-        let gw = (cap / 4).div_ceil(32);
         let small = self.cuda.max_smem < 160 * 1024;
-        let tk = if small { 32 } else { 64 };
-        let ta = 8 * r * 264 * 2
-            + 2 * tk * 264 * 2
-            + 8 * r * tk * 4
-            + 8 * r * (tk + 8) * 2
-            + 8 * r * 256 * 4
-            + 3 * 8 * r * 4;
-        let smem_r = (ta + r * gw * 4 + (KG * 4 + 4) * 4) as u32;
+        let smem_r = prefill::pf_attn_smem(cap, r, small) as u32;
         let name = match (small, q8) {
             (true, true) => "pf_attn_tc2s_q8",
             (true, false) => "pf_attn_tc2s_f16",

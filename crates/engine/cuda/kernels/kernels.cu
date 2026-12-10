@@ -876,8 +876,7 @@ __device__ __forceinline__ void delta_step_body(const DeltaP& p0)
 // (read once), the conv window in registers; row r reads its inputs at qkvz + r 12288, ba + r 64, writes o + r 4096
 // and its states to the slots of table row r (p.tab + r tstride: [state in, state out, conv in, conv out]; row 0's
 // state out is the current slot, updated in place). Per row exactly the arithmetic of delta_step.
-template <int R>
-__device__ __forceinline__ void delta_rows(const DeltaP& p, int tstride)
+__device__ __forceinline__ void delta_rows(const DeltaP& p, int tstride, int R)
 {
     constexpr int DK = 128, DV = 128, KD = 16 * DK, CD = 2 * KD + 32 * DV;
     const int h = blockIdx.x >> 2, qr = blockIdx.x & 3, hk = h >> 1;
@@ -1012,17 +1011,42 @@ struct DeltaRowsP
 KERNEL void __launch_bounds__(256) delta_rows_r2(DeltaRowsP p)
 {
     PDL_START();
-    delta_rows<2>(p.d, p.tstride);
+    delta_rows(p.d, p.tstride, 2);
 }
 KERNEL void __launch_bounds__(256) delta_rows_r3(DeltaRowsP p)
 {
     PDL_START();
-    delta_rows<3>(p.d, p.tstride);
+    delta_rows(p.d, p.tstride, 3);
 }
 KERNEL void __launch_bounds__(256) delta_rows_r4(DeltaRowsP p)
 {
     PDL_START();
-    delta_rows<4>(p.d, p.tstride);
+    delta_rows(p.d, p.tstride, 4);
+}
+
+// Merged passes with drafts (engine_multi.rs): the rows of a pass are grouped by sequence (a group's rows are
+// consecutive; prm row r: [5] = row index in its group, [6] = rows of the group). Block row r = blockIdx.y: the first
+// row of a group runs delta_rows over the group's rows (its own states from the table rows, row 0's state in place,
+// later rows into their scratch slots), the other rows return. Per row exactly the arithmetic of delta_step.
+struct DeltaMultiP
+{
+    DeltaP d;
+    const int* prm;
+    int tstride;
+};
+KERNEL void __launch_bounds__(256) delta_multi(DeltaMultiP p)
+{
+    PDL_START();
+    const int r = blockIdx.y;
+    const int* prm = p.prm + r * 8;
+    if (prm[5] != 0)
+        return;
+    DeltaP d = p.d;
+    d.qkvz += (size_t)r * 12288;
+    d.ba += (size_t)r * 64;
+    d.o += (size_t)r * 4096;
+    d.tab += (size_t)r * p.tstride;
+    delta_rows(d, p.tstride, prm[6]);
 }
 
 // Batched decode (rows of different sequences): delta_step for row r = blockIdx.y, each row with its own states (table
@@ -1041,7 +1065,7 @@ KERNEL void __launch_bounds__(256) delta_batch(DeltaRowsP p)
 // ====================================================================================================== attention
 // q / k norm + partial RoPE (first 64 of 256 dims, rotate-half, theta = rb = log2(base)) + KV append at pos = prm[0];
 // blocks 0..15: q heads -> q; 16, 17: kv heads -> cache rows (KQ > 0: INT8 with fp16 scales per KQ values);
-// block 16 also appends the indexer key qk[512 ..] -> ik[pos]. 64 threads per block.
+// block 16 also appends the indexer key qk[512 ..] -> ik[pos & (IK_RING - 1)] (a ring). 64 threads per block.
 struct AttnPrepP
 {
     const half* qg;
@@ -1155,8 +1179,9 @@ __device__ __forceinline__ void attn_prep(const AttnPrepP& p0)
             p.q[hh * HD + lid * 4 + i] = __float2half(o[i]);
         return;
     }
-    uint8_t* krow = p.kc + ((size_t)j * p.cap + pos) * ROW;
-    uint8_t* vrow = p.vc + ((size_t)j * p.cap + pos) * ROW;
+    const size_t pr = kv_row(kv_pt(p.prm), pos);
+    uint8_t* krow = p.kc + ((size_t)j * p.cap + pr) * ROW;
+    uint8_t* vrow = p.vc + ((size_t)j * p.cap + pr) * ROW;
     kv_put4<HD, KQ>(krow, lid, o);
     float vv[4];
 #pragma unroll
@@ -1166,7 +1191,7 @@ __device__ __forceinline__ void attn_prep(const AttnPrepP& p0)
     if (j == 0 && p.ik != nullptr)
     {
         for (int d = lid; d < ID; d += blockDim.x)
-            p.ik[(size_t)pos * ID + d] = p.qk[IH * ID + d];
+            p.ik[ik_row(pos) * ID + d] = p.qk[IH * ID + d]; // ring (IK_RING)
     }
 }
 KERNEL void __launch_bounds__(64) attn_prep_f16(AttnPrepP p)
@@ -1231,7 +1256,8 @@ KERNEL void __launch_bounds__(32) idx_q(IdxQP p)
     idx_q_body(p);
 }
 
-// indexer group key of group g = prm[2]: mean of its 4 keys, rms(k_layernorm), RoPE at 4 g (precise math) -> kg[g]
+// indexer group key of group g = prm[2]: mean of its 4 keys (ring rows of ik), rms(k_layernorm), RoPE at 4 g (precise
+// math) -> kg[g]
 struct IdxGroupP
 {
     const half* ik;
@@ -1255,6 +1281,7 @@ __device__ __forceinline__ void idx_group_key_body(IdxGroupP p)
     const int lid = threadIdx.x, g = p.prm[2];
     if (g < 0)
         return;
+    const int* pt = kv_pt(p.prm);
     float tx[4], acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -1262,7 +1289,7 @@ __device__ __forceinline__ void idx_group_key_body(IdxGroupP p)
         int d = lid * 4 + i;
         float t = 0.0f;
         for (int r = 0; r < 4; ++r)
-            t = __half2float(p.ik[(size_t)(g * 4 + r) * ID + d]) + t;
+            t = __half2float(p.ik[ik_row(g * 4 + r) * ID + d]) + t; // ring (IK_RING)
         tx[i] = __half2float(__float2half(t * 0.25f));
         acc += tx[i] * tx[i];
     }
@@ -1287,7 +1314,7 @@ __device__ __forceinline__ void idx_group_key_body(IdxGroupP p)
         }
         else
             r = normed[d];
-        p.kg[(size_t)g * ID + d] = __float2half(r);
+        p.kg[kv_grp(pt, g) * ID + d] = __float2half(r);
     }
 }
 KERNEL void __launch_bounds__(32) idx_group_key(IdxGroupP p)
@@ -1314,10 +1341,11 @@ __device__ __forceinline__ void idx_score_body(IdxScoreP p)
     const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (g >= p.prm[3])
         return;
+    const size_t gp = kv_grp(kv_pt(p.prm), g);
     float kgv[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-        kgv[j] = __half2float(p.kg[(size_t)g * 128 + lane * 4 + j]);
+        kgv[j] = __half2float(p.kg[gp * 128 + lane * 4 + j]);
     float tot = 0.0f;
 #pragma unroll
     for (int h = 0; h < 4; ++h)
@@ -1523,13 +1551,14 @@ __device__ __forceinline__ void sdpa_part(const SdpaP& p)
     const uint8_t* vc = p.tab != nullptr ? reinterpret_cast<const uint8_t*>(p.tab[1]) : p.vc;
     const uint8_t* kb = kc + (size_t)kvh * p.cap * ROW;
     const uint8_t* vb = vc + (size_t)kvh * p.cap * ROW;
+    const int* pt = kv_pt(p.prm);
     float m = -INFINITY, l = 0.0f, o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = k0 + warp; i < k1; i += 8)
     {
-        int pos = SPARSE ? p.toks[i] : i;
+        const size_t pos = kv_row(pt, SPARSE ? p.toks[i] : i);
         float kk[8], vv[8];
-        kv_get8<KQ>(kb + (size_t)pos * ROW, lane * 8, kk);
-        kv_get8<KQ>(vb + (size_t)pos * ROW, lane * 8, vv);
+        kv_get8<KQ>(kb + pos * ROW, lane * 8, kk);
+        kv_get8<KQ>(vb + pos * ROW, lane * 8, vv);
         float sc = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j)
@@ -2836,6 +2865,7 @@ KERNEL void __launch_bounds__(256) lm4_build(Lm4P p)
 // ====================================================================================================== prefill
 #include "prefill.cuh"
 #include "offload.cuh"
+#include "pages.cuh"
 
 // ====================================================================================================== sampling
 // logits of the lm_head candidates (after the penalty): vals[i] = logits[cand[i]] (f32), for sampling on the host

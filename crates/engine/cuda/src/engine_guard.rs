@@ -89,6 +89,18 @@ impl Guard {
         self.map_dirty = on;
     }
 
+    /// The head words with row `m`'s once flag and DRY list as row 0's (a merged pass's draft row m of a sequence,
+    /// whose penalty words are read as row 0: engine_multi.rs).
+    pub(super) fn head_as_row0(&self, m: usize) -> Vec<u32> {
+        let mut h = self.head.clone();
+        let m = m.min(ROWS - 1);
+        h[W_ONCE_ROWS] = self.head[W_ONCE_ROWS + m];
+        h[W_DRY_N] = self.head[W_DRY_N + m];
+        let e = 2 * MAX_ENTRIES;
+        h[W_DRY_E..W_DRY_E + e].copy_from_slice(&self.head[W_DRY_E + e * m..W_DRY_E + e * (m + 1)]);
+        h
+    }
+
     fn set_head(&mut self, i: usize, v: u32) {
         if self.head[i] != v {
             self.head[i] = v;

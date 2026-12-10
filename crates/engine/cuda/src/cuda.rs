@@ -43,6 +43,7 @@ api! {
     cuCtxSynchronize: fn();
     cuModuleLoadData: fn(*mut Handle, *const c_void);
     cuModuleGetFunction: fn(*mut Handle, Handle, *const c_char);
+    cuModuleGetGlobal_v2: fn(*mut CuDeviceptr, *mut usize, Handle, *const c_char);
     cuFuncSetAttribute: fn(Handle, c_int, c_int);
     cuLaunchKernel: fn(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut *mut c_void, *mut *mut c_void);
     cuLaunchKernelEx: fn(*const LaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void);
@@ -235,6 +236,15 @@ impl Cuda {
         cu!(cuFuncSetAttribute(f, FUNC_MAX_DYN_SMEM, self.max_smem - 8 * 1024)).ok();
         m.insert(name, f as usize);
         Ok(Func(f))
+    }
+
+    /// Device address and size of the module's `__device__` variable `name`.
+    pub fn global(&self, name: &str) -> Result<(CuDeviceptr, usize)> {
+        let c = CString::new(name).unwrap();
+        let (mut p, mut n) = (0, 0usize);
+        cu!(cuModuleGetGlobal_v2(&mut p, &mut n, self.module, c.as_ptr()))
+            .map_err(|e| Error(format!("device variable {name}: {e}")))?;
+        Ok((p, n))
     }
 
     pub fn sync(&self) -> Result<()> {

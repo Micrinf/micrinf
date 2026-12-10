@@ -26,10 +26,13 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 
 **파일 위치:** 모두 `~/.micrinf` 아래에 있습니다: `bin`, `lib`, `models`, `docker`(Docker 서버 상태), `claude-code.json`. Docker와 설치판이 같은 모델 폴더를 씁니다. 모델만 큰 디스크에 두려면 `MICRINF_MODELS_DIR`을 지정하세요. 네트워크·FUSE 파일 시스템이 아닌 로컬 디스크(ext4/xfs, NVMe 권장)를 쓰세요.
 
-**속도(답변):** Jetson Thor 약 83 tok/s(`--mtp 0` 약 65), `--max-batch auto`로 32개 동시 요청 시 합계 약 230 tok/s · RTX 3080 10 GB 약 60–80 tok/s.
+**속도(답변):** Jetson Thor 약 83 tok/s(`--mtp 0` 약 65), 동시 요청 4개 합계 약 95 tok/s, 32개 합계 약 215 tok/s · RTX 3080 10 GB 약 60–80 tok/s, 동시 요청 2개 합계 약 80 tok/s.
 
 **더 알아보기**
-- **서버 옵션:** `micrinf start -- --max-context 131072`, 여러 요청을 함께 처리하려면 `--max-batch auto`(Thor; 프롬프트 캐시 없음). Linux에서는 JSON 스키마 출력(`response_format`)을 아직 지원하지 않습니다. 0.2.0의 동시 요청(`--max-concurrency`), 디스크에 저장되는 대화, `--kv-tier ssd`는 아직 Mac 전용입니다(Linux는 0.1.2와 같음).
+- **동시 요청:** `--max-concurrency N`(Thor 기본 4, 최대 32, 요청마다 `--max-context`만큼의 문맥; RTX 기본 2: 번갈아 처리하며 128K 문맥 하나를 함께 씀, 합계 약 80 tok/s, `MICRINF_OFFLOAD_SEQS`로 바꾸기). Mac과 같은 스케줄러입니다: 우선순위(`x-micrinf-priority`), 긴 프롬프트를 읽는 중에도 짧은 질문이 먼저, 답변을 쓰는 동안 긴 프롬프트는 약 절반 속도로 읽기, `micrinf status`의 요청 목록. 함께 쓰는 답변이 4개까지면 한 요청씩 처리할 때와 토큰이 같고, 5개부터는 처리량을 위해 GEMM을 씁니다(`MICRINF_BATCH_GEMM_MIN=0`: 항상 같게). 예전 `--max-batch`는 이 옵션의 별칭입니다. 같은 내용으로 시작하는 요청(Claude Code의 서브에이전트 등)은 그 부분을 한 번만 읽고 메모리를 함께 씁니다.
+- **문맥:** `--max-context`(Thor 기본 262144, 1048576까지는 실험적: 1M 프롬프트를 읽는 데 약 15분, 그 뒤 답변 약 38 tok/s; RTX 131072). 재시작 없이 바꾸기: `micrinf context N`.
+- **대화 저장:** 다른 대화에 밀려난 대화는 디스크로 옮겨 두고, 서버를 끌 때 최근 대화를 `~/.micrinf/kvcache`(Docker는 `~/.micrinf/docker/kvcache`, 최대 4 GB)에 저장해 다시 켜도 처음부터 읽지 않습니다. 끄려면 `MICRINF_PERSIST_KV_GB=0`.
+- Linux에서는 JSON 스키마 출력(`response_format`)과 SSD 문맥(`--kv-tier ssd`)을 아직 지원하지 않습니다.
 - **환경 변수:** `MICRINF_HOME`(기본 `~/.micrinf`: 실행 파일·cuBLAS·모델·설정), `MICRINF_MODELS_DIR`(모델만 다른 디스크에), `MICRINF_SERVER`(다른 곳의 서버), `MICRINF_RESIDENCY=resident|offload`.
 - **문제 해결:** 서버가 시작할 때 드라이버·GPU·cuBLAS·메모리를 확인하고 해결 방법을 알려 줍니다. RTX에서 고정 메모리 오류는 `ulimit -l unlimited`(Docker는 compose가 설정). 다른 GPU용 빌드는 [docker/Dockerfile.cuda](../docker/Dockerfile.cuda)를 참고하세요.
 
@@ -57,9 +60,12 @@ On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (C
 
 **Where things live:** everything is under `~/.micrinf`: `bin`, `lib`, `models`, `docker` (the Docker server's state), `claude-code.json`. Docker and the native install share the model folder. `MICRINF_MODELS_DIR` puts the models on a bigger disk. Use a local disk (ext4/xfs, NVMe preferred), not a network or FUSE file system.
 
-**Speed (answers):** Jetson Thor about 83 tok/s (about 65 with `--mtp 0`), about 230 tok/s in total for 32 requests with `--max-batch auto` · RTX 3080 10 GB about 60–80 tok/s.
+**Speed (answers):** Jetson Thor about 83 tok/s (about 65 with `--mtp 0`), about 95 tok/s in total for 4 requests at once, about 215 for 32 · RTX 3080 10 GB about 60–80 tok/s, about 80 in total for 2 at once.
 
 **More**
-- **Serve options:** `micrinf start -- --max-context 131072`; `--max-batch auto` answers many requests together (Thor; no prompt cache). JSON-schema output (`response_format`) is not supported on Linux yet. The 0.2.0 additions (`--max-concurrency`, conversations kept on disk, `--kv-tier ssd`) are Mac-only for now; Linux works as in 0.1.2.
+- **Requests at once:** `--max-concurrency N` (Thor 4 by default, up to 32, each with `--max-context` tokens of context; RTX 2 by default: they take turns and share one 128K context, about 80 tok/s in total; `MICRINF_OFFLOAD_SEQS` changes it). The Mac's scheduler: priority (`x-micrinf-priority`), a short question goes ahead of a long prompt being read, a long prompt is read at about half speed beside answers being written, the requests in `micrinf status`. Up to 4 answers written together give the same tokens as one at a time; from 5 the passes use GEMMs for throughput (`MICRINF_BATCH_GEMM_MIN=0`: always identical). The former `--max-batch` is an alias of it. Requests that start with the same text (Claude Code's subagents) read that part once and share its memory.
+- **Context:** `--max-context` (Thor 262144 by default; up to 1048576, experimental: reading a 1M prompt takes about 15 minutes, then answers come at about 38 tok/s; RTX 131072). Change it without a restart: `micrinf context N`.
+- **Conversations kept on disk:** a conversation pushed out by others moves to the disk, and when the server stops the recent conversations are saved to `~/.micrinf/kvcache` (`~/.micrinf/docker/kvcache` with Docker; up to 4 GB), so a restart does not read them again. `MICRINF_PERSIST_KV_GB=0` turns it off.
+- JSON-schema output (`response_format`) and the SSD context (`--kv-tier ssd`) are not supported on Linux yet.
 - **Environment:** `MICRINF_HOME` (default `~/.micrinf`: binaries, cuBLAS, models, settings), `MICRINF_MODELS_DIR` (the models on another disk), `MICRINF_SERVER` (a server elsewhere), `MICRINF_RESIDENCY=resident|offload`.
 - **Troubleshooting:** the server checks the driver, GPU, cuBLAS and memory at start and says what to do. Pinned-memory errors on an RTX GPU: `ulimit -l unlimited` (compose sets it for Docker). Builds for other GPUs: see [docker/Dockerfile.cuda](../docker/Dockerfile.cuda).

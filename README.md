@@ -90,11 +90,12 @@
 |---|---|---|---|
 | 설치 | 앱 (brew · dmg) | Docker 서버 · 로컬 설치 | Docker 서버 · 로컬 설치 |
 | 실행 방식 | 필요한 부분만 메모리, 나머지는 SSD | 모든 expert를 통합 메모리에 | expert는 RAM, 필요한 것만 VRAM |
-| 답변 속도 | 약 50 tok/s | 약 83 tok/s | 약 60~80 tok/s |
-| 동시 요청 | 최대 4 (우선순위) | 최대 32 (합계 약 230 tok/s) | 1 |
-| 최대 문맥 | 288K (SSD로 1M) | 256K | 128K |
+| 답변 속도 (혼자) | 약 50 tok/s | 약 83 tok/s | 약 60~80 tok/s |
+| 동시 요청 | 최대 4 (합계 약 70 tok/s) | 기본 4 (합계 약 95 tok/s) · 최대 32 (합계 약 215 tok/s) | 2 (합계 약 80 tok/s) |
+| 최대 문맥 | 288K (SSD로 1M) | 256K (실험적으로 1M) | 128K |
+| 메모리 | 약 24 GB | 약 59 GB (통합 메모리) | VRAM 10 GB · RAM 약 19 GB |
 
-v0.2의 새 기능(동시 요청, SSD 문맥 등)은 Mac에 먼저 들어갔습니다.
+Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 저장되는 대화를 씁니다. SSD 문맥(메모리 초과)은 Mac 전용입니다.
 
 <details>
 <summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 4비트 모델 · 터미널 명령)</b></summary>
@@ -216,11 +217,12 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 |---|---|---|---|
 | Install | app (brew · dmg) | Docker server · local install | Docker server · local install |
 | How it runs | only what is needed in memory, the rest on the SSD | every expert in unified memory | experts in RAM, only those needed in VRAM |
-| Answer speed | about 50 tok/s | about 83 tok/s | about 60–80 tok/s |
-| Requests at once | up to 4 (by priority) | up to 32 (about 230 tok/s in total) | 1 |
-| Largest context | 288K (1M with the SSD) | 256K | 128K |
+| Answer speed (alone) | about 50 tok/s | about 83 tok/s | about 60–80 tok/s |
+| Requests at once | up to 4 (about 70 tok/s in total) | 4 by default (about 95 tok/s in total) · up to 32 (about 215 tok/s) | 2 (about 80 tok/s in total) |
+| Largest context | 288K (1M with the SSD) | 256K (1M, experimental) | 128K |
+| Memory | about 24 GB | about 59 GB (unified) | 10 GB of VRAM · about 19 GB of RAM |
 
-The v0.2 features (requests at once, SSD context and more) come to the Mac first.
+Linux has requests at once (by priority), shared prompts and conversations kept on disk too; the SSD context (beyond memory) is Mac-only.
 
 <details>
 <summary><b>Tips (first-launch warning · Claude Code · 4-bit model · terminal command)</b></summary>

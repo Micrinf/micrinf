@@ -21,10 +21,20 @@ pub const WORK_RESIDENT: u64 = 600_000_000;
 pub const VRAM_MARGIN: u64 = 700_000_000;
 /// Offload prefill staging (MICRINF_OFFLOAD_STAGING_MB default).
 pub const STAGING: u64 = 256 << 20;
-/// Contexts the default picks from (largest first).
-pub const CONTEXTS: [usize; 6] = [262144, 131072, 65536, 32768, 16384, 8192];
+/// Contexts the default and the "use --max-context N or less" hints pick from (largest first). The default never goes
+/// above [`AUTO_MAX_CONTEXT`]; larger contexts are asked for explicitly.
+pub const CONTEXTS: [usize; 8] = [1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192];
 /// The context when nothing limits it (brand default).
 pub const DEFAULT_CONTEXT: usize = 131072;
+/// Largest context a default picks (Resident on a large discrete GPU, unified memory).
+pub const AUTO_MAX_CONTEXT: usize = 262144;
+/// Unified memory (Jetson Thor): the default context when the memory holds it (else the largest of [`CONTEXTS`] that
+/// fits, at most this).
+pub const INTEGRATED_CONTEXT: usize = 262144;
+/// Largest context the engine takes (Qwen4's max_position_embeddings). Above [`AUTO_MAX_CONTEXT`] it is experimental:
+/// decode reads every pooled indexer key per step (~0.64 KB per token of context), prefill grows quadratically in the
+/// indexer scoring.
+pub const MAX_CONTEXT: usize = 1 << 20;
 /// Smallest slot pool per layer, in records of the store's mean size: the 8 experts of one token.
 pub const MIN_POOL_RECORDS: u64 = 8;
 /// Offload MTP default: on when the slot pool left after the MTP head holds at least this fraction of the store.
@@ -167,15 +177,55 @@ pub fn choose(gpu: &Gpu, free0: u64, s: &Sizes, r: &Request) -> Result<Plan, Str
             + pf_bytes(rows, ctx)
             + VRAM_MARGIN
     };
+    if r.capacity.is_some_and(|c| c > MAX_CONTEXT) {
+        return Err(format!(
+            "context {} is above the model's maximum of {MAX_CONTEXT} tokens: use --max-context {MAX_CONTEXT} or less",
+            r.capacity.unwrap_or(0)
+        ));
+    }
     // ------------------------------------------------------------------ unified memory (Jetson): always Resident
-    if gpu.integrated || r.residency == Some(false) {
-        let cap = r.capacity.unwrap_or(DEFAULT_CONTEXT);
-        let why = if gpu.integrated {
-            "integrated GPU (unified memory): every expert in device memory"
-        } else {
-            "MICRINF_RESIDENCY=resident"
+    if gpu.integrated {
+        // everything (store, dense, FP16 prefill copies, KV, MTP head) in the unified memory free now
+        let fits = |c: usize| resident_need(c, mtp_ok, true, r.prefill_rows) <= free0;
+        let fit = CONTEXTS.iter().copied().find(|&c| fits(c));
+        let cap = match r.capacity {
+            Some(c) if fits(c) => c,
+            Some(c) => {
+                return Err(format!(
+                    "{} of free unified memory cannot hold the model and the KV cache for {c} tokens ({} needed){}",
+                    gb(free0),
+                    gb(resident_need(c, mtp_ok, true, r.prefill_rows)),
+                    match fit {
+                        Some(x) => format!(": use --max-context {x} or less"),
+                        None => String::new(),
+                    }
+                ))
+            }
+            None => CONTEXTS.iter().copied().filter(|&c| c <= INTEGRATED_CONTEXT).find(|&c| fits(c)).unwrap_or(8192),
         };
-        let copies = gpu.integrated || resident_need(cap, mtp_ok, true, r.prefill_rows) <= free0;
+        let mut why = format!(
+            "integrated GPU (unified memory): every expert in device memory; KV for {cap} tokens {}",
+            gb(s.kv(r.kv, cap, mtp_ok))
+        );
+        if cap > AUTO_MAX_CONTEXT {
+            why += &format!(" (above {}K: experimental, slower prefill and decode)", AUTO_MAX_CONTEXT / 1024);
+        } else if r.capacity.is_none() && cap < INTEGRATED_CONTEXT {
+            why += &format!(" (reduced: {} of free memory)", gb(free0));
+        }
+        return Ok(Plan {
+            offload: false,
+            f16_copies: true,
+            mtp: mtp_ok,
+            capacity: cap,
+            pool: 0,
+            pf_rows: r.prefill_rows,
+            pf_max_rows: r.prefill_rows,
+            reason: why,
+        });
+    }
+    if r.residency == Some(false) {
+        let cap = r.capacity.unwrap_or(DEFAULT_CONTEXT);
+        let copies = resident_need(cap, mtp_ok, true, r.prefill_rows) <= free0;
         return Ok(Plan {
             offload: false,
             f16_copies: copies,
@@ -184,7 +234,7 @@ pub fn choose(gpu: &Gpu, free0: u64, s: &Sizes, r: &Request) -> Result<Plan, Str
             pool: 0,
             pf_rows: r.prefill_rows,
             pf_max_rows: r.prefill_rows,
-            reason: why.into(),
+            reason: "MICRINF_RESIDENCY=resident".into(),
         });
     }
     // ------------------------------------------------------------------ discrete GPU: Resident when everything fits
@@ -193,8 +243,8 @@ pub fn choose(gpu: &Gpu, free0: u64, s: &Sizes, r: &Request) -> Result<Plan, Str
     if r.residency.is_none() {
         let rows_opts: Vec<usize> = [r.prefill_rows, 2048, 1024].into_iter().filter(|&x| x <= r.prefill_rows).collect();
         let mut found = None;
-        if r.capacity.is_none() && resident_need(262144, mtp_ok, false, r.prefill_rows) <= free0 {
-            found = Some((262144, mtp_ok, r.prefill_rows));
+        if r.capacity.is_none() && resident_need(AUTO_MAX_CONTEXT, mtp_ok, false, r.prefill_rows) <= free0 {
+            found = Some((AUTO_MAX_CONTEXT, mtp_ok, r.prefill_rows));
         }
         let cap = r.capacity.unwrap_or(DEFAULT_CONTEXT);
         'search: for mtp in [mtp_ok, false] {
@@ -288,6 +338,7 @@ pub fn choose(gpu: &Gpu, free0: u64, s: &Sizes, r: &Request) -> Result<Plan, Str
             match CONTEXTS
                 .iter()
                 .copied()
+                .filter(|&c| c <= AUTO_MAX_CONTEXT)
                 .find(|&c| half(c))
                 .or_else(|| CONTEXTS.iter().copied().rev().find(|&c| full_ok(c)))
             {
@@ -508,9 +559,20 @@ mod tests {
         // 12 GB: MTP on
         let p = choose(&gpu(12.0), 12_100_000_000, &s, &req(None)).unwrap();
         assert!(p.offload && p.mtp, "{p:?}");
-        // 8 GB: smaller context
+        // 8 GB: 128K too since the raw indexer keys are a ring (64K before: KV 1.85 GB > half of the 3.3 GB pool)
         let p = choose(&gpu(8.0), 7_900_000_000, &s, &req(None)).unwrap();
+        assert!(p.offload && p.capacity == 131072, "{p:?}");
+        // 7 GB: smaller context
+        let p = choose(&gpu(7.0), 6_900_000_000, &s, &req(None)).unwrap();
         assert!(p.offload && p.capacity < 131072, "{p:?}");
+        // a 48 GB card: Resident, the default stays at 256K
+        let p = choose(&gpu(48.0), 47_500_000_000, &s, &req(None)).unwrap();
+        assert!(!p.offload && p.capacity == AUTO_MAX_CONTEXT, "{p:?}");
+        // a 24 GB card under Offload: the default never goes above 256K (half-pool rule alone would allow 512K)
+        let p = choose(&gpu(24.0), 23_500_000_000, &s, &req(None)).unwrap();
+        assert!(p.capacity <= AUTO_MAX_CONTEXT, "{p:?}");
+        // above the model's maximum: refused everywhere
+        assert!(choose(&gpu(48.0), 47_500_000_000, &s, &req(Some(MAX_CONTEXT + 2048))).is_err());
         // 4 GB: error
         assert!(choose(&gpu(4.0), 3_900_000_000, &s, &req(None)).is_err());
         // explicit context too large for 6 GB
@@ -519,6 +581,29 @@ mod tests {
         let mut g = gpu(128.0);
         g.integrated = true;
         assert!(!choose(&g, 100_000_000_000, &s, &req(Some(262144))).unwrap().offload);
+    }
+
+    /// Unified memory (Thor): 256K by default, up to 1M in RAM when asked for (experimental), refused when the free
+    /// memory cannot hold it (with the largest that fits as the hint).
+    #[test]
+    fn integrated_contexts() {
+        let s = d4p();
+        let mut g = gpu(128.0);
+        g.integrated = true;
+        let p = choose(&g, 84_000_000_000, &s, &req(None)).unwrap();
+        assert!(!p.offload && p.f16_copies && p.capacity == INTEGRATED_CONTEXT && p.mtp, "{p:?}");
+        for c in [294912, 524288, MAX_CONTEXT] {
+            let p = choose(&g, 84_000_000_000, &s, &req(Some(c))).unwrap();
+            assert!(p.capacity == c && p.reason.contains("experimental"), "{p:?}");
+        }
+        // 1M with MTP and the ring: 13.2 GB of KV
+        assert_eq!(s.kv(KvCache::Int8, MAX_CONTEXT, true), 13_220_446_208);
+        assert!(choose(&g, 84_000_000_000, &s, &req(Some(MAX_CONTEXT + 2048))).is_err());
+        // little free memory: a smaller default; an explicit context that does not fit names the largest that does
+        let p = choose(&g, 29_000_000_000, &s, &req(None)).unwrap();
+        assert!(p.capacity < INTEGRATED_CONTEXT && p.capacity >= 65536 && p.reason.contains("reduced"), "{p:?}");
+        let e = choose(&g, 29_000_000_000, &s, &req(Some(MAX_CONTEXT))).unwrap_err();
+        assert!(e.contains(&format!("--max-context {}", p.capacity)), "{e}");
     }
 
     #[test]
