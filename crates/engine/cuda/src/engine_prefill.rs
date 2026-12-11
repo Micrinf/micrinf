@@ -405,11 +405,8 @@ impl Engine {
                 read_embedding(&self.st, id as usize, &mut rows[r * H..(r + 1) * H])?;
             }
             if self.layers.iter().any(|l| l.ple.is_some()) {
-                let e = self.ngram.embed_batch(ids)?;
                 let ng = pf.inp_h.slice::<u16>(s * H * 2, s * H);
-                for (d, v) in ng.iter_mut().zip(e) {
-                    *d = f32_to_f16(v);
-                }
+                self.ngram.embed_batch_f16(ids, ng)?;
             }
             let st = &self.cuda.stream;
             st.h2d(b.emb_rows.ptr, pf.inp_h.ptr, s * H * 2)?;

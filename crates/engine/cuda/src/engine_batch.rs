@@ -835,12 +835,10 @@ impl Engine {
                 for (&(sid, ids), seg) in items.iter().zip(&segs) {
                     let mut ctx = std::mem::take(&mut self.batch.as_mut().unwrap().seq_mut(sid)?.ctx);
                     std::mem::swap(&mut self.ngram.ctx, &mut ctx);
-                    let e = self.ngram.embed_batch(ids);
+                    let e = self.ngram.embed_batch_f16(ids, &mut ng[seg.1 * H..(seg.1 + seg.2) * H]);
                     std::mem::swap(&mut self.ngram.ctx, &mut ctx);
                     self.batch.as_mut().unwrap().seq_mut(sid)?.ctx = ctx;
-                    for (d, v) in ng[seg.1 * H..(seg.1 + seg.2) * H].iter_mut().zip(e?) {
-                        *d = f32_to_f16(v);
-                    }
+                    e?;
                 }
             }
             let st = &self.cuda.stream;
