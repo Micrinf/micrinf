@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-11 21:35",
+  "updated_utc": "2026-12-11 22:05",
   "benchmarks": {
     "aime25": {
       "final": {
@@ -17,18 +17,18 @@
       "partial": {
         "task": "gpqa:diamond@n=3|0",
         "metric": "gpqa_pass@k:k=1",
-        "docs_done": 56,
+        "docs_done": 70,
         "docs_total": 198,
-        "samples_done": 168,
-        "mean_over_done": 0.8511904761904762,
-        "docs_redone_by_lighteval": 3,
-        "cache_hits": 62,
-        "cache_misses": 139
+        "samples_done": 210,
+        "mean_over_done": 0.861904761904762,
+        "docs_redone_by_lighteval": 4,
+        "cache_hits": 78,
+        "cache_misses": 124
       }
     },
     "lcb_v6": {
       "final": null
     }
   },
-  "server_requests_finished": 713
+  "server_requests_finished": 788
 }
