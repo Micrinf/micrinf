@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Linux (the CUDA engine) only.
+
+- **RTX 3080: about 6 % faster answers.** The experts kept in VRAM now follow which ones are actually used: 6-bit experts
+  are 12 % of the 3.8bit model's records but carry 35 % of the traffic, and they used to get slots by count. The split of
+  work between the CPU and the GPU also uses measured CPU times per expert format instead of their sizes. Teacher-forced
+  decode on an RTX 3080: 84.5 to 89.8 tok/s; the first token of an 8K / 16K prompt 4.90 / 9.83 s to 4.77 / 9.64 s; KL
+  against BF16 unchanged within noise. `MICRINF_OFFLOAD_REBALANCE=0` keeps the old split.
+- **Faster prompt reading with the 6-bit n-gram table:** the rows of a prompt chunk are decoded on several threads
+  (identical results).
+
 ## 0.2.3 - 2026-12-11
 
 Linux (the CUDA engine) only; the Mac app and engine are as in 0.2.2.
