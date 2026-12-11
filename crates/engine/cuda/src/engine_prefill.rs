@@ -598,8 +598,9 @@ impl Engine {
         let pt = self.kv_pt();
         let p = PfAttnPrepP { a, p0: p0 as i32, pt };
         self.k(if q8 { "pf_attn_prep_q8" } else { "pf_attn_prep_f16" }, [18, s as u32, 1], [64, 1, 1], 0, &p)?;
-        // indexer group keys of the groups completed in this chunk
-        let g0 = (p0 + 3) / 4;
+        // indexer group keys of the groups completed in this chunk: from the group holding row p0 (a chunk that starts
+        // inside a group completes it; its earlier rows are in the indexer key ring), as Metal's prefill (pos / 4)
+        let g0 = p0 / 4;
         let g1 = (p0 + s) / 4;
         if g1 > g0 {
             let a = IdxGroupP {

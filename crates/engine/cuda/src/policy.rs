@@ -102,9 +102,11 @@ impl Sizes {
         if let Ok(m) = std::fs::metadata(model_dir.join("mtp").join("mtp-int8.safetensors")) {
             s.mtp_head = m.len() + 150_000_000;
         }
-        let res = model_dir.join("ngram-tiers").join("resident.bin");
-        s.ngram_resident = std::fs::metadata(&res).map(|m| m.len()).unwrap_or(0);
-        s.ngram_full = cfg.shards.iter().map(|sh| sh.rows as u64 * sh.dim as u64).sum();
+        // the table the engine will read (ngram-trellis/ when present, else ngram-fp8/ + ngram-tiers/)
+        if let Ok(ng) = crate::ngram::Store::locate(&cfg, model_dir) {
+            s.ngram_resident = std::fs::metadata(ng.resident_path()).map(|m| m.len()).unwrap_or(0);
+            s.ngram_full = ng.full_bytes();
+        }
         Ok(s)
     }
 

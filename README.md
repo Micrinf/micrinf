@@ -95,7 +95,28 @@
 | 최대 문맥 | 288K (SSD로 1M) | 256K (실험적으로 1M) | 128K |
 | 메모리 | 약 24 GB | 약 59 GB (통합 메모리) | VRAM 10 GB · RAM 약 19 GB |
 
-Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 저장되는 대화를 씁니다. SSD 문맥(메모리 초과)은 Mac 전용입니다.
+Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 저장되는 대화를 씁니다. RTX 3080에서도 같은 내용으로 시작하는 요청은 그 부분을 함께 씁니다(같은 20K 프롬프트의 두 번째 요청이 0.75초 만에 시작). SSD 문맥(메모리 초과)은 Mac 전용입니다.
+
+### 다른 방법과 비교
+
+| Mac (같은 M5 MacBook Air 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
+|---|---|---|
+| 답변 속도 | 33 tok/s (MTP 41) | **약 50 tok/s** |
+| 첫 토큰 2K / 20K | 5.5초 / 60초 | **2.0초 / 19초** |
+| 크기 (n-gram 제외, MTP 포함) | 20.5 GB | 20.9 GB |
+
+| RTX 3080 10 GB + RAM 32 GB | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
+|---|---|---|---|---|
+| 크기 (n-gram·MTP 제외) | 11.5 GB | 15.3 GB | 22.6 GB | 20.0 GB |
+| 답변 속도 | 73–79 tok/s | 34–49 tok/s | 20–22 tok/s | **75–79 tok/s** |
+| 첫 토큰 8K / 16K | 7.9초 / 15.8초 | 23.2초 / 45.0초 | 45.5초 / 89.1초 | **4.9초 / 9.3초** |
+| 원본과의 차이 KL (한국어 / 영어 / 코드) | 0.92 / 0.34 / 0.15 | 0.31 / 0.24 / 0.068 | 0.098 / 0.032 / 0.018 | **0.057 / 0.029 / 0.012** |
+| GSM8K (100문항) | 90 % | 89 % | 96 % | 95 % |
+| KMMLU-Pro (100문항) | 60 % | 63 % | 67 % | 62 % |
+| 한국어 답의 한자 (6개 질문) | 69자 | 34자 | 44자 | **0자** |
+
+- 모두 RTX 3080에서 같은 프롬프트·같은 문항으로 MTP 없이, 생각 끔으로 측정했습니다. Strata는 v0.2.29의 기본 설정입니다. 100문항은 ±5 %p 정도의 오차가 있습니다.
+- KL은 원본(BF16)과의 다음 토큰 분포 차이로, 낮을수록 원본에 가깝습니다(한국어·영어·코드 문서 12개, 같은 문서와 같은 기준).
 
 <details>
 <summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 4비트 모델 · 터미널 명령)</b></summary>
@@ -222,7 +243,28 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 | Largest context | 288K (1M with the SSD) | 256K (1M, experimental) | 128K |
 | Memory | about 24 GB | about 59 GB (unified) | 10 GB of VRAM · about 19 GB of RAM |
 
-Linux has requests at once (by priority), shared prompts and conversations kept on disk too; the SSD context (beyond memory) is Mac-only.
+Linux has requests at once (by priority), shared prompts and conversations kept on disk too; on an RTX 3080, requests that start with the same text share that part as well (the second request with the same 20K-token prompt starts after 0.75 s). The SSD context (beyond memory) is Mac-only.
+
+### Compared with other ways to run it
+
+| Mac (the same M5 MacBook Air, 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
+|---|---|---|
+| Answer speed | 33 tok/s (MTP 41) | **about 50 tok/s** |
+| First token at 2K / 20K | 5.5 s / 60 s | **2.0 s / 19 s** |
+| Size (without the n-gram table, with MTP) | 20.5 GB | 20.9 GB |
+
+| RTX 3080 10 GB + 32 GB of RAM | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
+|---|---|---|---|---|
+| Size (without the n-gram table and MTP) | 11.5 GB | 15.3 GB | 22.6 GB | 20.0 GB |
+| Answer speed | 73–79 tok/s | 34–49 tok/s | 20–22 tok/s | **75–79 tok/s** |
+| First token at 8K / 16K | 7.9 s / 15.8 s | 23.2 s / 45.0 s | 45.5 s / 89.1 s | **4.9 s / 9.3 s** |
+| KL against the original (Korean / English / code) | 0.92 / 0.34 / 0.15 | 0.31 / 0.24 / 0.068 | 0.098 / 0.032 / 0.018 | **0.057 / 0.029 / 0.012** |
+| GSM8K (100 questions) | 90 % | 89 % | 96 % | 95 % |
+| KMMLU-Pro (100 questions) | 60 % | 63 % | 67 % | 62 % |
+| Hanja in Korean answers (6 prompts) | 69 | 34 | 44 | **0** |
+
+- All on an RTX 3080 with the same prompts and questions, without MTP, thinking off; Strata v0.2.29 with its defaults. 100 questions carry about ±5 points of noise.
+- KL is the difference from the original (BF16) next-token distribution, lower is closer (12 Korean, English and code documents, the same for all).
 
 <details>
 <summary><b>Tips (first-launch warning · Claude Code · 4-bit model · terminal command)</b></summary>

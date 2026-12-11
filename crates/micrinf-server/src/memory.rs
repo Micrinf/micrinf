@@ -80,8 +80,12 @@ impl Files {
             dense: size("dense-remote.safetensors", d.dense),
             lm4: size("lm_head-q4.bin", d.lm4),
             mtp: size("mtp/mtp-int8.safetensors", d.mtp),
-            ngram_resident: size("ngram-tiers/resident.bin", 400_000_000)
-                + size("ngram-tiers/resident-ids.npy", 12_500_128),
+            ngram_resident: {
+                // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
+                let t =
+                    if model_dir.join("ngram-trellis/format.json").exists() { "ngram-trellis" } else { "ngram-tiers" };
+                size(&format!("{t}/resident.bin"), 400_000_000) + size(&format!("{t}/resident-ids.npy"), 12_500_128)
+            },
         }
     }
 }

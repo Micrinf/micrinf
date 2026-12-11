@@ -741,7 +741,9 @@ impl Engine {
         eprintln!("{}", store::format_counts(&fmt_counts));
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
         let lm8 = q("lm_head")?;
-        let ngram = NGram::new(&cfg, &wd.join("ngram-fp8"), &wd.join("ngram-tiers"), &mut plan)?;
+        let ng_store = crate::ngram::Store::locate(&cfg, &wd)?;
+        let ng_resident = ng_store.resident_path();
+        let ngram = NGram::new(&cfg, ng_store, &mut plan)?;
         let mtp_path = wd.join("mtp").join("mtp-int8.safetensors");
         let mtp_load = match o.mtp {
             0 => None,
@@ -759,10 +761,11 @@ impl Engine {
         let threads = std::env::var("MICRINF_LOAD_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let (bytes, secs) = plan.run(&cuda, threads)?;
         // the files just read are in device memory / RAM now: their pages need not stay in the page cache
-        for f in [dense_path.clone(), wd.join("ngram-tiers").join("resident.bin"), mtp_path.clone()]
-            .iter()
-            .chain(if offload { None } else { Some(&efile_path) })
-        {
+        for f in [dense_path.clone(), ng_resident, mtp_path.clone()].iter().chain(if offload {
+            None
+        } else {
+            Some(&efile_path)
+        }) {
             if let Ok(fh) = std::fs::File::open(f) {
                 crate::ngram::drop_cache(&fh, 0, 0);
             }
@@ -1457,23 +1460,17 @@ impl Engine {
     }
 
     /// Context reset: the KV backing shrinks to one step and the expert slots grow back to their planned counts (with
-    /// several sequences: as far as the free VRAM allows, the other sequences keep their backing).
+    /// several sequences: as far as the free VRAM allows, the other sequences keep their backing). With the paged
+    /// pool: the backing shrinks to the highest page still mapped ([`Engine::kv_trim`]).
     fn kv_reclaim(&mut self) -> Result<()> {
-        let Some(kv) = self.kv_el.as_mut() else { return Ok(()) };
+        if self.kvp.is_some() {
+            return self.kv_trim();
+        }
+        let Some(kv) = self.kv_el.as_ref() else { return Ok(()) };
         if kv.tokens <= KV_STEP {
             return Ok(());
         }
-        self.cuda.stream.sync()?;
-        let row = self.kv.row_bytes();
-        let cap = self.capacity;
-        for a in kv.arenas.iter_mut() {
-            a.trim_range(KV_STEP * row, cap * row - KV_STEP * row)?;
-            a.trim_range(cap * row + KV_STEP * row, a.len)?;
-        }
-        for g in kv.groups.iter_mut() {
-            g.trim_range(KV_STEP / 4 * 256, g.len)?;
-        }
-        kv.tokens = KV_STEP;
+        self.kv_unback_from(KV_STEP)?;
         if self.seqs() > 1 {
             return self.slots_regrow();
         }
@@ -1489,6 +1486,52 @@ impl Engine {
             off.yielded = 0;
         }
         Ok(())
+    }
+
+    /// Device bytes backing the elastic KV ranges of every sequence (the selected one's and the parked ones'; 0 without
+    /// elastic KV).
+    pub fn kv_backed_bytes(&self) -> usize {
+        let b = |k: &KvElastic| k.arenas.iter().chain(k.groups.iter()).map(|a| a.backed_bytes()).sum::<usize>();
+        self.kv_el.as_ref().map_or(0, b)
+            + self.seqs.parked.iter().flatten().filter_map(|p| p.kv_el.as_ref()).map(b).sum::<usize>()
+    }
+
+    /// Elastic KV: releases the backing of the rows [tokens, capacity) of every K / V / group-key range (a multiple
+    /// of KV_STEP, at least one step).
+    fn kv_unback_from(&mut self, tokens: usize) -> Result<()> {
+        let Some(kv) = self.kv_el.as_mut() else { return Ok(()) };
+        let cap = self.kv_cap;
+        let t = tokens.max(KV_STEP).min(cap);
+        if t >= kv.tokens {
+            return Ok(());
+        }
+        self.cuda.stream.sync()?;
+        let row = self.kv.row_bytes();
+        for a in kv.arenas.iter_mut() {
+            a.trim_range(t * row, cap * row - t * row)?;
+            a.trim_range(cap * row + t * row, a.len)?;
+        }
+        for g in kv.groups.iter_mut() {
+            g.trim_range(t / 4 * 256, g.len)?;
+        }
+        kv.tokens = t;
+        Ok(())
+    }
+
+    /// Elastic KV under the paged pool (Offload): the backing shrinks to the KV_STEP above the highest page any
+    /// sequence still maps (the free list hands out the lowest pages first, so the pages in use stay low), and the
+    /// expert slots take the VRAM back as far as it is free.
+    pub(super) fn kv_trim(&mut self) -> Result<()> {
+        if self.kv_el.is_none() {
+            return Ok(());
+        }
+        let Some(hi) = self.kv_pages_live_hi() else { return Ok(()) };
+        let t = (hi * KV_PAGE).div_ceil(KV_STEP) * KV_STEP;
+        if t >= self.kv_el.as_ref().map_or(0, |k| k.tokens) {
+            return Ok(());
+        }
+        self.kv_unback_from(t)?;
+        self.slots_regrow()
     }
 
     /// Offload counters since the start (MICRINF_OFFLOAD_STATS=1): passes, routed pairs, CPU pairs, PCIe reads
@@ -2894,7 +2937,11 @@ impl Engine {
         self.spec = None;
         self.ngram.ctx.clear();
         self.drop_swap();
-        if !pooled {
+        if self.kv_el.is_some() && self.kv_seqs() > 1 {
+            // Offload, paged pool: the empty context's pages go back to the pool and the backing above the pages still
+            // in use to the expert slots (pages shared with another sequence stay its; the next writes map pages again)
+            self.kv_release();
+        } else if !pooled {
             let _ = self.kv_reclaim();
         }
         if let Some(m) = self.mtp.as_mut() {

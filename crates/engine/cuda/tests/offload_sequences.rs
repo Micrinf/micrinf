@@ -7,7 +7,13 @@
 //!   Prefill units without a row limit take the largest chunk under Offload (`Engine::prefill_unit_rows`), so their
 //!   chunk boundaries and numerics are those of a prompt run alone; units with a limit (raised to the Offload floor)
 //!   cut the prompt elsewhere and are reported only;
-//! - the pool is shared: a reservation past one capacity in all is refused, a release frees the sequence's rows.
+//! - the pool is shared: a reservation past one capacity in all is refused, a release frees the sequence's rows;
+//! - a shared prompt (`shared_prefix_under_offload`): sequence 1 takes sequence 0's ~20K-token prefix from a light
+//!   checkpoint (KvSource::Seq) and replies to its own question; both replies equal running each prompt alone. With
+//!   the paged pool (default) the prefix pages are shared: the first token comes after the question's prefill only,
+//!   and the elastic backing holds the prefix once, in a pool of one capacity that could not hold two copies;
+//!   MICRINF_KV_PAGED=0 (a region per sequence, the capacity doubled) copies the rows. Time to first token and the
+//!   backed KV bytes are reported for both, and the paged backing shrinks back after the releases.
 //!
 //! Exactness: under Offload a pass computes part of its expert misses on the CPU, and which ones depends on the slots'
 //! contents (the history of every sequence), so replies are compared exactly only with MICRINF_OFFLOAD_CPU_EXPERTS=0
@@ -16,7 +22,7 @@
 //!   MICRINF_OFFLOAD_CPU_EXPERTS=0 MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda \
 //!     --test offload_sequences -- --nocapture
 #![cfg(target_os = "linux")]
-use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, Quota, RunOut, Sampling};
+use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, KvSource, Quota, RunOut, Sampling};
 use micrinf_engine_cuda::engine::EngineOpts;
 
 /// One engine at a time: each test loads the model (an Offload engine pins most of the host's RAM), and the test
@@ -215,4 +221,124 @@ fn offload_replies_do_not_depend_on_history() {
         assert_eq!(a1, b1, "turn 1 after another conversation");
         assert_eq!(a2, b2, "turn 2 after another conversation");
     }
+}
+
+/// A greedy generation started on the selected sequence `seq` (with checkpoints `cps`) run to its end: the tokens, the
+/// seconds to the first token and in all.
+fn timed(
+    b: &mut CudaBackend,
+    seq: usize,
+    from: From,
+    ids: &[u32],
+    n: u32,
+    cps: Vec<(usize, String)>,
+) -> (Vec<u32>, f64, f64) {
+    let t0 = std::time::Instant::now();
+    b.start(from, ids, n, &greedy(), cps).unwrap();
+    let mut out = Vec::new();
+    let mut first = None;
+    loop {
+        let r = b
+            .run(seq, Quota::default(), &mut |ev| {
+                if let GenEvent::Token(t) = ev {
+                    first.get_or_insert_with(|| t0.elapsed().as_secs_f64());
+                    out.push(t)
+                }
+            })
+            .unwrap();
+        if !matches!(r, RunOut::Yield) {
+            break;
+        }
+    }
+    (out, first.unwrap_or(0.0), t0.elapsed().as_secs_f64())
+}
+
+#[test]
+fn shared_prefix_under_offload() {
+    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL") else {
+        eprintln!("MICRINF_TEST_MODEL not set: skipped");
+        return;
+    };
+    let _one = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let exact = std::env::var("MICRINF_OFFLOAD_CPU_EXPERTS").as_deref() == Ok("0");
+    let pre: usize = std::env::var("MICRINF_P2_PREFIX").ok().and_then(|v| v.parse().ok()).unwrap_or(20000);
+    // the prefix ends inside a page (16) and an indexer group (4)
+    let p = prompt(pre + 9, 4);
+    let qa = prompt(700, 5);
+    let qb = prompt(900, 6);
+    let n = 32u32;
+    let cat = |q: &[u32]| [p.as_slice(), q].concat();
+    for paged in [true, false] {
+        std::env::set_var("MICRINF_KV_PAGED", if paged { "1" } else { "0" });
+        let mode = if paged { "paged pool (shared pages)" } else { "regions (copied rows)" };
+        let mut o = EngineOpts::new(std::path::PathBuf::from(&model));
+        // (regions copy the prefix: the one shared capacity must hold it twice)
+        o.capacity = if paged { (pre + 4096).div_ceil(4096) * 4096 } else { (2 * pre + 8192).div_ceil(4096) * 4096 };
+        o.seqs = 2;
+        o.mtp = 0;
+        let mut b = CudaBackend::spawn(o).unwrap();
+        assert_eq!(b.seqs(), 2);
+        let start = b.pool().unwrap().backed_bytes;
+        // alone, on sequence 0: P + A and P + B (each prefill cut at the end of P, as the shared run's)
+        b.select(0).unwrap();
+        b.reset().unwrap();
+        let (want_a, _, _) = timed(&mut b, 0, From::Live, &cat(&qa), n, vec![(p.len(), "alone-a".into())]);
+        b.reset().unwrap();
+        let (want_b, ttft_alone, _) = timed(&mut b, 0, From::Live, &cat(&qb), n, vec![(p.len(), "alone-b".into())]);
+        b.reset().unwrap();
+        // shared: sequence 0 reads P + A (a checkpoint at the end of P), sequence 1 takes P from it and asks B
+        let (got_a, _, _) = timed(&mut b, 0, From::Live, &cat(&qa), n, vec![(p.len(), "p".into())]);
+        let one = b.pool().unwrap();
+        b.select(1).unwrap();
+        b.reset().unwrap();
+        let t0 = std::time::Instant::now();
+        b.load_checkpoint("p", KvSource::Seq(0)).unwrap();
+        let load = t0.elapsed().as_secs_f64();
+        let (got_b, ttft, _) = timed(&mut b, 1, From::Live, &qb, n, Vec::new());
+        let two = b.pool().unwrap();
+        eprintln!(
+            "{mode}: prefix {} tokens; sequence 1's first token after {:.2} s (prefix taken in {:.1} ms; alone, P + B: {:.2} s); \
+             KV backed {:.3} GB with sequence 0 alone, {:.3} GB with both ({} rows shared); start {:.3} GB",
+            p.len(),
+            load + ttft,
+            load * 1e3,
+            ttft_alone,
+            one.backed_bytes as f64 / 1e9,
+            two.backed_bytes as f64 / 1e9,
+            two.shared_rows,
+            start as f64 / 1e9
+        );
+        if exact {
+            assert_eq!(got_a, want_a, "sequence 0 (the source), {mode}");
+            assert_eq!(got_b, want_b, "sequence 1 (the borrower), {mode}");
+        } else {
+            eprintln!(
+                "{mode}: leading tokens equal to the alone runs: {} and {} of {n}",
+                agree(&got_a, &want_a),
+                agree(&got_b, &want_b)
+            );
+        }
+        if paged {
+            assert!(two.shared_rows >= p.len() / 16 * 16, "prefix pages not shared: {two:?}");
+            assert!(load + ttft < 0.5 * ttft_alone, "shared prefix: first token after {:.2} s", load + ttft);
+            // the prefix is backed once: both sequences hold little more than sequence 0 alone
+            assert!(
+                two.backed_bytes < one.backed_bytes + (one.backed_bytes - start) / 2,
+                "prefix backed twice: {two:?} vs {one:?}"
+            );
+        }
+        // releasing both gives the backing back
+        for q in [1, 0] {
+            b.select(q).unwrap();
+            b.release().unwrap();
+        }
+        let end = b.pool().unwrap();
+        eprintln!("{mode}: after both releases KV backed {:.3} GB, pool {:?}", end.backed_bytes as f64 / 1e9, end.seqs);
+        if paged {
+            // (regions: each allocated sequence keeps one KV step backed)
+            assert!(end.backed_bytes <= start, "backing kept after the releases: {} > {start}", end.backed_bytes);
+        }
+        drop(b);
+    }
+    std::env::remove_var("MICRINF_KV_PAGED");
 }
