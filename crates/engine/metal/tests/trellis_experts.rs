@@ -460,3 +460,248 @@ fn trellis_formats_against_cpu_decode() {
         eprintln!("{name}: {} records bit-exact ({})", experts.len(), fmts.join(", "));
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Output hashes on a mixed layer: the exact bits every routed-expert kernel produces on random inputs, pinned by
+// constants (taken from the kernels before the trellis format table refactor), so that a change of the bank layout,
+// the per-expert map or the kernels' format dispatch that is not bit-identical fails here.
+
+/// FNV-1a 64 of the fp16 / i32 words
+fn fnv<T: Copy + Into<i64>>(v: &[T]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in v {
+        for b in (x.into() as u64).to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Record bytes of the non-trellis formats (FP16 0, INT8 1, INT4 4): the trellis kernels must skip these experts.
+const SPECIAL_RECORDS: [(i32, usize); 3] = [(0, 6291456), (1, 3194880), (4, 1769472)];
+
+/// Synthetic layer 3: three experts of every trellis format at scattered ids, plus one record of each non-trellis
+/// format. Returns the bank, the trellis expert ids and the special ids.
+fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>) {
+    let mut r = Rng(77);
+    let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1i8 } else { -1 }).collect::<Vec<_>>();
+    let (gsign, dsign) = (sgn(&mut r, 2048), sgn(&mut r, 512));
+    let path = std::env::temp_dir().join(format!("micrinf-trellis-mixed-{}.bin", std::process::id()));
+    let mut f = File::create(&path).unwrap();
+    let (mut index, mut off) = (Vec::new(), 0u64);
+    let mut add = |f: &mut File, e: i32, format: i32, rec: &[u8]| {
+        let size = rec.len() as u64;
+        f.write_all(rec).unwrap();
+        let pad = size.next_multiple_of(4096) - size;
+        f.write_all(&vec![0u8; pad as usize]).unwrap();
+        index.push(IndexEntry { layer: 3, expert: e, format, offset: off, size });
+        off += size + pad;
+    };
+    let tr: Vec<i32> = (0..12).map(|j| (j * 37 + 5) % 256).collect();
+    let sp = vec![0, 100, 255];
+    for (j, &e) in tr.iter().enumerate() {
+        let format = TRELLIS_FORMATS[j % 4];
+        add(&mut f, e, format, &random_record(&mut r, format, &gsign, &dsign));
+    }
+    for (&e, (format, size)) in sp.iter().zip(SPECIAL_RECORDS) {
+        add(&mut f, e, format, &vec![0x5Au8; size]);
+    }
+    drop(f);
+    let bank = load_layer_bank(gpu, &index, &File::open(&path).unwrap(), 3).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    (bank, tr, sp)
+}
+
+fn rand_h16(r: &mut Rng, n: usize) -> Vec<u16> {
+    (0..n).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect()
+}
+
+/// kExpA arguments: inputs x, xh, idx, the bank (gate/up), output h
+fn exp_a_args<'a>(
+    bk: &'a LayerBank,
+    q: &'a (Buffer, Buffer),
+    xh: &'a Buffer,
+    idx: &'a Buffer,
+    h: &'a Buffer,
+) -> Vec<Arg<'a>> {
+    let mut v = vec![Arg::from(xh), Arg::from(xh), Arg::from(idx)];
+    v.extend(bank_args(bk, &q.0, &q.1, true));
+    v.push(Arg::from(h));
+    v
+}
+
+/// kExpB arguments: inputs h, sdn, idx, the bank (down), output y
+fn exp_b_args<'a>(
+    bk: &'a LayerBank,
+    q: &'a (Buffer, Buffer),
+    h: &'a Buffer,
+    idx: &'a Buffer,
+    y: &'a Buffer,
+) -> Vec<Arg<'a>> {
+    let mut v = vec![Arg::from(h), Arg::from(&bk.sdn), Arg::from(idx)];
+    v.extend(bank_args(bk, &q.0, &q.1, false));
+    v.push(Arg::from(y));
+    v
+}
+
+/// kPfMoeTiles arguments (the tile list's inputs)
+fn tiles_args<'a>(bk: &'a LayerBank, idx: &'a Buffer, prm: &'a Buffer) -> Vec<Arg<'a>> {
+    [idx, &bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot, prm].map(Arg::from).to_vec()
+}
+
+/// kGroupedNax2 bank arguments (gate/up or down)
+fn nax_bank_args(bk: &LayerBank, gate: bool) -> Vec<Arg<'_>> {
+    let b = if gate {
+        [&bk.gv, &bk.gs, &bk.gv3, &bk.gs3, &bk.gv5, &bk.gs5, &bk.gv6, &bk.gs6]
+    } else {
+        [&bk.dv, &bk.ds, &bk.dv3, &bk.ds3, &bk.dv5, &bk.ds5, &bk.dv6, &bk.ds6]
+    };
+    b.map(Arg::from).to_vec()
+}
+
+/// (name, FNV-1a 64) of every output, in check order
+const MIXED_HASHES: &[(&str, u64)] = &[
+    ("kExpA", 0xeee365db085c8f63),
+    ("kExpB", 0x30396395dbea170a),
+    ("kVExp 2", 0x157469bd95c1f71c),
+    ("kVExpN 3", 0x4933da2b7843d463),
+    ("kVExpN 4", 0x8e91a2f0bf88a177),
+    ("kGroupedNax2 gate/up", 0x949105ec3d91e31e),
+    ("kGroupedNax2 down", 0x09f13764ce2aebc4),
+];
+
+#[test]
+fn trellis_mixed_layer_hashes() {
+    let Some(gpu) = common::gpu() else { return };
+    let (bk, tr, sp) = mixed(&gpu);
+    let all: Vec<i32> = [&tr[..], &sp[..]].concat();
+    let mut got: Vec<(&str, u64)> = Vec::new();
+    let q = (gpu.buffer_from(&[-1i32; 256]).unwrap(), gpu.buffer(16).unwrap());
+
+    // decode / verify / merged passes: 4 rows of 8 experts each (every format and the specials, shared across rows)
+    let insts = vec![
+        spec("kExpA").instance(&[("RP", i(1)), ("HAS_Q8", b(false)), ("XDIV", i(8))], &["qw", "qsc", "qb"]),
+        spec("kExpB").instance(&[("RB", i(1)), ("HAS_Q8", b(false))], &["qdw", "qds", "qdb"]),
+        spec("kVExpA").instance(&[("RP", i(1))], &["qw", "qsc", "qb"]),
+        spec("kVExpB").instance(&[("RB", i(1))], &["qdw", "qds", "qdb"]),
+        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &["qw", "qsc", "qb"]),
+        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &["qdw", "qds", "qdb"]),
+        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &["qw", "qsc", "qb"]),
+        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &["qdw", "qds", "qdb"]),
+    ];
+    let [ea, eb, va, vb, an3, bn3, an4, bn4] = specs::build(&gpu, &insts).unwrap().try_into().ok().unwrap();
+    let a = |k: usize| all[k];
+    let rows: Vec<i32> = [
+        (0..8).map(a).collect::<Vec<_>>(),
+        (4..12).map(a).collect(),
+        [10, 11, 12, 13, 14, 0, 1, 2].map(a).to_vec(),
+        [14, 7, 3, 12, 9, 1, 13, 5].map(a).to_vec(),
+    ]
+    .concat();
+    let mut r = Rng(2026);
+    let xh = gpu.buffer_from(&rand_h16(&mut r, 4 * H)).unwrap();
+    let idx = gpu.buffer_from(&rows).unwrap();
+    let ga = |p: usize| [(I / 8) * 256, p, 1];
+    let gb = |p: usize| [(H * 4 / 256) * 256, p, 1];
+    let h = gpu.buffer(32 * I * 2).unwrap();
+    let y = gpu.buffer(32 * H * 2).unwrap();
+    run(&gpu, &ea, &exp_a_args(&bk, &q, &xh, &idx, &h), ga(32));
+    run(&gpu, &eb, &exp_b_args(&bk, &q, &h, &idx, &y), gb(32));
+    let (hv, yv) = (h.to_vec::<u16>(), y.to_vec::<u16>());
+    for (pair, &e) in rows.iter().enumerate() {
+        let zero = |v: &[u16]| v.iter().all(|&x| x == 0);
+        let special = sp.contains(&e);
+        assert_eq!(zero(&hv[pair * I..(pair + 1) * I]), special, "kExpA pair {pair} (E{e})");
+        assert_eq!(zero(&yv[pair * H..(pair + 1) * H]), special, "kExpB pair {pair} (E{e})");
+    }
+    got.push(("kExpA", fnv(&hv)));
+    got.push(("kExpB", fnv(&yv)));
+    for (n, pa, pb) in [(2, &va, &vb), (3, &an3, &bn3), (4, &an4, &bn4)] {
+        let (h2, y2) = (gpu.buffer(8 * n * I * 2).unwrap(), gpu.buffer(8 * n * H * 2).unwrap());
+        run(&gpu, pa, &exp_a_args(&bk, &q, &xh, &idx, &h2), ga(8 * n));
+        // the down pass reads kExpA's h (the same per row: checked by the hash of h2)
+        run(&gpu, pb, &exp_b_args(&bk, &q, &h, &idx, &y2), gb(8 * n));
+        let (h2, y2) = (h2.to_vec::<u16>(), y2.to_vec::<u16>());
+        assert_eq!(h2[..], hv[..8 * n * I], "merged gate/up of {n} rows != kExpA");
+        assert_eq!(y2[..], yv[..8 * n * H], "merged down of {n} rows != kExpB");
+        got.push((["", "", "kVExp 2", "kVExpN 3", "kVExpN 4"][n], fnv(&h2) ^ fnv(&y2).rotate_left(1)));
+    }
+
+    // prefill: S tokens x TOPK distinct experts of the layer (specials included: no rows), tile list + grouped GEMMs
+    let s = 200;
+    let nt = max_tiles(s);
+    let ts = TILE_ROWS as i64;
+    let insts = vec![
+        PF_MOE_TILES.instance(&[TOPK as i64, nt as i64, ts]),
+        PF_GROUPED_NAX2.instance(&[H as i64, 2 * I as i64, ts, 128, 64, 8, 1, 1]),
+        PF_GROUPED_NAX2.instance(&[I as i64, H as i64, ts, 128, 64, 8, 1, 0]),
+    ];
+    let [ptiles, pgu, pdn] = pf_build(&gpu, &insts).unwrap().try_into().ok().unwrap();
+    let mut pidx = Vec::with_capacity(s * TOPK);
+    for _ in 0..s {
+        let mut pool = all.clone();
+        for _ in 0..TOPK {
+            pidx.push(pool.swap_remove(r.next() as usize % pool.len()));
+        }
+    }
+    let idxb = gpu.buffer_from(&pidx).unwrap();
+    let prm = gpu.buffer_from(&[s as i32]).unwrap();
+    let x = gpu.buffer_from(&rand_h16(&mut r, s * H)).unwrap();
+    // down inputs: a fixed random row per (token, expert) pair, placed at that pair's row
+    let hrows = rand_h16(&mut r, s * TOPK * I);
+    let mut first: Option<(u64, u64)> = None;
+    for _round in 0..2 {
+        let tiles = gpu.buffer(nt * 16).unwrap();
+        let [tok, pw, src] = [0; 3].map(|_| gpu.buffer(s * TOPK * 4).unwrap());
+        let cnt = gpu.buffer(16).unwrap();
+        let mut args = tiles_args(&bk, &idxb, &prm);
+        args.extend([&tiles, &tok, &pw, &src, &cnt].map(Arg::from));
+        gpu.run(|enc| enc.dispatch(&ptiles, &args, [1024, 1, 1], [1024, 1, 1])).unwrap();
+        let nr = cnt.to_vec::<i32>()[0] as usize;
+        let n_special = pidx.iter().filter(|e| sp.contains(e)).count();
+        assert_eq!(nr, s * TOPK - n_special, "kPfMoeTiles rows");
+        let (pwv, srcv) = (pw.to_vec::<i32>(), src.to_vec::<i32>());
+        let gu = gpu.buffer(s * TOPK * 2 * I * 2).unwrap();
+        let args =
+            [&[Arg::from(&x)], &nax_bank_args(&bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]]
+                .concat();
+        run(&gpu, &pgu, &args, [(2 * I / 128) * 256, nt, 1]);
+        let mut hh = vec![0u16; s * TOPK * I];
+        for rr in 0..nr {
+            let p = pwv[rr] as usize;
+            hh[rr * I..(rr + 1) * I].copy_from_slice(&hrows[p * I..(p + 1) * I]);
+        }
+        let hb = gpu.buffer_from(&hh).unwrap();
+        let ye = gpu.buffer(s * TOPK * H * 2).unwrap();
+        let args =
+            [&[Arg::from(&hb)], &nax_bank_args(&bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]]
+                .concat();
+        run(&gpu, &pdn, &args, [(H / 128) * 256, nt, 1]);
+        // outputs in pair order (rows of an expert come in any order: atomics)
+        let (guv, yev) = (gu.to_vec::<u16>(), ye.to_vec::<u16>());
+        let (mut og, mut oy) = (Vec::new(), Vec::new());
+        for (p, &sr) in srcv.iter().enumerate() {
+            assert_eq!(sr < 0, sp.contains(&pidx[p]), "kPfMoeTiles src of pair {p}");
+            if sr >= 0 {
+                let sr = sr as usize;
+                og.extend_from_slice(&guv[sr * 2 * I..(sr + 1) * 2 * I]);
+                oy.extend_from_slice(&yev[sr * H..(sr + 1) * H]);
+            }
+        }
+        let hs = (fnv(&og), fnv(&oy));
+        assert!(first.is_none_or(|f| f == hs), "prefill outputs differ between two runs");
+        first = Some(hs);
+    }
+    let (hg, hd) = first.unwrap();
+    got.push(("kGroupedNax2 gate/up", hg));
+    got.push(("kGroupedNax2 down", hd));
+
+    for (n, v) in &got {
+        eprintln!("    (\"{n}\", 0x{v:016x}),");
+    }
+    if MIXED_HASHES.is_empty() {
+        eprintln!("MIXED_HASHES empty: nothing to compare");
+    } else {
+        assert_eq!(got, MIXED_HASHES, "output hashes of the mixed layer");
+    }
+}
