@@ -41,7 +41,7 @@ use crate::mtp::MtpWeights;
 use crate::npy::f32_to_f16;
 use crate::safetensors::SafeTensors;
 use crate::specs::{self, b, i, spec, t, Instance};
-use crate::store::{plan_layer_bank, read_index, IndexEntry, LayerBank};
+use crate::store::{plan_layer_bank, read_index, Format, IndexEntry, Kind, LayerBank};
 use config::Config;
 use ngram::NGram;
 use weights::Arena;

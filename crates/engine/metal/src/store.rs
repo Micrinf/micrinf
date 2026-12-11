@@ -1,7 +1,18 @@
 //! Expert store (`d4p-rows4/` of the model directory): `index.npy` (structured array) + `experts.bin` (4096-aligned records).
 //!
-//! Trellis records (format 2 = 4-bit, NW = 17 words per segment; format 3 = 6-bit, NW = 25; format 5 = 3-bit, NW = 13;
-//! format 6 = 2-bit, NW = 9: a 16-bit first state and 127 k-bit symbols), all little endian:
+//! # Record formats
+//! [`FORMATS`] is the one table of the store's record formats: everything format-specific derives from its rows.
+//! * the record layout and size ([`Format::layout`], [`Format::bytes`]);
+//! * the bank of a layer ([`LayerBank`]): the trellis experts of every format in one gate_up and one down bank, with a
+//!   per-expert map (format, slot, value offset) instead of a bank and slot table per format;
+//! * the kernels' format dispatch: [`metal_header`] turns the trellis rows into `TRELLIS_SWITCH`, which runs a kernel's
+//!   decode with the bits per step `K` and the words per segment `NW` of the expert's format as compile-time constants
+//!   (one template instance of `seg_dot` / the NAX K loop per row).
+//!
+//! A new trellis bit width is one row of [`FORMATS`]; nothing else names the formats. The store file is unchanged.
+//!
+//! Trellis records (a 16-bit first state and 127 k-bit symbols per 128-value segment, NW = ceil((127 k + 16) / 32)
+//! words), all little endian:
 //!   gu_vals  u32 [1024/4][NW][4][16]   (rows4 word order)
 //!   gu_scale f32 [1024]
 //!   gu_sign  i8  [2048]
@@ -52,6 +63,39 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexEntry>> {
         .collect())
 }
 
+/// What a record of a format holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// fp16 gate_up [1024][2048] then down [2048][512]: computed by the fp16 GEMV / GEMM (at most one per layer)
+    F16,
+    /// INT8 (g128) and INT4 (g64) records of the CUDA engine: not supported here
+    Int8,
+    Int4,
+    /// bitshift-trellis codes with `bits` per step: the routed-expert trellis kernels
+    Trellis {
+        bits: usize,
+    },
+}
+
+/// One row of [`FORMATS`]: the store's format id and what its records hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub id: i32,
+    pub kind: Kind,
+}
+
+/// The store's record formats. The order of the trellis rows is their format index (the per-expert map's `f`, the case
+/// of `TRELLIS_SWITCH`).
+pub const FORMATS: [Format; 7] = [
+    Format { id: 0, kind: Kind::F16 },
+    Format { id: 1, kind: Kind::Int8 },
+    Format { id: 2, kind: Kind::Trellis { bits: 4 } },
+    Format { id: 3, kind: Kind::Trellis { bits: 6 } },
+    Format { id: 4, kind: Kind::Int4 },
+    Format { id: 5, kind: Kind::Trellis { bits: 3 } },
+    Format { id: 6, kind: Kind::Trellis { bits: 2 } },
+];
+
 /// One trellis matrix of a record: `rows` x `segs * 128` weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrellisMat {
@@ -69,34 +113,72 @@ impl TrellisMat {
     pub fn cols(&self) -> usize {
         self.segs * 128
     }
+    /// value bytes (`vals .. scale`)
+    pub fn val_bytes(&self) -> usize {
+        self.rows * self.nw * self.segs * 4
+    }
 }
 
-/// Trellis record formats (4-, 6-, 3- and 2-bit), in bank order.
-pub const TRELLIS_FORMATS: [i32; 4] = [2, 3, 5, 6];
+impl Format {
+    /// The row of format `id`.
+    pub fn of(id: i32) -> Option<Format> {
+        FORMATS.into_iter().find(|f| f.id == id)
+    }
 
-/// Byte layout of a trellis record of the given format: (gate_up, down, total bytes).
-pub fn trellis_layout(format: i32) -> Option<(TrellisMat, TrellisMat, usize)> {
-    let kb: usize = match format {
-        2 => 4,
-        3 => 6,
-        5 => 3,
-        6 => 2,
-        _ => return None,
-    };
-    let nw = (127 * kb + 16).div_ceil(32);
-    let mut o = 0;
-    let mut mat = |rows: usize, segs: usize, nsign: usize| {
-        let vals = o;
-        o += rows * nw * segs * 4;
-        let scale = o;
-        o += rows * 4;
-        let sign = o;
-        o += nsign;
-        TrellisMat { rows, segs, nw, kb, vals, scale, sign }
-    };
-    let gu = mat(1024, 16, 2048);
-    let dn = mat(2048, 4, 512);
-    Some((gu, dn, o))
+    /// The trellis rows, in format-index order.
+    pub fn trellis() -> impl Iterator<Item = Format> {
+        FORMATS.into_iter().filter(|f| f.bits().is_some())
+    }
+
+    /// Trellis bits per step (None: not a trellis format).
+    pub fn bits(self) -> Option<usize> {
+        match self.kind {
+            Kind::Trellis { bits } => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Words per 128-value trellis segment (None: not a trellis format).
+    pub fn nw(self) -> Option<usize> {
+        self.bits().map(|k| (127 * k + 16).div_ceil(32))
+    }
+
+    /// Position among the trellis rows: the per-expert map's `f` (None: not a trellis format).
+    pub fn index(self) -> Option<usize> {
+        self.bits()?;
+        Format::trellis().position(|f| f == self)
+    }
+
+    /// Byte layout of a trellis record: (gate_up, down).
+    pub fn layout(self) -> Option<(TrellisMat, TrellisMat)> {
+        let (kb, nw) = (self.bits()?, self.nw()?);
+        let mut o = 0;
+        let mut mat = |rows: usize, segs: usize, nsign: usize| {
+            let vals = o;
+            o += rows * nw * segs * 4;
+            let scale = o;
+            o += rows * 4;
+            let sign = o;
+            o += nsign;
+            TrellisMat { rows, segs, nw, kb, vals, scale, sign }
+        };
+        Some((mat(1024, 16, 2048), mat(2048, 4, 512)))
+    }
+
+    /// Bytes of one record.
+    pub fn bytes(self) -> usize {
+        // N weights: fp16; int8 + an fp16 scale per 128 inputs; 4-bit + an fp16 (scale, bias) per 64 inputs
+        const N: usize = 1024 * 2048 + 2048 * 512;
+        match self.kind {
+            Kind::F16 => N * 2,
+            Kind::Int8 => N + N / 128 * 2,
+            Kind::Int4 => N / 2 + N / 64 * 4,
+            Kind::Trellis { .. } => {
+                let (_, dn) = self.layout().unwrap();
+                dn.sign + 512
+            }
+        }
+    }
 }
 
 /// Reads one record straight into a shared GPU buffer (no full-file load).
@@ -107,37 +189,72 @@ pub fn read_record(gpu: &Gpu, experts_bin: &File, e: &IndexEntry) -> Result<Buff
     Ok(buf)
 }
 
-/// All trellis experts of one layer in per-format banks, laid out as the reference `ExpertStore::load_banks` (the layout
-/// the fused expert kernels index with `slot * stride`): slots in expert order, signs of the first record as fp16.
+/// i32 per expert of [`LayerBank::emap`]
+pub const EMAP_STRIDE: usize = 4;
+
+/// Metal text of the format table and the bank layout, ahead of every kernel that reads a [`LayerBank`] (decode library
+/// header, prefill library header): `TRELLIS_SWITCH` with one case per trellis row of [`FORMATS`], the per-expert map
+/// entry and the bank addressing.
+pub fn metal_header() -> &'static str {
+    static TEXT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut cases = String::new();
+        let n = Format::trellis().count();
+        for (i, f) in Format::trellis().enumerate() {
+            let label = if i + 1 < n { format!("case {i}") } else { "default".to_string() };
+            let (k, nw) = (f.bits().unwrap(), f.nw().unwrap());
+            cases += &format!(
+                "  {label}: {{ constexpr uint K = {k}, NW = {nw}; __VA_ARGS__ }} break; /* format {} */ \\\n",
+                f.id
+            );
+        }
+        format!(
+            r"// ---- trellis formats and bank layout (generated from store::FORMATS, src/store.rs)
+// TRELLIS_SWITCH(f, code...): `code` with the bits per step K and the words per 128-value segment NW of trellis format
+// index f as compile-time constants (the last format is the default case: callers only pass f >= 0).
+#define TRELLIS_SWITCH(f, ...) switch (f) {{ \
+{cases}  }}
+// per-expert map entry (store::LayerBank::emap, int [256][{EMAP_STRIDE}])
+struct TrellisExpert {{
+  int f;      // trellis format index (TRELLIS_SWITCH), -1: no trellis record (computed elsewhere)
+  uint slot;  // bank slot: row scales at slot * rows
+  uint vo;    // values at word vo * rows * segments (the sum of NW over the bank's earlier slots)
+}};
+template <typename P> inline TrellisExpert trellis_expert(P emap, int e) {{
+  return TrellisExpert{{emap[{EMAP_STRIDE} * e], uint(emap[{EMAP_STRIDE} * e + 1]), uint(emap[{EMAP_STRIDE} * e + 2])}};
+}}
+// the values of expert te in a bank of `rows`-row matrices of S segments per row
+template <typename P> inline P trellis_values(P V, TrellisExpert te, uint rows, uint S) {{
+  return V + size_t(te.vo) * rows * S;
+}}
+// word 0 of segment 0 of row `row` (rows4: word w of segment s at [row / 4][w][row % 4][s], word stride 4 S)
+template <uint NW, uint S, typename P> inline P trellis_row(P V, TrellisExpert te, uint rows, uint row) {{
+  return trellis_values(V, te, rows, S) + (size_t(row >> 2) * NW * 4 + (row & 3)) * S;
+}}
+"
+        )
+    });
+    &TEXT
+}
+
+/// The routed experts of one layer for the fused expert kernels: every trellis record of the layer (any mix of
+/// formats) in one gate_up and one down bank, slots in expert order, located through the per-expert map `emap`; the
+/// signs of the first record as fp16.
 pub struct LayerBank {
     pub layer: i32,
-    /// format 2 (4-bit): gv [nt][1024/4][17][4][16] u32, gs [nt][1024] f32, dv [nt][2048/4][17][4][4] u32, ds [nt][2048]
+    /// gate_up values: slot i's [1024/4][NW][4][16] u32 at word 1024 * 16 * vo_i (`emap`)
     pub gv: Buffer,
+    /// gate_up row scales [slots][1024] f32
     pub gs: Buffer,
+    /// down values: slot i's [2048/4][NW][4][4] u32 at word 2048 * 4 * vo_i
     pub dv: Buffer,
+    /// down row scales [slots][2048] f32
     pub ds: Buffer,
-    /// format 3 (6-bit), same with 25 words per segment
-    pub gv3: Buffer,
-    pub gs3: Buffer,
-    pub dv3: Buffer,
-    pub ds3: Buffer,
-    /// format 5 (3-bit, 13 words per segment) and format 6 (2-bit, 9 words)
-    pub gv5: Buffer,
-    pub gs5: Buffer,
-    pub dv5: Buffer,
-    pub ds5: Buffer,
-    pub gv6: Buffer,
-    pub gs6: Buffer,
-    pub dv6: Buffer,
-    pub ds6: Buffer,
     /// fp16 bits of the per-layer sign vectors (2048 gate_up input, 512 down input)
     pub sin: Buffer,
     pub sdn: Buffer,
-    /// int32 [256]: slot of each expert in the format-2 / 3 / 5 / 6 bank, or -1
-    pub tslot: Buffer,
-    pub t3slot: Buffer,
-    pub t5slot: Buffer,
-    pub t6slot: Buffer,
+    /// int32 [256][EMAP_STRIDE] per expert: {format index f (-1: no trellis record), slot, vo, 0} (see
+    /// [`metal_header`]'s `TrellisExpert`)
+    pub emap: Buffer,
     /// experts of no trellis format (FP16 / INT4 / INT8 records: computed elsewhere)
     pub special: Vec<i32>,
 }
@@ -155,7 +272,7 @@ pub fn load_layer_bank(gpu: &Gpu, index: &[IndexEntry], experts_bin: &File, laye
 /// Sign vectors of every trellis record of a layer, read by the plan; checked and stored by [`BankSigns::finish`].
 pub struct BankSigns {
     layer: i32,
-    /// (expert, gate_up input signs (2048) + down input signs (512)) per record, in bank order (formats 2, 3, 5, 6)
+    /// (expert, gate_up input signs (2048) + down input signs (512)) per record, in slot order
     experts: Vec<i32>,
     raw: Vec<u8>,
 }
@@ -163,9 +280,9 @@ pub struct BankSigns {
 const SIGNS: usize = 2048 + 512;
 
 /// Allocates the bank buffers of `layer` and adds the reads of its records to `plan`: each record goes straight into
-/// its slot of the per-format banks (no staging copy of the layer). The fused expert kernels take one sign vector per
-/// layer: [`BankSigns::finish`] checks that all records agree (the first record of the layer, in bank order, is the
-/// reference) and writes the bank's `sin` / `sdn` after the plan ran.
+/// its slot of the banks (no staging copy of the layer). The fused expert kernels take one sign vector per layer:
+/// [`BankSigns::finish`] checks that all records agree (the first slot is the reference) and writes the bank's `sin` /
+/// `sdn` after the plan ran.
 pub fn plan_layer_bank(
     gpu: &Gpu,
     index: &[IndexEntry],
@@ -175,80 +292,69 @@ pub fn plan_layer_bank(
 ) -> Result<(LayerBank, BankSigns)> {
     let mut recs: Vec<&IndexEntry> = index.iter().filter(|e| e.layer == layer).collect();
     recs.sort_by_key(|e| e.expert);
-    let by_fmt = |f: i32| recs.iter().filter(|e| e.format == f).copied().collect::<Vec<_>>();
-    let [t2, t3, t5, t6] = TRELLIS_FORMATS.map(by_fmt);
-    let ntr = t2.len() + t3.len() + t5.len() + t6.len();
-    if ntr == 0 {
+    let mut special = Vec::new();
+    // (record, format, slot, vo) of the trellis records
+    let mut slots = Vec::new();
+    let mut vo = 0;
+    for e in recs {
+        let format = Format::of(e.format)
+            .ok_or_else(|| Error(format!("L{} E{}: unknown record format {}", e.layer, e.expert, e.format)))?;
+        if e.size as usize != format.bytes() {
+            return Err(Error(format!("L{} E{}: record size {} != {}", e.layer, e.expert, e.size, format.bytes())));
+        }
+        if !(0..256).contains(&e.expert) {
+            return Err(Error(format!("L{} E{}: expert id out of range", e.layer, e.expert)));
+        }
+        match format.nw() {
+            Some(nw) => {
+                slots.push((e, format, slots.len(), vo));
+                vo += nw;
+            }
+            None => special.push(e.expert),
+        }
+    }
+    if slots.is_empty() {
         return Err(Error(format!("layer {layer}: no trellis experts")));
     }
-    let special = recs.iter().filter(|e| !TRELLIS_FORMATS.contains(&e.format)).map(|e| e.expert).collect();
-    let mut signs = BankSigns { layer, experts: Vec::new(), raw: vec![0u8; ntr * SIGNS] };
-    let mut load = |list: &[&IndexEntry], format: i32| -> Result<[Buffer; 4]> {
-        let (gu, dn, total) = trellis_layout(format).unwrap();
-        let n = list.len();
-        let gvb = gu.scale - gu.vals;
-        let dvb = dn.scale - dn.vals;
-        // a format without records gets empty buffers (never read: its slot table is all -1)
-        let eb = |b: usize| gpu.buffer_prio(b, crate::mlock::Prio::Experts);
-        let bufs = [eb(n * gvb)?, eb(n * gu.rows * 4)?, eb(n * dvb)?, eb(n * dn.rows * 4)?];
-        for (i, e) in list.iter().enumerate() {
-            if e.size as usize != total {
-                return Err(Error(format!("L{} E{}: record size {} != {total}", e.layer, e.expert, e.size)));
-            }
-            let si = signs.experts.len();
-            signs.experts.push(e.expert);
-            let o = e.offset;
-            let sg = signs.raw.as_mut_ptr();
-            // SAFETY: fresh buffers (not used by the GPU until the plan ran) and the sign vector (allocated in full
-            // above, never reallocated), disjoint ranges of `len` bytes inside them (n records of gvb / rows * 4 /
-            // dvb bytes, ntr * SIGNS sign bytes); on an error return these destinations are freed with the plan not
-            // started, and every caller then drops the plan (`?`)
-            unsafe {
-                plan.add(file, o + gu.vals as u64, bufs[0].raw_ptr().add(i * gvb), gvb)?;
-                plan.add(file, o + gu.scale as u64, bufs[1].raw_ptr().add(i * gu.rows * 4), gu.rows * 4)?;
-                plan.add(file, o + dn.vals as u64, bufs[2].raw_ptr().add(i * dvb), dvb)?;
-                plan.add(file, o + dn.scale as u64, bufs[3].raw_ptr().add(i * dn.rows * 4), dn.rows * 4)?;
-                plan.add(file, o + gu.sign as u64, sg.add(si * SIGNS), 2048)?;
-                plan.add(file, o + dn.sign as u64, sg.add(si * SIGNS + 2048), 512)?;
-            }
+    // a slot's values are NW units of one word per (row, segment); the matrix shapes are the same in every format
+    let (g, d) = slots[0].1.layout().unwrap();
+    let unit = |m: TrellisMat| m.rows * m.segs * 4;
+    let eb = |b: usize| gpu.buffer_prio(b, crate::mlock::Prio::Experts);
+    let n = slots.len();
+    let [gv, gs, dv, ds] = [eb(vo * unit(g))?, eb(n * g.rows * 4)?, eb(vo * unit(d))?, eb(n * d.rows * 4)?];
+    let mut signs = BankSigns { layer, experts: Vec::with_capacity(n), raw: vec![0u8; n * SIGNS] };
+    let mut emap = vec![-1i32; 256 * EMAP_STRIDE];
+    for &(e, format, slot, vo) in &slots {
+        let (gu, dn) = format.layout().unwrap();
+        debug_assert!(gu.val_bytes() == gu.nw * unit(g) && dn.val_bytes() == dn.nw * unit(d) && gu.rows == g.rows);
+        let m = &mut emap[e.expert as usize * EMAP_STRIDE..][..EMAP_STRIDE];
+        m.copy_from_slice(&[format.index().unwrap() as i32, slot as i32, vo as i32, 0]);
+        signs.experts.push(e.expert);
+        let o = e.offset;
+        let sg = signs.raw.as_mut_ptr();
+        // SAFETY: fresh buffers (not used by the GPU until the plan ran) and the sign vector (allocated in full above,
+        // never reallocated), disjoint ranges inside them: a slot's values span its NW units from vo (the NW of the
+        // slots before it) up to the next slot's vo (the last one up to the total vo, the buffer size), its scales and
+        // signs are slot i of n; on an error return these destinations are freed with the plan not started, and every
+        // caller then drops the plan (`?`)
+        unsafe {
+            plan.add(file, o + gu.vals as u64, gv.raw_ptr().add(vo * unit(g)), gu.val_bytes())?;
+            plan.add(file, o + gu.scale as u64, gs.raw_ptr().add(slot * g.rows * 4), g.rows * 4)?;
+            plan.add(file, o + dn.vals as u64, dv.raw_ptr().add(vo * unit(d)), dn.val_bytes())?;
+            plan.add(file, o + dn.scale as u64, ds.raw_ptr().add(slot * d.rows * 4), d.rows * 4)?;
+            plan.add(file, o + gu.sign as u64, sg.add(slot * SIGNS), 2048)?;
+            plan.add(file, o + dn.sign as u64, sg.add(slot * SIGNS + 2048), 512)?;
         }
-        Ok(bufs)
-    };
-    let [gv, gs, dv, ds] = load(&t2, 2)?;
-    let [gv3, gs3, dv3, ds3] = load(&t3, 3)?;
-    let [gv5, gs5, dv5, ds5] = load(&t5, 5)?;
-    let [gv6, gs6, dv6, ds6] = load(&t6, 6)?;
-    let slots = |list: &[&IndexEntry]| {
-        let mut s = vec![-1i32; 256];
-        for (i, e) in list.iter().enumerate() {
-            s[e.expert as usize] = i as i32;
-        }
-        s
-    };
+    }
     let bank = LayerBank {
         layer,
         gv,
         gs,
         dv,
         ds,
-        gv3,
-        gs3,
-        dv3,
-        ds3,
-        gv5,
-        gs5,
-        dv5,
-        ds5,
-        gv6,
-        gs6,
-        dv6,
-        ds6,
         sin: gpu.buffer(2048 * 2)?,
         sdn: gpu.buffer(512 * 2)?,
-        tslot: gpu.buffer_from(&slots(&t2))?,
-        t3slot: gpu.buffer_from(&slots(&t3))?,
-        t5slot: gpu.buffer_from(&slots(&t5))?,
-        t6slot: gpu.buffer_from(&slots(&t6))?,
+        emap: gpu.buffer_from(&emap)?,
         special,
     };
     Ok((bank, signs))
@@ -273,5 +379,36 @@ impl BankSigns {
             bank.sdn.as_mut_slice::<u16>().copy_from_slice(&f16(&first[2048..]));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_table() {
+        // record sizes of the published stores (index.npy) and of the CUDA engine's INT8 / INT4 layouts
+        let bytes = [(0, 6291456), (1, 3194880), (2, 1686016), (3, 2472448), (4, 1769472), (5, 1292800), (6, 899584)];
+        for (id, b) in bytes {
+            assert_eq!(Format::of(id).unwrap().bytes(), b, "format {id}");
+        }
+        assert_eq!(Format::of(7), None);
+        let tr: Vec<(i32, usize, usize)> =
+            Format::trellis().map(|f| (f.id, f.bits().unwrap(), f.nw().unwrap())).collect();
+        assert_eq!(tr, [(2, 4, 17), (3, 6, 25), (5, 3, 13), (6, 2, 9)]);
+        assert_eq!(Format::trellis().map(|f| f.index().unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(Format::of(0).unwrap().index(), None);
+        for f in Format::trellis() {
+            let (gu, dn) = f.layout().unwrap();
+            assert_eq!((gu.vals, gu.scale - gu.vals, dn.vals - gu.sign), (0, gu.val_bytes(), 2048));
+            assert_eq!(dn.scale - dn.vals, dn.val_bytes());
+        }
+        let h = metal_header();
+        for (i, f) in Format::trellis().enumerate() {
+            let label = if i < 3 { format!("case {i}") } else { "default".into() };
+            let case = format!("{label}: {{ constexpr uint K = {}, NW = {};", f.bits().unwrap(), f.nw().unwrap());
+            assert!(h.contains(&case), "{case}");
+        }
     }
 }

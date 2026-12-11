@@ -181,24 +181,9 @@ pub struct BankArgs<'a> {
     pub gs: &'a Buffer,
     pub dv: &'a Buffer,
     pub ds: &'a Buffer,
-    pub gv3: &'a Buffer,
-    pub gs3: &'a Buffer,
-    pub dv3: &'a Buffer,
-    pub ds3: &'a Buffer,
-    pub gv5: &'a Buffer,
-    pub gs5: &'a Buffer,
-    pub dv5: &'a Buffer,
-    pub ds5: &'a Buffer,
-    pub gv6: &'a Buffer,
-    pub gs6: &'a Buffer,
-    pub dv6: &'a Buffer,
-    pub ds6: &'a Buffer,
     pub sin: &'a Buffer,
     pub sdn: &'a Buffer,
-    pub tslot: &'a Buffer,
-    pub t3slot: &'a Buffer,
-    pub t5slot: &'a Buffer,
-    pub t6slot: &'a Buffer,
+    pub emap: &'a Buffer,
 }
 
 /// MoE of one layer (reference `Model::moe`).
@@ -567,8 +552,8 @@ impl Prefill {
         vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64]
     }
 
-    /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2); `banks`: the
-    /// values and row scales of the 4-, 6-, 3- and 2-bit banks.
+    /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2), with the gate_up
+    /// (`gate`) or down projection of the layer's bank.
     #[allow(clippy::too_many_arguments)]
     fn grouped(
         &self,
@@ -576,14 +561,15 @@ impl Prefill {
         c: usize,
         r: usize,
         x: Arg,
-        banks: [&Buffer; 8],
+        b: &BankArgs,
+        gate: bool,
         tiles: Arg,
         xi: Arg,
         s: usize,
         y: Arg,
     ) -> Result<()> {
-        let [v4, s4, v6, s6, v3, s3, v2, s2] = banks.map(a);
-        let args = [x, v4, s4, v6, s6, v3, s3, v2, s2, tiles, xi, y];
+        let (v, sc) = if gate { (b.gv, b.gs) } else { (b.dv, b.ds) };
+        let args = [x, a(b.emap), a(v), a(sc), tiles, xi, y];
         let (ts, nt) = self.tile_cfg(s);
         let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts));
         enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])
@@ -776,24 +762,11 @@ impl Prefill {
         enc.barrier();
         let (ts, _) = self.tile_cfg(s);
         let pt = self.pipe(&PF_MOE_TILES, &[TOPK as i64, max_tiles(self.rows) as i64, ts as i64]);
-        let args = [
-            ix,
-            a(b.tslot),
-            a(b.t3slot),
-            a(b.t5slot),
-            a(b.t6slot),
-            prm(c, slot::S),
-            a(&c.tiles),
-            a(&c.tok),
-            a(&c.pw),
-            a(&c.src),
-            a(&c.cnt),
-        ];
+        let args = [ix, a(b.emap), prm(c, slot::S), a(&c.tiles), a(&c.tok), a(&c.pw), a(&c.src), a(&c.cnt)];
         enc.dispatch(pt, &args, [1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
         let nr = s * TOPK;
-        let gu = [b.gv, b.gs, b.gv3, b.gs3, b.gv5, b.gs5, b.gv6, b.gs6];
-        self.grouped(enc, H, 2 * I, a(&c.xs), gu, a(&c.tiles), a(&c.tok), s, a(&c.gu))?;
+        self.grouped(enc, H, 2 * I, a(&c.xs), b, true, a(&c.tiles), a(&c.tok), s, a(&c.gu))?;
         // shared expert (and FP16 expert) down projection alongside the gate_up GEMM (fills its tail; measured
         // -2.7 ms per 2048-row chunk vs alongside kPfMoeTiles, -9 ms vs alongside kPfMoeAct)
         self.linear_q8(enc, c, s, a(&c.sa), m.sdown, a(&c.sh))?;
@@ -808,8 +781,7 @@ impl Prefill {
             [128, 1, 1],
         )?;
         enc.barrier();
-        let dn = [b.dv, b.ds, b.dv3, b.ds3, b.dv5, b.ds5, b.dv6, b.ds6];
-        self.grouped(enc, I, H, a(&c.hh), dn, a(&c.tiles), a(&c.tok), s, a(&c.ye))?;
+        self.grouped(enc, I, H, a(&c.hh), b, false, a(&c.tiles), a(&c.tok), s, a(&c.ye))?;
         enc.barrier();
         let sp = m.special.is_some() as i64;
         if let Some(nw) = next_norm {

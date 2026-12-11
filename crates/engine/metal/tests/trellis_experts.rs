@@ -1,10 +1,10 @@
-//! Routed-expert trellis kernels on records of every trellis format (2, 3, 5, 6 = 4-, 6-, 3- and 2-bit) against a CPU
+//! Routed-expert trellis kernels on records of every trellis format of store::FORMATS (4-, 6-, 3- and 2-bit) against a CPU
 //! decode of the record (state t of a segment = bits k t .. k t + 15 of its bit stream, the weight = mul1(state) in
 //! fp16, as the store builder writes them). One-hot inputs read every weight of a record back through the kernels:
 //! bit for bit through the decode down projection (kExpB) and the prefill grouped GEMM (kPfMoeTiles + kGroupedNax2,
 //! gate_up and down), through the decode gate_up (kExpA) up to the swiglu's exp. The 2-row verify kernels (kVExpA,
 //! kVExpB) are bit-identical per row with the decode kernels on random inputs. The records are loaded through
-//! store::load_layer_bank (per-format banks, slot tables, sign check).
+//! store::load_layer_bank (one bank for all formats, per-expert map, sign check).
 //! Random records of each format (three per format in one synthetic layer) always; with MICRINF_TEST_STORE=<store dir>
 //! (a model's d4p-rows4/) also real records: the layer with the most trellis formats, two experts per format.
 //! Run:  cargo test --release -p micrinf-engine-metal --test trellis_experts -- --nocapture
@@ -23,7 +23,7 @@ use micrinf_engine_metal::{
         max_tiles, TILE_ROWS,
     },
     specs::{self, i, spec},
-    store::{load_layer_bank, read_index, trellis_layout, IndexEntry, LayerBank, TrellisMat, TRELLIS_FORMATS},
+    store::{load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat, EMAP_STRIDE},
 };
 
 const H: usize = 2048;
@@ -91,7 +91,7 @@ struct Expert {
 
 impl Expert {
     fn new(e: usize, format: i32, rec: &[u8]) -> Expert {
-        let (gu, dn, _) = trellis_layout(format).unwrap();
+        let (gu, dn) = Format::of(format).unwrap().layout().unwrap();
         Expert { e, format, gu: decode(rec, &gu), dn: decode(rec, &dn) }
     }
 }
@@ -99,8 +99,9 @@ impl Expert {
 /// A random record of `format`: uniform random code words (every 16-bit window is a valid state), row scales
 /// ~ U(0.5, 1.5) 1e-3 (gate_up) / 1e-2 (down), the given signs.
 fn random_record(r: &mut Rng, format: i32, gsign: &[i8], dsign: &[i8]) -> Vec<u8> {
-    let (gu, dn, total) = trellis_layout(format).unwrap();
-    let mut rec = vec![0u8; total];
+    let f = Format::of(format).unwrap();
+    let (gu, dn) = f.layout().unwrap();
+    let mut rec = vec![0u8; f.bytes()];
     for (m, sc, sg) in [(gu, 1e-3, gsign), (dn, 1e-2, dsign)] {
         for o in (m.vals..m.scale).step_by(4) {
             rec[o..o + 4].copy_from_slice(&(r.next() as u32).to_le_bytes());
@@ -115,8 +116,13 @@ fn random_record(r: &mut Rng, format: i32, gsign: &[i8], dsign: &[i8]) -> Vec<u8
     rec
 }
 
-/// Synthetic layer 0 in a temporary experts.bin: expert e has format TRELLIS_FORMATS[e % 4] (three per format), one
-/// set of signs.
+/// The trellis format ids, in format-index order.
+fn trellis_ids() -> Vec<i32> {
+    Format::trellis().map(|f| f.id).collect()
+}
+
+/// Synthetic layer 0 in a temporary experts.bin: expert e has the e % 4-th trellis format (three per format), one set
+/// of signs.
 fn synthetic(gpu: &Gpu) -> (LayerBank, Vec<Expert>) {
     let mut r = Rng(5);
     let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1i8 } else { -1 }).collect::<Vec<_>>();
@@ -125,7 +131,7 @@ fn synthetic(gpu: &Gpu) -> (LayerBank, Vec<Expert>) {
     let mut f = File::create(&path).unwrap();
     let (mut index, mut experts, mut off) = (Vec::new(), Vec::new(), 0u64);
     for e in 0..12 {
-        let format = TRELLIS_FORMATS[e % 4];
+        let format = trellis_ids()[e % 4];
         let rec = random_record(&mut r, format, &gsign, &dsign);
         let size = rec.len() as u64;
         f.write_all(&rec).unwrap();
@@ -145,11 +151,10 @@ fn synthetic(gpu: &Gpu) -> (LayerBank, Vec<Expert>) {
 fn real(gpu: &Gpu, dir: &Path) -> (LayerBank, Vec<Expert>) {
     let index = read_index(&dir.join("index.npy")).unwrap();
     let bin = File::open(dir.join("experts.bin")).unwrap();
-    let nfmt =
-        |l: i32| TRELLIS_FORMATS.iter().filter(|&&f| index.iter().any(|e| e.layer == l && e.format == f)).count();
+    let nfmt = |l: i32| trellis_ids().iter().filter(|&&f| index.iter().any(|e| e.layer == l && e.format == f)).count();
     let layer = (0..=index.iter().map(|e| e.layer).max().unwrap()).max_by_key(|&l| (nfmt(l), -l)).unwrap();
     let mut experts = Vec::new();
-    for f in TRELLIS_FORMATS {
+    for f in trellis_ids() {
         let mut recs: Vec<&IndexEntry> = index.iter().filter(|e| e.layer == layer && e.format == f).collect();
         recs.sort_by_key(|e| e.expert);
         let pick: Vec<&IndexEntry> = match recs.as_slice() {
@@ -163,7 +168,7 @@ fn real(gpu: &Gpu, dir: &Path) -> (LayerBank, Vec<Expert>) {
             experts.push(Expert::new(e.expert as usize, f, &rec));
         }
     }
-    let counts: Vec<String> = TRELLIS_FORMATS
+    let counts: Vec<String> = trellis_ids()
         .iter()
         .map(|&f| format!("format {f}: {}", index.iter().filter(|e| e.layer == layer && e.format == f).count()))
         .collect();
@@ -243,16 +248,20 @@ fn onehot_ref(w: u16, scale: f32) -> u16 {
     f32_to_f16(f16_to_f32(w) * M * scale)
 }
 
-/// Bank and slot-table arguments of kExpA (`gate`) or kExpB: the slot tables, the 4 banks.
+/// Bank arguments of kExpA (`gate`) or kExpB (and kGroupedNax2): the per-expert map, the projection's values and row
+/// scales.
 fn bank_args(bk: &LayerBank, gate: bool) -> Vec<Arg<'_>> {
-    let mut v = vec![Arg::from(&bk.tslot), Arg::from(&bk.t3slot), Arg::from(&bk.t5slot), Arg::from(&bk.t6slot)];
-    let banks = if gate {
-        [&bk.gv, &bk.gs, &bk.gv3, &bk.gs3, &bk.gv5, &bk.gs5, &bk.gv6, &bk.gs6]
-    } else {
-        [&bk.dv, &bk.ds, &bk.dv3, &bk.ds3, &bk.dv5, &bk.ds5, &bk.dv6, &bk.ds6]
-    };
-    v.extend(banks.map(Arg::from));
-    v
+    let (v, sc) = if gate { (&bk.gv, &bk.gs) } else { (&bk.dv, &bk.ds) };
+    vec![Arg::from(&bk.emap), Arg::from(v), Arg::from(sc)]
+}
+
+/// (expert, trellis format index, slot) of every trellis expert of the per-expert map
+fn map_entries(bk: &LayerBank) -> Vec<(i32, i32, i32)> {
+    let m = bk.emap.to_vec::<i32>();
+    (0..256)
+        .filter(|&e| m[e * EMAP_STRIDE] >= 0)
+        .map(|e| (e as i32, m[e * EMAP_STRIDE], m[e * EMAP_STRIDE + 1]))
+        .collect()
 }
 
 /// kExpA (and kVExpA / kVExpAN) arguments: input xh, idx, the bank (gate/up), output h
@@ -317,11 +326,9 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
     // verify pass of 2 rows of 8 distinct experts each (the tested ones first, then other trellis experts of the
     // layer): row 1 shares 4 of row 0's experts
     let mut ids: Vec<i32> = experts.iter().map(|e| e.e as i32).collect();
-    for b in [&bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot] {
-        for (e, &s) in b.to_vec::<i32>().iter().enumerate() {
-            if s >= 0 && !ids.contains(&(e as i32)) {
-                ids.push(e as i32);
-            }
+    for (e, _, _) in map_entries(bk) {
+        if !ids.contains(&e) {
+            ids.push(e);
         }
     }
     assert!(ids.len() >= 12, "{name}: fewer than 12 trellis experts");
@@ -366,7 +373,7 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
     }
 }
 
-/// Prefill: TOPK experts per token for 2048 tokens; kPfMoeTiles tiles (k bits and slot of each expert's format),
+/// Prefill: TOPK experts per token for 2048 tokens; kPfMoeTiles tiles (one expert each),
 /// kGroupedNax2 gate_up with token t's input M e_t (every gate_up column) and down with row r's input M e_(t mod 512).
 fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name: &str) {
     let s = k.rows / TOPK;
@@ -379,19 +386,21 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
     let (tok, pw, src) =
         (gpu.buffer(k.rows * 4).unwrap(), gpu.buffer(k.rows * 4).unwrap(), gpu.buffer(k.rows * 4).unwrap());
     let cnt = gpu.buffer(16).unwrap();
-    let args =
-        [&idxb, &bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot, &prm, &tiles, &tok, &pw, &src, &cnt].map(Arg::from);
+    let args = [&idxb, &bk.emap, &prm, &tiles, &tok, &pw, &src, &cnt].map(Arg::from);
     gpu.run(|enc| enc.dispatch(&k.tiles, &args, [1024, 1, 1], [1024, 1, 1])).unwrap();
     let (cnt, tl, tok_v, pw_v) = (cnt.to_vec::<i32>(), tiles.to_vec::<i32>(), tok.to_vec::<i32>(), pw.to_vec::<i32>());
     let rows = cnt[0] as usize;
     assert_eq!(rows, s * TOPK, "{name}: kPfMoeTiles rows");
-    let slots: Vec<Vec<i32>> =
-        [&bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot].iter().map(|b| b.to_vec::<i32>()).collect();
+    let entries = map_entries(bk);
     for t in 0..cnt[1] as usize {
-        let (slot, kb, row0) = (tl[t * 4], tl[t * 4 + 1], tl[t * 4 + 2] as usize);
-        let ex = experts.iter().find(|e| e.e as i32 == idx[pw_v[row0] as usize]).unwrap();
-        let fi = TRELLIS_FORMATS.iter().position(|&f| f == ex.format).unwrap();
-        assert_eq!((kb, slot), ([4, 6, 3, 2][fi], slots[fi][ex.e]), "{name}: tile {t} of E{}", ex.e);
+        let (e, row0, nr) = (tl[t * 4], tl[t * 4 + 1] as usize, tl[t * 4 + 2] as usize);
+        assert!((1..=TILE_ROWS).contains(&nr), "{name}: tile {t} rows {nr}");
+        for r in row0..row0 + nr {
+            assert_eq!(idx[pw_v[r] as usize], e, "{name}: row {r} of tile {t}");
+        }
+        let ex = experts.iter().find(|x| x.e as i32 == e).unwrap();
+        let (_, f, _) = entries.iter().find(|m| m.0 == e).unwrap();
+        assert_eq!(Format::of(ex.format).unwrap().index(), Some(*f as usize), "{name}: format of E{e}");
     }
 
     let mut x = vec![0u16; s * H];
@@ -400,8 +409,8 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
     }
     let xb = gpu.buffer_from(&x).unwrap();
     let gu = gpu.buffer(k.rows * 2 * I * 2).unwrap();
-    let banks = [&bk.gv, &bk.gs, &bk.gv3, &bk.gs3, &bk.gv5, &bk.gs5, &bk.gv6, &bk.gs6].map(Arg::from);
-    let args = [&[Arg::from(&xb)], &banks[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]].concat();
+    let args =
+        [&[Arg::from(&xb)], &bank_args(bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]].concat();
     run(gpu, &k.nax_gu, &args, [(2 * I / 128) * 256, k.nt, 1]);
     let guv = gu.to_vec::<u16>();
     let mut hh = vec![0u16; k.rows * I];
@@ -418,8 +427,8 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
 
     let hb = gpu.buffer_from(&hh).unwrap();
     let ye = gpu.buffer(k.rows * H * 2).unwrap();
-    let banks = [&bk.dv, &bk.ds, &bk.dv3, &bk.ds3, &bk.dv5, &bk.ds5, &bk.dv6, &bk.ds6].map(Arg::from);
-    let args = [&[Arg::from(&hb)], &banks[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]].concat();
+    let args =
+        [&[Arg::from(&hb)], &bank_args(bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]].concat();
     run(gpu, &k.nax_dn, &args, [(H / 128) * 256, k.nt, 1]);
     let yv = ye.to_vec::<u16>();
     let mut bad = 0;
@@ -487,7 +496,7 @@ fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>) {
     let tr: Vec<i32> = (0..12).map(|j| (j * 37 + 5) % 256).collect();
     let sp = vec![0, 100, 255];
     for (j, &e) in tr.iter().enumerate() {
-        let format = TRELLIS_FORMATS[j % 4];
+        let format = trellis_ids()[j % 4];
         add(&mut f, e, format, &random_record(&mut r, format, &gsign, &dsign));
     }
     for (&e, (format, size)) in sp.iter().zip(SPECIAL_RECORDS) {
@@ -505,17 +514,7 @@ fn rand_h16(r: &mut Rng, n: usize) -> Vec<u16> {
 
 /// kPfMoeTiles arguments (the tile list's inputs)
 fn tiles_args<'a>(bk: &'a LayerBank, idx: &'a Buffer, prm: &'a Buffer) -> Vec<Arg<'a>> {
-    [idx, &bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot, prm].map(Arg::from).to_vec()
-}
-
-/// kGroupedNax2 bank arguments (gate/up or down)
-fn nax_bank_args(bk: &LayerBank, gate: bool) -> Vec<Arg<'_>> {
-    let b = if gate {
-        [&bk.gv, &bk.gs, &bk.gv3, &bk.gs3, &bk.gv5, &bk.gs5, &bk.gv6, &bk.gs6]
-    } else {
-        [&bk.dv, &bk.ds, &bk.dv3, &bk.ds3, &bk.dv5, &bk.ds5, &bk.dv6, &bk.ds6]
-    };
-    b.map(Arg::from).to_vec()
+    [idx, &bk.emap, prm].map(Arg::from).to_vec()
 }
 
 /// (name, FNV-1a 64) of every output, in check order
@@ -620,9 +619,8 @@ fn trellis_mixed_layer_hashes() {
         assert_eq!(nr, s * TOPK - n_special, "kPfMoeTiles rows");
         let (pwv, srcv) = (pw.to_vec::<i32>(), src.to_vec::<i32>());
         let gu = gpu.buffer(s * TOPK * 2 * I * 2).unwrap();
-        let args =
-            [&[Arg::from(&x)], &nax_bank_args(&bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]]
-                .concat();
+        let args = [&[Arg::from(&x)], &bank_args(&bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]]
+            .concat();
         run(&gpu, &pgu, &args, [(2 * I / 128) * 256, nt, 1]);
         let mut hh = vec![0u16; s * TOPK * I];
         for rr in 0..nr {
@@ -632,7 +630,7 @@ fn trellis_mixed_layer_hashes() {
         let hb = gpu.buffer_from(&hh).unwrap();
         let ye = gpu.buffer(s * TOPK * H * 2).unwrap();
         let args =
-            [&[Arg::from(&hb)], &nax_bank_args(&bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]]
+            [&[Arg::from(&hb)], &bank_args(&bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]]
                 .concat();
         run(&gpu, &pdn, &args, [(H / 128) * 256, nt, 1]);
         // outputs in pair order (rows of an expert come in any order: atomics)
@@ -657,9 +655,6 @@ fn trellis_mixed_layer_hashes() {
     for (n, v) in &got {
         eprintln!("    (\"{n}\", 0x{v:016x}),");
     }
-    if MIXED_HASHES.is_empty() {
-        eprintln!("MIXED_HASHES empty: nothing to compare");
-    } else {
-        assert_eq!(got, MIXED_HASHES, "output hashes of the mixed layer");
-    }
+    let hex = |v: &[(&str, u64)]| v.iter().map(|(n, h)| format!("{n} {h:016x}")).collect::<Vec<_>>();
+    assert_eq!(hex(&got), hex(MIXED_HASHES), "output hashes of the mixed layer");
 }

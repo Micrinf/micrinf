@@ -1,8 +1,11 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Trellis expert kernels. Expert weights are stored as k-bit bitshift-trellis codes (k = 4, 6, 3 or 2: store formats 2,
-// 3, 5, 6) decoded on the fly. kGroupedNax2 multiplies with the MLX NAX tiles of nax.metal (MIT,
-// Apple).
+// Trellis expert kernels. Expert weights are stored as k-bit bitshift-trellis codes decoded on the fly; the formats (k,
+// words per segment) come from the table in src/store.rs, whose generated header (store::metal_header: TRELLIS_SWITCH,
+// the per-expert map entry TrellisExpert, the bank addressing) precedes these kernels. Each kernel locates an expert
+// through the layer's per-expert map `emap` in one gate_up (gv, gs) / down (dv, ds) bank shared by all formats and runs
+// its decode for the expert's format through TRELLIS_SWITCH. kGroupedNax2 multiplies with the MLX NAX tiles of
+// nax.metal (MIT, Apple).
 //
 //   kHeader       mul1 / trellis_state helpers (state -> fp16 value)
 //   kLib          mul1_pair, seg_dot: decode + dot product of one 128-value segment
@@ -170,8 +173,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   uint k = threadgroup_position_in_grid.y;
   int e = idx[k];
   const uint XO = (k / XDIV) * 2048;   // input row of this pair (decode: XDIV = K -> row 0)
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
   threadgroup half2 xs[16 * SEG];
@@ -186,11 +189,7 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       uint s = lane % 16, which = lane / 16;
       uint row = which * I + rp;
       float acc;
-      // rows4 layout: word w of segment s of row r at [r / 4][w][r % 4][s]; word stride 4 * 16
-      if (ts >= 0) acc = seg_dot<4, 17, 64>(gv + size_t(ts) * 1024 * 17 * 16 + (size_t(row >> 2) * 17 * 4 + (row & 3)) * 16 + s, xs + s * SEG) * gs[size_t(ts) * 1024 + row];
-      else if (t3 >= 0) acc = seg_dot<6, 25, 64>(gv3 + size_t(t3) * 1024 * 25 * 16 + (size_t(row >> 2) * 25 * 4 + (row & 3)) * 16 + s, xs + s * SEG) * gs3[size_t(t3) * 1024 + row];
-      else if (t5 >= 0) acc = seg_dot<3, 13, 64>(gv5 + size_t(t5) * 1024 * 13 * 16 + (size_t(row >> 2) * 13 * 4 + (row & 3)) * 16 + s, xs + s * SEG) * gs5[size_t(t5) * 1024 + row];
-      else acc = seg_dot<2, 9, 64>(gv6 + size_t(t6) * 1024 * 9 * 16 + (size_t(row >> 2) * 9 * 4 + (row & 3)) * 16 + s, xs + s * SEG) * gs6[size_t(t6) * 1024 + row];
+      TRELLIS_SWITCH(te.f, acc = seg_dot<K, NW, 64>(trellis_row<NW, 16>(gv, te, 1024, row) + s, xs + s * SEG) * gs[size_t(te.slot) * 1024 + row];)
       for (uint o = 8; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, o);
       vg = simd_shuffle(acc, 0);
       vu = simd_shuffle(acc, 16);
@@ -208,8 +207,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   constexpr uint SEG = 65;
   uint k = threadgroup_position_in_grid.y;
   int e = idx[k];
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   if (!tr) {
     for (uint pass = 0; pass < RB * 8; ++pass) {
@@ -236,13 +235,10 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
     uint r = g / 4, s = g % 4;
     float acc;
-    if (ts >= 0) acc = seg_dot<4, 17, 16>(dv + size_t(ts) * H * 17 * 4 + (size_t(r >> 2) * 17 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-    else if (t3 >= 0) acc = seg_dot<6, 25, 16>(dv3 + size_t(t3) * H * 25 * 4 + (size_t(r >> 2) * 25 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-    else if (t5 >= 0) acc = seg_dot<3, 13, 16>(dv5 + size_t(t5) * H * 13 * 4 + (size_t(r >> 2) * 13 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-    else acc = seg_dot<2, 9, 16>(dv6 + size_t(t6) * H * 9 * 4 + (size_t(r >> 2) * 9 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
+    TRELLIS_SWITCH(te.f, acc = seg_dot<K, NW, 16>(trellis_row<NW, 4>(dv, te, H, r) + s, hs + s * SEG);)
     acc += simd_shuffle_xor(acc, 2);
     acc += simd_shuffle_xor(acc, 1);
-    float scl = ts >= 0 ? ds[size_t(ts) * H + r] : t3 >= 0 ? ds3[size_t(t3) * H + r] : t5 >= 0 ? ds5[size_t(t5) * H + r] : ds6[size_t(t6) * H + r];
+    float scl = ds[size_t(te.slot) * H + r];
     if (s == 0) y[k * H + r] = half(acc * scl);
   }
 // ===== kVExpA
@@ -263,8 +259,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     for (uint k = 0; k < 8; ++k) if (idx[k] == e) return;
   }
   const bool two = p1 >= 0;
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
   threadgroup half2 xs[2 * 16 * SEG];
@@ -284,27 +280,12 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       uint row = which * I + rp;
       float2 acc;
       float scl;
-      if (ts >= 0) {
-        auto W = gv + size_t(ts) * 1024 * 17 * 16 + (size_t(row >> 2) * 17 * 4 + (row & 3)) * 16 + s;
-        if (two) acc = seg_dot2<4, 17, 64>(W, xs + s * SEG, 16 * SEG);
-        else acc = float2(seg_dot<4, 17, 64>(W, xs + s * SEG), 0.0f);
-        scl = gs[size_t(ts) * 1024 + row];
-      } else if (t3 >= 0) {
-        auto W = gv3 + size_t(t3) * 1024 * 25 * 16 + (size_t(row >> 2) * 25 * 4 + (row & 3)) * 16 + s;
-        if (two) acc = seg_dot2<6, 25, 64>(W, xs + s * SEG, 16 * SEG);
-        else acc = float2(seg_dot<6, 25, 64>(W, xs + s * SEG), 0.0f);
-        scl = gs3[size_t(t3) * 1024 + row];
-      } else if (t5 >= 0) {
-        auto W = gv5 + size_t(t5) * 1024 * 13 * 16 + (size_t(row >> 2) * 13 * 4 + (row & 3)) * 16 + s;
-        if (two) acc = seg_dot2<3, 13, 64>(W, xs + s * SEG, 16 * SEG);
-        else acc = float2(seg_dot<3, 13, 64>(W, xs + s * SEG), 0.0f);
-        scl = gs5[size_t(t5) * 1024 + row];
-      } else {
-        auto W = gv6 + size_t(t6) * 1024 * 9 * 16 + (size_t(row >> 2) * 9 * 4 + (row & 3)) * 16 + s;
-        if (two) acc = seg_dot2<2, 9, 64>(W, xs + s * SEG, 16 * SEG);
-        else acc = float2(seg_dot<2, 9, 64>(W, xs + s * SEG), 0.0f);
-        scl = gs6[size_t(t6) * 1024 + row];
-      }
+      TRELLIS_SWITCH(te.f,
+        auto W = trellis_row<NW, 16>(gv, te, 1024, row) + s;
+        if (two) acc = seg_dot2<K, NW, 64>(W, xs + s * SEG, 16 * SEG);
+        else acc = float2(seg_dot<K, NW, 64>(W, xs + s * SEG), 0.0f);
+      )
+      scl = gs[size_t(te.slot) * 1024 + row];
       float a0 = acc.x * scl, a1 = acc.y * scl;
       for (uint o = 8; o > 0; o >>= 1) {
         a0 += simd_shuffle_xor(a0, o);
@@ -338,8 +319,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   }
   const bool two = p1 >= 0;
   const uint nm = two ? 2 : 1;
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   if (!tr) {
     for (uint pass = 0; pass < RB * 8; ++pass) {
@@ -369,20 +350,11 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
     uint r = g / 4, s = g % 4;
     float2 acc;
-    if (ts >= 0) {
-      auto W = dv + size_t(ts) * H * 17 * 4 + (size_t(r >> 2) * 17 * 4 + (r & 3)) * 4 + s;
-      acc = two ? seg_dot2<4, 17, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<4, 17, 16>(W, hs + s * SEG), 0.0f);
-    } else if (t3 >= 0) {
-      auto W = dv3 + size_t(t3) * H * 25 * 4 + (size_t(r >> 2) * 25 * 4 + (r & 3)) * 4 + s;
-      acc = two ? seg_dot2<6, 25, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<6, 25, 16>(W, hs + s * SEG), 0.0f);
-    } else if (t5 >= 0) {
-      auto W = dv5 + size_t(t5) * H * 13 * 4 + (size_t(r >> 2) * 13 * 4 + (r & 3)) * 4 + s;
-      acc = two ? seg_dot2<3, 13, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<3, 13, 16>(W, hs + s * SEG), 0.0f);
-    } else {
-      auto W = dv6 + size_t(t6) * H * 9 * 4 + (size_t(r >> 2) * 9 * 4 + (r & 3)) * 4 + s;
-      acc = two ? seg_dot2<2, 9, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<2, 9, 16>(W, hs + s * SEG), 0.0f);
-    }
-    float scl = ts >= 0 ? ds[size_t(ts) * H + r] : t3 >= 0 ? ds3[size_t(t3) * H + r] : t5 >= 0 ? ds5[size_t(t5) * H + r] : ds6[size_t(t6) * H + r];
+    TRELLIS_SWITCH(te.f,
+      auto W = trellis_row<NW, 4>(dv, te, H, r) + s;
+      acc = two ? seg_dot2<K, NW, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<K, NW, 16>(W, hs + s * SEG), 0.0f);
+    )
+    float scl = ds[size_t(te.slot) * H + r];
     float a0 = acc.x, a1 = acc.y;
     a0 += simd_shuffle_xor(a0, 2);
     a0 += simd_shuffle_xor(a0, 1);
@@ -409,8 +381,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   uint nm = 1;
   for (uint r2 = row + 1; r2 < uint(R); ++r2)
     for (uint k = 0; k < 8; ++k) if (idx[r2 * 8 + k] == e) pm[nm++] = r2 * 8 + k;
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
   threadgroup half2 xs[4 * 16 * SEG];
@@ -429,23 +401,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       uint row_w = which * I + rp;
       float4 acc;
       float scl;
-      if (ts >= 0) {
-        auto W = gv + size_t(ts) * 1024 * 17 * 16 + (size_t(row_w >> 2) * 17 * 4 + (row_w & 3)) * 16 + s;
-        acc = seg_dotn<4, 17, 64>(W, xs + s * SEG, 16 * SEG, nm);
-        scl = gs[size_t(ts) * 1024 + row_w];
-      } else if (t3 >= 0) {
-        auto W = gv3 + size_t(t3) * 1024 * 25 * 16 + (size_t(row_w >> 2) * 25 * 4 + (row_w & 3)) * 16 + s;
-        acc = seg_dotn<6, 25, 64>(W, xs + s * SEG, 16 * SEG, nm);
-        scl = gs3[size_t(t3) * 1024 + row_w];
-      } else if (t5 >= 0) {
-        auto W = gv5 + size_t(t5) * 1024 * 13 * 16 + (size_t(row_w >> 2) * 13 * 4 + (row_w & 3)) * 16 + s;
-        acc = seg_dotn<3, 13, 64>(W, xs + s * SEG, 16 * SEG, nm);
-        scl = gs5[size_t(t5) * 1024 + row_w];
-      } else {
-        auto W = gv6 + size_t(t6) * 1024 * 9 * 16 + (size_t(row_w >> 2) * 9 * 4 + (row_w & 3)) * 16 + s;
-        acc = seg_dotn<2, 9, 64>(W, xs + s * SEG, 16 * SEG, nm);
-        scl = gs6[size_t(t6) * 1024 + row_w];
-      }
+      TRELLIS_SWITCH(te.f, acc = seg_dotn<K, NW, 64>(trellis_row<NW, 16>(gv, te, 1024, row_w) + s, xs + s * SEG, 16 * SEG, nm);)
+      scl = gs[size_t(te.slot) * 1024 + row_w];
       float4 a = acc * scl;
       for (uint o = 8; o > 0; o >>= 1) a += simd_shuffle_xor(a, o);
       vg = simd_shuffle(a, 0);
@@ -474,8 +431,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   uint nm = 1;
   for (uint r2 = row + 1; r2 < uint(R); ++r2)
     for (uint k = 0; k < 8; ++k) if (idx[r2 * 8 + k] == e) pm[nm++] = r2 * 8 + k;
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
-  bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
+  const TrellisExpert te = trellis_expert(emap, e);
+  const bool tr = te.f >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   if (!tr) {
     for (uint pass = 0; pass < RB * 8; ++pass) {
@@ -505,20 +462,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
     uint r = g / 4, s = g % 4;
     float4 acc;
-    if (ts >= 0) {
-      auto W = dv + size_t(ts) * H * 17 * 4 + (size_t(r >> 2) * 17 * 4 + (r & 3)) * 4 + s;
-      acc = seg_dotn<4, 17, 16>(W, hs + s * SEG, 4 * SEG, nm);
-    } else if (t3 >= 0) {
-      auto W = dv3 + size_t(t3) * H * 25 * 4 + (size_t(r >> 2) * 25 * 4 + (r & 3)) * 4 + s;
-      acc = seg_dotn<6, 25, 16>(W, hs + s * SEG, 4 * SEG, nm);
-    } else if (t5 >= 0) {
-      auto W = dv5 + size_t(t5) * H * 13 * 4 + (size_t(r >> 2) * 13 * 4 + (r & 3)) * 4 + s;
-      acc = seg_dotn<3, 13, 16>(W, hs + s * SEG, 4 * SEG, nm);
-    } else {
-      auto W = dv6 + size_t(t6) * H * 9 * 4 + (size_t(r >> 2) * 9 * 4 + (r & 3)) * 4 + s;
-      acc = seg_dotn<2, 9, 16>(W, hs + s * SEG, 4 * SEG, nm);
-    }
-    float scl = ts >= 0 ? ds[size_t(ts) * H + r] : t3 >= 0 ? ds3[size_t(t3) * H + r] : t5 >= 0 ? ds5[size_t(t5) * H + r] : ds6[size_t(t6) * H + r];
+    TRELLIS_SWITCH(te.f, acc = seg_dotn<K, NW, 16>(trellis_row<NW, 4>(dv, te, H, r) + s, hs + s * SEG, 4 * SEG, nm);)
+    float scl = ds[size_t(te.slot) * H + r];
     float4 a = acc;
     a += simd_shuffle_xor(a, 2);
     a += simd_shuffle_xor(a, 1);
@@ -536,7 +481,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   static_assert(XPT * 4 * NTH == BM * XK, "X tile");
   threadgroup half xs[BM * LDO > 2 * BM * LD ? BM * LDO : 2 * BM * LD];
   const uint tile = threadgroup_position_in_grid.y, n0 = threadgroup_position_in_grid.x * BN;
-  const int slot = tiles[tile * 4], kb = tiles[tile * 4 + 1], row0 = tiles[tile * 4 + 2], nr = tiles[tile * 4 + 3];
+  const TrellisExpert te = trellis_expert(emap, tiles[tile * 4]);   // tile: expert, first row, rows (kPfMoeTiles)
+  const int row0 = tiles[tile * 4 + 1], nr = tiles[tile * 4 + 2];
   const uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
   const short2 cc = BaseNAXFrag::get_coord();          // lane: fragment row fm (and fm + 8), columns fn .. fn + 3
   const uint fn = cc.x, fm = cc.y;
@@ -585,11 +531,11 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     o = half4(fma(as_type<half2>(y4[0] | (y4[1] << 16) | 0x64006400u), ka, kc),                           \
               fma(as_type<half2>(y4[2] | (y4[3] << 16) | 0x64006400u), ka, kc));                          \
   }
-  #define NAX2_KLOOP(KB_, VB)                                                                             \
+  // the K loop of one trellis format: KB_ bits per step, NW words per segment
+  #define NAX2_KLOOP(KB_, NW)                                                                             \
   {                                                                                                       \
-    constexpr uint NW = (127 * KB_ + 16 + 31) / 32;   /* words per segment: 17, 25, 13, 9 (k 4, 6, 3, 2) */ \
-    constexpr uint NWB = KB_ * 12 / 32 + 2;           /* words per stream per block: 3, 4, 3, 2 */        \
-    const device uint* V = VB + size_t(slot) * R * NW * S;                                                \
+    constexpr uint NWB = KB_ * 12 / 32 + 2;           /* words per stream per block: 3, 4, 3, 2 at k 4, 6, 3, 2 */ \
+    const device uint* V = trellis_values(bv, te, R, S);                                                  \
     uint off[FW][2];                                                                                      \
     uint wd[FW][2][NWB], wn[FW][2][NWB];              /* this block's / next block's words */             \
     STEEL_PRAGMA_UNROLL                                                                                   \
@@ -662,9 +608,9 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       }                                                                                                   \
     }                                                                                                     \
   }
-  if (kb == 4) NAX2_KLOOP(4, v4) else if (kb == 6) NAX2_KLOOP(6, v6) else if (kb == 3) NAX2_KLOOP(3, v3) else NAX2_KLOOP(2, v2)
+  TRELLIS_SWITCH(te.f, NAX2_KLOOP(K, NW))
   // epilogue: C^T * row scale -> threadgroup [token][BN] (reusing the X buffers) -> 16-byte row chunks of Y
-  const device float* SB = (kb == 4 ? s4 : kb == 6 ? s6 : kb == 3 ? s3 : s2) + size_t(slot) * R;
+  const device float* SB = bs + size_t(te.slot) * R;
   threadgroup half* ot = xs;
   STEEL_PRAGMA_UNROLL
   for (uint fw = 0; fw < FW; ++fw)

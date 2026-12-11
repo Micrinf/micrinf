@@ -128,7 +128,7 @@ impl Engine {
                 [] => None,
                 [e] => {
                     let rec = index.iter().find(|r| r.layer == li as i32 && r.expert == *e).unwrap();
-                    if rec.format != 0 {
+                    if Format::of(rec.format).map(|f| f.kind) != Some(Kind::F16) {
                         return Err(Error(format!("L{li} E{e}: expert format {} not supported", rec.format)));
                     }
                     let gu = gpu.buffer(2 * 512 * H * 2)?;

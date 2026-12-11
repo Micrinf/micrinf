@@ -255,7 +255,7 @@ pub static PF_ROUTER: PfSpec = PfSpec {
 
 pub static PF_MOE_TILES: PfSpec = PfSpec {
     name: "pf_moe_tiles",
-    inputs: &[("idx", I32), ("tslot", I32), ("t3slot", I32), ("t5slot", I32), ("t6slot", I32), ("prm", I32)],
+    inputs: &[("idx", I32), ("emap", I32), ("prm", I32)],
     outputs: &[("tiles", I32), ("tok", I32), ("pw", I32), ("src", I32), ("cnt", I32)],
     tparams: &["TOPK", "NT", "TS"],
     body: own::kPfMoeTiles,
@@ -393,22 +393,10 @@ pub static PF_GEMV: PfSpec = PfSpec {
 pub static PF_GROUPED_NAX2: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
     PfSpec {
     name: "pf_grouped_nax2",
-    inputs: &[
-        ("x", F16),
-        ("v4", U32),
-        ("s4", F32),
-        ("v6", U32),
-        ("s6", F32),
-        ("v3", U32),
-        ("s3", F32),
-        ("v2", U32),
-        ("s2", F32),
-        ("tiles", I32),
-        ("xi", I32),
-    ],
+    inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
     tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND"],
-    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 3] <= 0) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
+    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
     constant: &[],
     launch: "grid ((R / BN) * 32 NSW NSTK, NT, 1) tg (32 NSW NSTK, 1, 1), BM 64 BN 128 XK 64 NSW 8 NSTK 1; XIND: X row of tile row t = xi[t]",
 }
@@ -480,11 +468,13 @@ impl PfSpec {
     }
 }
 
-/// Full library source: MLX prelude, NAX header, prefill helpers (kPfHeader, kPfGdnOps), the functions.
+/// Full library source: MLX prelude, NAX header, trellis formats and bank layout (`store::metal_header`), prefill helpers
+/// (kPfHeader, kPfGdnOps), the functions.
 pub fn source(instances: &[PfInstance]) -> String {
     let header = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         nax::kNaxHeader,
+        crate::store::metal_header(),
         trellis::kHeader,
         own::HEADER,
         crate::longctx::HEADER,

@@ -305,11 +305,11 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
 // ===== kPfMoeTiles
   // GPU-side grouping of the S x TOPK (token, expert) pairs of the trellis experts (reference routed_prefill_banks without
   // the host sync): pairs counted per expert, rows assigned expert by expert (ascending id; inside an expert in any
-  // order: rows are independent in the GEMM), tiles of <= TS rows (bank slot, k bits 4 / 6 / 3 / 2, first row, rows),
-  // the rest of the NT worst-case tiles get 0 rows (kGroupedNax threadgroups exit). Pairs of non-trellis experts get
-  // src = -1. idx int [S TOPK]; tslot, t3slot, t5slot, t6slot int [256] (bank slots of formats 2, 3, 5, 6); tiles int
-  // [NT, 4]; tok int [S TOPK] (token of a row), pw int [S TOPK] (pair of a row), src int [S TOPK] (row of a pair), cnt
-  // int [4] = {rows, tiles}. One threadgroup of 1024.
+  // order: rows are independent in the GEMM), tiles of <= TS rows (expert, first row, rows, 0), the rest of the NT
+  // worst-case tiles get 0 rows (kGroupedNax threadgroups exit). Pairs of non-trellis experts get src = -1. idx int
+  // [S TOPK]; emap int [256, 4] (the layer's per-expert map, store::LayerBank); tiles int [NT, 4]; tok int [S TOPK]
+  // (token of a row), pw int [S TOPK] (pair of a row), src int [S TOPK] (row of a pair), cnt int [4] = {rows, tiles}.
+  // One threadgroup of 1024.
   threadgroup atomic_int cntx[256];
   threadgroup int roff[256];
   threadgroup int toff[256];
@@ -317,7 +317,7 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
   const int S = prm[0];
   const int NP = S * TOPK;
   uint tid = thread_position_in_threadgroup.x;
-  auto trellis = [&](int e) { return tslot[e] >= 0 || t3slot[e] >= 0 || t5slot[e] >= 0 || t6slot[e] >= 0; };
+  auto trellis = [&](int e) { return trellis_expert(emap, e).f >= 0; };
   for (uint e = tid; e < 256; e += 1024) atomic_store_explicit(&cntx[e], 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int i = tid; i < NP; i += 1024) {
@@ -343,20 +343,18 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
   if (tid < 256) {
     int e = tid;
     int n = atomic_load_explicit(&cntx[e], memory_order_relaxed);
-    int kb = tslot[e] >= 0 ? 4 : t3slot[e] >= 0 ? 6 : t5slot[e] >= 0 ? 3 : 2;
-    int slot = kb == 4 ? tslot[e] : kb == 6 ? t3slot[e] : kb == 3 ? t5slot[e] : t6slot[e];
     for (int j = 0; j * TS < n; j++) {
       int ti = toff[e] + j;
-      tiles[ti * 4 + 0] = slot;
-      tiles[ti * 4 + 1] = kb;
-      tiles[ti * 4 + 2] = roff[e] + j * TS;
-      tiles[ti * 4 + 3] = min(TS, n - j * TS);
+      tiles[ti * 4 + 0] = e;
+      tiles[ti * 4 + 1] = roff[e] + j * TS;
+      tiles[ti * 4 + 2] = min(TS, n - j * TS);
+      tiles[ti * 4 + 3] = 0;
     }
     atomic_store_explicit(&cntx[e], 0, memory_order_relaxed);
   }
   for (int ti = tot[1] + tid; ti < NT; ti += 1024) {
     tiles[ti * 4 + 0] = 0;
-    tiles[ti * 4 + 1] = 4;
+    tiles[ti * 4 + 1] = 0;
     tiles[ti * 4 + 2] = 0;
     tiles[ti * 4 + 3] = 0;
   }

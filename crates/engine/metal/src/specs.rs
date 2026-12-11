@@ -29,7 +29,8 @@ pub enum TKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
     None,
-    /// kernels/trellis.metal `kLib` (mul1_pair, seg_dot)
+    /// the trellis format table and bank layout (`store::metal_header`), then kernels/trellis.metal `kLib` (mul1_pair,
+    /// seg_dot)
     Lib,
     /// the engine's own helpers (kernels/engine_header.metal)
     Engine,
@@ -39,7 +40,11 @@ impl Header {
     pub fn parts(self) -> &'static [&'static str] {
         match self {
             Header::None => &[],
-            Header::Lib => &[trellis::kLib],
+            Header::Lib => {
+                static LIB: std::sync::LazyLock<[&str; 2]> =
+                    std::sync::LazyLock::new(|| [crate::store::metal_header(), trellis::kLib]);
+                &*LIB
+            }
             Header::Engine => &[crate::kernels::own::HEADER],
         }
     }
@@ -64,48 +69,10 @@ pub struct KernelSpec {
 
 use TKind::{Bool as B, Int as N, Type as T};
 
-const EXP_A_IN: &[(&str, Dtype)] = &[
-    ("xh", F16),
-    ("idx", I32),
-    ("tslot", I32),
-    ("t3slot", I32),
-    ("t5slot", I32),
-    ("t6slot", I32),
-    ("gv", U32),
-    ("gs", F32),
-    ("gv3", U32),
-    ("gs3", F32),
-    ("gv5", U32),
-    ("gs5", F32),
-    ("gv6", U32),
-    ("gs6", F32),
-];
-const EXP_B_BANK: &[(&str, Dtype)] =
-    &[("dv", U32), ("ds", F32), ("dv3", U32), ("ds3", F32), ("dv5", U32), ("ds5", F32), ("dv6", U32), ("ds6", F32)];
-const EXP_B_IN: &[(&str, Dtype)] =
-    &[("h", F16), ("sdn", F16), ("idx", I32), ("tslot", I32), ("t3slot", I32), ("t5slot", I32), ("t6slot", I32)];
-
-macro_rules! concat_inputs {
-    ($a:expr, $b:expr) => {{
-        const A: &[(&str, Dtype)] = $a;
-        const B: &[(&str, Dtype)] = $b;
-        const N: usize = A.len() + B.len();
-        const C: [(&str, Dtype); N] = {
-            let mut c = [("", Dtype::U8); N];
-            let mut i = 0;
-            while i < A.len() {
-                c[i] = A[i];
-                i += 1;
-            }
-            while i < N {
-                c[i] = B[i - A.len()];
-                i += 1;
-            }
-            c
-        };
-        &C
-    }};
-}
+/// Inputs of the fused expert kernels (gate/up, down): the activations, the router's expert ids, then the layer's bank
+/// (`store::LayerBank`: per-expert map, one projection's values and row scales; any mix of trellis formats).
+const EXP_A_IN: &[(&str, Dtype)] = &[("xh", F16), ("idx", I32), ("emap", I32), ("gv", U32), ("gs", F32)];
+const EXP_B_IN: &[(&str, Dtype)] = &[("h", F16), ("sdn", F16), ("idx", I32), ("emap", I32), ("dv", U32), ("ds", F32)];
 
 pub static SPECS: &[KernelSpec] = &[
     // ------------------------------------------------------------------ kernels/trellis.metal
@@ -125,7 +92,7 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kExpB",
         name: "experts_b",
         call_site: "routed experts, decode (down)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
@@ -147,7 +114,7 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kVExpB",
         name: "v_experts_b",
         call_site: "routed experts, verify (down, one decode per distinct expert)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
@@ -169,7 +136,7 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kVExpBN",
         name: "v_experts_bn",
         call_site: "routed experts, merged pass of R rows (down, one decode per distinct expert)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N), ("R", N)],
