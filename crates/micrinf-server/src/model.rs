@@ -253,7 +253,8 @@ pub fn check_system(s: &SystemInfo) -> Report {
 pub const REQUIRED_FILES: &[(&str, u64)] = &[
     ("cpp-meta.txt", 100),
     ("dense-remote.safetensors", 1 << 30),
-    // (the smallest published store, 2.5bit, is 10.0 GB; all experts at 1.5 bits would be 6.2 GB)
+    // at least the end of the last record of d4p-rows4/index.npy (expert_store_bytes); this floor when the index
+    // cannot be read (the smallest published store, 2.5bit, is 10.0 GB; all experts at 1.5 bits would be 6.2 GB)
     ("d4p-rows4/experts.bin", 4 << 30),
     ("d4p-rows4/index.npy", 1),
     ("d4p-rows4/store.json", 1),
@@ -275,6 +276,37 @@ pub const NGRAM_TRELLIS_FILES: &[(&str, u64)] = &[
     ("ngram-trellis/resident.bin", 1 << 20),
     ("ngram-trellis/resident-ids.npy", 1),
 ];
+
+/// Bytes of experts.bin its index.npy describes: the end of the last record, max(offset + size) over the entries
+/// (structured array of 32-byte entries: layer, expert, format, pad i4; offset, size i8; little endian). None when
+/// the index cannot be read or has another layout.
+pub fn expert_store_bytes(index: &Path) -> Option<u64> {
+    let b = std::fs::read(index).ok()?;
+    if b.len() < 10 || &b[..6] != b"\x93NUMPY" {
+        return None;
+    }
+    let (hl, h0) = match b[6] {
+        1 => (u16::from_le_bytes([b[8], b[9]]) as usize, 10),
+        _ => (u32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as usize, 12),
+    };
+    let hdr = std::str::from_utf8(b.get(h0..h0 + hl)?).ok()?;
+    let fields =
+        ["'layer', '<i4'", "'expert', '<i4'", "'format', '<i4'", "'pad', '<i4'", "'offset', '<i8'", "'size', '<i8'"];
+    if fields.iter().any(|f| !hdr.contains(f)) || hdr.contains("'fortran_order': True") {
+        return None;
+    }
+    let data = b.get(h0 + hl..)?;
+    if data.is_empty() || data.len() % 32 != 0 {
+        return None;
+    }
+    data.chunks_exact(32)
+        .map(|e| {
+            let o = i64::from_le_bytes(e[16..24].try_into().unwrap());
+            let n = i64::from_le_bytes(e[24..32].try_into().unwrap());
+            (o.max(0) + n.max(0)) as u64
+        })
+        .max()
+}
 
 /// The n-gram files of `dir` (relative path, minimum size): the trellis store when its format.json is there (with the
 /// shard files it lists, at their exact sizes), else the FP8 table.
@@ -308,7 +340,11 @@ pub const EXPECTED_CONFIG: &[&str] = &[
 pub fn check_model(dir: &Path) -> Report {
     let mut r = Report::default();
     let mut missing = vec![];
-    let files = REQUIRED_FILES.iter().map(|(p, n)| (p.to_string(), *n)).chain(ngram_files(dir));
+    let store = expert_store_bytes(&dir.join("d4p-rows4/index.npy"));
+    let files = REQUIRED_FILES
+        .iter()
+        .map(|(p, n)| (p.to_string(), if *p == "d4p-rows4/experts.bin" { store.unwrap_or(*n).max(*n) } else { *n }))
+        .chain(ngram_files(dir));
     for (rel, min) in files {
         let p = dir.join(&rel);
         match std::fs::metadata(&p) {
@@ -573,5 +609,60 @@ mod tests {
         assert!(e.contains(&format!("{} ", micrinf_models::DEFAULT.repo)) && e.contains("(recommended)"), "{e}");
         assert!(!e.contains("3bit-Mac ") && !e.contains("2.5bit-Mac "), "not offered yet: {e}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod store_size_tests {
+    use super::*;
+
+    /// index.npy of `(offset, size)` records as the store writer saves it (numpy 1.0 header, structured dtype)
+    fn write_index(path: &Path, recs: &[(i64, i64)]) {
+        let descr = "[('layer', '<i4'), ('expert', '<i4'), ('format', '<i4'), ('pad', '<i4'), ('offset', '<i8'), ('size', '<i8')]";
+        let mut h = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': ({},), }}", recs.len());
+        while (10 + h.len() + 1) % 64 != 0 {
+            h.push(' ');
+        }
+        h.push('\n');
+        let mut b = b"\x93NUMPY\x01\x00".to_vec();
+        b.extend_from_slice(&(h.len() as u16).to_le_bytes());
+        b.extend_from_slice(h.as_bytes());
+        for (i, &(o, n)) in recs.iter().enumerate() {
+            for v in [0i32, i as i32, 64, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&o.to_le_bytes());
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn experts_bin_error(dir: &Path) -> bool {
+        check_model(dir).errors.iter().any(|e| e.contains("experts.bin is only"))
+    }
+
+    #[test]
+    fn experts_bin_size_from_the_index() {
+        let dir = std::env::temp_dir().join(format!("micrinf-store-size-{}", std::process::id()));
+        let st = dir.join("d4p-rows4");
+        std::fs::create_dir_all(&st).unwrap();
+        // records not in file order; the store ends at 5 GiB + 4 KiB, above the 4 GiB floor (a 9.99 GB store passes
+        // the same way)
+        let end = (5i64 << 30) + 4096;
+        write_index(&st.join("index.npy"), &[(1 << 30, 4096), (end - 4096, 4096), (0, 4096)]);
+        assert_eq!(expert_store_bytes(&st.join("index.npy")), Some(end as u64));
+        let f = std::fs::File::create(st.join("experts.bin")).unwrap();
+        f.set_len(end as u64).unwrap(); // sparse
+        assert!(!experts_bin_error(&dir), "a complete store under 10 GB passes");
+        f.set_len(end as u64 - 1).unwrap();
+        assert!(experts_bin_error(&dir), "a truncated store fails");
+        // an unreadable index: the floor (4 GiB) applies
+        std::fs::write(st.join("index.npy"), b"junk").unwrap();
+        assert_eq!(expert_store_bytes(&st.join("index.npy")), None);
+        f.set_len(4 << 30).unwrap();
+        assert!(!experts_bin_error(&dir));
+        f.set_len((4 << 30) - 1).unwrap();
+        assert!(experts_bin_error(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
