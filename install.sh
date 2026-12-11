@@ -126,8 +126,8 @@ else
         bad "driver $driver is too old; this build needs $min_driver or later (CUDA $cuda_major)"
     fi
     if [ -n "$sm" ]; then
-        if [ "${sm%%.*}" -lt 8 ] || [ "$sm" = "8.0" ]; then
-            bad "GPU compute capability $sm is not supported (RTX 30xx / 8.6 or later, Jetson Thor)"
+        if [ "${sm%%.*}" -lt 8 ]; then
+            bad "GPU compute capability $sm is not supported (A100 / RTX 30xx / 8.0 or later, Jetson Thor)"
         fi
     fi
 fi

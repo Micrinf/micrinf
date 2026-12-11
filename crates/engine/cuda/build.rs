@@ -7,8 +7,8 @@
 //! Only kernels/, csrc/ and the variables below rerun this script (Rust edits do not rerun nvcc).
 //! Environment: NVCC (path of nvcc; default $CUDA_HOME/bin/nvcc, /usr/local/cuda/bin/nvcc, then nvcc on PATH),
 //! MICRINF_CUDA_ARCHS (comma list: `86` or `110a` = SASS for that SM, `compute_120` = PTX that the driver compiles for
-//! that SM and newer ones; default by the target: aarch64 `110a` (Jetson Thor), x86_64 `86,89,120,compute_120`
-//! (RTX 30xx / 40xx / 50xx, PTX for later GPUs)), MICRINF_CUDA_SKIP=1 (no nvcc: empty fatbin, the engine then fails at
+//! that SM and newer ones; default by the target: aarch64 `110a` (Jetson Thor), x86_64 `80,86,89,120,compute_120`
+//! (A100, RTX 30xx / 40xx / 50xx, PTX for later GPUs)), MICRINF_CUDA_SKIP=1 (no nvcc: empty fatbin, the engine then fails at
 //! start-up).
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +66,7 @@ fn kernels() {
     let default = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
         "110a"
     } else {
-        "86,89,120,compute_120"
+        "80,86,89,120,compute_120"
     };
     let archs: Vec<String> = std::env::var("MICRINF_CUDA_ARCHS")
         .ok()

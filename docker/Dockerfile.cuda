@@ -8,7 +8,7 @@
 #
 # The CUDA version follows the target: amd64 CUDA 12.9 on Ubuntu 22.04 (runs on any driver for CUDA 12 or later),
 # arm64 CUDA 13.2 on Ubuntu 24.04 (Jetson Thor, JetPack 7). CUDA_ARCHS: the kernel architectures
-# (MICRINF_CUDA_ARCHS); default by the target: amd64 86,89,120,compute_120 (RTX 30xx / 40xx / 50xx, PTX for later
+# (MICRINF_CUDA_ARCHS); default by the target: amd64 80,86,89,120,compute_120 (A100, RTX 30xx / 40xx / 50xx, PTX for later
 # GPUs), arm64 110a (Jetson Thor).
 #
 #   run:  docker compose -f docker/compose.yaml --profile rtx up -d     (or --profile thor; see docs/cuda.md)
