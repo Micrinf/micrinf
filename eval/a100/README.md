@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B Trellis 3.8bit (Micrinf) on an A100 40 GB
 
-Updated 2026-12-11 19:33 UTC. Partial numbers are means over the problems finished so far (every repetition of a
+Updated 2026-12-11 20:04 UTC. Partial numbers are means over the problems finished so far (every repetition of a
 problem finishes together), not comparable until final.
 
 | Benchmark | Micrinf 3.8bit | Status | ISTA GSQ-RCO IQ3_XXS | BF16 (ISTA card) |
