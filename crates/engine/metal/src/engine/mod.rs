@@ -56,7 +56,7 @@ pub use state::Snapshot;
 #[derive(Clone, Debug)]
 pub struct EngineOpts {
     /// model directory laid out like the Hugging Face upload (cpp-meta.txt, dense-remote.safetensors, d4p-rows4/,
-    /// ngram-fp8/, ngram-tiers/, mtp/, tokenizer/)
+    /// ngram-fp8/ + ngram-tiers/ or ngram-trellis/, mtp/, tokenizer/)
     pub model_dir: PathBuf,
     /// directory for derived files (the 4-bit lm_head copy, built at the first start); None: rebuilt every start
     pub cache_dir: Option<PathBuf>,

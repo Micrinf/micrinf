@@ -160,7 +160,7 @@ impl Engine {
         }
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
         let lm8 = ql("lm_head", 8)?;
-        let ngram = NGram::new(&cfg, &wd.join("ngram-fp8"), &wd.join("ngram-tiers"), &mut plan)?;
+        let ngram = NGram::new(&cfg, ngram::Store::locate(&cfg, &wd)?, &mut plan)?;
         let mtp_path = wd.join("mtp/mtp-int8.safetensors");
         let mtp_w = match with_mtp && mtp_path.exists() {
             true => Some(MtpWeights::plan(&gpu, &mtp_path, &mut plan)?),
