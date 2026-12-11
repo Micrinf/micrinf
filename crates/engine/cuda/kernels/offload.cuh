@@ -69,6 +69,10 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
     const OffLayer& L = p.L;
     __shared__ int experts[OFF_MAX_PAIRS];
     __shared__ int misses[OFF_MAX_PAIRS];
+    __shared__ unsigned missFreq[OFF_MAX_PAIRS];
+    // per routed pair, loaded by its lane at once: expert, its slot, its routing count (after this pass's counts)
+    __shared__ int pairExpert[OFF_MAX_PAIRS], pairSlot[OFF_MAX_PAIRS];
+    __shared__ unsigned pairFreq[OFF_MAX_PAIRS];
     __shared__ int distinct, missCount, cpuCount;
     __shared__ unsigned clock;
     const int lane = threadIdx.x;
@@ -76,11 +80,21 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
     {
         const int e = p.idx[k];
         atomicAdd(&L.freq[e], 1u);
+        pairExpert[k] = e;
         p.src[k] = L.base[e];
         p.dst[k] = 0ull;
         p.cpu[k] = 0;
     }
     __syncwarp();
+    for (int k = lane; k < p.pairs; k += 32)
+    {
+        const int e = pairExpert[k];
+        pairSlot[k] = L.slot[e];
+        pairFreq[k] = __ldcg(&L.freq[e]);
+    }
+    __syncwarp();
+    // (one lane walks the pairs in order through shared memory: the global loads above were issued by all lanes at
+    // once instead of one dependent round trip per pair)
     if (lane == 0)
     {
         clock = ++*L.clock;
@@ -89,14 +103,14 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
         cpuCount = 0;
         for (int k = 0; k < p.pairs; ++k)
         {
-            const int e = p.idx[k];
+            const int e = pairExpert[k];
             bool seen = false;
             for (int i = 0; i < distinct; ++i)
                 seen |= experts[i] == e;
             if (seen)
                 continue;
             experts[distinct++] = e;
-            const int s = L.slot[e];
+            const int s = pairSlot[k];
             if (s == -2)
                 continue;
             if (s >= 0)
@@ -104,13 +118,16 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
                 L.stamp[L.fmt[e]][s] = clock;
                 continue;
             }
+            const unsigned fe = pairFreq[k];
             int j = missCount++;
-            while (j > 0 && L.freq[misses[j - 1]] > L.freq[e])
+            while (j > 0 && missFreq[j - 1] > fe)
             {
                 misses[j] = misses[j - 1];
+                missFreq[j] = missFreq[j - 1];
                 --j;
             }
             misses[j] = e;
+            missFreq[j] = fe;
         }
     }
     __syncwarp();
@@ -189,7 +206,7 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
         {
             for (int k = 0; k < p.pairs; ++k)
             {
-                if (p.idx[k] != e)
+                if (pairExpert[k] != e)
                     continue;
                 if (onCpu)
                 {
