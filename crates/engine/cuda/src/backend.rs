@@ -1034,11 +1034,12 @@ fn row_pick(e: &Engine, s: &Sampling, rng: &mut Rng, row: usize, st: Step, draft
 /// draft when each stream can have 2 rows within it. Default 2 = no drafts in merged passes (a pass has 2 or more
 /// streams; on Thor a draft row costs about what a stream row does and yields less: drafts made 2 streams 92 tok/s
 /// against 97 without); MTP stays on for a sequence decoding alone. 4 = drafts with 2 streams (the Mac's default).
-fn merged_draft_rows() -> usize {
-    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        std::env::var("MICRINF_MERGED_DRAFT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(crate::engine::BM)
-    })
+/// [`Engine::many_sm`] GPUs default to `BM` (drafts with every stream count): on an A100 a draft row costs little
+/// beside the stream rows, merged MTP passes gave 2 / 4 / 8 streams 318 / 454 / 605 tok/s against 256 / 346 / 524.
+fn merged_draft_rows(e: &Engine) -> usize {
+    static B: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *B.get_or_init(|| std::env::var("MICRINF_MERGED_DRAFT_ROWS").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or(if e.many_sm() { crate::engine::BM } else { 2 }).min(crate::engine::BM)
 }
 
 /// Whether merged passes are possible on this engine (several sequences, the Resident strategy).
@@ -1076,7 +1077,7 @@ fn merged_unit(e: &mut Engine, sq: &mut Seqs, seqs: &[usize], ev: &Sender<Ev>) -
         return Ok(out.into_iter().map(|o| o.unwrap_or(RunOut::Yield)).collect());
     }
     let drafts = e.mtp.is_some()
-        && 2 * slots.len() <= merged_draft_rows()
+        && 2 * slots.len() <= merged_draft_rows(e)
         && slots.iter().any(|&q| sq.tasks[q].as_ref().is_some_and(|t| t.mtp));
     if drafts {
         return merged_unit_drafts(e, sq, &slots, &gi, out, ev);

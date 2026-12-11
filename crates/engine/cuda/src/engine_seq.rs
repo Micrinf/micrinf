@@ -162,6 +162,12 @@ impl Engine {
         self.off.is_some()
     }
 
+    /// A discrete GPU with many SMs running Resident (A100 class: 80+ SMs): the policies tuned for it (merged MTP
+    /// passes) instead of Thor's (20 SMs, unified memory) or the Offload strategy's (RTX 30xx).
+    pub fn many_sm(&self) -> bool {
+        self.off.is_none() && !self.cuda.integrated && self.cuda.sms >= 80
+    }
+
     /// Number of sequences.
     pub fn seqs(&self) -> usize {
         self.seqs.parked.len()
