@@ -1,18 +1,18 @@
 {
-  "updated_utc": "2026-12-11 17:01",
+  "updated_utc": "2026-12-11 17:32",
   "benchmarks": {
     "aime25": {
       "final": null,
       "partial": {
         "task": "aime25@n=10|0",
         "metric": "pass@k:k=1&n=1",
-        "docs_done": 26,
+        "docs_done": 29,
         "docs_total": 30,
-        "samples_done": 260,
-        "mean_over_done": 0.9538461538461539,
+        "samples_done": 290,
+        "mean_over_done": 0.9586206896551724,
         "docs_redone_by_lighteval": 0,
-        "cache_hits": 26,
-        "cache_misses": 4
+        "cache_hits": 29,
+        "cache_misses": 1
       }
     },
     "gpqa_diamond": {
@@ -20,18 +20,18 @@
       "partial": {
         "task": "gpqa:diamond@n=3|0",
         "metric": "gpqa_pass@k:k=1",
-        "docs_done": 11,
+        "docs_done": 21,
         "docs_total": 198,
-        "samples_done": 33,
-        "mean_over_done": 0.8181818181818182,
+        "samples_done": 63,
+        "mean_over_done": 0.8095238095238095,
         "docs_redone_by_lighteval": 5,
-        "cache_hits": 21,
-        "cache_misses": 182
+        "cache_hits": 31,
+        "cache_misses": 172
       }
     },
     "lcb_v6": {
       "final": null
     }
   },
-  "server_requests_finished": 371
+  "server_requests_finished": 442
 }
