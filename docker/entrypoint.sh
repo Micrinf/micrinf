@@ -7,9 +7,15 @@ set -e
 m="${MICRINF_MODEL:-/model}"
 incomplete() {
     for f in cpp-meta.txt dense-remote.safetensors lm_head-q4.bin d4p-rows4/experts.bin d4p-rows4/index.npy \
-        ngram-fp8/ngram-fp8-03.safetensors ngram-tiers/resident.bin tokenizer/tokenizer.json; do
+        tokenizer/tokenizer.json; do
         [ -f "$m/$f" ] || return 0
     done
+    # n-gram table: the FP8 one (ngram-fp8/ + ngram-tiers/) or the 6-bit trellis one (ngram-trellis/)
+    if [ ! -f "$m/ngram-trellis/format.json" ] || [ ! -f "$m/ngram-trellis/resident.bin" ]; then
+        for f in ngram-fp8/ngram-fp8-03.safetensors ngram-tiers/resident.bin; do
+            [ -f "$m/$f" ] || return 0
+        done
+    fi
     [ -n "$(find "$m" -name '*.part' -print -quit 2>/dev/null)" ]
 }
 if incomplete && [ "${MICRINF_AUTO_DOWNLOAD:-1}" = 1 ]; then
