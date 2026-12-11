@@ -1,0 +1,13 @@
+model_parameters:
+  model_name: "openai/qwen4-35b-a3b-micrinf"
+  provider: "openai"
+  base_url: "http://127.0.0.1:8490/v1"
+  api_key: "EMPTY"
+  concurrent_requests: 16
+  max_model_length: 131072
+  timeout: 100000
+  generation_parameters:
+    # the server forces its own thinking defaults (--force-sampling): temperature 0.6, top_p 0.95, top_k 20
+    temperature: 0.6
+    top_p: 0.95
+    max_new_tokens: 128000
