@@ -283,14 +283,12 @@ impl Engine {
         )?;
         enc.barrier();
         let args = [
-            Arg::from(&a.mixed),
             Arg::from(&a.xh),
             ix,
             Arg::from(&bk.tslot),
             Arg::from(&bk.t3slot),
             Arg::from(&bk.t5slot),
             Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
             Arg::from(&bk.gv),
             Arg::from(&bk.gs),
             Arg::from(&bk.gv3),
@@ -299,9 +297,6 @@ impl Engine {
             Arg::from(&bk.gs5),
             Arg::from(&bk.gv6),
             Arg::from(&bk.gs6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&a.h),
         ];
         self.d(enc, "kExpA", &t_exp_a(), &args, exp_a_grid(8), [256, 1, 1])?;
@@ -317,7 +312,6 @@ impl Engine {
             Arg::from(&bk.t3slot),
             Arg::from(&bk.t5slot),
             Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
             Arg::from(&bk.dv),
             Arg::from(&bk.ds),
             Arg::from(&bk.dv3),
@@ -326,9 +320,6 @@ impl Engine {
             Arg::from(&bk.ds5),
             Arg::from(&bk.dv6),
             Arg::from(&bk.ds6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&a.y),
         ];
         self.d(enc, "kExpB", &t_exp_b(), &args, exp_b_grid(8), [256, 1, 1])?;

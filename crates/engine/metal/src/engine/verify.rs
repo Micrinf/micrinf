@@ -787,16 +787,13 @@ impl Engine {
         self.vqmv(enc, sd, self.qw(sd), 1, 0, Arg::from(&v.sgu), None, None, Arg::from(&v.sh), s)?;
         enc.barrier();
         // decode kernel over the 8 S (row, expert) pairs (XDIV 8: pair k reads input row k / 8)
-        let a = &self.act;
         let args = [
-            Arg::from(&v.mixed),
             Arg::from(&v.xh),
             at(&v.idx, io),
             Arg::from(&bk.tslot),
             Arg::from(&bk.t3slot),
             Arg::from(&bk.t5slot),
             Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
             Arg::from(&bk.gv),
             Arg::from(&bk.gs),
             Arg::from(&bk.gv3),
@@ -805,9 +802,6 @@ impl Engine {
             Arg::from(&bk.gs5),
             Arg::from(&bk.gv6),
             Arg::from(&bk.gs6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&v.h),
         ];
         // S = 2: one weight decode per distinct expert for both rows when both picked it (kVExpA / kVExpB, per row =
@@ -827,8 +821,8 @@ impl Engine {
             o
         }
         if !grp.is_empty() {
-            // args: mixed (0), xh (1), idx (2), h (19): offsets of the group's first row
-            let xi = [(0, H * 2), (1, H * 2), (2, 8 * 4), (19, 8 * 512 * 2)];
+            // args: xh (0), idx (1), h (last): offsets of the group's first row
+            let xi = [(0, H * 2), (1, 8 * 4), (args.len() - 1, 8 * 512 * 2)];
             for &(r0, n) in &grp {
                 let a = goff(&args, r0, &xi);
                 if n == 2 {
@@ -861,7 +855,6 @@ impl Engine {
             }
         }
         enc.barrier();
-        let a = &self.act;
         let args = [
             Arg::from(&v.h),
             Arg::from(&bk.sdn),
@@ -870,7 +863,6 @@ impl Engine {
             Arg::from(&bk.t3slot),
             Arg::from(&bk.t5slot),
             Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
             Arg::from(&bk.dv),
             Arg::from(&bk.ds),
             Arg::from(&bk.dv3),
@@ -879,14 +871,11 @@ impl Engine {
             Arg::from(&bk.ds5),
             Arg::from(&bk.dv6),
             Arg::from(&bk.ds6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&v.y),
         ];
         if !grp.is_empty() {
-            // args: h (0), idx (2), y (19)
-            let xi = [(0, 8 * 512 * 2), (2, 8 * 4), (19, 8 * H * 2)];
+            // args: h (0), idx (2), y (last)
+            let xi = [(0, 8 * 512 * 2), (2, 8 * 4), (args.len() - 1, 8 * H * 2)];
             for &(r0, n) in &grp {
                 let a = goff(&args, r0, &xi);
                 if n == 2 {

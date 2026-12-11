@@ -170,7 +170,7 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   uint k = threadgroup_position_in_grid.y;
   int e = idx[k];
   const uint XO = (k / XDIV) * 2048;   // input row of this pair (decode: XDIV = K -> row 0)
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e], qs = qslot[e];
+  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
   bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
@@ -194,29 +194,12 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       for (uint o = 8; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, o);
       vg = simd_shuffle(acc, 0);
       vu = simd_shuffle(acc, 16);
-    } else if (HAS_Q8 && qs >= 0) {
-      const device half4* x4 = (const device half4*)(x + XO);
-      for (uint which = 0; which < 2; ++which) {
-        uint row = which * I + rp;
-        auto W = qw + (size_t(qs) * 1024 + row) * 512;
-        auto S_ = qsc + (size_t(qs) * 1024 + row) * 16;
-        auto B_ = qb + (size_t(qs) * 1024 + row) * 16;
-        float acc = 0.0f;
-        for (uint j = 0; j < 16; ++j) {
-          uint u = W[j * 32 + lane];
-          float4 xv = float4(x4[j * 32 + lane]);
-          float d = float(u & 0xFFu) * xv.x + float((u >> 8) & 0xFFu) * xv.y + float((u >> 16) & 0xFFu) * xv.z + float(u >> 24) * xv.w;
-          acc += float(S_[j]) * d + float(B_[j]) * (xv.x + xv.y + xv.z + xv.w);
-        }
-        acc = simd_sum(acc);
-        if (which == 0) vg = acc; else vu = acc;
-      }
     }
     if (lane == 0) {
       half g = half(vg), u = half(vu);
       half sgm = half(1.0f / (1.0f + exp(-float(g))));
       half sl = half(float(g) * float(sgm));
-      h[k * I + rp] = (tr || qs >= 0) ? half(float(sl) * float(u)) : half(0.0h);
+      h[k * I + rp] = tr ? half(float(sl) * float(u)) : half(0.0h);
     }
   }
 // ===== kExpB
@@ -225,67 +208,48 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   constexpr uint SEG = 65;
   uint k = threadgroup_position_in_grid.y;
   int e = idx[k];
-  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e], qs = qslot[e];
+  int ts = tslot[e], t3 = t3slot[e], t5 = t5slot[e], t6 = t6slot[e];
   bool tr = ts >= 0 || t3 >= 0 || t5 >= 0 || t6 >= 0;
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  threadgroup float fv[I];
-  threadgroup half2 hs[4 * SEG];
-  threadgroup half hq[I];
-  for (uint i = tid; i < I; i += 256) fv[i] = float(h[k * I + i]);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tr) {
-    for (uint i = tid; i < I; i += 256) fv[i] = float(half(fv[i] * float(sdn[i])));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint len = 1; len < I; len <<= 1) {
-      uint i = (tid / len) * (2 * len) + tid % len;
-      float a = fv[i], b = fv[i + len];
-      fv[i] = a + b; fv[i + len] = a - b;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint i = tid; i < I / 2; i += 256) hs[(i / 64) * SEG + i % 64] = half2(half(fv[2 * i]), half(fv[2 * i + 1]));
-  } else {
-    for (uint i = tid; i < I; i += 256) hq[i] = half(fv[i]);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tr) {
-    for (uint pass = 0; pass < RB; ++pass) {
-      uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
-      uint r = g / 4, s = g % 4;
-      float acc;
-      if (ts >= 0) acc = seg_dot<4, 17, 16>(dv + size_t(ts) * H * 17 * 4 + (size_t(r >> 2) * 17 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-      else if (t3 >= 0) acc = seg_dot<6, 25, 16>(dv3 + size_t(t3) * H * 25 * 4 + (size_t(r >> 2) * 25 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-      else if (t5 >= 0) acc = seg_dot<3, 13, 16>(dv5 + size_t(t5) * H * 13 * 4 + (size_t(r >> 2) * 13 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-      else acc = seg_dot<2, 9, 16>(dv6 + size_t(t6) * H * 9 * 4 + (size_t(r >> 2) * 9 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
-      acc += simd_shuffle_xor(acc, 2);
-      acc += simd_shuffle_xor(acc, 1);
-      float scl = ts >= 0 ? ds[size_t(ts) * H + r] : t3 >= 0 ? ds3[size_t(t3) * H + r] : t5 >= 0 ? ds5[size_t(t5) * H + r] : ds6[size_t(t6) * H + r];
-      if (s == 0) y[k * H + r] = half(acc * scl);
-    }
-  } else {
+  if (!tr) {
     for (uint pass = 0; pass < RB * 8; ++pass) {
       uint r = (threadgroup_position_in_grid.x * RB * 8 + pass) * 8 + sg;
-      float acc = 0.0f;
-      if (HAS_Q8 && qs >= 0) {
-        auto W = qdw + (size_t(qs) * H + r) * 128;
-        auto S_ = qds + (size_t(qs) * H + r) * 4;
-        auto B_ = qdb + (size_t(qs) * H + r) * 4;
-        for (uint j = 0; j < 4; ++j) {
-          uint u = W[j * 32 + lane];
-          uint c = (j * 32 + lane) * 4;
-          float x0 = float(hq[c]), x1 = float(hq[c + 1]), x2 = float(hq[c + 2]), x3 = float(hq[c + 3]);
-          float d = float(u & 0xFFu) * x0 + float((u >> 8) & 0xFFu) * x1 + float((u >> 16) & 0xFFu) * x2 + float(u >> 24) * x3;
-          acc += float(S_[j]) * d + float(B_[j]) * (x0 + x1 + x2 + x3);
-        }
-        acc = simd_sum(acc);
-      }
-      if (lane == 0) y[k * H + r] = half(acc);
+      if (lane == 0) y[k * H + r] = half(0.0h);
     }
+    return;
+  }
+  threadgroup float fv[I];
+  threadgroup half2 hs[4 * SEG];
+  for (uint i = tid; i < I; i += 256) fv[i] = float(h[k * I + i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < I; i += 256) fv[i] = float(half(fv[i] * float(sdn[i])));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint len = 1; len < I; len <<= 1) {
+    uint i = (tid / len) * (2 * len) + tid % len;
+    float a = fv[i], b = fv[i + len];
+    fv[i] = a + b; fv[i + len] = a - b;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint i = tid; i < I / 2; i += 256) hs[(i / 64) * SEG + i % 64] = half2(half(fv[2 * i]), half(fv[2 * i + 1]));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint pass = 0; pass < RB; ++pass) {
+    uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
+    uint r = g / 4, s = g % 4;
+    float acc;
+    if (ts >= 0) acc = seg_dot<4, 17, 16>(dv + size_t(ts) * H * 17 * 4 + (size_t(r >> 2) * 17 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
+    else if (t3 >= 0) acc = seg_dot<6, 25, 16>(dv3 + size_t(t3) * H * 25 * 4 + (size_t(r >> 2) * 25 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
+    else if (t5 >= 0) acc = seg_dot<3, 13, 16>(dv5 + size_t(t5) * H * 13 * 4 + (size_t(r >> 2) * 13 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
+    else acc = seg_dot<2, 9, 16>(dv6 + size_t(t6) * H * 9 * 4 + (size_t(r >> 2) * 9 * 4 + (r & 3)) * 4 + s, hs + s * SEG);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    float scl = ts >= 0 ? ds[size_t(ts) * H + r] : t3 >= 0 ? ds3[size_t(t3) * H + r] : t5 >= 0 ? ds5[size_t(t5) * H + r] : ds6[size_t(t6) * H + r];
+    if (s == 0) y[k * H + r] = half(acc * scl);
   }
 // ===== kVExpA
   // Verify pass of 2 rows, routed experts gate/up + swiglu for the 16 (row, expert) pairs p = row * 8 + k: the
   // threadgroups of the first pair of each distinct expert decode its weights once for both rows when both rows picked
   // it (seg_dot2; the other row's pair threadgroups exit), else for the one row. Per row bit-identical with kExpA
-  // (trellis experts; other experts give h = 0 as kExpA without HAS_Q8). Input row r = xh[r * 2048 ...].
+  // (trellis experts; other experts give h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
   // Grid ((512 / (8 RP)) * 256, 16, 1), threadgroup (256, 1, 1).
   constexpr uint I = 512;
   constexpr uint SEG = 65;
@@ -433,7 +397,7 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   // Merged decode / verify pass of R rows (R <= 4), routed experts gate/up + swiglu for the 8 R (row, expert) pairs
   // p = row * 8 + k: the threadgroups of the first row that picked an expert decode its weights once for every row
   // that picked it (seg_dotn; the later rows' pairs exit). Per row bit-identical with kExpA (trellis experts; other
-  // experts give h = 0 as kExpA without HAS_Q8). Input row r = xh[r * 2048 ...].
+  // experts give h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
   // Grid ((512 / (8 RP)) * 256, 8 R, 1), threadgroup (256, 1, 1).
   constexpr uint I = 512;
   constexpr uint SEG = 65;

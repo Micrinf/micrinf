@@ -141,9 +141,7 @@ pub(super) struct Act {
     pub(super) dprm: Buffer,
     /// per layer [special expert id or -1, 0]
     pub(super) spprm: Buffer,
-    pub(super) du: Buffer,
     pub(super) dh: Buffer,
-    pub(super) qslot: Buffer,
     pub(super) vmap: Buffer,
 }
 

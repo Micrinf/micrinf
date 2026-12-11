@@ -177,8 +177,6 @@ impl Engine {
 
         // ---------------------------------------------------------------- pipelines
         let mut reg = Reg::default();
-        let q8a: &[&'static str] = &["qw", "qsc", "qb"];
-        let q8b: &[&'static str] = &["qdw", "qds", "qdb"];
         let mut add_ql = |reg: &mut Reg, l: &QLin| reg.add("kQmv", t_qmv(l.k, l.n, l.bits), &[]);
         let add_hl = |reg: &mut Reg, l: &HLin, gate: bool| reg.add("kGemvF16", t_gemv(l.n, l.k, gate), &[]);
         let hyper_regs = |reg: &mut Reg, h: &HyperW, _add_ql: &mut dyn FnMut(&mut Reg, &QLin)| {
@@ -224,10 +222,10 @@ impl Engine {
         reg.add("kDot", vec![("K", i(H as i64)), ("OUT_SIG", b(true))], &[]);
         reg.add("kHadamardSin", vec![], &[]);
         reg.add("kRouterTopK", t_router(), &[]);
-        reg.add("kExpA", t_exp_a(), q8a);
-        reg.add("kExpB", t_exp_b(), q8b);
-        reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], q8a);
-        reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], q8b);
+        reg.add("kExpA", t_exp_a(), &[]);
+        reg.add("kExpB", t_exp_b(), &[]);
+        reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], &[]);
+        reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], &[]);
         reg.add("kSwiglu", vec![("I", i(512))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(false))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]);
@@ -341,9 +339,7 @@ impl Engine {
             fc: gpu.buffer_from(&fc)?,
             dprm: gpu.buffer_from(&dprm)?,
             spprm: gpu.buffer_from(&spprm)?,
-            du: gpu.buffer(16)?,
             dh: gpu.buffer(16)?,
-            qslot: gpu.buffer_from(&[-1i32; 256])?,
             vmap: gpu.buffer_from(&vocab_map)?,
         };
         let pidx = reg.index.clone();

@@ -65,14 +65,12 @@ pub struct KernelSpec {
 use TKind::{Bool as B, Int as N, Type as T};
 
 const EXP_A_IN: &[(&str, Dtype)] = &[
-    ("x", F16),
     ("xh", F16),
     ("idx", I32),
     ("tslot", I32),
     ("t3slot", I32),
     ("t5slot", I32),
     ("t6slot", I32),
-    ("qslot", I32),
     ("gv", U32),
     ("gs", F32),
     ("gv3", U32),
@@ -81,33 +79,11 @@ const EXP_A_IN: &[(&str, Dtype)] = &[
     ("gs5", F32),
     ("gv6", U32),
     ("gs6", F32),
-    ("qw", U32),
-    ("qsc", F16),
-    ("qb", F16),
 ];
-const EXP_B_BANK: &[(&str, Dtype)] = &[
-    ("dv", U32),
-    ("ds", F32),
-    ("dv3", U32),
-    ("ds3", F32),
-    ("dv5", U32),
-    ("ds5", F32),
-    ("dv6", U32),
-    ("ds6", F32),
-    ("qdw", U32),
-    ("qds", F16),
-    ("qdb", F16),
-];
-const EXP_B_IN: &[(&str, Dtype)] = &[
-    ("h", F16),
-    ("sdn", F16),
-    ("idx", I32),
-    ("tslot", I32),
-    ("t3slot", I32),
-    ("t5slot", I32),
-    ("t6slot", I32),
-    ("qslot", I32),
-];
+const EXP_B_BANK: &[(&str, Dtype)] =
+    &[("dv", U32), ("ds", F32), ("dv3", U32), ("ds3", F32), ("dv5", U32), ("ds5", F32), ("dv6", U32), ("ds6", F32)];
+const EXP_B_IN: &[(&str, Dtype)] =
+    &[("h", F16), ("sdn", F16), ("idx", I32), ("tslot", I32), ("t3slot", I32), ("t5slot", I32), ("t6slot", I32)];
 
 macro_rules! concat_inputs {
     ($a:expr, $b:expr) => {{
@@ -140,7 +116,7 @@ pub static SPECS: &[KernelSpec] = &[
         inputs: EXP_A_IN,
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
-        tparams: &[("RP", N), ("HAS_Q8", B), ("XDIV", N)],
+        tparams: &[("RP", N), ("XDIV", N)],
         body: trellis::kExpA,
         launch:
             "grid ((512/(8*RP))*256, K, 1) tg (256,1,1), RP 4, XDIV K (decode: pair k reads input row k / XDIV = 0)",
@@ -152,7 +128,7 @@ pub static SPECS: &[KernelSpec] = &[
         inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
-        tparams: &[("RB", N), ("HAS_Q8", B)],
+        tparams: &[("RB", N)],
         body: trellis::kExpB,
         launch: "grid ((2048*4/(256*RB))*256, K, 1) tg (256,1,1), RB 4",
     },

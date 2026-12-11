@@ -22,7 +22,7 @@ use micrinf_engine_metal::{
         kernels::{build as pf_build, PF_GROUPED_NAX2, PF_MOE_TILES},
         max_tiles, TILE_ROWS,
     },
-    specs::{self, b, i, spec},
+    specs::{self, i, spec},
     store::{load_layer_bank, read_index, trellis_layout, IndexEntry, LayerBank, TrellisMat, TRELLIS_FORMATS},
 };
 
@@ -187,18 +187,17 @@ struct Kernels {
 
 impl Kernels {
     fn new(gpu: &Gpu, tokens: usize) -> Kernels {
-        let (q8a, q8b) = (&["qw", "qsc", "qb"][..], &["qdw", "qds", "qdb"][..]);
-        let exp_a = |xdiv| spec("kExpA").instance(&[("RP", i(1)), ("HAS_Q8", b(false)), ("XDIV", i(xdiv))], q8a);
+        let exp_a = |xdiv| spec("kExpA").instance(&[("RP", i(1)), ("XDIV", i(xdiv))], &[]);
         let insts = vec![
             exp_a(1),
             exp_a(8),
-            spec("kExpB").instance(&[("RB", i(1)), ("HAS_Q8", b(false))], q8b),
-            spec("kVExpA").instance(&[("RP", i(1))], q8a),
-            spec("kVExpB").instance(&[("RB", i(1))], q8b),
-            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], q8a),
-            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], q8b),
-            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], q8a),
-            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], q8b),
+            spec("kExpB").instance(&[("RB", i(1))], &[]),
+            spec("kVExpA").instance(&[("RP", i(1))], &[]),
+            spec("kVExpB").instance(&[("RB", i(1))], &[]),
+            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &[]),
+            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &[]),
+            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
+            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
         ];
         let [exp_a1, exp_a8, exp_b, vexp_a, vexp_b, an3, bn3, an4, bn4] =
             specs::build(gpu, &insts).unwrap().try_into().ok().unwrap();
@@ -244,25 +243,31 @@ fn onehot_ref(w: u16, scale: f32) -> u16 {
     f32_to_f16(f16_to_f32(w) * M * scale)
 }
 
-/// Bank and slot-table arguments of kExpA (`gate`) or kExpB: slots, qslot, the 4 banks, the INT8 dummies.
-fn bank_args<'a>(bk: &'a LayerBank, qslot: &'a Buffer, dummy: &'a Buffer, gate: bool) -> Vec<Arg<'a>> {
+/// Bank and slot-table arguments of kExpA (`gate`) or kExpB: the slot tables, the 4 banks.
+fn bank_args(bk: &LayerBank, gate: bool) -> Vec<Arg<'_>> {
     let mut v = vec![Arg::from(&bk.tslot), Arg::from(&bk.t3slot), Arg::from(&bk.t5slot), Arg::from(&bk.t6slot)];
-    v.push(Arg::from(qslot));
     let banks = if gate {
         [&bk.gv, &bk.gs, &bk.gv3, &bk.gs3, &bk.gv5, &bk.gs5, &bk.gv6, &bk.gs6]
     } else {
         [&bk.dv, &bk.ds, &bk.dv3, &bk.ds3, &bk.dv5, &bk.ds5, &bk.dv6, &bk.ds6]
     };
     v.extend(banks.map(Arg::from));
-    v.extend([Arg::from(dummy), Arg::from(dummy), Arg::from(dummy)]);
     v
+}
+
+/// kExpA (and kVExpA / kVExpAN) arguments: input xh, idx, the bank (gate/up), output h
+fn exp_a_args<'a>(bk: &'a LayerBank, xh: &'a Buffer, idx: &'a Buffer, h: &'a Buffer) -> Vec<Arg<'a>> {
+    [vec![Arg::from(xh), Arg::from(idx)], bank_args(bk, true), vec![Arg::from(h)]].concat()
+}
+
+/// kExpB (and kVExpB / kVExpBN) arguments: inputs h, sdn, idx, the bank (down), output y
+fn exp_b_args<'a>(bk: &'a LayerBank, h: &'a Buffer, idx: &'a Buffer, y: &'a Buffer) -> Vec<Arg<'a>> {
+    [vec![Arg::from(h), Arg::from(&bk.sdn), Arg::from(idx)], bank_args(bk, false), vec![Arg::from(y)]].concat()
 }
 
 /// Decode kernels: every weight through one-hot inputs (kExpA: 2048 pairs, pair c reads M e_c; kExpB: 512 pairs whose
 /// Hadamard-domain input is e_c), and kVExpA / kVExpB vs kExpA / kExpB on 2 random rows.
 fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name: &str) {
-    let qslot = gpu.buffer_from(&[-1i32; 256]).unwrap();
-    let dummy = gpu.buffer(16).unwrap();
     let sdn: Vec<f32> = bk.sdn.to_vec::<u16>().iter().map(|&s| f16_to_f32(s)).collect();
     let xh = gpu.buffer(H * H * 2).unwrap();
     let mut x = vec![0u16; H * H];
@@ -283,10 +288,7 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
     let y = gpu.buffer(I * H * 2).unwrap();
     for ex in experts {
         let idx = gpu.buffer_from(&vec![ex.e as i32; H]).unwrap();
-        let mut args = vec![Arg::from(&xh), Arg::from(&xh), Arg::from(&idx)];
-        args.extend(bank_args(bk, &qslot, &dummy, true));
-        args.push(Arg::from(&h));
-        run(gpu, &k.exp_a1, &args, [(I / 8) * 256, H, 1]);
+        run(gpu, &k.exp_a1, &exp_a_args(bk, &xh, &idx, &h), [(I / 8) * 256, H, 1]);
         let (gu, hv) = (&ex.gu, h.to_vec::<u16>());
         let mut bad = 0;
         for c in 0..H {
@@ -306,10 +308,7 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
         assert_eq!(bad, 0, "{name} E{} (format {}): kExpA one-hot mismatches", ex.e, ex.format);
 
         let idx = gpu.buffer_from(&vec![ex.e as i32; I]).unwrap();
-        let mut args = vec![Arg::from(&hd), Arg::from(&bk.sdn), Arg::from(&idx)];
-        args.extend(bank_args(bk, &qslot, &dummy, false));
-        args.push(Arg::from(&y));
-        run(gpu, &k.exp_b, &args, [(H * 4 / 256) * 256, I, 1]);
+        run(gpu, &k.exp_b, &exp_b_args(bk, &hd, &idx, &y), [(H * 4 / 256) * 256, I, 1]);
         let (dn, yv) = (&ex.dn, y.to_vec::<u16>());
         let bad = (0..I * H).filter(|&j| !same(yv[j], onehot_ref(dn.w[(j % H) * I + j / H], dn.scale[j % H]))).count();
         assert_eq!(bad, 0, "{name} E{} (format {}): kExpB one-hot mismatches", ex.e, ex.format);
@@ -334,18 +333,12 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
     let (ha, hb) = (gpu.buffer(16 * I * 2).unwrap(), gpu.buffer(16 * I * 2).unwrap());
     let (ya, yb) = (gpu.buffer(16 * H * 2).unwrap(), gpu.buffer(16 * H * 2).unwrap());
     for (p, hh, grid) in [(&k.exp_a8, &ha, [(I / 8) * 256, 16, 1]), (&k.vexp_a, &hb, [(I / 8) * 256, 16, 1])] {
-        let mut args = vec![Arg::from(&xv), Arg::from(&xv), Arg::from(&idx)];
-        args.extend(bank_args(bk, &qslot, &dummy, true));
-        args.push(Arg::from(hh));
-        run(gpu, p, &args, grid);
+        run(gpu, p, &exp_a_args(bk, &xv, &idx, hh), grid);
     }
     assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kVExpA != kExpA");
     assert!(ha.to_vec::<u16>().iter().any(|&v| v & 0x7FFF != 0), "{name}: kExpA output all zero");
     for (p, yy) in [(&k.exp_b, &ya), (&k.vexp_b, &yb)] {
-        let mut args = vec![Arg::from(&ha), Arg::from(&bk.sdn), Arg::from(&idx)];
-        args.extend(bank_args(bk, &qslot, &dummy, false));
-        args.push(Arg::from(yy));
-        run(gpu, p, &args, [(H * 4 / 256) * 256, 16, 1]);
+        run(gpu, p, &exp_b_args(bk, &ha, &idx, yy), [(H * 4 / 256) * 256, 16, 1]);
     }
     assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kVExpB != kExpB");
 
@@ -363,17 +356,11 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
         let (ha, hb) = (gpu.buffer(np * I * 2).unwrap(), gpu.buffer(np * I * 2).unwrap());
         let (ya, yb) = (gpu.buffer(np * H * 2).unwrap(), gpu.buffer(np * H * 2).unwrap());
         for (p, hh) in [(&k.exp_a8, &ha), (pa, &hb)] {
-            let mut args = vec![Arg::from(&xv), Arg::from(&xv), Arg::from(&idx)];
-            args.extend(bank_args(bk, &qslot, &dummy, true));
-            args.push(Arg::from(hh));
-            run(gpu, p, &args, [(I / 8) * 256, np, 1]);
+            run(gpu, p, &exp_a_args(bk, &xv, &idx, hh), [(I / 8) * 256, np, 1]);
         }
         assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kVExpAN (R {nr}) != kExpA");
         for (p, yy) in [(&k.exp_b, &ya), (pb, &yb)] {
-            let mut args = vec![Arg::from(&ha), Arg::from(&bk.sdn), Arg::from(&idx)];
-            args.extend(bank_args(bk, &qslot, &dummy, false));
-            args.push(Arg::from(yy));
-            run(gpu, p, &args, [(H * 4 / 256) * 256, np, 1]);
+            run(gpu, p, &exp_b_args(bk, &ha, &idx, yy), [(H * 4 / 256) * 256, np, 1]);
         }
         assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kVExpBN (R {nr}) != kExpB");
     }
@@ -516,34 +503,6 @@ fn rand_h16(r: &mut Rng, n: usize) -> Vec<u16> {
     (0..n).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect()
 }
 
-/// kExpA arguments: inputs x, xh, idx, the bank (gate/up), output h
-fn exp_a_args<'a>(
-    bk: &'a LayerBank,
-    q: &'a (Buffer, Buffer),
-    xh: &'a Buffer,
-    idx: &'a Buffer,
-    h: &'a Buffer,
-) -> Vec<Arg<'a>> {
-    let mut v = vec![Arg::from(xh), Arg::from(xh), Arg::from(idx)];
-    v.extend(bank_args(bk, &q.0, &q.1, true));
-    v.push(Arg::from(h));
-    v
-}
-
-/// kExpB arguments: inputs h, sdn, idx, the bank (down), output y
-fn exp_b_args<'a>(
-    bk: &'a LayerBank,
-    q: &'a (Buffer, Buffer),
-    h: &'a Buffer,
-    idx: &'a Buffer,
-    y: &'a Buffer,
-) -> Vec<Arg<'a>> {
-    let mut v = vec![Arg::from(h), Arg::from(&bk.sdn), Arg::from(idx)];
-    v.extend(bank_args(bk, &q.0, &q.1, false));
-    v.push(Arg::from(y));
-    v
-}
-
 /// kPfMoeTiles arguments (the tile list's inputs)
 fn tiles_args<'a>(bk: &'a LayerBank, idx: &'a Buffer, prm: &'a Buffer) -> Vec<Arg<'a>> {
     [idx, &bk.tslot, &bk.t3slot, &bk.t5slot, &bk.t6slot, prm].map(Arg::from).to_vec()
@@ -576,18 +535,17 @@ fn trellis_mixed_layer_hashes() {
     let (bk, tr, sp) = mixed(&gpu);
     let all: Vec<i32> = [&tr[..], &sp[..]].concat();
     let mut got: Vec<(&str, u64)> = Vec::new();
-    let q = (gpu.buffer_from(&[-1i32; 256]).unwrap(), gpu.buffer(16).unwrap());
 
     // decode / verify / merged passes: 4 rows of 8 experts each (every format and the specials, shared across rows)
     let insts = vec![
-        spec("kExpA").instance(&[("RP", i(1)), ("HAS_Q8", b(false)), ("XDIV", i(8))], &["qw", "qsc", "qb"]),
-        spec("kExpB").instance(&[("RB", i(1)), ("HAS_Q8", b(false))], &["qdw", "qds", "qdb"]),
-        spec("kVExpA").instance(&[("RP", i(1))], &["qw", "qsc", "qb"]),
-        spec("kVExpB").instance(&[("RB", i(1))], &["qdw", "qds", "qdb"]),
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &["qw", "qsc", "qb"]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &["qdw", "qds", "qdb"]),
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &["qw", "qsc", "qb"]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &["qdw", "qds", "qdb"]),
+        spec("kExpA").instance(&[("RP", i(1)), ("XDIV", i(8))], &[]),
+        spec("kExpB").instance(&[("RB", i(1))], &[]),
+        spec("kVExpA").instance(&[("RP", i(1))], &[]),
+        spec("kVExpB").instance(&[("RB", i(1))], &[]),
+        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &[]),
+        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &[]),
+        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
+        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
     ];
     let [ea, eb, va, vb, an3, bn3, an4, bn4] = specs::build(&gpu, &insts).unwrap().try_into().ok().unwrap();
     let a = |k: usize| all[k];
@@ -605,8 +563,8 @@ fn trellis_mixed_layer_hashes() {
     let gb = |p: usize| [(H * 4 / 256) * 256, p, 1];
     let h = gpu.buffer(32 * I * 2).unwrap();
     let y = gpu.buffer(32 * H * 2).unwrap();
-    run(&gpu, &ea, &exp_a_args(&bk, &q, &xh, &idx, &h), ga(32));
-    run(&gpu, &eb, &exp_b_args(&bk, &q, &h, &idx, &y), gb(32));
+    run(&gpu, &ea, &exp_a_args(&bk, &xh, &idx, &h), ga(32));
+    run(&gpu, &eb, &exp_b_args(&bk, &h, &idx, &y), gb(32));
     let (hv, yv) = (h.to_vec::<u16>(), y.to_vec::<u16>());
     for (pair, &e) in rows.iter().enumerate() {
         let zero = |v: &[u16]| v.iter().all(|&x| x == 0);
@@ -618,9 +576,9 @@ fn trellis_mixed_layer_hashes() {
     got.push(("kExpB", fnv(&yv)));
     for (n, pa, pb) in [(2, &va, &vb), (3, &an3, &bn3), (4, &an4, &bn4)] {
         let (h2, y2) = (gpu.buffer(8 * n * I * 2).unwrap(), gpu.buffer(8 * n * H * 2).unwrap());
-        run(&gpu, pa, &exp_a_args(&bk, &q, &xh, &idx, &h2), ga(8 * n));
+        run(&gpu, pa, &exp_a_args(&bk, &xh, &idx, &h2), ga(8 * n));
         // the down pass reads kExpA's h (the same per row: checked by the hash of h2)
-        run(&gpu, pb, &exp_b_args(&bk, &q, &h, &idx, &y2), gb(8 * n));
+        run(&gpu, pb, &exp_b_args(&bk, &h, &idx, &y2), gb(8 * n));
         let (h2, y2) = (h2.to_vec::<u16>(), y2.to_vec::<u16>());
         assert_eq!(h2[..], hv[..8 * n * I], "merged gate/up of {n} rows != kExpA");
         assert_eq!(y2[..], yv[..8 * n * H], "merged down of {n} rows != kExpB");
