@@ -1,9 +1,9 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Trellis expert kernels. Expert weights are stored as bitshift-trellis codes decoded on the fly. How a part (gate_up or
-// down) of a record is coded - its codec: stream bits per segment, words per segment, codebook - comes from the format
-// table in src/store.rs (codecs: src/codec.rs), whose generated header (store::metal_header: the LUT codebook,
-// TRELLIS_SWITCH, the per-expert map entry TrellisExpert, the bank addressing, then kCodec below) precedes these kernels.
+// down) of a record is coded - its codec: stream bits per segment, words per segment - comes from the format table in
+// src/store.rs (codecs: src/codec.rs), whose generated header (store::metal_header: TRELLIS_SWITCH, the per-expert map
+// entry TrellisExpert, the bank addressing, then kCodec below) precedes these kernels.
 // Each kernel locates an expert through the per-expert map `emap` of its projection's bank (gate_up: gv, gs; down: dv,
 // ds; shared by all formats) and runs its decode for the expert's part codec through TRELLIS_SWITCH. kGroupedNax2
 // multiplies with the MLX NAX tiles of nax.metal (MIT, Apple).
@@ -39,14 +39,13 @@ inline uint trellis_state(const device uint* row, uint S, uint s, uint t) {
 
 // A part codec (src/codec.rs) as compile-time constants: state t of a segment is the 16-bit window at bit
 // trellis_off<C>(t) = floor((t + 1) NB / 128) - floor(NB / 128) of the segment's NW words, read cyclically
-// (trellis_wrap); value = LUT or mul1 codebook. Segment walk of seg_dot: groups of GB blocks of 8 values (WPG whole
-// words, every window offset inside a group constant). Blocks of 16 states of kGroupedNax2: BB bits each, at most BSH
-// bits into their first word, NWB words hold every window of a block.
-template <uint NB_, uint NW_, uint LUT_> struct TrellisCodec {
+// (trellis_wrap); value = mul1 codebook. Segment walk of seg_dot: groups of GB blocks of 8 values (WPG whole words,
+// every window offset inside a group constant). Blocks of 16 states of kGroupedNax2: BB bits each, at most BSH bits
+// into their first word, NWB words hold every window of a block.
+template <uint NB_, uint NW_> struct TrellisCodec {
   enum : uint {
     NB = NB_,
     NW = NW_,
-    LUT = LUT_,
     GB = NB_ % 512 == 0 ? 1 : NB_ % 256 == 0 ? 2 : NB_ % 128 == 0 ? 4 : 8,
     WPG = GB * NB_ / 512,
     BB = NB_ / 8,
@@ -66,21 +65,13 @@ inline half2 mul1_pair(uint st0, uint st1) {
   half2 hv = half2(as_type<half>(ushort(b0 | 0x6400u)), as_type<half>(ushort(b1 | 0x6400u)));
   return fma(hv, half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
 }
-// LUT codebook value of state s: TRELLIS_LUT[top 10 bits of s * 0x83DCD12D]
-inline half lut_value(uint s) { return as_type<half>(TRELLIS_LUT[(s * 0x83DCD12Du) >> 22]); }
-// codebook values of two states
-template <typename C> inline half2 trellis_pair(uint s0, uint s1) {
-  if (C::LUT) return half2(lut_value(s0), lut_value(s1));
-  return mul1_pair(s0, s1);
-}
-// values of the 4 consecutive states t0 .. t0 + 3 of a block (t0 % 4 == 0, compile-time): the 64-bit word pair (hi:lo)
-// shifted down by sh holds state t0 at bit 0
+// mul1 values of the 4 consecutive states t0 .. t0 + 3 of a block (t0 % 4 == 0, compile-time): the 64-bit word pair
+// (hi:lo) shifted down by sh holds state t0 at bit 0
 template <typename C> inline half4 trellis_quad(uint lo, uint hi, uint sh, uint t0) {
   ulong win = (ulong(lo) | (ulong(hi) << 32)) >> sh;
   uint s[4];
   _Pragma("clang loop unroll(full)")
   for (uint e = 0; e < 4; ++e) s[e] = uint(win >> (trellis_off<C>(t0 + e) - trellis_off<C>(t0))) & 0xFFFFu;
-  if (C::LUT) return half4(lut_value(s[0]), lut_value(s[1]), lut_value(s[2]), lut_value(s[3]));
   uint y4[4];
   _Pragma("clang loop unroll(full)")
   for (uint e = 0; e < 4; ++e) {
@@ -122,7 +113,7 @@ inline float seg_dot(P W, const threadgroup half2* xs) {
       _Pragma("clang loop unroll(full)")
       for (uint j = 0; j < 4; ++j) {
         uint t = bb * 8 + 2 * j;
-        half2 v = trellis_pair<C>(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        half2 v = mul1_pair(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
         a2 = fma(v, xs[(g * GB + bb) * 4 + j], a2);
       }
       acc += float(a2.x) + float(a2.y);
@@ -153,7 +144,7 @@ inline float2 seg_dot2(P W, const threadgroup half2* xs, uint XST) {
       _Pragma("clang loop unroll(full)")
       for (uint j = 0; j < 4; ++j) {
         uint t = bb * 8 + 2 * j;
-        half2 v = trellis_pair<C>(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        half2 v = mul1_pair(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
         uint xi = (g * GB + bb) * 4 + j;
         a0 = fma(v, xs[xi], a0);
         a1 = fma(v, xs1[xi], a1);
@@ -190,7 +181,7 @@ inline float4 seg_dotm(P W, const threadgroup half2* xs, uint XST) {
       _Pragma("clang loop unroll(full)")
       for (uint j = 0; j < 4; ++j) {
         uint t = bb * 8 + 2 * j;
-        half2 v = trellis_pair<C>(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        half2 v = mul1_pair(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
         uint xi = (g * GB + bb) * 4 + j;
         _Pragma("clang loop unroll(full)")
         for (uint m = 0; m < NM; ++m) a[m] = fma(v, xs[m * XST + xi], a[m]);

@@ -2,11 +2,11 @@
 //! INT8 embedding rows against the remote team's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
 //!
 //! * always: tests/data/fmt2_vectors_small.npz, the vectors' small arrays copied unchanged (in C order) from
-//!   fmt2_testvectors.npz: `seg_*` (random segments of all eight tail-biting rates with their states, mul1 and LUT
-//!   values), `lut`, `embed_*` (INT8 embedding rows);
-//! * with MICRINF_FMT2_VECTORS=<path of fmt2_testvectors.npz> (8.6 MB, not in the repository) also the whole
-//!   codebooks (`cb_raw`, `cb_lut`) and the whole records (`rec_<id>`, read as the mul1 id and as the LUT id + 64, and
-//!   `rec7`, also read as format 6): every listed row bit for bit.
+//!   fmt2_testvectors.npz: `seg_*` (random segments of all eight tail-biting rates with their states and mul1
+//!   values), `embed_*` (INT8 embedding rows);
+//! * with MICRINF_FMT2_VECTORS=<path of fmt2_testvectors.npz> (8.6 MB, not in the repository) also the whole mul1
+//!   codebook (`cb_raw`) and the whole records (`rec_<id>`, and `rec7` read as format 6): every listed row bit for
+//!   bit.
 //!
 //! The INT8 embedding (dense-remote.safetensors `model.embed_tokens` as U32 + F16 scales / biases): the vectors' 8 rows
 //! dequantized bit for bit (f32), and looked up through engine::weights::EmbedTable from a safetensors file holding
@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use micrinf_engine_metal::{
-    codec::{lut, Codebook, Codec, RATE_BITS},
+    codec::{Codec, RATE_BITS},
     engine::weights::{dequant_int8_row, EmbedTable},
     npy::{f16_to_f32, f32_to_f16, Npz},
     safetensors::SafeTensors,
@@ -35,20 +35,15 @@ fn segments_all_rates() {
         assert_eq!(shape, [4, n / 32]);
         let (_, states) = z.get::<u16>(&format!("seg_states_c{c}"), "'<u2'").unwrap();
         let (_, mul1) = z.get::<u16>(&format!("seg_values_c{c}"), "'<f2'").unwrap();
-        let (_, lutv) = z.get::<u16>(&format!("seg_lut_values_c{c}"), "'<f2'").unwrap();
+        let codec = Codec::tail(c);
         for (si, seg) in words.chunks(n / 32).enumerate() {
-            for (cb, want) in [(Codebook::Mul1, &mul1), (Codebook::Lut, &lutv)] {
-                let codec = Codec::tail(c, cb);
-                let st = codec.states(seg);
-                for t in 0..128 {
-                    assert_eq!(st[t], states[si * 128 + t] as u32, "rate {c} segment {si} state {t}");
-                    assert_eq!(codec.value(st[t]), want[si * 128 + t], "rate {c} {cb:?} segment {si} value {t}");
-                }
+            let st = codec.states(seg);
+            for t in 0..128 {
+                assert_eq!(st[t], states[si * 128 + t] as u32, "rate {c} segment {si} state {t}");
+                assert_eq!(codec.value(st[t]), mul1[si * 128 + t], "rate {c} segment {si} value {t}");
             }
         }
     }
-    let (_, l) = z.get::<u16>("lut", "'<f2'").unwrap();
-    assert_eq!(l, (0..1024).map(lut).collect::<Vec<_>>(), "embedded LUT");
 }
 
 /// Rows `rows` of a decoded matrix as the reference computes them: f32(codebook value) * f32 row scale.
@@ -81,26 +76,21 @@ fn full_vectors() {
         return;
     };
     let z = Npz::open(Path::new(&path)).unwrap();
-    for (name, cb) in [("cb_raw", Codebook::Mul1), ("cb_lut", Codebook::Lut)] {
-        let (_, want) = z.get::<u16>(name, "'<f2'").unwrap();
-        let codec = Codec::tail(5, cb);
-        assert!((0..1u32 << 16).all(|s| codec.value(s) == want[s as usize]), "{name}");
-    }
+    let (_, want) = z.get::<u16>("cb_raw", "'<f2'").unwrap();
+    let codec = Codec::tail(5);
+    assert!((0..1u32 << 16).all(|s| codec.value(s) == want[s as usize]), "cb_raw");
     let mut ids = Vec::new();
     for n in z.names().filter(|n| n.starts_with("rec_") && n.matches('_').count() == 1) {
         let id: i32 = n[4..].parse().unwrap();
         let (_, rec) = z.get::<u8>(n, "'|u1'").unwrap();
-        for f in [id, id + 64] {
-            check_record(&z, &rec, f, &format!("rec_{f}"));
-            ids.push(f);
-        }
+        check_record(&z, &rec, id, n);
+        ids.push(id);
     }
     let (_, rec7) = z.get::<u8>("rec7", "'|u1'").unwrap();
-    check_record(&z, &rec7, 7, "rec7");
     check_record(&z, &rec7, 6, "rec7_as6");
     ids.sort();
-    eprintln!("records bit-exact: formats {ids:?}, 7, 6 (rec7)");
-    assert!(ids.len() >= 12, "expected the six fmt2 test records");
+    eprintln!("records bit-exact: formats {ids:?}, 6 (rec7)");
+    assert!(ids.len() >= 6, "expected the six fmt2 test records");
 }
 
 /// A safetensors file of `tensors` (name, dtype, shape, bytes).

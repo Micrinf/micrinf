@@ -2,7 +2,7 @@
 //! mtp::MtpStore reads and checks it (store.json, layer 0 with experts 0..255, trellis records only, one sign vector),
 //! and mtp::TrellisMoe (the MTP head's MoE on the routed-expert kernels: kHadamardSin per row, kExpA with XDIV = KE,
 //! kExpB over rows x KE pairs) gives every (row, expert) pair bit for bit what the base layers' decode MoE (the same
-//! kernels on one row) gives, on a mix of fmt2, LUT and free-first-state formats.
+//! kernels on one row) gives, on a mix of fmt2 and free-first-state formats.
 //! The MTP head itself (mtp-int8.safetensors without the expert tensors) needs a real model: not covered here.
 //! Run:  cargo test --release -p micrinf-engine-metal --test mtp_experts -- --nocapture
 mod common;
@@ -78,12 +78,13 @@ fn store_json(ids: &[i32], fmt2: bool) -> String {
     )
 }
 
-/// Format of expert e: mostly 1.5-bit fmt2 (small records), some 4-bit fmt2 (the proposed MTP rate), LUT and format 7.
+/// Format of expert e: mostly 1.5-bit fmt2 (small records), some 4-bit fmt2 (the proposed MTP rate), 6 / 5-bit fmt2
+/// and format 6 (2-bit free first state).
 fn format_of(e: usize) -> i32 {
     match e % 16 {
         1 => 109,
-        2 => 174,
-        3 => 7,
+        2 => 126,
+        3 => 6,
         _ => 64,
     }
 }
@@ -121,7 +122,7 @@ fn write_store(dir: &Path, live: &[i32], layer: i32) {
         off += size + pad;
     }
     write_index(&dir.join("index.npy"), &index);
-    std::fs::write(dir.join("store.json"), store_json(&[64, 109, 174, 7], true)).unwrap();
+    std::fs::write(dir.join("store.json"), store_json(&[64, 109, 126], true)).unwrap();
 }
 
 fn load(gpu: &Gpu, dir: &Path) -> micrinf_engine_metal::gpu::Result<MtpStore> {
@@ -146,7 +147,7 @@ fn mtp_expert_store() {
     assert_eq!(expert_store_dir(&root.join("nothing/mtp-int8.safetensors")), None);
     let store = load(&gpu, &dir).unwrap();
     eprintln!("MTP store: {:.0} MB, codecs {:?}", store.bytes as f64 / 1e6, store.codecs);
-    assert_eq!(store.codecs.len(), 5, "1.5-bit mul1; 4-bit mul1; 4-bit LUT, 5-bit mul1; 2-bit free LUT");
+    assert_eq!(store.codecs.len(), 5, "1.5-bit; 4-bit; 6-bit, 5-bit; 2-bit free first state");
 
     // the MTP pass: 3 rows x KE pairs, kernels compiled for the store's codecs
     let moe = TrellisMoe::build(&gpu, &store.codecs).unwrap();
@@ -187,7 +188,7 @@ fn mtp_expert_store() {
     }
 
     // refused stores: no fmt2 parameters, another layer, a non-trellis record
-    std::fs::write(dir.join("store.json"), store_json(&[64, 109, 174, 7], false)).unwrap();
+    std::fs::write(dir.join("store.json"), store_json(&[64, 109, 126], false)).unwrap();
     assert!(load(&gpu, &dir).err().unwrap().0.contains("trellis.fmt2"));
     write_store(&dir, &[], 1);
     assert!(load(&gpu, &dir).err().unwrap().0.contains("layer 0"));

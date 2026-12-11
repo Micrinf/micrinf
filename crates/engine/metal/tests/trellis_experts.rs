@@ -1,14 +1,14 @@
 //! Routed-expert trellis kernels on records of the trellis formats of store::FORMATS against the CPU reference decode
 //! (store::TrellisMat::decode, src/codec.rs; bit-exact with the remote team's fmt2 vectors, tests/fmt2_vectors.rs):
-//! the free-first-state formats 2, 3, 5, 6 (4-, 6-, 3-, 2-bit mul1) and 7 (2-bit LUT), and fmt2 records (tail-biting,
-//! per-part rates and codebooks) covering every part codec in both parts. One-hot inputs read every weight of a record
+//! the free-first-state formats 2, 3, 5, 6 (4-, 6-, 3-, 2-bit mul1) and fmt2 records (tail-biting, per-part rates)
+//! covering every part codec in both parts. One-hot inputs read every weight of a record
 //! back through the kernels:
 //! bit for bit through the decode down projection (kExpB) and the prefill grouped GEMM (kPfMoeTiles + kGroupedNax2,
 //! gate_up and down), through the decode gate_up (kExpA) up to the swiglu's exp. The 2-row verify kernels (kVExpA,
 //! kVExpB) are bit-identical per row with the decode kernels on random inputs. The records are loaded through
 //! store::load_layer_bank (one bank per part for all formats, per-expert maps, sign check).
-//! Random records always (formats 2, 3, 5, 6: three per format in one synthetic layer; fmt2 / LUT: one record of each of
-//! 17 formats in another); with MICRINF_TEST_STORE=<store dir> (a model's d4p-rows4/) also real records: the layer with
+//! Random records always (formats 2, 3, 5, 6: three per format in one synthetic layer; fmt2: two records of each of 8
+//! formats in another); with MICRINF_TEST_STORE=<store dir> (a model's d4p-rows4/) also real records: the layer with
 //! the most trellis formats, two experts per format.
 //! Run:  cargo test --release -p micrinf-engine-metal --test trellis_experts -- --nocapture
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
@@ -35,7 +35,7 @@ use micrinf_engine_metal::{
 const H: usize = 2048;
 const I: usize = 512;
 const TOPK: usize = 8;
-/// one-hot input value (fp16 1024: v * M exact in fp16 for every mul1 and LUT value)
+/// one-hot input value (fp16 1024: v * M exact in fp16 for every mul1 value)
 const M: f32 = 1024.0;
 
 struct Rng(u64);
@@ -100,13 +100,9 @@ fn random_record(r: &mut Rng, format: i32, gsign: &[i8], dsign: &[i8]) -> Vec<u8
 /// The free-first-state mul1 formats of the published stores (4-, 6-, 3-, 2-bit).
 const LEGACY: [i32; 4] = [2, 3, 5, 6];
 
-/// fmt2 formats covering every part codec in both parts: 64 + 8 c + (7 - c) (mul1, rates c / 7 - c), the same LUT ids
-/// (128 + ...: LUT parts for rate codes <= 5, mul1 above) and format 7 (2-bit free first state, LUT).
+/// fmt2 formats covering every part codec in both parts: 64 + 8 c + (7 - c) (rates c / 7 - c).
 fn fmt2_ids() -> Vec<i32> {
-    let mut v: Vec<i32> = (0..8).map(|c| 64 + 8 * c + (7 - c)).collect();
-    v.extend((0..8).map(|c| 128 + 8 * c + (7 - c)));
-    v.push(7);
-    v
+    (0..8).map(|c| 64 + 8 * c + (7 - c)).collect()
 }
 
 /// Every trellis format id of the format table (a real store may hold any of them).
@@ -439,7 +435,7 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
 fn trellis_formats_against_cpu_decode() {
     let Some(gpu) = common::gpu() else { return };
     let k = Kernels::new(&gpu, H);
-    let mut cases = vec![("random", synthetic(&gpu, &LEGACY, 12)), ("fmt2", synthetic(&gpu, &fmt2_ids(), 17))];
+    let mut cases = vec![("random", synthetic(&gpu, &LEGACY, 12)), ("fmt2", synthetic(&gpu, &fmt2_ids(), 16))];
     match std::env::var("MICRINF_TEST_STORE") {
         Ok(dir) => cases.push(("real", real(&gpu, Path::new(&dir)))),
         Err(_) => eprintln!("MICRINF_TEST_STORE not set: random records only"),
