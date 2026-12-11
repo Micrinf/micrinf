@@ -109,9 +109,9 @@ fn fmt2_ids() -> Vec<i32> {
     v
 }
 
-/// The trellis format ids of the store tests (real stores: any of them).
+/// Every trellis format id of the format table (a real store may hold any of them).
 fn trellis_ids() -> Vec<i32> {
-    [&LEGACY[..], &fmt2_ids()].concat()
+    Format::all().filter(|f| f.codecs().is_some()).map(|f| f.id).collect()
 }
 
 /// Synthetic layer 0 in a temporary experts.bin: expert e has format ids[e % ids.len()] (`n` experts), one set of signs.
@@ -162,6 +162,7 @@ fn real(gpu: &Gpu, dir: &Path) -> (LayerBank, Vec<Expert>) {
     }
     let counts: Vec<String> = trellis_ids()
         .iter()
+        .filter(|&&f| index.iter().any(|e| e.layer == layer && e.format == f))
         .map(|&f| format!("format {f}: {}", index.iter().filter(|e| e.layer == layer && e.format == f).count()))
         .collect();
     eprintln!("real store: layer {layer} ({})", counts.join(", "));
@@ -369,9 +370,9 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
 /// kGroupedNax2 gate_up with token t's input M e_t (every gate_up column) and down with row r's input M e_(t mod 512).
 fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name: &str) {
     let s = k.rows / TOPK;
-    // token t's pairs: the first (up to) TOPK experts from position t on (every expert gets rows of every token)
+    // token t's pairs: TOPK experts from position t on (cyclic: every tested expert gets rows; with fewer than TOPK
+    // experts a token repeats some)
     let n = experts.len();
-    assert!(n >= TOPK, "{name}: fewer than {TOPK} experts");
     let idx: Vec<i32> = (0..s * TOPK).map(|p| experts[(p % TOPK + p / TOPK) % n].e as i32).collect();
     let idxb = gpu.buffer_from(&idx).unwrap();
     let prm = gpu.buffer_from(&[s as i32]).unwrap();
