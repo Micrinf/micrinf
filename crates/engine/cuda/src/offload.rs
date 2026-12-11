@@ -26,7 +26,7 @@ const CHUNK: usize = 1 << 30;
 
 /// Options (environment): MICRINF_OFFLOAD_VRAM_GB (slot budget; default: free VRAM minus MICRINF_OFFLOAD_RESERVE_MB,
 /// 640), MICRINF_OFFLOAD_CPU_THREADS (physical cores - 1, 1..12), MICRINF_OFFLOAD_CPU_EXPERTS (CPU experts per pass, 8),
-/// MICRINF_OFFLOAD_CPU_GBPS (22), MICRINF_OFFLOAD_PCIE_GBPS (12.5), MICRINF_OFFLOAD_TRELLIS_RATE (CPU trellis
+/// MICRINF_OFFLOAD_CPU_GBPS (22), MICRINF_OFFLOAD_PCIE_GBPS (12.5), MICRINF_OFFLOAD_TRELLIS_RATE (CPU 4-bit trellis
 /// throughput relative to INT8, 0.8), MICRINF_OFFLOAD_STATS=1 (counters at exit).
 #[derive(Clone, Debug)]
 pub struct OffloadOpts {
@@ -60,6 +60,22 @@ impl OffloadOpts {
             stats: std::env::var("MICRINF_OFFLOAD_STATS").map(|v| v == "1").unwrap_or(false),
         }
     }
+}
+
+/// CPU throughput of a K-bit trellis record relative to a 4-bit one, in record bytes per second (the planners charge
+/// bytes / rate). The AVX2 kernels decode every weight whatever K, so a record's CPU time hardly follows its size:
+/// per routed pair (one thread, i7-8700) k2 359 us, k3 373, k4 418, k6 505, while the bytes are 0.53 / 0.77 / 1 /
+/// 1.47 times k4's. Without this the planners sent the 2- and 3-bit misses to the CPU as if they were 2x / 1.3x
+/// cheaper than they are, and kept the 6-bit ones off it.
+pub fn cpu_trellis_rate(k: usize, slot_bytes: usize) -> f32 {
+    let time = match k {
+        2 => 0.86,
+        3 => 0.89,
+        6 => 1.21,
+        _ => 1.0,
+    };
+    let k4 = store::record_bytes(2).unwrap().div_ceil(256) * 256;
+    (slot_bytes as f64 / k4 as f64 / time) as f32
 }
 
 /// Every record of the store in mapped pinned host memory.
@@ -375,7 +391,10 @@ pub fn layer_state(
             param.slots[f] = slots[f] as i32;
             pools.push((f, a));
         }
-        param.cpu_rate[f] = if store::trellis_bits(f as i32).is_some() { o.trellis_rate } else { 1.0 };
+        param.cpu_rate[f] = match store::trellis_bits(f as i32) {
+            Some(k) => o.trellis_rate * cpu_trellis_rate(k, sb),
+            None => 1.0,
+        };
     }
     // arrays: host [256] u64, hrec [256] u64, slot [256] i32, freq [256] u32, clock
     let mut a: Vec<u8> = Vec::with_capacity(EXPERTS * 24 + 16);
@@ -528,5 +547,18 @@ mod tests {
         // capacity bounds a format
         let n = fill_slots(&fmt, &count, &sb, &cap, 1000, G);
         assert_eq!((n[2], n[3], n[6]), (4, 4, 4));
+    }
+
+    #[test]
+    fn cpu_time_per_trellis_record_follows_the_measured_ratios() {
+        // bytes / rate = CPU time; relative to the 4-bit record's
+        let t = |f: i32| {
+            let sb = store::record_bytes(f).unwrap().div_ceil(256) * 256;
+            sb as f64 / cpu_trellis_rate(store::trellis_bits(f).unwrap(), sb) as f64
+        };
+        let k4 = t(2);
+        for (f, r) in [(6, 0.86), (5, 0.89), (2, 1.0), (3, 1.21)] {
+            assert!((t(f) / k4 - r).abs() < 1e-3, "format {f}: {}", t(f) / k4);
+        }
     }
 }
