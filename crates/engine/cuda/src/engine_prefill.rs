@@ -393,6 +393,7 @@ impl Engine {
             return Err(Error(format!("context full ({} tokens)", self.capacity)));
         }
         self.kv_rows(p0, p0 + s)?;
+        self.slots_tick(s)?;
         let b = &pf.b;
         let su = s as u32;
         // ---- inputs: embedding rows and n-gram rows (fp16) for the chunk
@@ -799,6 +800,14 @@ impl Engine {
                         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                         .collect();
                 let used: Vec<usize> = (0..256).filter(|&e| offs[e + 1] > offs[e]).collect();
+                {
+                    // routing counts for the slot pools (Engine::slots_rebalance)
+                    let mut pf = off.pf_freq.borrow_mut();
+                    for &e in &used {
+                        let c = &mut pf[li * 256 + e];
+                        *c = c.saturating_add((offs[e + 1] - offs[e]) as u32);
+                    }
+                }
                 let (res, mut miss): (Vec<usize>, Vec<usize>) =
                     used.iter().partition(|&&e| slot[e] >= 0 || slot[e] == -2);
                 // CPU share of the misses (cost model): experts with few tokens go to the CPU workers while the GPU

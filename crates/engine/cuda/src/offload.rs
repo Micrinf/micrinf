@@ -7,8 +7,12 @@
 //! - Host store: experts.bin read once, sequentially (a FIFO works: the store can be streamed from another machine),
 //!   into 1 GiB chunks of mapped pinned memory.
 //! - Slots: the VRAM left after the dense weights, KV cache and buffers (or MICRINF_OFFLOAD_VRAM_GB) is split evenly
-//!   over the layers; each layer's share goes to its records in file order (the store writes the hottest first), so
-//!   the pools hold as many slots per format as those records need. FP16 records are copied to VRAM for good.
+//!   over the layers; each layer's share starts out split over its formats as its records come in file order, then
+//!   follows the routing: [`OffLayerState::rebalance`] gives each format as many slots as the most often routed
+//!   experts of the layer need (the stores are written in expert order, and the hot experts are mostly the
+//!   higher-bit ones: a 3.6-bit store's 6-bit records are 9 % of the store and 30 % of the routed pairs). Each pool
+//!   reserves address space for every record of its format, so the split changes without moving any pool. FP16
+//!   records are copied to VRAM for good.
 use std::io::Read;
 use std::path::Path;
 
@@ -222,6 +226,10 @@ pub struct OffLayerState {
     _lru: DevBuf,
     _resident: Vec<DevBuf>,
     pub param: OffLayer,
+    /// slots each format's pool can grow to (its reserved address space and LRU arrays)
+    pub cap: [i32; NFMT],
+    /// allocation chunks the planned slots of the layer back (the budget of a rebalance)
+    pub chunks_planned: usize,
 }
 
 /// Shared buffers of the CPU path (host-mapped) and the pass outputs of `off_plan`.
@@ -343,15 +351,26 @@ pub fn layer_state(
         used += n;
         slots[f] += 1;
     }
+    // capacity per format: every record of the format in the layer, at most what the share holds (rebalance)
+    let mut count = [0usize; NFMT];
+    for e in 0..EXPERTS {
+        count[host.fmt[layer * EXPERTS + e] as usize] += 1;
+    }
+    let gran = crate::cuda::VmmArena::granularity(dev)?;
+    let mut cap = [0i32; NFMT];
+    let mut chunks_planned = 0usize;
     let mut pools = Vec::new();
     let mut param = OffLayer { base: ex.table.ptr, fmt: ex.table.ptr + 2048, ..Default::default() };
     for f in 1..NFMT {
         let sb = store::record_bytes(f as i32).unwrap().div_ceil(256) * 256;
         param.slot_bytes[f] = sb as i64;
-        if slots[f] > 0 {
-            // VMM arena: tail slots can be released for the KV cache and taken back (elastic VRAM)
-            let mut a = crate::cuda::VmmArena::reserve(dev, slots[f] * sb)?;
+        cap[f] = count[f].min((share + NFMT * gran) / sb).max(slots[f]) as i32;
+        if cap[f] > 0 {
+            // VMM arena: tail slots can be released for the KV cache and taken back (elastic VRAM); reserved for the
+            // capacity, backed for the slots
+            let mut a = crate::cuda::VmmArena::reserve(dev, cap[f] as usize * sb)?;
             a.back(0, slots[f] * sb)?;
+            chunks_planned += (slots[f] * sb).div_ceil(gran);
             param.pool[f] = a.ptr;
             param.slots[f] = slots[f] as i32;
             pools.push((f, a));
@@ -381,11 +400,11 @@ pub fn layer_state(
     param.slot = arrays.at(EXPERTS * 16);
     param.freq = arrays.at(EXPERTS * 20);
     param.clock = arrays.at(EXPERTS * 24);
-    // LRU: owner i32 [slots] (-1), stamp u32 [slots] per format
-    let total: usize = slots.iter().sum();
+    // LRU: owner i32 [cap] (-1), stamp u32 [cap] per format
+    let total: usize = cap.iter().map(|&c| c as usize).sum();
     let mut l = Vec::with_capacity(total * 8 + 8);
     for f in 0..NFMT {
-        for _ in 0..slots[f] {
+        for _ in 0..cap[f] {
             l.extend_from_slice(&(-1i32).to_le_bytes());
         }
     }
@@ -393,11 +412,11 @@ pub fn layer_state(
     let lru = DevBuf::from_slice(&l)?;
     let (mut oo, mut so) = (0usize, total * 4);
     for f in 0..NFMT {
-        if slots[f] > 0 {
+        if cap[f] > 0 {
             param.owner[f] = lru.at(oo);
             param.stamp[f] = lru.at(so);
-            oo += slots[f] * 4;
-            so += slots[f] * 4;
+            oo += cap[f] as usize * 4;
+            so += cap[f] as usize * 4;
         }
     }
     let active: Vec<i32> = (0..8).map(|f| if f < NFMT { slots[f] as i32 } else { 0 }).collect();
@@ -411,7 +430,39 @@ pub fn layer_state(
         active: active[..NFMT].try_into().unwrap(),
         active_dev,
         param,
+        cap,
+        chunks_planned,
     })
+}
+
+/// Slots per format that hold a layer's most often routed experts: experts by routing count (most first; ties in
+/// expert order), each taking a slot of its format while its pool has capacity and the pools' backing stays within
+/// `chunks` allocation chunks of `gran` bytes (a slot that does not fit is skipped: a smaller one may). FP16 records
+/// (format 0) are resident and take none.
+pub fn fill_slots(
+    fmt: &[i32],
+    count: &[u64],
+    slot_bytes: &[i64; NFMT],
+    cap: &[i32; NFMT],
+    chunks: usize,
+    gran: usize,
+) -> [i32; NFMT] {
+    let mut order: Vec<usize> = (0..fmt.len()).filter(|&e| fmt[e] > 0).collect();
+    order.sort_by(|&a, &b| count[b].cmp(&count[a]).then(a.cmp(&b)));
+    let mut n = [0i32; NFMT];
+    let backed =
+        |n: &[i32; NFMT]| (1..NFMT).map(|f| (n[f] as usize * slot_bytes[f] as usize).div_ceil(gran)).sum::<usize>();
+    for e in order {
+        let f = fmt[e] as usize;
+        if n[f] >= cap[f] {
+            continue;
+        }
+        n[f] += 1;
+        if backed(&n) > chunks {
+            n[f] -= 1;
+        }
+    }
+    n
 }
 
 impl OffLayerState {
@@ -438,10 +489,44 @@ impl OffLayerState {
         self.active_dev.write(0, crate::util::as_bytes(&v))?;
         Ok(r)
     }
+    /// Allocation chunks backing the active slots.
+    pub fn chunks_active(&self, gran: usize) -> usize {
+        (1..NFMT).map(|f| (self.active[f] as usize * self.param.slot_bytes[f] as usize).div_ceil(gran)).sum()
+    }
     pub fn keep(&mut self, resident: Vec<DevBuf>) {
         self._resident = resident;
     }
     pub fn slots(&self) -> [i32; NFMT] {
         self.param.slots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_slots_takes_the_hot_experts_within_the_chunks() {
+        const G: usize = 1 << 21;
+        let mut sb = [0i64; NFMT];
+        sb[2] = 1_686_016; // k4
+        sb[3] = 2_472_448; // k6
+        sb[6] = 899_584; // k2
+        let cap = [0, 0, 4, 4, 0, 0, 4];
+        // experts 0..4 k2 (cold), 4..8 k6 (hot), 8..12 k4 (warm), 12 FP16 (resident, never a slot)
+        let fmt = [6, 6, 6, 6, 3, 3, 3, 3, 2, 2, 2, 2, 0];
+        let count = [1, 0, 0, 0, 90, 80, 70, 60, 50, 40, 30, 20, 1000];
+        // 4 k6 slots take 5 chunks (9.9 MB), 2 k4 slots the other 2 (3.4 MB); a third k4 or any k2 needs an 8th
+        let n = fill_slots(&fmt, &count, &sb, &cap, 7, G);
+        assert_eq!((n[3], n[2], n[6]), (4, 2, 0));
+        // the hottest go first: with 2 chunks one k6 (2 chunks), nothing else
+        let n = fill_slots(&fmt, &count, &sb, &cap, 2, G);
+        assert_eq!((n[3], n[2], n[6]), (1, 0, 0));
+        // a slot that does not fit is skipped, a smaller one may: in 1 chunk no k6, but one k4
+        let n = fill_slots(&fmt, &count, &sb, &cap, 1, G);
+        assert_eq!((n[3], n[2], n[6]), (0, 1, 0));
+        // capacity bounds a format
+        let n = fill_slots(&fmt, &count, &sb, &cap, 1000, G);
+        assert_eq!((n[2], n[3], n[6]), (4, 4, 4));
     }
 }

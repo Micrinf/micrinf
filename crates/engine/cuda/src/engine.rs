@@ -473,6 +473,10 @@ pub(crate) const PF_CPU_MAX: usize = 256;
 
 /// Offload: least rows of an interleaved prefill unit (`Engine::prefill_unit_rows`).
 const OFFLOAD_UNIT_ROWS: usize = 2048;
+/// Offload: rows routed before the slot pools first follow the routing, and the longest interval between two
+/// rebalances (the interval doubles from the first up to this one).
+const REBALANCE_FIRST: usize = 256;
+const REBALANCE_MAX: usize = 8192;
 
 /// Positions the elastic KV grows by (and keeps backed at least).
 const KV_STEP: usize = 4096;
@@ -505,6 +509,13 @@ struct Off {
     pf_copy: Option<(crate::cuda::Stream, [crate::cuda::Event; 2], [crate::cuda::Event; 2])>,
     /// prefill CPU experts: mapped output rows [PF_CPU_MAX][H] fp16, then their pair indices i32 [PF_CPU_MAX]
     pf_cpu: Option<crate::cuda::HostBuf>,
+    /// routed pairs per [layer * 256 + expert] of the prefill chunks (decode passes count on the device, `freq`)
+    pf_freq: std::cell::RefCell<Vec<u32>>,
+    /// rows routed so far, and at how many the slot pools are rebalanced next (`slots_tick`)
+    routed: usize,
+    next_rebalance: usize,
+    /// rebalances that changed a layer's pools, and the slot bytes they moved between formats
+    rebalanced: (usize, usize),
 }
 
 /// Per-kernel timing: every launch of an eager step is bracketed by two events.
@@ -1045,6 +1056,10 @@ impl Engine {
                     round_table: DevBuf::zeroed(256 * 8)?,
                     pf_cpu: None,
                     pf_copy: None,
+                    pf_freq: std::cell::RefCell::new(vec![0; 256 * cfg.layers]),
+                    routed: 0,
+                    next_rebalance: REBALANCE_FIRST,
+                    rebalanced: (0, 0),
                 }),
                 None => None,
             },
@@ -1340,6 +1355,77 @@ impl Engine {
         Ok(())
     }
 
+    /// Offload: counts `rows` routed rows; once enough have been routed since the last time (REBALANCE_FIRST, then
+    /// doubling up to REBALANCE_MAX), the slot pools are rebalanced (MICRINF_OFFLOAD_REBALANCE=0: never).
+    fn slots_tick(&mut self, rows: usize) -> Result<()> {
+        let Some(off) = self.off.as_mut() else { return Ok(()) };
+        off.routed += rows;
+        if off.routed < off.next_rebalance || off.next_rebalance == usize::MAX {
+            return Ok(());
+        }
+        if std::env::var("MICRINF_OFFLOAD_REBALANCE").is_ok_and(|v| v == "0") {
+            off.next_rebalance = usize::MAX;
+            return Ok(());
+        }
+        off.next_rebalance = off.routed + off.routed.clamp(REBALANCE_FIRST, REBALANCE_MAX);
+        self.slots_rebalance()
+    }
+
+    /// Offload: each layer's slots go to its most often routed experts (offload::fill_slots over the decode counts
+    /// `freq` and the prefill counts), within the allocation chunks its pools back now (and, for the planned counts
+    /// the elastic pools grow back to, within the chunks planned at load). A layer changes only when at least two
+    /// chunks of slots move between formats; the slots a pool gives up are its tail ones (their experts go back to
+    /// host memory). The counts are halved afterwards, so recent routing weighs more.
+    fn slots_rebalance(&mut self) -> Result<()> {
+        let Some(off) = self.off.as_mut() else { return Ok(()) };
+        self.cuda.stream.sync()?;
+        let gran = crate::cuda::VmmArena::granularity(self.cuda.dev)?;
+        let mut pf = off.pf_freq.borrow_mut();
+        for li in 0..off.layers.len() {
+            let st = &mut off.layers[li];
+            let dev: Vec<u32> = DevBuf::read_at(st.param.freq, 256 * 4)?
+                .chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let pl = &mut pf[li * 256..(li + 1) * 256];
+            let count: Vec<u64> = dev.iter().zip(pl.iter()).map(|(&d, &p)| d as u64 + p as u64).collect();
+            let half: Vec<u32> = dev.iter().map(|&d| d / 2).collect();
+            crate::cuda::copy_h2d(st.param.freq, crate::util::as_bytes(&half))?;
+            pl.iter_mut().for_each(|p| *p /= 2);
+            let fmt = &off._host.fmt[li * 256..(li + 1) * 256];
+            let sb = st.param.slot_bytes;
+            let act = crate::offload::fill_slots(fmt, &count, &sb, &st.cap, st.chunks_active(gran), gran);
+            let moved: usize =
+                (1..store::NFMT).map(|f| (act[f] - st.active[f]).unsigned_abs() as usize * sb[f] as usize).sum();
+            if moved < 2 * gran {
+                continue;
+            }
+            let mut planned = crate::offload::fill_slots(fmt, &count, &sb, &st.cap, st.chunks_planned, gran);
+            if (1..store::NFMT).any(|f| planned[f] < act[f]) {
+                planned = act;
+            }
+            for f in 1..store::NFMT {
+                if act[f] < st.active[f] {
+                    let p = OffEvictP { l: st.param, f: f as i32, from: act[f], to: st.active[f] };
+                    launch(self.cuda.func("off_evict")?, [1, 1, 1], [256, 1, 1], 0, &self.cuda.stream, &p)?;
+                }
+            }
+            self.cuda.stream.sync()?;
+            st.param.slots = planned;
+            // the shrinking pools release their chunks before the growing ones back theirs
+            let old = st.active;
+            for f in (1..store::NFMT).filter(|&f| act[f] < old[f]) {
+                st.set_active(f, act[f])?;
+            }
+            for f in (1..store::NFMT).filter(|&f| act[f] > old[f]) {
+                st.set_active(f, act[f])?;
+            }
+            off.rebalanced.0 += 1;
+            off.rebalanced.1 += moved;
+        }
+        Ok(())
+    }
+
     /// Releases at least `bytes` of expert slots (tail slots, spread over the layers; their experts go back to host
     /// memory first).
     fn slots_yield(&mut self, bytes: usize) -> Result<()> {
@@ -1554,13 +1640,15 @@ impl Engine {
             let c = *prefill::PF_CPU_STATS.lock().unwrap();
             let kv = self.kv_el.as_ref().map(|k| k.peak).unwrap_or((0, 0));
             format!(
-                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied; KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded",
+                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied; KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded; slot pools of {} layers rebalanced ({:.2} GB moved between formats)",
                 c.0,
                 c.1,
                 c.2,
                 kv.0,
                 kv.1 as f64 / 1e9,
-                off.yield_peak as f64 / 1e9
+                off.yield_peak as f64 / 1e9,
+                off.rebalanced.0,
+                off.rebalanced.1 as f64 / 1e9
             )
         })
     }
@@ -2621,6 +2709,7 @@ impl Engine {
             return Err(Error(format!("context full ({} tokens)", self.capacity)));
         }
         self.kv_rows(pos, pos + n)?;
+        self.slots_tick(n)?;
         let pt = self.kv_prm_pt();
         let ple = self.layers.iter().any(|l| l.ple.is_some());
         let mut sparse_from = n;
