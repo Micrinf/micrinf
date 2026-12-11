@@ -150,6 +150,8 @@ pub struct Engine {
     lm4: [Buffer; 3],
     mixer: HyperW,
     layers: Vec<LayerW>,
+    /// the part codecs of the expert store's trellis records: the expert kernels decode these (store::codecs_of)
+    codecs: Vec<crate::codec::Codec>,
     state: Vec<LayerState>,
     act: Act,
     pipes: Vec<Pipeline>,

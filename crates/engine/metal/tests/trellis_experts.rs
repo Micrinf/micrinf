@@ -1,12 +1,15 @@
-//! Routed-expert trellis kernels on records of every trellis format of store::FORMATS (4-, 6-, 3- and 2-bit) against a CPU
-//! decode of the record (state t of a segment = bits k t .. k t + 15 of its bit stream, the weight = mul1(state) in
-//! fp16, as the store builder writes them). One-hot inputs read every weight of a record back through the kernels:
+//! Routed-expert trellis kernels on records of the trellis formats of store::FORMATS against the CPU reference decode
+//! (store::TrellisMat::decode, src/codec.rs; bit-exact with the remote team's fmt2 vectors, tests/fmt2_vectors.rs):
+//! the free-first-state formats 2, 3, 5, 6 (4-, 6-, 3-, 2-bit mul1) and 7 (2-bit LUT), and fmt2 records (tail-biting,
+//! per-part rates and codebooks) covering every part codec in both parts. One-hot inputs read every weight of a record
+//! back through the kernels:
 //! bit for bit through the decode down projection (kExpB) and the prefill grouped GEMM (kPfMoeTiles + kGroupedNax2,
 //! gate_up and down), through the decode gate_up (kExpA) up to the swiglu's exp. The 2-row verify kernels (kVExpA,
 //! kVExpB) are bit-identical per row with the decode kernels on random inputs. The records are loaded through
-//! store::load_layer_bank (one bank for all formats, per-expert map, sign check).
-//! Random records of each format (three per format in one synthetic layer) always; with MICRINF_TEST_STORE=<store dir>
-//! (a model's d4p-rows4/) also real records: the layer with the most trellis formats, two experts per format.
+//! store::load_layer_bank (one bank per part for all formats, per-expert maps, sign check).
+//! Random records always (formats 2, 3, 5, 6: three per format in one synthetic layer; fmt2 / LUT: one record of each of
+//! 17 formats in another); with MICRINF_TEST_STORE=<store dir> (a model's d4p-rows4/) also real records: the layer with
+//! the most trellis formats, two experts per format.
 //! Run:  cargo test --release -p micrinf-engine-metal --test trellis_experts -- --nocapture
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
 // covered yet.
@@ -16,20 +19,23 @@ mod common;
 use std::{fs::File, io::Write, os::unix::fs::FileExt, path::Path};
 
 use micrinf_engine_metal::{
+    codec::Codec,
     gpu::{Arg, Buffer, Gpu, Pipeline},
     npy::{f16_to_f32, f32_to_f16},
     prefill::{
-        kernels::{build as pf_build, PF_GROUPED_NAX2, PF_MOE_TILES},
+        kernels::{build as pf_build, build_for as pf_build_for, PF_GROUPED_NAX2, PF_MOE_TILES},
         max_tiles, TILE_ROWS,
     },
     specs::{self, i, spec},
-    store::{load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat, EMAP_STRIDE},
+    store::{
+        codec_index, codecs_of, load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat, EMAP_STRIDE,
+    },
 };
 
 const H: usize = 2048;
 const I: usize = 512;
 const TOPK: usize = 8;
-/// one-hot input value (fp16 1024: v * M exact in fp16 for every mul1 value)
+/// one-hot input value (fp16 1024: v * M exact in fp16 for every mul1 and LUT value)
 const M: f32 = 1024.0;
 
 struct Rng(u64);
@@ -46,40 +52,15 @@ impl Rng {
     }
 }
 
-/// mul1: fp16((1024 + bytesum(s * 0x83DCD12D)) * h(0x1EEE) + h(0xC931)) (exact in f32 before the fp16 rounding)
-fn mul1(s: u32) -> u16 {
-    let x = s.wrapping_mul(0x83DC_D12D);
-    let bsum = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24);
-    f32_to_f16((1024.0 + bsum as f32) * f16_to_f32(0x1EEE) + f16_to_f32(0xC931))
-}
-
-/// One trellis matrix of a record: weights (fp16 bits, [rows][cols], column = segment * 128 + t) and row scales.
+/// One trellis matrix of a record: codebook values (fp16 bits, [rows][cols], column = segment * 128 + t) and row scales.
 struct Mat {
     w: Vec<u16>,
     scale: Vec<f32>,
 }
 
 fn decode(rec: &[u8], m: &TrellisMat) -> Mat {
-    let (k, nw, segs, cols) = (m.kb, m.nw, m.segs, m.cols());
-    let word = |r: usize, w: usize, s: usize| -> u64 {
-        if w >= nw {
-            return 0;
-        }
-        let o = m.vals + 4 * (((r / 4 * nw + w) * 4 + r % 4) * segs + s);
-        u32::from_le_bytes(rec[o..o + 4].try_into().unwrap()) as u64
-    };
-    let mut w = vec![0u16; m.rows * cols];
-    for r in 0..m.rows {
-        for s in 0..segs {
-            for t in 0..128 {
-                let bit = k * t;
-                let win = (word(r, bit / 32, s) | (word(r, bit / 32 + 1, s) << 32)) >> (bit % 32);
-                w[r * cols + s * 128 + t] = mul1((win & 0xFFFF) as u32);
-            }
-        }
-    }
-    let scale = (0..m.rows).map(|r| f32::from_le_bytes(rec[m.scale + 4 * r..m.scale + 4 * r + 4].try_into().unwrap()));
-    Mat { w, scale: scale.collect() }
+    let (w, scale) = m.decode(rec);
+    Mat { w, scale }
 }
 
 struct Expert {
@@ -116,22 +97,33 @@ fn random_record(r: &mut Rng, format: i32, gsign: &[i8], dsign: &[i8]) -> Vec<u8
     rec
 }
 
-/// The trellis format ids, in format-index order.
-fn trellis_ids() -> Vec<i32> {
-    Format::trellis().map(|f| f.id).collect()
+/// The free-first-state mul1 formats of the published stores (4-, 6-, 3-, 2-bit).
+const LEGACY: [i32; 4] = [2, 3, 5, 6];
+
+/// fmt2 formats covering every part codec in both parts: 64 + 8 c + (7 - c) (mul1, rates c / 7 - c), the same LUT ids
+/// (128 + ...: LUT parts for rate codes <= 5, mul1 above) and format 7 (2-bit free first state, LUT).
+fn fmt2_ids() -> Vec<i32> {
+    let mut v: Vec<i32> = (0..8).map(|c| 64 + 8 * c + (7 - c)).collect();
+    v.extend((0..8).map(|c| 128 + 8 * c + (7 - c)));
+    v.push(7);
+    v
 }
 
-/// Synthetic layer 0 in a temporary experts.bin: expert e has the e % 4-th trellis format (three per format), one set
-/// of signs.
-fn synthetic(gpu: &Gpu) -> (LayerBank, Vec<Expert>) {
+/// The trellis format ids of the store tests (real stores: any of them).
+fn trellis_ids() -> Vec<i32> {
+    [&LEGACY[..], &fmt2_ids()].concat()
+}
+
+/// Synthetic layer 0 in a temporary experts.bin: expert e has format ids[e % ids.len()] (`n` experts), one set of signs.
+fn synthetic(gpu: &Gpu, ids: &[i32], n: usize) -> (LayerBank, Vec<Expert>) {
     let mut r = Rng(5);
     let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1i8 } else { -1 }).collect::<Vec<_>>();
     let (gsign, dsign) = (sgn(&mut r, 2048), sgn(&mut r, 512));
     let path = std::env::temp_dir().join(format!("micrinf-trellis-test-{}.bin", std::process::id()));
     let mut f = File::create(&path).unwrap();
     let (mut index, mut experts, mut off) = (Vec::new(), Vec::new(), 0u64);
-    for e in 0..12 {
-        let format = trellis_ids()[e % 4];
+    for e in 0..n {
+        let format = ids[e % ids.len()];
         let rec = random_record(&mut r, format, &gsign, &dsign);
         let size = rec.len() as u64;
         f.write_all(&rec).unwrap();
@@ -248,16 +240,16 @@ fn onehot_ref(w: u16, scale: f32) -> u16 {
     f32_to_f16(f16_to_f32(w) * M * scale)
 }
 
-/// Bank arguments of kExpA (`gate`) or kExpB (and kGroupedNax2): the per-expert map, the projection's values and row
+/// Bank arguments of kExpA (`gate`) or kExpB (and kGroupedNax2): the projection's per-expert map, values and row
 /// scales.
 fn bank_args(bk: &LayerBank, gate: bool) -> Vec<Arg<'_>> {
-    let (v, sc) = if gate { (&bk.gv, &bk.gs) } else { (&bk.dv, &bk.ds) };
-    vec![Arg::from(&bk.emap), Arg::from(v), Arg::from(sc)]
+    let (m, v, sc) = if gate { (&bk.emap, &bk.gv, &bk.gs) } else { (&bk.dmap, &bk.dv, &bk.ds) };
+    vec![Arg::from(m), Arg::from(v), Arg::from(sc)]
 }
 
-/// (expert, trellis format index, slot) of every trellis expert of the per-expert map
-fn map_entries(bk: &LayerBank) -> Vec<(i32, i32, i32)> {
-    let m = bk.emap.to_vec::<i32>();
+/// (expert, part codec index, slot) of every trellis expert of a per-expert map (gate_up: `emap`, down: `dmap`)
+fn map_entries(map: &Buffer) -> Vec<(i32, i32, i32)> {
+    let m = map.to_vec::<i32>();
     (0..256)
         .filter(|&e| m[e * EMAP_STRIDE] >= 0)
         .map(|e| (e as i32, m[e * EMAP_STRIDE], m[e * EMAP_STRIDE + 1]))
@@ -326,7 +318,7 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
     // verify pass of 2 rows of 8 distinct experts each (the tested ones first, then other trellis experts of the
     // layer): row 1 shares 4 of row 0's experts
     let mut ids: Vec<i32> = experts.iter().map(|e| e.e as i32).collect();
-    for (e, _, _) in map_entries(bk) {
+    for (e, _, _) in map_entries(&bk.emap) {
         if !ids.contains(&e) {
             ids.push(e);
         }
@@ -378,7 +370,8 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
 fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name: &str) {
     let s = k.rows / TOPK;
     // token t's pairs: the first (up to) TOPK experts from position t on (every expert gets rows of every token)
-    let n = experts.len().min(TOPK);
+    let n = experts.len();
+    assert!(n >= TOPK, "{name}: fewer than {TOPK} experts");
     let idx: Vec<i32> = (0..s * TOPK).map(|p| experts[(p % TOPK + p / TOPK) % n].e as i32).collect();
     let idxb = gpu.buffer_from(&idx).unwrap();
     let prm = gpu.buffer_from(&[s as i32]).unwrap();
@@ -391,7 +384,7 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
     let (cnt, tl, tok_v, pw_v) = (cnt.to_vec::<i32>(), tiles.to_vec::<i32>(), tok.to_vec::<i32>(), pw.to_vec::<i32>());
     let rows = cnt[0] as usize;
     assert_eq!(rows, s * TOPK, "{name}: kPfMoeTiles rows");
-    let entries = map_entries(bk);
+    let (gmap, dmap) = (map_entries(&bk.emap), map_entries(&bk.dmap));
     for t in 0..cnt[1] as usize {
         let (e, row0, nr) = (tl[t * 4], tl[t * 4 + 1] as usize, tl[t * 4 + 2] as usize);
         assert!((1..=TILE_ROWS).contains(&nr), "{name}: tile {t} rows {nr}");
@@ -399,8 +392,9 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
             assert_eq!(idx[pw_v[r] as usize], e, "{name}: row {r} of tile {t}");
         }
         let ex = experts.iter().find(|x| x.e as i32 == e).unwrap();
-        let (_, f, _) = entries.iter().find(|m| m.0 == e).unwrap();
-        assert_eq!(Format::of(ex.format).unwrap().index(), Some(*f as usize), "{name}: format of E{e}");
+        let (gu, dn) = Format::of(ex.format).unwrap().codecs().unwrap();
+        let f = |m: &[(i32, i32, i32)]| m.iter().find(|m| m.0 == e).unwrap().1 as usize;
+        assert_eq!((codec_index(gu), codec_index(dn)), (f(&gmap), f(&dmap)), "{name}: part codecs of E{e}");
     }
 
     let mut x = vec![0u16; s * H];
@@ -444,7 +438,7 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
 fn trellis_formats_against_cpu_decode() {
     let Some(gpu) = common::gpu() else { return };
     let k = Kernels::new(&gpu, H);
-    let mut cases = vec![("random", synthetic(&gpu))];
+    let mut cases = vec![("random", synthetic(&gpu, &LEGACY, 12)), ("fmt2", synthetic(&gpu, &fmt2_ids(), 17))];
     match std::env::var("MICRINF_TEST_STORE") {
         Ok(dir) => cases.push(("real", real(&gpu, Path::new(&dir)))),
         Err(_) => eprintln!("MICRINF_TEST_STORE not set: random records only"),
@@ -476,9 +470,9 @@ fn fnv<T: Copy + Into<i64>>(v: &[T]) -> u64 {
 /// Record bytes of the non-trellis formats (FP16 0, INT8 1, INT4 4): the trellis kernels must skip these experts.
 const SPECIAL_RECORDS: [(i32, usize); 3] = [(0, 6291456), (1, 3194880), (4, 1769472)];
 
-/// Synthetic layer 3: three experts of every trellis format at scattered ids, plus one record of each non-trellis
-/// format. Returns the bank, the trellis expert ids and the special ids.
-fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>) {
+/// Synthetic layer 3: three experts of every trellis format of the published stores at scattered ids, plus one record of
+/// each non-trellis format. Returns the bank, the trellis expert ids, the special ids and the layer's part codecs.
+fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>, Vec<Codec>) {
     let mut r = Rng(77);
     let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1i8 } else { -1 }).collect::<Vec<_>>();
     let (gsign, dsign) = (sgn(&mut r, 2048), sgn(&mut r, 512));
@@ -496,7 +490,7 @@ fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>) {
     let tr: Vec<i32> = (0..12).map(|j| (j * 37 + 5) % 256).collect();
     let sp = vec![0, 100, 255];
     for (j, &e) in tr.iter().enumerate() {
-        let format = trellis_ids()[j % 4];
+        let format = LEGACY[j % 4];
         add(&mut f, e, format, &random_record(&mut r, format, &gsign, &dsign));
     }
     for (&e, (format, size)) in sp.iter().zip(SPECIAL_RECORDS) {
@@ -505,7 +499,7 @@ fn mixed(gpu: &Gpu) -> (LayerBank, Vec<i32>, Vec<i32>) {
     drop(f);
     let bank = load_layer_bank(gpu, &index, &File::open(&path).unwrap(), 3).unwrap();
     std::fs::remove_file(&path).unwrap();
-    (bank, tr, sp)
+    (bank, tr, sp, codecs_of(&index))
 }
 
 fn rand_h16(r: &mut Rng, n: usize) -> Vec<u16> {
@@ -531,7 +525,8 @@ const MIXED_HASHES: &[(&str, u64)] = &[
 #[test]
 fn trellis_mixed_layer_hashes() {
     let Some(gpu) = common::gpu() else { return };
-    let (bk, tr, sp) = mixed(&gpu);
+    // kernels compiled for the layer's codecs only, as an engine does for its store (store::codecs_of)
+    let (bk, tr, sp, codecs) = mixed(&gpu);
     let all: Vec<i32> = [&tr[..], &sp[..]].concat();
     let mut got: Vec<(&str, u64)> = Vec::new();
 
@@ -546,7 +541,8 @@ fn trellis_mixed_layer_hashes() {
         spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
         spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
     ];
-    let [ea, eb, va, vb, an3, bn3, an4, bn4] = specs::build(&gpu, &insts).unwrap().try_into().ok().unwrap();
+    let [ea, eb, va, vb, an3, bn3, an4, bn4] =
+        specs::build_for(&gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
     let a = |k: usize| all[k];
     let rows: Vec<i32> = [
         (0..8).map(a).collect::<Vec<_>>(),
@@ -593,7 +589,7 @@ fn trellis_mixed_layer_hashes() {
         PF_GROUPED_NAX2.instance(&[H as i64, 2 * I as i64, ts, 128, 64, 8, 1, 1]),
         PF_GROUPED_NAX2.instance(&[I as i64, H as i64, ts, 128, 64, 8, 1, 0]),
     ];
-    let [ptiles, pgu, pdn] = pf_build(&gpu, &insts).unwrap().try_into().ok().unwrap();
+    let [ptiles, pgu, pdn] = pf_build_for(&gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
     let mut pidx = Vec::with_capacity(s * TOPK);
     for _ in 0..s {
         let mut pool = all.clone();

@@ -4,6 +4,7 @@
 //!
 //! Dtypes that follow the activation dtype (`OutT`) are fixed to fp16 inputs: the decode activations are fp16
 //! everywhere these kernels run. Outputs whose dtype MLX takes from a `typename` template argument are [`Out::Param`].
+use crate::codec::Codec;
 use crate::gpu::{Gpu, Pipeline, Result};
 use crate::kernels::{deltanet, own as ek, trellis};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
@@ -29,23 +30,20 @@ pub enum TKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
     None,
-    /// the trellis format table and bank layout (`store::metal_header`), then kernels/trellis.metal `kLib` (mul1_pair,
-    /// seg_dot)
+    /// the trellis format table, codecs and bank layout (`store::metal_header` for the library's codec set), then
+    /// kernels/trellis.metal `kLib` (seg_dot)
     Lib,
     /// the engine's own helpers (kernels/engine_header.metal)
     Engine,
 }
 
 impl Header {
-    pub fn parts(self) -> &'static [&'static str] {
+    /// The header texts, the trellis ones for the part codecs `codecs` (`store::metal_header`).
+    pub fn parts(self, codecs: &[Codec]) -> Vec<&'static str> {
         match self {
-            Header::None => &[],
-            Header::Lib => {
-                static LIB: std::sync::LazyLock<[&str; 2]> =
-                    std::sync::LazyLock::new(|| [crate::store::metal_header(), trellis::kLib]);
-                &*LIB
-            }
-            Header::Engine => &[crate::kernels::own::HEADER],
+            Header::None => vec![],
+            Header::Lib => vec![crate::store::metal_header(codecs), trellis::kLib],
+            Header::Engine => vec![crate::kernels::own::HEADER],
         }
     }
 }
@@ -604,12 +602,19 @@ impl KernelSpec {
     }
 }
 
-/// Full library source for `instances`: prelude, each needed header part once (first-use order), the functions.
+/// Full library source for `instances`: prelude, each needed header part once (first-use order), the functions; the
+/// trellis expert kernels decode every part codec of the format table (`store::trellis_codecs`).
 pub fn source(instances: &[Instance]) -> String {
+    source_for(instances, crate::store::trellis_codecs())
+}
+
+/// [`source`] with the trellis expert kernels decoding the part codecs `codecs` only (an engine: its store's,
+/// `store::codecs_of`; much shorter compiles).
+pub fn source_for(instances: &[Instance], codecs: &[Codec]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for i in instances {
-        for p in i.spec.header.parts() {
-            if !parts.iter().any(|q| std::ptr::eq(*q, *p)) {
+        for p in i.spec.header.parts(codecs) {
+            if !parts.iter().any(|q| std::ptr::eq(*q, p)) {
                 parts.push(p);
             }
         }
@@ -622,6 +627,12 @@ pub fn source(instances: &[Instance]) -> String {
 /// Compiles `instances` into one library; pipelines in the same order.
 pub fn build(gpu: &Gpu, instances: &[Instance]) -> Result<Vec<Pipeline>> {
     let lib = gpu.compile(&source(instances))?;
+    instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
+}
+
+/// [`build`] with the trellis expert kernels for the part codecs `codecs` ([`source_for`]).
+pub fn build_for(gpu: &Gpu, instances: &[Instance], codecs: &[Codec]) -> Result<Vec<Pipeline>> {
+    let lib = gpu.compile(&source_for(instances, codecs))?;
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 

@@ -71,12 +71,13 @@ impl SafeTensors {
     }
 }
 
-/// A JSON value (minimal: non-negative integers as numbers; other numbers, true, false and null as `Other`).
+/// A JSON value (minimal: non-negative integers as numbers; other numbers and null as `Other`).
 pub(crate) enum Json {
     Obj(Vec<(String, Json)>),
     Arr(Vec<Json>),
     Str(String),
     Num(u64),
+    Bool(bool),
     Other,
 }
 
@@ -213,11 +214,16 @@ impl Parser<'_> {
                 Ok(Json::Num(t.parse().map_err(|_| self.err("number"))?))
             }
             Some(_) => {
-                // true / false / null / negative or float numbers: only appear in __metadata__ values, if at all
+                // true / false / null / negative or float numbers
+                let st = self.i;
                 while self.i < self.s.len() && !matches!(self.s[self.i], b',' | b'}' | b']') {
                     self.i += 1;
                 }
-                Ok(Json::Other)
+                Ok(match self.s[st..self.i].trim_ascii_end() {
+                    b"true" => Json::Bool(true),
+                    b"false" => Json::Bool(false),
+                    _ => Json::Other,
+                })
             }
             None => Err(self.err("unexpected end")),
         }

@@ -71,13 +71,9 @@ impl Engine {
 
         // experts
         let store = wd.join("d4p-rows4");
-        {
-            let js = std::fs::read_to_string(store.join("store.json"))?;
-            if !js.contains("\"trellis_layout\": \"rows4\"") {
-                return Err(Error("expert store is not in rows4 order".into()));
-            }
-        }
         let index: Vec<IndexEntry> = read_index(&store.join("index.npy"))?;
+        crate::store::check_store_json(&std::fs::read(store.join("store.json"))?, &index)?;
+        let codecs = crate::store::codecs_of(&index);
         let ebin = plan.open(&store.join("experts.bin"))?;
         let mut bank_signs = Vec::with_capacity(cfg.layers);
 
@@ -253,7 +249,7 @@ impl Engine {
         reg.add("kQuant4", vec![], &[]);
         let t2 = Instant::now();
         gpu.icb_pipelines.set(true);
-        let pipes = specs::build(&gpu, &reg.insts)?;
+        let pipes = specs::build_for(&gpu, &reg.insts, &codecs)?;
         eprintln!("{} pipelines in {:.1} s", pipes.len(), t2.elapsed().as_secs_f64());
 
         // ---------------------------------------------------------------- state + activations
@@ -355,6 +351,7 @@ impl Engine {
             lm4,
             mixer,
             layers,
+            codecs,
             state,
             act,
             pipes,

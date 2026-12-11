@@ -7,6 +7,7 @@
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 pub mod backend;
+pub mod codec;
 pub mod engine;
 pub mod gpu;
 pub mod kv;

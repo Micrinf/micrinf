@@ -71,7 +71,7 @@ pub(super) struct Host<'a> {
 impl Engine {
     pub(crate) fn new_prefill(&self, rows: usize) -> Result<Pf> {
         let t = Instant::now();
-        let pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv)?;
+        let pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv, &self.codecs)?;
         let mut c = ChunkBuffers::new(&self.gpu, rows, self.capacity)?;
         if self.idx_stride > 0 {
             c = c.with_layer_idx(&self.gpu, self.layers.len())?;
@@ -566,7 +566,16 @@ impl PrefillHost for Host<'_> {
             sgu: e.q(&m.sgu),
             sdown: e.q(&m.sdown),
             sgate: e.wa(m.sgate),
-            bank: BankArgs { gv: &b.gv, gs: &b.gs, dv: &b.dv, ds: &b.ds, sin: &b.sin, sdn: &b.sdn, emap: &b.emap },
+            bank: BankArgs {
+                gv: &b.gv,
+                gs: &b.gs,
+                dv: &b.dv,
+                ds: &b.ds,
+                sin: &b.sin,
+                sdn: &b.sdn,
+                emap: &b.emap,
+                dmap: &b.dmap,
+            },
             special: m
                 .special
                 .as_ref()

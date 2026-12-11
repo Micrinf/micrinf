@@ -183,7 +183,9 @@ pub struct BankArgs<'a> {
     pub ds: &'a Buffer,
     pub sin: &'a Buffer,
     pub sdn: &'a Buffer,
+    /// per-expert maps of the gate_up and the down bank
     pub emap: &'a Buffer,
+    pub dmap: &'a Buffer,
 }
 
 /// MoE of one layer (reference `Model::moe`).
@@ -450,8 +452,9 @@ fn host_name(spec: &'static PfSpec, targs: &[i64]) -> String {
 }
 
 impl Prefill {
-    /// Compiles every prefill kernel for KV capacity `cap` and format `kv`, chunks of up to `rows` rows (one library).
-    pub fn new(gpu: &Gpu, cap: usize, rows: usize, kv: KvCache) -> Result<Self> {
+    /// Compiles every prefill kernel for KV capacity `cap` and format `kv`, chunks of up to `rows` rows, the routed
+    /// experts' part codecs `codecs` (store::codecs_of; one library).
+    pub fn new(gpu: &Gpu, cap: usize, rows: usize, kv: KvCache, codecs: &[crate::codec::Codec]) -> Result<Self> {
         let kq = kv.kq() as i64;
         let gemm = GemmCfg::pick(H, H);
         let mut insts: Vec<PfInstance> = Q8_SHAPES.iter().map(|&(k, n)| gemm.instance(k, n)).collect();
@@ -502,7 +505,7 @@ impl Prefill {
         let mut seen = std::collections::HashSet::new();
         insts.retain(|i| seen.insert(i.host_name.clone()));
         let names: Vec<String> = insts.iter().map(|i| i.host_name.clone()).collect();
-        let pipes = build(gpu, &insts)?;
+        let pipes = build_for(gpu, &insts, codecs)?;
         Ok(Prefill { cap, kv, rows, pipes: names.into_iter().zip(pipes).collect(), gemm })
     }
 
@@ -568,8 +571,8 @@ impl Prefill {
         s: usize,
         y: Arg,
     ) -> Result<()> {
-        let (v, sc) = if gate { (b.gv, b.gs) } else { (b.dv, b.ds) };
-        let args = [x, a(b.emap), a(v), a(sc), tiles, xi, y];
+        let (m, v, sc) = if gate { (b.emap, b.gv, b.gs) } else { (b.dmap, b.dv, b.ds) };
+        let args = [x, a(m), a(v), a(sc), tiles, xi, y];
         let (ts, nt) = self.tile_cfg(s);
         let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts));
         enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])

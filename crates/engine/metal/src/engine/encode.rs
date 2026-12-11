@@ -292,7 +292,7 @@ impl Engine {
             Arg::from(&a.h),
             Arg::from(&bk.sdn),
             ix,
-            Arg::from(&bk.emap),
+            Arg::from(&bk.dmap),
             Arg::from(&bk.dv),
             Arg::from(&bk.ds),
             Arg::from(&a.y),

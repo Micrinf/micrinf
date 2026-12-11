@@ -850,7 +850,7 @@ impl Engine {
             Arg::from(&v.h),
             Arg::from(&bk.sdn),
             at(&v.idx, io),
-            Arg::from(&bk.emap),
+            Arg::from(&bk.dmap),
             Arg::from(&bk.dv),
             Arg::from(&bk.ds),
             Arg::from(&v.y),

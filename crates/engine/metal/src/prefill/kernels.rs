@@ -468,13 +468,18 @@ impl PfSpec {
     }
 }
 
-/// Full library source: MLX prelude, NAX header, trellis formats and bank layout (`store::metal_header`), prefill helpers
-/// (kPfHeader, kPfGdnOps), the functions.
+/// Full library source: MLX prelude, NAX header, trellis formats, codecs and bank layout (`store::metal_header` for
+/// every part codec of the format table), prefill helpers (kPfHeader, kPfGdnOps), the functions.
 pub fn source(instances: &[PfInstance]) -> String {
+    source_for(instances, crate::store::trellis_codecs())
+}
+
+/// [`source`] with the trellis expert kernels for the part codecs `codecs` only (`store::codecs_of`).
+pub fn source_for(instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> String {
     let header = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         nax::kNaxHeader,
-        crate::store::metal_header(),
+        crate::store::metal_header(codecs),
         trellis::kHeader,
         own::HEADER,
         crate::longctx::HEADER,
@@ -488,7 +493,12 @@ pub fn source(instances: &[PfInstance]) -> String {
 
 /// Compiles `instances` into one library (math settings of [`crate::gpu::CompileOpts::default`]); pipelines in order.
 pub fn build(gpu: &Gpu, instances: &[PfInstance]) -> Result<Vec<Pipeline>> {
-    let lib = gpu.compile(&source(instances))?;
+    build_for(gpu, instances, crate::store::trellis_codecs())
+}
+
+/// [`build`] with the trellis expert kernels for the part codecs `codecs` ([`source_for`]).
+pub fn build_for(gpu: &Gpu, instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> Result<Vec<Pipeline>> {
+    let lib = gpu.compile(&source_for(instances, codecs))?;
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 
