@@ -1,14 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 - 2026-12-12
 
-Linux (the CUDA engine) only.
+Linux (the CUDA engine) gets the RTX 3080 speed-ups; the server fix applies to every platform, the Mac included. The
+Mac engine is as in 0.2.3.
 
-- **RTX 3080: about 6 % faster answers.** The experts kept in VRAM now follow which ones are actually used: 6-bit experts
-  are 12 % of the 3.8bit model's records but carry 35 % of the traffic, and they used to get slots by count. The split of
-  work between the CPU and the GPU also uses measured CPU times per expert format instead of their sizes. Teacher-forced
-  decode on an RTX 3080: 84.5 to 89.8 tok/s; the first token of an 8K / 16K prompt 4.90 / 9.83 s to 4.77 / 9.64 s; KL
-  against BF16 unchanged within noise. `MICRINF_OFFLOAD_REBALANCE=0` keeps the old split.
+- **Fix: English questions answered in Korean.** The server added two Korean-centric system hints (no Hanja / kana,
+  natural Korean words) to every chat request, and they pulled short English questions into Korean answers: 59 of 100
+  sampled answers to five short English prompts started in Korean with the 3.8bit model on Jetson Thor (28 of 100
+  with 5.2bit). The hints are now added only when the conversation contains Hangul. The server is shared by every
+  engine, so this applies to the Mac app too.
+- **RTX 3080: about 11 % faster answers** (teacher-forced decode of 2,336 tokens, 3.8bit, 128K context: 82.8 / 84.5
+  tok/s cold / warm in 0.2.3, 93.1 / 93.9 now):
+  - The experts kept in VRAM follow which ones are actually used: 6-bit experts are 12 % of the 3.8bit model's records
+    but carry 35 % of the traffic, and they used to get slots by count. `MICRINF_OFFLOAD_REBALANCE=0` keeps the old
+    split.
+  - The split of work between the CPU and the GPU uses measured CPU times per expert format instead of their sizes.
+  - The n-gram rows read from the SSD (the RTX machine keeps only the table's RAM tiers) are read by threads that
+    stay, instead of a new thread per row: ~1 ms less per token.
+  - The per-layer planner of the expert slots loads its inputs in parallel (0.5 ms of a 11 ms step before).
+  - The first token of an 8K / 16K prompt: 4.90 / 9.83 s to 4.77 / 9.64 s. KL against BF16 unchanged within noise;
+    the last two changes give identical outputs.
 - **Faster prompt reading with the 6-bit n-gram table:** the rows of a prompt chunk are decoded on several threads
   (identical results).
 
