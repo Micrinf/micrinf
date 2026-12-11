@@ -45,6 +45,9 @@ use super::*;
 
 /// Sequences by default with the Resident strategy (requests served at once).
 pub const DEFAULT_SEQS: usize = 4;
+/// Sequences by default on [`Engine::many_sm`] GPUs: on an A100 8 requests at once gave 467 tok/s in total against 354
+/// with 4 (fewer when the memory does not hold them).
+pub const MANY_SM_SEQS: usize = 8;
 
 /// Where [`Engine::restore_state`] takes the KV rows of a light checkpoint from (engine_ckpt.rs).
 pub use super::ckpt::KvSrc;
@@ -187,6 +190,8 @@ impl Engine {
         let mut n = if n == 0 {
             if self.off.is_some() {
                 std::env::var("MICRINF_OFFLOAD_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(OFFLOAD_SEQS).max(1)
+            } else if self.many_sm() {
+                MANY_SM_SEQS
             } else {
                 DEFAULT_SEQS
             }

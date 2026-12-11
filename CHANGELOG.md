@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Linux (the CUDA engine) only.
+
+- **A100 (sm_80) support.** The CUDA kernels are built for sm_80 too and `install.sh` no longer refuses it (a source
+  build: the release binaries do not carry sm_80 yet). On an A100 40 GB: 199 tok/s for one request (MTP on); the first
+  token of a 16K prompt 2.35 s.
+- **A100-class GPUs (Resident, 80 SMs or more): more at once.** Multi-row GEMVs run two blocks per SM, MTP drafts
+  join merged passes up to 8 streams (16 rows), and 8 requests are served at once by default (as many as the memory
+  holds: 4 with the full 262K context, 8 with `--max-context 131072`). A100 totals: 4 at once 354 tok/s, 8 467,
+  16 642, 32 781. With 3 or more streams the merged passes use GEMMs, so greedy answers can differ slightly from
+  single requests (`MICRINF_MERGED_GEMM_MIN=0` keeps them identical, slower). Other GPUs are unchanged.
+
 ## 0.2.4 - 2026-12-12
 
 Linux (the CUDA engine) gets the RTX 3080 speed-ups; the server fix applies to every platform, the Mac included. The

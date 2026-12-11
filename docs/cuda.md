@@ -26,7 +26,7 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 
 **파일 위치:** 모두 `~/.micrinf` 아래에 있습니다: `bin`, `lib`, `models`, `docker`(Docker 서버 상태), `claude-code.json`. Docker와 설치판이 같은 모델 폴더를 씁니다. 모델만 큰 디스크에 두려면 `MICRINF_MODELS_DIR`을 지정하세요. 네트워크·FUSE 파일 시스템이 아닌 로컬 디스크(ext4/xfs, NVMe 권장)를 쓰세요.
 
-**속도(답변):** Jetson Thor 약 83 tok/s(`--mtp 0` 약 65), 동시 요청 4개 합계 약 95 tok/s, 32개 합계 약 215 tok/s · RTX 3080 10 GB 약 60–80 tok/s, 동시 요청 2개 합계 약 80 tok/s.
+**속도(답변):** Jetson Thor 약 83 tok/s(`--mtp 0` 약 65), 동시 요청 4개 합계 약 95 tok/s, 32개 합계 약 215 tok/s · RTX 3080 10 GB 약 60–80 tok/s, 동시 요청 2개 합계 약 80 tok/s · A100 40 GB(소스 빌드) 약 199 tok/s, 동시 요청 8개 합계 약 467 tok/s(`--max-context 131072`), 32개 합계 약 781 tok/s.
 
 **더 알아보기**
 - **동시 요청:** `--max-concurrency N`(Thor 기본 4, 최대 32, 요청마다 `--max-context`만큼의 문맥; RTX 기본 2: 번갈아 처리하며 128K 문맥 하나를 함께 씀, 합계 약 80 tok/s, `MICRINF_OFFLOAD_SEQS`로 바꾸기). Mac과 같은 스케줄러입니다: 우선순위(`x-micrinf-priority`), 긴 프롬프트를 읽는 중에도 짧은 질문이 먼저, 답변을 쓰는 동안 긴 프롬프트는 약 절반 속도로 읽기, `micrinf status`의 요청 목록. 함께 쓰는 답변이 4개까지면 한 요청씩 처리할 때와 토큰이 같고, 5개부터는 처리량을 위해 GEMM을 씁니다(`MICRINF_BATCH_GEMM_MIN=0`: 항상 같게). 예전 `--max-batch`는 이 옵션의 별칭입니다. 같은 내용으로 시작하는 요청(Claude Code의 서브에이전트 등)은 그 부분을 한 번만 읽고 메모리를 함께 씁니다.
@@ -60,7 +60,7 @@ On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (C
 
 **Where things live:** everything is under `~/.micrinf`: `bin`, `lib`, `models`, `docker` (the Docker server's state), `claude-code.json`. Docker and the native install share the model folder. `MICRINF_MODELS_DIR` puts the models on a bigger disk. Use a local disk (ext4/xfs, NVMe preferred), not a network or FUSE file system.
 
-**Speed (answers):** Jetson Thor about 83 tok/s (about 65 with `--mtp 0`), about 95 tok/s in total for 4 requests at once, about 215 for 32 · RTX 3080 10 GB about 60–80 tok/s, about 80 in total for 2 at once.
+**Speed (answers):** Jetson Thor about 83 tok/s (about 65 with `--mtp 0`), about 95 tok/s in total for 4 requests at once, about 215 for 32 · RTX 3080 10 GB about 60–80 tok/s, about 80 in total for 2 at once · A100 40 GB (source build) about 199 tok/s, about 467 in total for 8 at once (`--max-context 131072`), about 781 for 32.
 
 **More**
 - **Requests at once:** `--max-concurrency N` (Thor 4 by default, up to 32, each with `--max-context` tokens of context; RTX 2 by default: they take turns and share one 128K context, about 80 tok/s in total; `MICRINF_OFFLOAD_SEQS` changes it). The Mac's scheduler: priority (`x-micrinf-priority`), a short question goes ahead of a long prompt being read, a long prompt is read at about half speed beside answers being written, the requests in `micrinf status`. Up to 4 answers written together give the same tokens as one at a time; from 5 the passes use GEMMs for throughput (`MICRINF_BATCH_GEMM_MIN=0`: always identical). The former `--max-batch` is an alias of it. Requests that start with the same text (Claude Code's subagents) read that part once and share its memory.
