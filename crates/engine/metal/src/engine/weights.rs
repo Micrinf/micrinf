@@ -92,7 +92,8 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
         );
     }
     for name in st.tensors.keys() {
-        if used.contains(name) || name == "model.embed_tokens.weight" || name == "vocab_map" {
+        // (the embedding table stays in the file: rows are read per token, EmbedTable)
+        if used.contains(name) || name.starts_with("model.embed_tokens.") || name == "vocab_map" {
             continue;
         }
         groups.push(Group { names: vec![name.clone()] });
@@ -100,18 +101,80 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
     groups
 }
 
-/// One row of the fp16 embedding table, read from the file (2 * hidden bytes).
-pub fn read_embedding(st: &SafeTensors, token: usize, hidden: usize, out: &mut [u16]) -> Result<()> {
-    let t = st.info("model.embed_tokens.weight")?;
-    let row = 2 * hidden;
-    if t.begin + ((token + 1) * row) as u64 > t.end {
-        return Err(Error(format!("token {token} out of the embedding table")));
+/// The embedding table `model.embed_tokens` of dense-remote.safetensors, read per looked-up row from the file:
+/// * F16: `.weight` F16 [vocab, hidden];
+/// * INT8 (the lm_head INT8 convention, MLX affine 8-bit, group 128): `.weight` U32 [vocab, hidden / 4] (uint8 values,
+///   4 per u32 little endian = the row's bytes in order), `.scales` and `.biases` F16 [vocab, hidden / 128]; a row is
+///   dequantized as w = scale q + bias per 128 columns (f32, as fmt2_ref.decode_embed_int8), then rounded to fp16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedTable {
+    pub vocab: usize,
+    pub hidden: usize,
+    /// file offset of row 0 of the values
+    w: u64,
+    /// INT8: file offsets of row 0 of the scales and of the biases
+    q8: Option<(u64, u64)>,
+}
+
+impl EmbedTable {
+    /// The table of `st` for rows of `hidden` values (dtype and shapes checked).
+    pub fn locate(st: &SafeTensors, hidden: usize) -> Result<EmbedTable> {
+        let t = st.info("model.embed_tokens.weight")?;
+        let bad = |m: String| Err(Error(format!("model.embed_tokens: {m}")));
+        let vocab = t.shape.first().copied().unwrap_or(0);
+        let fits = |t: &TensorInfo, cols: usize, el: u64| {
+            t.shape == [vocab, cols] && t.end - t.begin == (vocab * cols) as u64 * el
+        };
+        match t.dtype.as_str() {
+            "F16" if fits(t, hidden, 2) => Ok(EmbedTable { vocab, hidden, w: t.begin, q8: None }),
+            "U32" if hidden.is_multiple_of(128) && fits(t, hidden / 4, 4) => {
+                let (s, b) = (st.info("model.embed_tokens.scales")?, st.info("model.embed_tokens.biases")?);
+                if !(s.dtype == "F16" && b.dtype == "F16" && fits(s, hidden / 128, 2) && fits(b, hidden / 128, 2)) {
+                    return bad(format!("INT8 scales / biases must be F16 [{vocab}, {}]", hidden / 128));
+                }
+                Ok(EmbedTable { vocab, hidden, w: t.begin, q8: Some((s.begin, b.begin)) })
+            }
+            d => {
+                bad(format!("weight {d} {:?}: expected F16 [vocab, {hidden}] or U32 [vocab, {}]", t.shape, hidden / 4))
+            }
+        }
     }
-    // (the row's length is checked: an output shorter than `hidden` was written past its end before)
-    let n = out.len();
-    let out = out.get_mut(..hidden).ok_or_else(|| Error(format!("embedding row: output of {n} < {hidden}")))?;
-    st.file.read_exact_at(crate::gpu::bytes_of_mut(out), t.begin + (token * row) as u64)?;
-    Ok(())
+
+    /// Row `token` (fp16 bits) into `out[..hidden]`, read from `file` (the safetensors file of [`Self::locate`]).
+    pub fn read_row(&self, file: &std::fs::File, token: usize, out: &mut [u16]) -> Result<()> {
+        let h = self.hidden;
+        if token >= self.vocab {
+            return Err(Error(format!("token {token} out of the embedding table")));
+        }
+        // (the row's length is checked: an output shorter than `hidden` was written past its end before)
+        let n = out.len();
+        let out = out.get_mut(..h).ok_or_else(|| Error(format!("embedding row: output of {n} < {h}")))?;
+        match self.q8 {
+            None => file.read_exact_at(crate::gpu::bytes_of_mut(out), self.w + (token * h * 2) as u64)?,
+            Some((so, bo)) => {
+                let (mut q, mut s, mut b) = (vec![0u8; h], vec![0u16; h / 128], vec![0u16; h / 128]);
+                file.read_exact_at(&mut q, self.w + (token * h) as u64)?;
+                file.read_exact_at(crate::gpu::bytes_of_mut(&mut s), so + (token * h / 128 * 2) as u64)?;
+                file.read_exact_at(crate::gpu::bytes_of_mut(&mut b), bo + (token * h / 128 * 2) as u64)?;
+                for (j, v) in dequant_int8_row(&q, &s, &b).into_iter().enumerate() {
+                    out[j] = crate::npy::f32_to_f16(v);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One INT8 row: w = scale q + bias per 128 values (f32: the product is exact, one rounding in the sum, as
+/// fmt2_ref.decode_embed_int8); `s`, `b`: fp16 bits, one per 128 values.
+pub fn dequant_int8_row(q: &[u8], s: &[u16], b: &[u16]) -> Vec<f32> {
+    use crate::npy::f16_to_f32;
+    q.iter().enumerate().map(|(j, &v)| v as f32 * f16_to_f32(s[j / 128]) + f16_to_f32(b[j / 128])).collect()
+}
+
+/// One row of the embedding table (fp16 bits), read from the file ([`EmbedTable`]).
+pub fn read_embedding(st: &SafeTensors, token: usize, hidden: usize, out: &mut [u16]) -> Result<()> {
+    EmbedTable::locate(st, hidden)?.read_row(&st.file, token, out)
 }
 
 #[cfg(test)]

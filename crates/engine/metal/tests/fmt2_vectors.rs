@@ -1,5 +1,5 @@
-//! The CPU reference decode of the trellis part codecs and records (src/codec.rs, store::TrellisMat::decode)
-//! against the remote team's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
+//! The CPU reference decode of the trellis part codecs and records (src/codec.rs, store::TrellisMat::decode) and the
+//! INT8 embedding rows against the remote team's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
 //!
 //! * always: tests/data/fmt2_vectors_small.npz, the vectors' small arrays copied unchanged (in C order) from
 //!   fmt2_testvectors.npz: `seg_*` (random segments of all eight tail-biting rates with their states, mul1 and LUT
@@ -8,12 +8,18 @@
 //!   codebooks (`cb_raw`, `cb_lut`) and the whole records (`rec_<id>`, read as the mul1 id and as the LUT id + 64, and
 //!   `rec7`, also read as format 6): every listed row bit for bit.
 //!
+//! The INT8 embedding (dense-remote.safetensors `model.embed_tokens` as U32 + F16 scales / biases): the vectors' 8 rows
+//! dequantized bit for bit (f32), and looked up through engine::weights::EmbedTable from a safetensors file holding
+//! them (the fp16 rows the engine feeds = the f32 rows rounded to fp16), next to an F16 table.
+//!
 //! Run:  cargo test -p micrinf-engine-metal --test fmt2_vectors -- --nocapture
 use std::path::Path;
 
 use micrinf_engine_metal::{
     codec::{lut, Codebook, Codec, RATE_BITS},
-    npy::{f16_to_f32, Npz},
+    engine::weights::{dequant_int8_row, EmbedTable},
+    npy::{f16_to_f32, f32_to_f16, Npz},
+    safetensors::SafeTensors,
     store::Format,
 };
 
@@ -95,4 +101,73 @@ fn full_vectors() {
     ids.sort();
     eprintln!("records bit-exact: formats {ids:?}, 7, 6 (rec7)");
     assert!(ids.len() >= 12, "expected the six fmt2 test records");
+}
+
+/// A safetensors file of `tensors` (name, dtype, shape, bytes).
+fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+    let (mut hdr, mut data) = (Vec::new(), Vec::new());
+    for (n, d, shape, b) in tensors {
+        let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+        hdr.push(format!(
+            r#""{n}":{{"dtype":"{d}","shape":[{}],"data_offsets":[{},{}]}}"#,
+            sh.join(","),
+            data.len(),
+            data.len() + b.len()
+        ));
+        data.extend_from_slice(b);
+    }
+    let hdr = format!("{{{}}}", hdr.join(","));
+    let mut f = (hdr.len() as u64).to_le_bytes().to_vec();
+    f.extend_from_slice(hdr.as_bytes());
+    f.extend_from_slice(&data);
+    std::fs::write(path, f).unwrap();
+}
+
+#[test]
+fn embed_int8_rows() {
+    let z = small();
+    let (shape, q) = z.get::<u8>("embed_q", "'|u1'").unwrap();
+    let (_, s) = z.get::<u16>("embed_s", "'<f2'").unwrap();
+    let (_, b) = z.get::<u16>("embed_b", "'<f2'").unwrap();
+    let (_, deq) = z.get::<u32>("embed_deq", "'<f4'").unwrap();
+    let (v, h) = (shape[0], shape[1]);
+    assert_eq!((v, h), (8, 2048));
+    for r in 0..v {
+        let row = dequant_int8_row(&q[r * h..(r + 1) * h], &s[r * 16..(r + 1) * 16], &b[r * 16..(r + 1) * 16]);
+        assert_eq!(row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), deq[r * h..(r + 1) * h], "row {r}");
+    }
+    let bytes16 = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let dir = std::env::temp_dir().join(format!("micrinf-embed8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let want: Vec<u16> = deq.iter().map(|&x| f32_to_f16(f32::from_bits(x))).collect();
+    // the INT8 table, and an F16 table of the same rows
+    let int8 = [
+        ("model.embed_tokens.weight", "U32", vec![v, h / 4], q.clone()),
+        ("model.embed_tokens.scales", "F16", vec![v, h / 128], bytes16(&s)),
+        ("model.embed_tokens.biases", "F16", vec![v, h / 128], bytes16(&b)),
+    ];
+    let f16 = [("model.embed_tokens.weight", "F16", vec![v, h], bytes16(&want))];
+    for (name, t) in [("int8", &int8[..]), ("f16", &f16[..])] {
+        let path = dir.join(format!("{name}.safetensors"));
+        write_safetensors(&path, t);
+        let st = SafeTensors::open(&path).unwrap();
+        let table = EmbedTable::locate(&st, h).unwrap();
+        assert_eq!((table.vocab, table.hidden), (v, h));
+        for r in (0..v).rev() {
+            let mut out = vec![0u16; h];
+            table.read_row(&st.file, r, &mut out).unwrap();
+            assert_eq!(out, want[r * h..(r + 1) * h], "{name} row {r}");
+        }
+        assert!(table.read_row(&st.file, v, &mut vec![0u16; h]).is_err(), "{name}: token out of range");
+        assert!(table.read_row(&st.file, 0, &mut vec![0u16; h - 1]).is_err(), "{name}: short output");
+        assert!(EmbedTable::locate(&st, 1024).is_err(), "{name}: wrong width");
+    }
+    // scales of the wrong shape are refused
+    let path = dir.join("bad.safetensors");
+    write_safetensors(
+        &path,
+        &[int8[0].clone(), int8[1].clone(), ("model.embed_tokens.biases", "F16", vec![v, 8], bytes16(&b[..v * 8]))],
+    );
+    assert!(EmbedTable::locate(&SafeTensors::open(&path).unwrap(), h).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

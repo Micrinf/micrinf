@@ -303,18 +303,13 @@ impl BaseHead {
 
 impl Embeddings for BaseHead {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
-        let t = self.st.info("model.embed_tokens.weight")?;
-        let h = t.shape[1];
-        let row = 2 * h;
+        let t = crate::engine::weights::EmbedTable::locate(&self.st, 2048)?;
+        let h = t.hidden;
         if out.len() < ids.len() * h {
             return Err(Error("embed_rows: output too small".into()));
         }
         for (j, &id) in ids.iter().enumerate() {
-            if t.begin + ((id as usize + 1) * row) as u64 > t.end {
-                return Err(Error(format!("token {id} out of the embedding table")));
-            }
-            let dst = crate::gpu::bytes_of_mut(&mut out[j * h..(j + 1) * h]);
-            self.st.file.read_exact_at(dst, t.begin + (id as usize * row) as u64)?;
+            t.read_row(&self.st.file, id as usize, &mut out[j * h..(j + 1) * h])?;
         }
         Ok(())
     }

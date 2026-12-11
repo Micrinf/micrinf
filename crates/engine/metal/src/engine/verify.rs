@@ -1398,27 +1398,20 @@ impl SharedHead {
     }
 }
 
-/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle).
+/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle; F16 or INT8 rows,
+/// [`weights::EmbedTable`]).
 pub struct EmbTable {
     file: std::fs::File,
-    begin: u64,
-    end: u64,
+    table: weights::EmbedTable,
 }
 
 impl crate::mtp::Embeddings for EmbTable {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
-        let row = 2 * H;
         if out.len() < ids.len() * H {
             return Err(Error("embed_rows: output too small".into()));
         }
         for (j, &id) in ids.iter().enumerate() {
-            let o = self.begin + (id as usize * row) as u64;
-            if o + row as u64 > self.end {
-                return Err(Error(format!("token {id} out of the embedding table")));
-            }
-            let dst = crate::gpu::bytes_of_mut(&mut out[j * H..(j + 1) * H]);
-            self.file.read_exact_at(dst, o)?;
+            self.table.read_row(&self.file, id as usize, &mut out[j * H..(j + 1) * H])?;
         }
         Ok(())
     }
@@ -1438,10 +1431,7 @@ impl Engine {
 
     /// The embedding table behind its own file handle.
     pub fn embedding_table(&self) -> Result<EmbTable> {
-        let t = self.st.info("model.embed_tokens.weight")?;
-        if t.shape.get(1) != Some(&H) {
-            return Err(Error("embedding table width".into()));
-        }
-        Ok(EmbTable { file: self.st.file.try_clone()?, begin: t.begin, end: t.end })
+        let table = weights::EmbedTable::locate(&self.st, H)?;
+        Ok(EmbTable { file: self.st.file.try_clone()?, table })
     }
 }
