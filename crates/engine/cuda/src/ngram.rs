@@ -308,10 +308,10 @@ impl Store {
 }
 
 pub struct NGram {
-    files: Vec<File>,
-    /// O_DIRECT descriptors of `files` (Cold::Direct)
-    direct: Vec<Option<File>>,
-    cold: Cold,
+    /// the shard files the cold rows are read from
+    rd: std::sync::Arc<Readers>,
+    /// reader threads for the cold rows (started at the first batch with more than one)
+    pool: Option<ReadPool>,
     /// (file index, data offset, rows) per shard, in row order
     shards: Vec<(usize, u64)>,
     starts: Vec<i64>,
@@ -423,9 +423,8 @@ impl NGram {
         let total = (*starts.last().unwrap()).max(acc) as usize;
         let index = ResIndex::build(&res_ids, total.max(res_ids.last().map_or(0, |&r| r as usize + 1)))?;
         Ok(NGram {
-            files,
-            direct,
-            cold,
+            rd: std::sync::Arc::new(Readers { files, direct, cold, rb }),
+            pool: None,
             shards,
             starts,
             offsets,
@@ -465,7 +464,7 @@ impl NGram {
     }
 
     pub fn cold_mode(&self) -> Cold {
-        self.cold
+        self.rd.cold
     }
 
     /// Reads every row of the table into RAM (`threads` parallel reads; the file pages are dropped from the page cache
@@ -489,7 +488,7 @@ impl NGram {
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let base = buf.as_mut_ptr() as usize;
-        let files = &self.files;
+        let files = &self.rd.files;
         let pieces_r = &pieces;
         let r: Vec<Result<()>> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..threads.max(1))
@@ -565,10 +564,10 @@ impl NGram {
                 self.n_res,
                 self.ram_bytes() as f64 / 1e9,
                 if self.locked { ", mlocked" } else { "" },
-                match self.cold {
+                match self.rd.cold {
                     Cold::Cache => "pread, page cache",
                     Cold::DontNeed => "pread + fadvise DONTNEED",
-                    Cold::Direct if self.direct.iter().all(|d| d.is_some()) => "O_DIRECT",
+                    Cold::Direct if self.rd.direct.iter().all(|d| d.is_some()) => "O_DIRECT",
                     Cold::Direct => "O_DIRECT unavailable: pread + fadvise DONTNEED",
                 }
             )
@@ -672,17 +671,7 @@ impl NGram {
                     (dst, fi, off)
                 })
                 .collect();
-            let me = &*self;
-            let rows: Vec<Result<Vec<u8>>> = if reads.len() == 1 {
-                reads.iter().map(|&(_, fi, off)| me.read_row(fi, off)).collect()
-            } else {
-                std::thread::scope(|s| {
-                    let hs: Vec<_> = reads.iter().map(|&(_, fi, off)| s.spawn(move || me.read_row(fi, off))).collect();
-                    hs.into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into()))))
-                        .collect()
-                })
-            };
+            let rows = self.read_many(&reads.iter().map(|&(_, fi, off)| (fi, off)).collect::<Vec<_>>());
             let dim = self.dim;
             for ((dst, _, _), row) in reads.iter().zip(rows) {
                 self.fmt.decode(&row?, &mut out[*dst..dst + dim]);
@@ -715,25 +704,9 @@ impl NGram {
                     (dst, fi, off)
                 })
                 .collect();
-            let nt = 64.min(reads.len());
-            let me = &*self;
-            let parts: Vec<Result<Vec<(usize, Vec<u8>)>>> = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..nt)
-                    .map(|t| {
-                        let reads = &reads;
-                        s.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
-                            let mut v = Vec::new();
-                            for &(dst, fi, off) in reads.iter().skip(t).step_by(nt) {
-                                v.push((dst, me.read_row(fi, off)?));
-                            }
-                            Ok(v)
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into())))).collect()
-            });
-            for p in parts {
-                cold.extend(p?);
+            let rows = self.read_many(&reads.iter().map(|&(_, fi, off)| (fi, off)).collect::<Vec<_>>());
+            for (&(dst, _, _), row) in reads.iter().zip(rows) {
+                cold.push((dst, row?));
             }
             cold.sort_unstable_by_key(|c| c.0);
             self.ssd_ns += t0.elapsed().as_nanos() as u64;
@@ -775,6 +748,33 @@ impl NGram {
         Ok(())
     }
 
+    /// The rows at (file, offset) `reads`, in order: one inline, more by the reader threads.
+    fn read_many(&mut self, reads: &[(usize, u64)]) -> Vec<Result<Vec<u8>>> {
+        if reads.len() == 1 {
+            return vec![self.rd.read_row(reads[0].0, reads[0].1)];
+        }
+        let rd = self.rd.clone();
+        self.pool.get_or_insert_with(|| ReadPool::start(rd, READ_THREADS)).read(reads)
+    }
+}
+
+/// Reader threads for the n-gram rows outside RAM. A decode step reads a few rows at once (~6 per token on the RTX
+/// 3080 machine with the tiers in RAM); a thread spawned per row cost more than the ~120 us SATA read itself (stack
+/// mapping, creation, join: ~1 ms per token in all), so the threads stay. SSD reads are latency-bound: up to
+/// READ_THREADS in flight (prefill chunks read thousands of rows).
+const READ_THREADS: usize = 32;
+
+/// The shard files (shared with the reader threads).
+struct Readers {
+    files: Vec<File>,
+    /// O_DIRECT descriptors of `files` (Cold::Direct)
+    direct: Vec<Option<File>>,
+    cold: Cold,
+    /// bytes of a stored row
+    rb: usize,
+}
+
+impl Readers {
     fn read_row(&self, fi: usize, off: u64) -> Result<Vec<u8>> {
         let dim = self.rb;
         if let (Cold::Direct, Some(f)) = (self.cold, &self.direct[fi]) {
@@ -800,6 +800,84 @@ impl NGram {
             drop_cache(&self.files[fi], a, off + dim as u64 - a);
         }
         Ok(b)
+    }
+}
+
+struct PoolState {
+    /// (result index, file, offset)
+    jobs: std::collections::VecDeque<(usize, usize, u64)>,
+    out: Vec<Option<Result<Vec<u8>>>>,
+    pending: usize,
+    stop: bool,
+}
+
+struct ReadPool {
+    /// state, "jobs queued" (workers wait), "batch done" (the caller waits)
+    st: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ReadPool {
+    fn start(rd: std::sync::Arc<Readers>, n: usize) -> ReadPool {
+        let st = std::sync::Arc::new((
+            std::sync::Mutex::new(PoolState { jobs: Default::default(), out: vec![], pending: 0, stop: false }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+        let threads = (0..n)
+            .map(|_| {
+                let (st, rd) = (st.clone(), rd.clone());
+                std::thread::spawn(move || {
+                    let (m, work, done) = &*st;
+                    let mut g = m.lock().unwrap();
+                    loop {
+                        if g.stop {
+                            return;
+                        }
+                        let Some((i, fi, off)) = g.jobs.pop_front() else {
+                            g = work.wait(g).unwrap();
+                            continue;
+                        };
+                        drop(g);
+                        let r = rd.read_row(fi, off);
+                        g = m.lock().unwrap();
+                        g.out[i] = Some(r);
+                        g.pending -= 1;
+                        if g.pending == 0 {
+                            done.notify_one();
+                        }
+                    }
+                })
+            })
+            .collect();
+        ReadPool { st, threads }
+    }
+
+    /// Reads `reads` (file, offset) on the threads; results in order.
+    fn read(&self, reads: &[(usize, u64)]) -> Vec<Result<Vec<u8>>> {
+        let (m, work, done) = &*self.st;
+        let mut g = m.lock().unwrap();
+        g.out = (0..reads.len()).map(|_| None).collect();
+        g.pending = reads.len();
+        g.jobs.extend(reads.iter().enumerate().map(|(i, &(fi, off))| (i, fi, off)));
+        work.notify_all();
+        while g.pending > 0 {
+            g = done.wait(g).unwrap();
+        }
+        std::mem::take(&mut g.out)
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(Error("n-gram read lost".into()))))
+            .collect()
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        self.st.0.lock().unwrap().stop = true;
+        self.st.1.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
     }
 }
 
