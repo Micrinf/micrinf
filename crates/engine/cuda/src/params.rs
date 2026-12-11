@@ -625,8 +625,10 @@ pub struct OffLayer {
     pub slots: [i32; crate::store::NFMT],
     pub cpu_rate: [f32; crate::store::NFMT],
     pub clock: P,
-    /// device i32 [8]: slots in use per format (elastic pools)
+    /// device i32 [NFMT]: slots in use per class (elastic pools)
     pub active: P,
+    /// [256] slot class of each expert (store::classes)
+    pub cls: P,
 }
 
 /// A CPU-computed routed pair (host-mapped job item).

@@ -1226,13 +1226,82 @@ __device__ __noinline__ void gt_load_trellis_k_call(const uint8_t* values, int r
     gt_load_trellis_k<K>(values, row0, k0, cols, tile);
 }
 
+// fmt2 tail-biting rows of N bits per segment: thread t decodes the 32 states offset .. offset + 31 of row t / 2
+// (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset N / 128 = (offset / 32) N / 4 of the segment
+// (a multiple of 16), so the in-word shift S is 0 or 16 (a template argument: the bit positions stay compile-time
+// constants); the words wrap modulo N / 32.
+template <int N, int S>
+__device__ __forceinline__ void gt_load_trellis_tb(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    const int t = threadIdx.x % GT_THREADS;
+    constexpr int kWords = N / 32;
+    constexpr int kTileWords = (S + tr::tbPos<N>(31)) / 32 + 2;
+    const int n = t / 2, segments = cols / 128, offset = k0 % 128 + (t % 2) * 32;
+    const long long row = row0 + n;
+    const int first = (offset / 32) * (N / 4) / 32;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(int(row), 0, k0 / 128, kWords, segments);
+    uint32_t word[kTileWords];
+#pragma unroll
+    for (int i = 0; i < kTileWords; ++i)
+    {
+        int wi = first + i;
+        wi = wi >= kWords ? wi - kWords : wi;
+        word[i] = __ldg(w + wi * 4 * segments);
+    }
+    half2 out[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+    {
+        const int b0 = S + tr::tbPos<N>(2 * j), b1 = S + tr::tbPos<N>(2 * j + 1);
+        uint32_t s0 = __funnelshift_r(word[b0 / 32], word[b0 / 32 + 1], b0 % 32) & 0xffffu;
+        uint32_t s1 = __funnelshift_r(word[b1 / 32], word[b1 / 32 + 1], b1 % 32) & 0xffffu;
+        out[j] = tr::mul1Pair(s0, s1);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + (t % 2) * 32);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
+}
+// as calls (register budget of the grouped GEMMs, as the 3- / 2-bit loaders), one per (N, S)
+template <int N, int S>
+__device__ __noinline__ void gt_load_trellis_tb_call(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    gt_load_trellis_tb<N, S>(values, row0, k0, cols, tile);
+}
+template <int N>
+__device__ __forceinline__ void gt_load_trellis_tb_any(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    const int offset = k0 % 128 + (threadIdx.x % GT_THREADS % 2) * 32;
+    if ((offset / 32) * (N / 4) % 32 == 0)
+        gt_load_trellis_tb_call<N, 0>(values, row0, k0, cols, tile);
+    else
+        gt_load_trellis_tb_call<N, 16>(values, row0, k0, cols, tile);
+}
+// fmt2 part of rate code c
+__device__ __forceinline__ void gt_load_trellis_tb_c(int c, const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    switch (c)
+    {
+    case 0: gt_load_trellis_tb_any<192>(values, row0, k0, cols, tile); break;
+    case 1: gt_load_trellis_tb_any<256>(values, row0, k0, cols, tile); break;
+    case 2: gt_load_trellis_tb_any<320>(values, row0, k0, cols, tile); break;
+    case 3: gt_load_trellis_tb_any<384>(values, row0, k0, cols, tile); break;
+    case 4: gt_load_trellis_tb_any<448>(values, row0, k0, cols, tile); break;
+    case 5: gt_load_trellis_tb_any<512>(values, row0, k0, cols, tile); break;
+    case 6: gt_load_trellis_tb_any<640>(values, row0, k0, cols, tile); break;
+    default: gt_load_trellis_tb_any<768>(values, row0, k0, cols, tile); break;
+    }
+}
+
 // Weight tile (128 rows x GT_K) of a grouped GEMM step into shared memory; trellis rows unscaled (the row scale is
 // applied to the GEMM output).
 __device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values, const uint8_t* scales, int row0, int k0,
     int cols, half* tile)
 {
     const int t = threadIdx.x % GT_THREADS;
-    if (format == tr::kINT8)
+    if (tr::isTB(format))
+        gt_load_trellis_tb_c(tr::tbCode(format), values, row0, k0, cols, tile);
+    else if (format == tr::kINT8)
     {
         const half* s = reinterpret_cast<const half*>(scales);
 #pragma unroll
@@ -1389,7 +1458,7 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
             }
             *reinterpret_cast<uint4*>(&tileX[m * GT_LD + part * 8]) = value;
         }
-        gt_load_weight(format, values, scales, row0 + 64 * half64, k0, cols, tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD);
+        gt_load_weight(tr::partFormat(format, kDown), values, scales, row0 + 64 * half64, k0, cols, tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD);
     };
     loadTiles(0, 0);
     __syncthreads();

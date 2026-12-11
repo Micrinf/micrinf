@@ -678,7 +678,7 @@ impl Engine {
         };
         let eidx = if offload { 0 } else { plan.open(&efile_path)? };
         let mut layers = Vec::with_capacity(cfg.layers);
-        let mut fmt_counts = [0usize; store::NFMT];
+        let mut fmt_counts = [0usize; store::NCODES];
         for li in 0..cfg.layers {
             let p = format!("model.layers.{li}.");
             let ple = if cfg.ple_layers.contains(&li) {
@@ -725,7 +725,7 @@ impl Engine {
                     buf: DevBuf::new(256)?,
                     table: DevBuf::zeroed(256 * 12)?,
                     sign: DevBuf::zeroed(2048)?,
-                    counts: [0; store::NFMT],
+                    counts: [0; store::NCODES],
                 },
                 false => store::plan_layer(&index, efile.as_ref().unwrap(), &mut plan, eidx, li as i32, cfg.n_experts)?,
             };
@@ -799,7 +799,7 @@ impl Engine {
             let (budget, why) = crate::policy::pinned_budget(store_bytes, avail, kv_full);
             if budget < store_bytes
                 && !crate::cpu_experts::trellis_supported()
-                && index.iter().any(|e| store::trellis_bits(e.format).is_some())
+                && index.iter().any(|e| store::is_trellis(e.format))
             {
                 return Err(Error(format!(
                     "not enough RAM: the expert store ({:.1} GB) must be pinned whole on a CPU without AVX2 (trellis records \
@@ -1237,9 +1237,9 @@ impl Engine {
         let off = self.off.as_mut().unwrap();
         // prefill staging (MICRINF_OFFLOAD_STAGING_MB, default 256): slots of the largest record format
         if self.pf.is_some() {
-            let rec = (0..store::NFMT)
-                .filter(|&f| off._host.fmt.contains(&(f as i32)))
-                .filter_map(|f| store::record_bytes(f as i32))
+            let rec = (0..store::NCODES as i32)
+                .filter(|f| off._host.fmt.contains(f))
+                .filter_map(store::record_bytes)
                 .max()
                 .unwrap_or(1 << 21)
                 .div_ceil(256)
@@ -1306,7 +1306,7 @@ impl Engine {
         }
         let (free2, _) = self.cuda.mem_info()?;
         eprintln!(
-            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}",
+            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}",
             budget as f64 / 1e9,
             slots[1],
             slots[4],
@@ -1314,6 +1314,7 @@ impl Engine {
             slots[3],
             slots[5],
             slots[6],
+            slots[7..].iter().sum::<usize>(),
             free2 as f64 / 1e9,
             off.opts.cpu_budget,
             off.opts.cpu_threads,
@@ -1392,7 +1393,7 @@ impl Engine {
             let half: Vec<u32> = dev.iter().map(|&d| d / 2).collect();
             crate::cuda::copy_h2d(st.param.freq, crate::util::as_bytes(&half))?;
             pl.iter_mut().for_each(|p| *p /= 2);
-            let fmt = &off._host.fmt[li * 256..(li + 1) * 256];
+            let fmt = &off._host.cls[li * 256..(li + 1) * 256];
             let sb = st.param.slot_bytes;
             let act = crate::offload::fill_slots(fmt, &count, &sb, &st.cap, st.chunks_active(gran), gran);
             let moved: usize =

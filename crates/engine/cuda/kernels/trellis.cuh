@@ -22,13 +22,46 @@ enum Format : int32_t
     kINT4 = 4,
     kTRELLIS3 = 5,
     kTRELLIS2 = 6,
+    //! fmt2 records: 64 + 8 c_gu + c_dn, tail-biting segments of tbBits(c) bits per part
+    kTB_FIRST = 64,
+    kTB_LAST = 127,
+    //! part formats (partFormat): 64 + c (tail-biting segments of rate code c)
 };
-constexpr int kFORMATS = 7;
+//! Slot classes of the Offload pools (record formats 0..6 are classes 0..6; fmt2 records are grouped by size).
+constexpr int kFORMATS = 32;
+//! Bits per 128-weight segment of fmt2 rate code c (1.5, 2, 2.5, 3, 3.5, 4, 5, 6 bits per weight).
+__host__ __device__ __forceinline__ constexpr int tbBits(int c)
+{
+    return c == 0 ? 192 : c == 1 ? 256 : c == 2 ? 320 : c == 3 ? 384 : c == 4 ? 448 : c == 5 ? 512 : c == 6 ? 640 : 768;
+}
+__host__ __device__ __forceinline__ constexpr bool isTB(int32_t f)
+{
+    return f >= kTB_FIRST && f <= kTB_LAST;
+}
+//! Part format of a record format (gate_up when !down): the record format itself (0..6), or for fmt2 records 64 + c
+//! with c the part's rate code.
+__host__ __device__ __forceinline__ constexpr int32_t partFormat(int32_t f, bool down)
+{
+    return !isTB(f) ? f : kTB_FIRST + (down ? f & 7 : (f >> 3) & 7);
+}
+//! Rate code of an fmt2 part format.
+__host__ __device__ __forceinline__ constexpr int32_t tbCode(int32_t pf)
+{
+    return pf & 7;
+}
 
-//! Trellis record formats: the 4-bit one (kTRELLIS, its own nibble kernels) and the K-bit ones (6 / 3 / 2).
+//! Trellis record formats: the 4-bit one (kTRELLIS, its own nibble kernels), the K-bit ones (6 / 3 / 2) and fmt2.
 __host__ __device__ __forceinline__ constexpr bool isTrellis(int32_t f)
 {
-    return f == kTRELLIS || f == kTRELLIS6 || f == kTRELLIS3 || f == kTRELLIS2;
+    return f == kTRELLIS || f == kTRELLIS6 || f == kTRELLIS3 || f == kTRELLIS2 || isTB(f);
+}
+
+//! fmt2: bit offset of state t in an N-bit tail-biting segment, p_t = floor((t + 1) N / 128) - floor(N / 128).
+//! p_(64 h + t) = h N / 2 + p_t and p_(32 q + t) = q N / 4 + p_t (N / 4 is a whole number of bits).
+template <int32_t N>
+__host__ __device__ __forceinline__ constexpr int32_t tbPos(int32_t t)
+{
+    return ((t + 1) * N) / 128 - N / 128;
 }
 
 __device__ __forceinline__ float warpSum(float value)
@@ -201,6 +234,88 @@ __device__ __forceinline__ void trellisRowsDotKFixed(uint8_t const* values, floa
             {
                 int32_t const b0 = K * (8 * q + 2 * j);
                 int32_t const b1 = b0 + K;
+                uint32_t const s0 = __funnelshift_r(word[k][b0 / 32], word[k][b0 / 32 + 1], b0 % 32) & 0xffffu;
+                uint32_t const s1 = __funnelshift_r(word[k][b1 / 32], word[k][b1 / 32 + 1], b1 % 32) & 0xffffu;
+                half2 const wv = mul1Pair(s0, s1);
+#pragma unroll
+                for (int32_t n = 0; n < NR; ++n)
+                    a2[n] = __hfma2(wv, x[n * pstride + 4 * q + j], a2[n]);
+            }
+#pragma unroll
+            for (int32_t n = 0; n < NR; ++n)
+            {
+                float2 const f = __half22float2(a2[n]);
+                sum[n] += f.x + f.y;
+            }
+        }
+#pragma unroll
+        for (int32_t n = 0; n < NR; ++n)
+#pragma unroll
+            for (int32_t rr = 0; rr < 4; ++rr)
+            {
+                part[n][rr] += rr == r ? sum[n] : 0.0F;
+            }
+    }
+    float const norm = sqrtf(float(kSegments * kTRELLIS_SEGMENT));
+#pragma unroll
+    for (int32_t n = 0; n < NR; ++n)
+#pragma unroll
+        for (int32_t rr = 0; rr < 4; ++rr)
+        {
+            acc[n][rr] = warpSum(part[n][rr]) * scales[row0 + rr] * norm;
+        }
+}
+
+//! trellisRowsDotKFixed for the fmt2 tail-biting segments of N bits (N / 32 words, no first state, no padding):
+//! state t is the cyclic 16-bit window at bit tbPos<N>(t). A task decodes half a segment, whose windows start at
+//! word N / 64 h; the window offsets inside the half are compile-time constants, and the words wrap modulo N / 32.
+template <int32_t N, int32_t kSegments, int32_t NR = 1>
+__device__ __forceinline__ void trellisRowsDotTBFixed(uint8_t const* values, float const* scales, int32_t row0,
+    half2 const* pairs, int32_t pstride, int32_t lane, float (&acc)[NR][4])
+{
+    constexpr int32_t kWords = N / 32;
+    constexpr int32_t kHalfWords = tbPos<N>(63) / 32 + 2;
+    constexpr int32_t kTasks = 8 * kSegments / 32;
+    uint32_t word[kTasks][kHalfWords];
+#pragma unroll
+    for (int32_t k = 0; k < kTasks; ++k)
+    {
+        int32_t const task = lane + 32 * k;
+        int32_t const half_ = task / (4 * kSegments);
+        int32_t const r = (task % (4 * kSegments)) / kSegments;
+        int32_t const seg = task % kSegments;
+        uint32_t const* w = reinterpret_cast<uint32_t const*>(values) + trellisWord(row0 + r, 0, seg, kWords, kSegments);
+        int32_t const base = half_ * (N / 64);
+#pragma unroll
+        for (int32_t i = 0; i < kHalfWords; ++i)
+        {
+            int32_t wi = base + i;
+            wi = wi >= kWords ? wi - kWords : wi;
+            word[k][i] = __ldg(w + wi * 4 * kSegments);
+        }
+    }
+    float part[NR][4] = {};
+#pragma unroll
+    for (int32_t k = 0; k < kTasks; ++k)
+    {
+        int32_t const task = lane + 32 * k;
+        int32_t const half_ = task / (4 * kSegments);
+        int32_t const r = (task % (4 * kSegments)) / kSegments;
+        int32_t const seg = task % kSegments;
+        half2 const* x = pairs + seg * (kTRELLIS_SEGMENT / 2 + 1) + 32 * half_;
+        float sum[NR] = {};
+#pragma unroll
+        for (int32_t q = 0; q < 8; ++q)
+        {
+            half2 a2[NR];
+#pragma unroll
+            for (int32_t n = 0; n < NR; ++n)
+                a2[n] = __float2half2_rn(0.0F);
+#pragma unroll
+            for (int32_t j = 0; j < 4; ++j)
+            {
+                int32_t const b0 = tbPos<N>(8 * q + 2 * j);
+                int32_t const b1 = tbPos<N>(8 * q + 2 * j + 1);
                 uint32_t const s0 = __funnelshift_r(word[k][b0 / 32], word[k][b0 / 32 + 1], b0 % 32) & 0xffffu;
                 uint32_t const s1 = __funnelshift_r(word[k][b1 / 32], word[k][b1 / 32 + 1], b1 % 32) & 0xffffu;
                 half2 const wv = mul1Pair(s0, s1);

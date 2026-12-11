@@ -57,10 +57,26 @@ TRELLIS_CPU_TARGET inline int32_t hsum4(__m128i s)
 //! Integer dot products of one unit over its 128 states: one row of a 2048-wide projection (lanes = 16 segments) or
 //! one group of four rows of a 512-wide one (lanes = 4 rows x 4 segments). The 16 words of word index w of the unit
 //! are contiguous at base + w * wordStride. acc[s][h] receives sum bytesum * x8 per lane for activation slot s.
-template <int32_t K, bool kNarrow, int32_t kSlots>
+//! Words per segment: K-bit records (N = 0) carry a 16-bit first state and 127 K-bit steps, u32-padded; fmt2
+//! tail-biting segments (N > 0) are exactly N bits.
+template <int32_t K, int32_t N>
+constexpr int32_t segWords()
+{
+    return N > 0 ? N / 32 : (127 * K + 16 + 31) / 32;
+}
+
+//! Bit offset of state t: K t, or fmt2's floor((t + 1) N / 128) - floor(N / 128) (windows wrap modulo N).
+template <int32_t K, int32_t N>
+constexpr int32_t statePos(int32_t t)
+{
+    return N > 0 ? ((t + 1) * N) / 128 - N / 128 : K * t;
+}
+
+template <int32_t K, int32_t N, bool kNarrow, int32_t kSlots>
 TRELLIS_CPU_TARGET inline void unitDot(
     uint32_t const* base, int32_t wordStride, int32_t const* const (&xd)[kSlots], __m256i (&acc)[kSlots][2])
 {
+    constexpr int32_t kW = segWords<K, N>();
     __m256i const mult = _mm256_set1_epi32(static_cast<int32_t>(kMULT));
     __m256i const ones = _mm256_set1_epi32(0x01010101);
     __m256i const mask = _mm256_set1_epi32(0xffff);
@@ -73,8 +89,9 @@ TRELLIS_CPU_TARGET inline void unitDot(
 #pragma GCC unroll 128
     for (int32_t t = 0; t < kSEGMENT; ++t)
     {
-        int32_t const bit = K * t;
-        int32_t const w = bit >> 5;
+        int32_t const bit = statePos<K, N>(t);
+        int32_t const w = N > 0 ? (bit >> 5) % kW : bit >> 5;
+        int32_t const w1 = N > 0 ? ((bit >> 5) + 1) % kW : (bit >> 5) + 1;
         int32_t const sh = bit & 31;
         auto const* cw = reinterpret_cast<__m256i const*>(base + w * wordStride);
         __m256i lo;
@@ -86,7 +103,7 @@ TRELLIS_CPU_TARGET inline void unitDot(
         }
         else
         {
-            auto const* nw = reinterpret_cast<__m256i const*>(base + (w + 1) * wordStride);
+            auto const* nw = reinterpret_cast<__m256i const*>(base + w1 * wordStride);
             lo = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(_mm256_loadu_si256(cw), sh),
                                       _mm256_slli_epi32(_mm256_loadu_si256(nw), 32 - sh)),
                 mask);
@@ -121,11 +138,11 @@ TRELLIS_CPU_TARGET inline void unitDot(
     }
 }
 
-template <int32_t K, bool kNarrow, int32_t kSlots>
+template <int32_t K, int32_t N, bool kNarrow, int32_t kSlots>
 TRELLIS_CPU_TARGET void gemvSlots(uint32_t const* values, float const* scales, int32_t cols, Slot const* slots,
     int32_t rowBegin, int32_t rowEnd, float* out, int32_t outStride)
 {
-    constexpr int32_t kWords = (127 * K + 16 + 31) / 32;
+    constexpr int32_t kWords = segWords<K, N>();
     int32_t const segments = cols / kSEGMENT;
     Codebook const cb = codebook();
     float const norm = std::sqrt(static_cast<float>(cols));
@@ -147,7 +164,7 @@ TRELLIS_CPU_TARGET void gemvSlots(uint32_t const* values, float const* scales, i
         for (int32_t row = rowBegin; row < rowEnd; ++row)
         {
             uint32_t const* base = values + (static_cast<int64_t>(row >> 2) * kWords * 4 + (row & 3)) * segments;
-            unitDot<K, kNarrow, kSlots>(base, 4 * segments, xd, acc);
+            unitDot<K, N, kNarrow, kSlots>(base, 4 * segments, xd, acc);
             for (int32_t s = 0; s < kSlots; ++s)
             {
                 float const total = static_cast<float>(hsum(_mm256_add_epi32(acc[s][0], acc[s][1])));
@@ -160,7 +177,7 @@ TRELLIS_CPU_TARGET void gemvSlots(uint32_t const* values, float const* scales, i
     for (int32_t group = rowBegin >> 2; group < (rowEnd >> 2); ++group)
     {
         uint32_t const* base = values + static_cast<int64_t>(group) * kWords * 4 * segments;
-        unitDot<K, kNarrow, kSlots>(base, 4 * segments, xd, acc);
+        unitDot<K, N, kNarrow, kSlots>(base, 4 * segments, xd, acc);
         int32_t const row = group * 4;
         for (int32_t s = 0; s < kSlots; ++s)
         {
@@ -175,7 +192,7 @@ TRELLIS_CPU_TARGET void gemvSlots(uint32_t const* values, float const* scales, i
     }
 }
 
-template <int32_t K, bool kNarrow>
+template <int32_t K, int32_t N, bool kNarrow>
 void gemvAll(uint32_t const* values, float const* scales, int32_t cols, Prepared const& in, int32_t rowBegin,
     int32_t rowEnd, float* out, int32_t outStride)
 {
@@ -185,10 +202,10 @@ void gemvAll(uint32_t const* values, float const* scales, int32_t cols, Prepared
         Slot const* slots = in.slot + s0;
         switch (std::min(4, in.slots - s0))
         {
-        case 1: gemvSlots<K, kNarrow, 1>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
-        case 2: gemvSlots<K, kNarrow, 2>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
-        case 3: gemvSlots<K, kNarrow, 3>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
-        default: gemvSlots<K, kNarrow, 4>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        case 1: gemvSlots<K, N, kNarrow, 1>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        case 2: gemvSlots<K, N, kNarrow, 2>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        case 3: gemvSlots<K, N, kNarrow, 3>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        default: gemvSlots<K, N, kNarrow, 4>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
         }
     }
 }
@@ -308,25 +325,28 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
     int32_t rowBegin, int32_t rowEnd, float* out, int32_t outStride)
 {
     bool const narrow = cols == 512;
+#define TRELLIS_CPU_CASE(B, K, N)                                                                                    \
+    case B:                                                                                                            \
+        narrow ? gemvAll<K, N, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)                \
+               : gemvAll<K, N, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);              \
+        break;
     switch (bits)
     {
-    case 2:
-        narrow ? gemvAll<2, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)
-               : gemvAll<2, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);
-        break;
-    case 3:
-        narrow ? gemvAll<3, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)
-               : gemvAll<3, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);
-        break;
-    case 4:
-        narrow ? gemvAll<4, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)
-               : gemvAll<4, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);
-        break;
-    case 6:
-        narrow ? gemvAll<6, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)
-               : gemvAll<6, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);
-        break;
-    default: throw std::invalid_argument("trellis_cpu::gemv: bits per step must be 2, 3, 4 or 6");
+        TRELLIS_CPU_CASE(2, 2, 0)
+        TRELLIS_CPU_CASE(3, 3, 0)
+        TRELLIS_CPU_CASE(4, 4, 0)
+        TRELLIS_CPU_CASE(6, 6, 0)
+        // fmt2 tail-biting segments of `bits` bits
+        TRELLIS_CPU_CASE(192, 0, 192)
+        TRELLIS_CPU_CASE(256, 0, 256)
+        TRELLIS_CPU_CASE(320, 0, 320)
+        TRELLIS_CPU_CASE(384, 0, 384)
+        TRELLIS_CPU_CASE(448, 0, 448)
+        TRELLIS_CPU_CASE(512, 0, 512)
+        TRELLIS_CPU_CASE(640, 0, 640)
+        TRELLIS_CPU_CASE(768, 0, 768)
+#undef TRELLIS_CPU_CASE
+    default: throw std::invalid_argument("trellis_cpu::gemv: bits must be 2, 3, 4, 6 or an fmt2 segment size");
     }
 }
 

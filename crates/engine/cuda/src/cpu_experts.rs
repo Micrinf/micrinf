@@ -84,9 +84,14 @@ fn layout(f: i32) -> (usize, usize, usize, usize) {
     let l = crate::store::record_layout(f).expect("CPU expert: unknown record format");
     (l[0], l[1], l[2], l[3])
 }
-/// Bits per step of a trellis record (the CPU gemv's `bits`), 0 for the other formats.
+/// Whether a record is trellis-coded (0: plain formats).
 fn tbits(f: i32) -> i32 {
-    crate::store::trellis_bits(f).unwrap_or(0) as i32
+    crate::store::is_trellis(f) as i32
+}
+/// The CPU gemv's `bits` for one part of a trellis record (store::part_bits: 2 / 3 / 4 / 6, or fmt2's bits per
+/// segment).
+fn pbits(f: i32, down: bool) -> i32 {
+    crate::store::part_bits(f, down).unwrap_or(0) as i32
 }
 
 fn f16(h: u16) -> f32 {
@@ -389,7 +394,7 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
                 micrinf_trellis_gemv(
                     (rec as usize + guv) as *const u32,
                     (rec as usize + gus) as *const f32,
-                    tbits(f),
+                    pbits(f, false),
                     H as i32,
                     &w.xprep[t],
                     r0 as i32,
@@ -447,7 +452,7 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
                 micrinf_trellis_gemv(
                     (rec as usize + dnv) as *const u32,
                     (rec as usize + dns) as *const f32,
-                    tbits(f),
+                    pbits(f, true),
                     I as i32,
                     &w.aprep[t],
                     r0 as i32,
@@ -525,6 +530,104 @@ fn dot(avx2: bool, f: i32, values: usize, scales: usize, r: usize, cols: usize, 
                 acc += f16(pm[2 * g]) * d.iter().sum::<f32>() + f16(pm[2 * g + 1]) * sx.iter().sum::<f32>();
             }
             acc
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// fmt2 states of a tail-biting segment of n bits (the format's reference decode)
+    fn tb_states(seg: &[u32], n: usize) -> Vec<u32> {
+        let bit = |i: usize| (seg[(i % n) >> 5] >> (i % n & 31)) & 1;
+        (0..128).map(|t| (0..16).map(|j| bit(((t + 1) * n) / 128 - n / 128 + j) << j).sum()).collect()
+    }
+    fn mul1(s: u32) -> f64 {
+        let x = s.wrapping_mul(0x83DC_D12D);
+        let b = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24);
+        crate::util::f16_to_f32(crate::util::f32_to_f16(
+            (1024.0 + b as f32) * crate::util::f16_to_f32(0x1EEE) + crate::util::f16_to_f32(0xC931),
+        )) as f64
+    }
+
+    /// The AVX2 GEMV on fmt2 matrices of every rate (gate_up shape 1024 x 2048 and down 2048 x 512, rows4 words) against
+    /// the dense reference decode: random activations (the int8 activation rounding: relative error < 1 %) and
+    /// one-hot ones at the wrapping columns (each output is one weight: < 0.2 %).
+    #[test]
+    fn trellis_gemv_fmt2() {
+        if !trellis_supported() {
+            eprintln!("no AVX2: skipped");
+            return;
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (c, &n) in crate::store::TB_BITS.iter().enumerate() {
+            for (rows, cols) in [(1024usize, 2048usize), (2048, 512)] {
+                let (segs, nw) = (cols / 128, n / 32);
+                let words: Vec<u32> = (0..rows * segs * nw).map(|_| rnd() as u32).collect();
+                let scales: Vec<f32> = (0..rows).map(|r| 1e-3 * (1.0 + (r % 7) as f32)).collect();
+                let dense = |r: usize, j: usize| -> f64 {
+                    let (s, t) = (j / 128, j % 128);
+                    let seg: Vec<u32> =
+                        (0..nw).map(|w| words[(((r >> 2) * nw + w) * 4 + (r & 3)) * segs + s]).collect();
+                    mul1(tb_states(&seg, n)[t]) * scales[r] as f64 * (cols as f64).sqrt()
+                };
+                let mut xs: Vec<Vec<f32>> = vec![(0..cols).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect()];
+                for j in [0, 1, 126, 127, cols - 1] {
+                    let mut x = vec![0f32; cols];
+                    x[j] = 1.0;
+                    xs.push(x);
+                }
+                for (xi, x) in xs.iter().enumerate() {
+                    let mut storage = vec![SlotWords([0; SLOT_WORDS]); 2];
+                    let mut p = Prepared { slots: 0, slot: [Slot { xd: std::ptr::null(), q: 0.0, sum: 0, row: 0 }; 8] };
+                    // SAFETY: storage holds two slots of SLOT_WORDS words; the record buffers outlive the calls
+                    unsafe {
+                        p.slots = micrinf_trellis_prepare_row(
+                            x.as_ptr(),
+                            cols as i32,
+                            0,
+                            storage[0].0.as_mut_ptr(),
+                            p.slot.as_mut_ptr(),
+                        );
+                    }
+                    let mut out = vec![0f32; rows];
+                    // SAFETY: words / scales cover `rows` rows of the projection; out has `rows` floats
+                    unsafe {
+                        micrinf_trellis_gemv(
+                            words.as_ptr(),
+                            scales.as_ptr(),
+                            n as i32,
+                            cols as i32,
+                            &p,
+                            0,
+                            rows as i32,
+                            out.as_mut_ptr(),
+                            rows as i32,
+                        );
+                    }
+                    for r in (0..rows).step_by(37).chain([rows - 1]) {
+                        let want: f64 = (0..cols).filter(|&j| x[j] != 0.0).map(|j| dense(r, j) * x[j] as f64).sum();
+                        let norm: f64 = if xi == 0 {
+                            (0..cols).map(|j| (dense(r, j) * x[j] as f64).abs()).sum::<f64>()
+                        } else {
+                            want.abs()
+                        };
+                        let tol = if xi == 0 { 1e-2 } else { 2e-3 };
+                        assert!(
+                            (out[r] as f64 - want).abs() <= tol * norm + 1e-9,
+                            "rate {c} {rows}x{cols} input {xi} row {r}: {} vs {want}",
+                            out[r]
+                        );
+                    }
+                }
+            }
         }
     }
 }

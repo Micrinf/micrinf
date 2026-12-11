@@ -25,7 +25,8 @@ struct OffLayer
     int slots[tr::kFORMATS];
     float cpuRate[tr::kFORMATS];              // CPU throughput of a format relative to cpuGBps (trellis: compute-bound)
     unsigned* clock;
-    const int* active;              // [8] slots in use per format (elastic pools: the tail may be released)
+    const int* active;              // [kFORMATS] slots in use per class (elastic pools: the tail may be released)
+    const int* cls;                 // [256] slot class of each expert (formats 0..6 = classes 0..6; fmt2 by size)
 };
 struct OffItem
 {
@@ -115,7 +116,7 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
                 continue;
             if (s >= 0)
             {
-                L.stamp[L.fmt[e]][s] = clock;
+                L.stamp[L.cls[e]][s] = clock;
                 continue;
             }
             const unsigned fe = pairFreq[k];
@@ -137,7 +138,7 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
     for (int m = 0; m < missCount; ++m)
     {
         const int e = misses[m];
-        const int f = L.fmt[e];
+        const int f = L.cls[e];
         const float bytes = float(L.slotBytes[f] > 0 ? L.slotBytes[f] : L.slotBytes[1] > 0 ? L.slotBytes[1] : 2.0e6f);
         const float rate = p.cpuGBps * (L.cpuRate[f] > 0.0f ? L.cpuRate[f] : 1.0f);
         // records left in the file (no device view) can only run on the CPU, beyond the budget
@@ -213,7 +214,7 @@ KERNEL void __launch_bounds__(32) off_plan(OffPlanP p)
                     p.cpu[k] = 1;
                     OffItem it;
                     it.record = L.hrec[e];
-                    it.format = f;
+                    it.format = L.fmt[e]; // the record format (the CPU decodes its parts)
                     it.token = k / p.topk;
                     it.pair = k;
                     it.weight = 1.0f;

@@ -822,7 +822,7 @@ impl Engine {
                     let rate = |e: usize| {
                         off.opts.cpu_gbps as f64
                             * 1e9
-                            * st.param.cpu_rate[off._host.fmt[li * 256 + e] as usize].max(0.05) as f64
+                            * st.param.cpu_rate[off._host.cls[li * 256 + e] as usize].max(0.05) as f64
                     };
                     // cold records (memory-mapped file, not pinned) are copied through pageable memory: slower, so
                     // the CPU takes them with more tokens
@@ -834,8 +834,7 @@ impl Engine {
                     let mut pairs_cpu = 0;
                     // trellis records only with the CPU trellis kernels (AVX2; not with MICRINF_CPU_NO_AVX2=1)
                     let cpu_trellis = crate::cpu_experts::trellis_supported();
-                    let cpu_ok =
-                        |e: usize| cpu_trellis || crate::store::trellis_bits(off._host.fmt[li * 256 + e]).is_none();
+                    let cpu_ok = |e: usize| cpu_trellis || !crate::store::is_trellis(off._host.fmt[li * 256 + e]);
                     let mut cand: Vec<usize> =
                         miss.iter().copied().filter(|&e| toks(e) <= tmax(e) && cpu_ok(e)).collect();
                     cand.sort_by(|&a, &b| {

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use crate::cuda::{DevBuf, HostBuf};
 use crate::params::{OffJob, OffLayer, OFF_MAX_PAIRS};
-use crate::store::{self, IndexEntry, LayerExperts, NFMT};
+use crate::store::{self, IndexEntry, LayerExperts, NCODES, NFMT};
 use crate::util::{Error, Result};
 
 const EXPERTS: usize = 256;
@@ -68,14 +68,32 @@ impl OffloadOpts {
 /// 1.47 times k4's. Without this the planners sent the 2- and 3-bit misses to the CPU as if they were 2x / 1.3x
 /// cheaper than they are, and kept the 6-bit ones off it.
 pub fn cpu_trellis_rate(k: usize, slot_bytes: usize) -> f32 {
-    let time = match k {
-        2 => 0.86,
-        3 => 0.89,
-        6 => 1.21,
-        _ => 1.0,
-    };
     let k4 = store::record_bytes(2).unwrap().div_ceil(256) * 256;
-    (slot_bytes as f64 / k4 as f64 / time) as f32
+    (slot_bytes as f64 / k4 as f64 / cpu_time(k as f64)) as f32
+}
+
+/// CPU time of a trellis projection at `bpw` bits per weight relative to 4 bits (measured at 2 / 3 / 4 / 6, linear in
+/// between and flat outside).
+fn cpu_time(bpw: f64) -> f64 {
+    const PTS: [(f64, f64); 4] = [(2.0, 0.86), (3.0, 0.89), (4.0, 1.0), (6.0, 1.21)];
+    if bpw <= PTS[0].0 {
+        return PTS[0].1;
+    }
+    for w in PTS.windows(2) {
+        if bpw <= w[1].0 {
+            return w[0].1 + (w[1].1 - w[0].1) * (bpw - w[0].0) / (w[1].0 - w[0].0);
+        }
+    }
+    PTS[3].1
+}
+
+/// cpu_rate of a trellis record format with slots of `slot_bytes`: [`cpu_trellis_rate`] for formats 2 / 3 / 5 / 6;
+/// fmt2 records by their parts' rates (gate_up 2/3 of the weights, down 1/3).
+pub fn cpu_record_rate(format: i32, slot_bytes: usize) -> Option<f32> {
+    let g = store::part_bpw(format, false)?;
+    let d = store::part_bpw(format, true)?;
+    let k4 = store::record_bytes(2).unwrap().div_ceil(256) * 256;
+    Some((slot_bytes as f64 / k4 as f64 / (2.0 / 3.0 * cpu_time(g) + 1.0 / 3.0 * cpu_time(d))) as f32)
 }
 
 /// Every record of the store in mapped pinned host memory.
@@ -83,7 +101,12 @@ pub struct HostStore {
     _chunks: Vec<HostBuf>,
     /// [layer * 256 + expert]: (host address, device address)
     pub rec: Vec<(u64, u64)>,
+    /// record format of each record
     pub fmt: Vec<i32>,
+    /// slot class of each record (store::classes), and per class its record bytes and a format of it
+    pub cls: Vec<i32>,
+    pub class_bytes: [usize; NFMT],
+    pub class_fmt: [i32; NFMT],
     pub bytes: usize,
     /// records left in the file (memory-mapped, CPU only)
     pub cold_bytes: usize,
@@ -227,7 +250,9 @@ impl HostStore {
             total as f64 / 1e9,
             t0.elapsed().as_secs_f64()
         );
-        Ok(HostStore { _chunks: chunks, rec, fmt, bytes: total, cold_bytes })
+        let (of, class_bytes, class_fmt) = store::classes(fmt.iter().copied())?;
+        let cls = fmt.iter().map(|&f| if f >= 0 && (f as usize) < NCODES { of[f as usize] } else { -1 }).collect();
+        Ok(HostStore { _chunks: chunks, rec, fmt, cls, class_bytes, class_fmt, bytes: total, cold_bytes })
     }
 }
 
@@ -294,7 +319,7 @@ pub fn layer_experts(host: &HostStore, layer: usize) -> Result<(LayerExperts, Ve
     let mut ptrs = vec![0u64; EXPERTS];
     let mut fmts = vec![0i32; EXPERTS];
     let mut resident = Vec::new();
-    let mut counts = [0usize; NFMT];
+    let mut counts = [0usize; NCODES];
     let mut sign: Option<Vec<u8>> = None;
     for e in 0..EXPERTS {
         let i = layer * EXPERTS + e;
@@ -350,37 +375,47 @@ pub fn layer_state(
     cpu_trellis: bool,
     dev: i32,
 ) -> Result<OffLayerState> {
-    // slots per format: the layer's records in file order (hottest first) until the share is used
+    // slots per class (formats 0..6, fmt2 sizes: store::classes): the layer's records in file order until the share is
+    // used (then rebalanced by use, Engine::slots_rebalance)
+    // A pool is backed in whole VMM chunks (gran, 2 MiB): an fmt2 class is charged its rounded-up bytes, since a layer
+    // can hold some 25 of them (a chunk each of rounding would take ~2 GB over 40 layers, more than the reserve, and
+    // leave no VRAM for CUDA graphs); formats 0..6 keep the v0.2 rule (record bytes; at most 6 pools of rounding).
+    let gran = crate::cuda::VmmArena::granularity(dev)?;
     let mut slots = [0usize; NFMT];
+    let mut backed = [0usize; NFMT];
     let mut order: Vec<usize> = (0..EXPERTS).collect();
     order.sort_by_key(|&e| host.rec[layer * EXPERTS + e].0);
     let mut used = 0usize;
     for &e in &order {
-        let f = host.fmt[layer * EXPERTS + e] as usize;
+        let f = host.cls[layer * EXPERTS + e] as usize;
         if f == 0 {
             continue;
         }
-        let n = store::record_bytes(f as i32).unwrap().div_ceil(256) * 256;
-        if used + n > share {
+        let n = host.class_bytes[f].div_ceil(256) * 256;
+        let add = if f >= store::FMT2_CLASS0 { ((slots[f] + 1) * n).div_ceil(gran) * gran - backed[f] } else { n };
+        if used + add > share {
             break;
         }
-        used += n;
+        used += add;
+        backed[f] += add;
         slots[f] += 1;
     }
     // capacity per format: every record of the format in the layer, at most what the share holds (rebalance)
     let mut count = [0usize; NFMT];
     for e in 0..EXPERTS {
-        count[host.fmt[layer * EXPERTS + e] as usize] += 1;
+        count[host.cls[layer * EXPERTS + e] as usize] += 1;
     }
-    let gran = crate::cuda::VmmArena::granularity(dev)?;
     let mut cap = [0i32; NFMT];
     let mut chunks_planned = 0usize;
     let mut pools = Vec::new();
     let mut param = OffLayer { base: ex.table.ptr, fmt: ex.table.ptr + 2048, ..Default::default() };
     for f in 1..NFMT {
-        let sb = store::record_bytes(f as i32).unwrap().div_ceil(256) * 256;
+        let sb = host.class_bytes[f].div_ceil(256) * 256;
+        if sb == 0 {
+            continue;
+        }
         param.slot_bytes[f] = sb as i64;
-        cap[f] = count[f].min((share + NFMT * gran) / sb).max(slots[f]) as i32;
+        cap[f] = count[f].min((share + 7 * gran) / sb).max(slots[f]) as i32;
         if cap[f] > 0 {
             // VMM arena: tail slots can be released for the KV cache and taken back (elastic VRAM); reserved for the
             // capacity, backed for the slots
@@ -391,9 +426,11 @@ pub fn layer_state(
             param.slots[f] = slots[f] as i32;
             pools.push((f, a));
         }
-        param.cpu_rate[f] = match store::trellis_bits(f as i32) {
-            Some(k) => o.trellis_rate * cpu_trellis_rate(k, sb),
-            None => 1.0,
+        let cf = host.class_fmt[f];
+        param.cpu_rate[f] = match (store::trellis_bits(cf), cpu_record_rate(cf, sb)) {
+            (Some(k), _) => o.trellis_rate * cpu_trellis_rate(k, sb),
+            (None, Some(r)) => o.trellis_rate * r,
+            _ => 1.0,
         };
     }
     // arrays: host [256] u64, hrec [256] u64, slot [256] i32, freq [256] u32, clock
@@ -404,7 +441,7 @@ pub fn layer_state(
     for e in 0..EXPERTS {
         let f = host.fmt[layer * EXPERTS + e];
         // CPU-capable records: INT8, INT4, and trellis when the CPU has AVX2 (FP16 is resident)
-        let cpu = f == 1 || f == 4 || (store::trellis_bits(f).is_some() && cpu_trellis);
+        let cpu = f == 1 || f == 4 || (store::is_trellis(f) && cpu_trellis);
         let h = if cpu { host.rec[layer * EXPERTS + e].0 } else { 0 };
         a.extend_from_slice(&h.to_le_bytes());
     }
@@ -413,12 +450,16 @@ pub fn layer_state(
         a.extend_from_slice(&s.to_le_bytes());
     }
     a.extend(std::iter::repeat(0u8).take(EXPERTS * 4 + 16));
+    for e in 0..EXPERTS {
+        a.extend_from_slice(&host.cls[layer * EXPERTS + e].to_le_bytes());
+    }
     let arrays = DevBuf::from_slice(&a)?;
     param.host = arrays.ptr;
     param.hrec = arrays.at(EXPERTS * 8);
     param.slot = arrays.at(EXPERTS * 16);
     param.freq = arrays.at(EXPERTS * 20);
     param.clock = arrays.at(EXPERTS * 24);
+    param.cls = arrays.at(EXPERTS * 24 + 16);
     // LRU: owner i32 [cap] (-1), stamp u32 [cap] per format
     let total: usize = cap.iter().map(|&c| c as usize).sum();
     let mut l = Vec::with_capacity(total * 8 + 8);
@@ -438,7 +479,7 @@ pub fn layer_state(
             so += cap[f] as usize * 4;
         }
     }
-    let active: Vec<i32> = (0..8).map(|f| if f < NFMT { slots[f] as i32 } else { 0 }).collect();
+    let active: Vec<i32> = (0..NFMT).map(|f| slots[f] as i32).collect();
     let active_dev = DevBuf::from_slice(&active)?;
     param.active = active_dev.ptr;
     Ok(OffLayerState {
@@ -503,9 +544,7 @@ impl OffLayerState {
             }
         }
         self.active[f] = n;
-        let mut v = [0i32; 8];
-        v[..NFMT].copy_from_slice(&self.active);
-        self.active_dev.write(0, crate::util::as_bytes(&v))?;
+        self.active_dev.write(0, crate::util::as_bytes(&self.active))?;
         Ok(r)
     }
     /// Allocation chunks backing the active slots.
@@ -531,7 +570,8 @@ mod tests {
         sb[2] = 1_686_016; // k4
         sb[3] = 2_472_448; // k6
         sb[6] = 899_584; // k2
-        let cap = [0, 0, 4, 4, 0, 0, 4];
+        let mut cap = [0i32; NFMT];
+        (cap[2], cap[3], cap[6]) = (4, 4, 4);
         // experts 0..4 k2 (cold), 4..8 k6 (hot), 8..12 k4 (warm), 12 FP16 (resident, never a slot)
         let fmt = [6, 6, 6, 6, 3, 3, 3, 3, 2, 2, 2, 2, 0];
         let count = [1, 0, 0, 0, 90, 80, 70, 60, 50, 40, 30, 20, 1000];

@@ -1967,6 +1967,13 @@ struct RecLayout
 };
 __device__ __forceinline__ RecLayout rec_layout(int f)
 {
+    if (tr::isTB(f))
+    {
+        // fmt2: gate_up words (1024 rows x 16 segments), f32 scales + signs, down words (2048 x 4), scales + signs
+        const int64_t gw = tr::tbBits((f >> 3) & 7) / 32, dw = tr::tbBits(f & 7) / 32;
+        const int64_t gus = 1024 * 16 * gw * 4, dnv = gus + 1024 * 4 + 2048, dns = dnv + 2048 * 4 * dw * 4;
+        return {0, gus, dnv, dns, dns + 2048 * 4 + 512};
+    }
     switch (f)
     {
     case tr::kFP16: return {0, 4194304, 4194304, 6291456, 6291456};
@@ -2034,12 +2041,32 @@ __device__ __forceinline__ int exp_owner(const int* idx, int k, int np, int e, i
 }
 constexpr int GU_PSTR = 1040; // half2 per staged gate_up activation (trellisPairPad layout)
 constexpr int DN_PSTR = 264;  // half2 per staged down activation
+// fmt2 part of rate code c (bits per segment tbBits(c))
+template <int NR, int SEG>
+__device__ __forceinline__ void exp_rows_tb(int c, const uint8_t* v, const float* s, int row0, const half2* x, int xstr,
+    int lane, float (&acc)[NR][4])
+{
+    switch (c)
+    {
+    case 0: tr::trellisRowsDotTBFixed<192, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 1: tr::trellisRowsDotTBFixed<256, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 2: tr::trellisRowsDotTBFixed<320, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 3: tr::trellisRowsDotTBFixed<384, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 4: tr::trellisRowsDotTBFixed<448, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 5: tr::trellisRowsDotTBFixed<512, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 6: tr::trellisRowsDotTBFixed<640, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    default: tr::trellisRowsDotTBFixed<768, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    }
+}
 template <int NR, int SEG, int ROWS>
 __device__ __forceinline__ void exp_rows(int f, const uint8_t* v, const void* sc, int row0, const void* xs, int xstr, int cols,
     int lane, const int (&list)[4], float* outf, half* outh)
 {
     float acc[NR][4] = {};
-    if (f == tr::kTRELLIS)
+    // f: the part format (tr::partFormat)
+    if (tr::isTB(f))
+        exp_rows_tb<NR, SEG>(tr::tbCode(f), v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
+    else if (f == tr::kTRELLIS)
         tr::trellisRowsDotFixed<SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
     else if (f == tr::kTRELLIS6)
         tr::trellisRowsDotKFixed<6, SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
@@ -2128,13 +2155,13 @@ __device__ __forceinline__ void exp_gate_up_t(const ExpAP& p)
     const uint8_t* v = base + L.guv;
     const void* sc = base + L.gus;
     if (nr == 1)
-        exp_rows<1, 16, 1024>(f, v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
+        exp_rows<1, 16, 1024>(tr::partFormat(f, false), v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
     else if (MR >= 2 && nr == 2)
-        exp_rows<MR >= 2 ? 2 : 1, 16, 1024>(f, v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
+        exp_rows<MR >= 2 ? 2 : 1, 16, 1024>(tr::partFormat(f, false), v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
     else if (MR >= 3 && nr == 3)
-        exp_rows<MR >= 3 ? 3 : 1, 16, 1024>(f, v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
+        exp_rows<MR >= 3 ? 3 : 1, 16, 1024>(tr::partFormat(f, false), v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
     else if (MR >= 4)
-        exp_rows<MR >= 4 ? 4 : 1, 16, 1024>(f, v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
+        exp_rows<MR >= 4 ? 4 : 1, 16, 1024>(tr::partFormat(f, false), v, sc, row0, sm4, xstr, 2048, lane, list, p.gu, nullptr);
 }
 // MR > 1 (one block per distinct expert of a multi-row pass, decoding it once for all its rows) is slower on Thor
 // than one block per (row, expert) pair: the multi-row variants need ~100 registers (occupancy), and consecutive
@@ -2249,13 +2276,13 @@ __device__ __forceinline__ void exp_down_t(const ExpBP& p)
     const uint8_t* v = base + L.dnv;
     const void* sc = base + L.dns;
     if (nr == 1)
-        exp_rows<1, 4, 2048>(f, v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
+        exp_rows<1, 4, 2048>(tr::partFormat(f, true), v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
     else if (MR >= 2 && nr == 2)
-        exp_rows<MR >= 2 ? 2 : 1, 4, 2048>(f, v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
+        exp_rows<MR >= 2 ? 2 : 1, 4, 2048>(tr::partFormat(f, true), v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
     else if (MR >= 3 && nr == 3)
-        exp_rows<MR >= 3 ? 3 : 1, 4, 2048>(f, v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
+        exp_rows<MR >= 3 ? 3 : 1, 4, 2048>(tr::partFormat(f, true), v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
     else if (MR >= 4)
-        exp_rows<MR >= 4 ? 4 : 1, 4, 2048>(f, v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
+        exp_rows<MR >= 4 ? 4 : 1, 4, 2048>(tr::partFormat(f, true), v, sc, row0, sm4, xstr, 512, lane, list, nullptr, p.y);
 }
 KERNEL void __launch_bounds__(256) exp_down(ExpBP p)
 {
