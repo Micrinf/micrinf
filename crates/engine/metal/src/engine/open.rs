@@ -408,6 +408,9 @@ impl Engine {
         for (l, sg) in e.layers.iter().zip(bank_signs) {
             sg.finish(&l.moe.bank)?;
         }
+        if let Some(w) = e.mtp_w.as_mut() {
+            w.finish()?;
+        }
         let t3 = Instant::now();
         let lm4_cache = lm4_cache_path(o, &wd)?;
         let ok = match lm4_src {

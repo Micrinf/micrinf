@@ -1,6 +1,11 @@
 //! MTP head weights (mtp/mtp-int8.safetensors of the model directory) in one GPU arena, and the base-model parts the head shares
 //! (lm_head INT8 + its 4-bit copy lm4, vocab_map, embedding rows) for standalone use.
 //!
+//! The routed experts of the MTP layer ([`MtpExperts`]): the INT8 tensors `layers.0.mlp.experts.{gate_up,down}` of the
+//! safetensors file, or, when `mtp/experts/store.json` exists, a one-layer trellis expert store `mtp/experts/`
+//! (store.json, index.npy, experts.bin; layer 0, experts 0..255; fmt2 spec 6) read into a [`LayerBank`] and run on the
+//! routed-expert kernels (kExpA / kExpB); the file's INT8 expert tensors are then not needed (nor read).
+//!
 //! The safetensors data section starts at an offset = 3 mod 16, so tensors cannot be mapped in place: every tensor is
 //! read into the arena at a 256-byte aligned offset (as the engine's dense arena). Projections the reference
 //! `Model::load_mtp` fuses are placed back to back, which is exactly their row concatenation: k_proj + v_proj -> kv
@@ -11,6 +16,7 @@ use std::path::Path;
 use crate::gpu::{Arg, Buffer, Error, Gpu, Result};
 use crate::loader::Plan;
 use crate::safetensors::SafeTensors;
+use crate::store::{check_store_json, codecs_of, plan_layer_bank, read_index, BankSigns, Format, LayerBank};
 
 use super::specs::{self, Kernels};
 
@@ -57,9 +63,66 @@ pub struct MtpWeights {
     pub shared_down: QLin,
     /// shared_expert_gate fp16 [1, 2048]
     pub shared_gate: usize,
-    /// routed experts: gate_up [256, 1024, 2048/4] u32 (+ scales / biases [256, 1024, 16]), down [256, 2048, 512/4]
-    pub experts_gate_up: QLin,
-    pub experts_down: QLin,
+    pub experts: MtpExperts,
+}
+
+/// The routed experts of the MTP layer.
+pub enum MtpExperts {
+    /// INT8 in the arena: gate_up [256, 1024, 2048/4] u32 (+ scales / biases [256, 1024, 16]), down [256, 2048, 512/4]
+    /// (kMtpExpA / kMtpExpB)
+    Int8 { gate_up: QLin, down: QLin },
+    /// the one-layer trellis store mtp/experts/ (kHadamardSin + kExpA / kExpB)
+    Store(MtpStore),
+}
+
+/// The MTP layer's trellis experts (mtp/experts/): the bank, its part codecs (the kernels are compiled for these) and
+/// the size of experts.bin.
+pub struct MtpStore {
+    pub bank: LayerBank,
+    pub codecs: Vec<crate::codec::Codec>,
+    pub bytes: u64,
+    /// sign check, pending until the reads ran ([`MtpWeights::finish`])
+    signs: Option<BankSigns>,
+}
+
+/// The MTP expert store directory next to the MTP weights file `path` (`mtp/experts/`), if it has a store.json.
+pub fn expert_store_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let dir = path.parent()?.join("experts");
+    dir.join("store.json").exists().then_some(dir)
+}
+
+impl MtpStore {
+    /// Plans the reads of the one-layer expert store `dir` (checked: store.json, layer 0 only, 256 experts, trellis
+    /// records only: the MTP MoE has no FP16 / INT8 / INT4 expert path on this engine); [`MtpStore::finish`] after the
+    /// plan ran.
+    pub fn plan(gpu: &Gpu, dir: &Path, plan: &mut Plan) -> Result<MtpStore> {
+        let bad = |m: String| Error(format!("{}: {m}", dir.display()));
+        let index = read_index(&dir.join("index.npy"))?;
+        check_store_json(&std::fs::read(dir.join("store.json"))?, &index).map_err(|e| bad(e.0))?;
+        let mut experts: Vec<i32> = index.iter().map(|e| e.expert).collect();
+        experts.sort();
+        if index.iter().any(|e| e.layer != 0) || experts != (0..256).collect::<Vec<i32>>() {
+            return Err(bad("expected layer 0 with experts 0..255, one record each".into()));
+        }
+        if let Some(e) = index.iter().find(|e| Format::of(e.format).and_then(Format::codecs).is_none()) {
+            return Err(bad(format!(
+                "E{}: format {} records are not supported for the MTP experts (trellis only)",
+                e.expert, e.format
+            )));
+        }
+        let bin = dir.join("experts.bin");
+        let file = plan.open(&bin)?;
+        let (bank, signs) = plan_layer_bank(gpu, &index, plan, file, 0)?;
+        Ok(MtpStore { bank, codecs: codecs_of(&index), bytes: std::fs::metadata(&bin)?.len(), signs: Some(signs) })
+    }
+
+    /// Checks the bank's signs once the plan ran (one sign vector per layer).
+    pub fn finish(&mut self) -> Result<()> {
+        match self.signs.take() {
+            Some(sg) => sg.finish(&self.bank).map_err(|e| Error(format!("MTP expert store: {}", e.0))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Places `groups` (each group contiguous, groups 256-aligned) in a new arena and adds their reads to `plan`.
@@ -95,17 +158,24 @@ impl MtpWeights {
     /// Loads the weights (see [`MtpWeights::plan`]).
     pub fn load(gpu: &Gpu, path: &Path) -> Result<MtpWeights> {
         let mut plan = Plan::new();
-        let w = MtpWeights::plan(gpu, path, &mut plan)?;
+        let mut w = MtpWeights::plan(gpu, path, &mut plan)?;
         plan.run()?;
+        w.finish()?;
         Ok(w)
     }
 
-    /// Allocates the arena and adds the reads of the weights to `plan`: the weights must not be used before the plan
-    /// ran.
+    /// Allocates the arena (and with an expert store next to `path` its bank) and adds the reads of the weights to
+    /// `plan`: the weights must not be used before the plan ran and [`MtpWeights::finish`] checked them.
     pub fn plan(gpu: &Gpu, path: &Path, plan: &mut Plan) -> Result<MtpWeights> {
         let st = SafeTensors::open(path)?;
+        let store = match expert_store_dir(path) {
+            Some(dir) => Some(MtpStore::plan(gpu, &dir, plan)?),
+            None => None,
+        };
         let file = plan.open(path)?;
         let p = "layers.0.";
+        // with the expert store, the file's INT8 expert tensors (if any) are not read
+        let skip = |n: &str| store.is_some() && n.starts_with(&format!("{p}mlp.experts."));
         let q3 = ["weight", "scales", "biases"];
         let mut groups: Vec<Vec<String>> = Vec::new();
         let mut used = std::collections::HashSet::new();
@@ -122,7 +192,7 @@ impl MtpWeights {
             }
         }
         for n in st.tensors.keys() {
-            if !used.contains(n) {
+            if !used.contains(n) && !skip(n) {
                 groups.push(vec![n.clone()]);
             }
         }
@@ -168,8 +238,13 @@ impl MtpWeights {
             shared_gate_up: ql2(&format!("{p}mlp.shared_expert.gate_proj"), &format!("{p}mlp.shared_expert.up_proj"))?,
             shared_down: ql(&format!("{p}mlp.shared_expert.down_proj"))?,
             shared_gate: off(&format!("{p}mlp.shared_expert_gate.weight"))?,
-            experts_gate_up: ql(&format!("{p}mlp.experts.gate_up"))?,
-            experts_down: ql(&format!("{p}mlp.experts.down"))?,
+            experts: match store {
+                Some(s) => MtpExperts::Store(s),
+                None => MtpExperts::Int8 {
+                    gate_up: ql(&format!("{p}mlp.experts.gate_up"))?,
+                    down: ql(&format!("{p}mlp.experts.down"))?,
+                },
+            },
             arena,
         };
         // shapes the kernels are specialised for
@@ -187,13 +262,28 @@ impl MtpWeights {
         chk("o_proj", &w.o_proj, 2048, 4096)?;
         chk("shared gate_up", &w.shared_gate_up, 1024, 2048)?;
         chk("shared down", &w.shared_down, 2048, 512)?;
-        chk("experts gate_up", &w.experts_gate_up, 1024, 2048)?;
-        chk("experts down", &w.experts_down, 2048, 512)?;
+        if let MtpExperts::Int8 { gate_up, down } = &w.experts {
+            chk("experts gate_up", gate_up, 1024, 2048)?;
+            chk("experts down", down, 2048, 512)?;
+        }
         for h in [&w.attn_hc, &w.mlp_hc, &w.mixer] {
             chk("hyper down", &h.down, 256, 8192)?;
             chk("hyper up", &h.up, 8192, 256)?;
         }
         Ok(w)
+    }
+
+    /// Checks what needs the read weights (the expert store's signs: one sign vector per layer) once the plan ran.
+    pub fn finish(&mut self) -> Result<()> {
+        match &mut self.experts {
+            MtpExperts::Store(s) => s.finish(),
+            MtpExperts::Int8 { .. } => Ok(()),
+        }
+    }
+
+    /// Bytes of the weights on the GPU (arena and expert bank).
+    pub fn bytes(&self) -> u64 {
+        self.arena.len() as u64 + if let MtpExperts::Store(s) = &self.experts { s.bytes } else { 0 }
     }
 
     pub fn arg(&self, off: usize) -> Arg<'_> {

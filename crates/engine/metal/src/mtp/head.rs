@@ -4,7 +4,8 @@
 //! e    = fc_embedding(rms(embed(next id), pre_fc_norm_embedding))             [S, 2048]
 //! h    = fc_hidden(rms(bus, pre_fc_norm_hidden)) per 2048 stream + tile(e)      [S, 8192] (one RMS over 8192)
 //! h    = h + attn(attn_hyper(h)) * inj              full attention over the MTP KV cache (rows appended at offset)
-//! h    = h + moe(mlp_hyper(h)) * inj2               256 INT8 experts top-8 (one weight read per distinct expert)
+//! h    = h + moe(mlp_hyper(h)) * inj2               256 experts top-8: INT8 (one weight read per distinct expert), or
+//!                                                    the trellis store mtp/experts/ on the routed-expert kernels
 //! bus' = h;  logits = lm_head(mixer(h))             base lm_head (two-stage, or exact INT8 for validation)
 //! ```
 //! Rows are processed in passes of <= 8 (one command buffer for the whole step, passes separated by barriers); row r
@@ -19,12 +20,13 @@
 //! the whole MTP cache, like the MLX reference).
 use std::time::Instant;
 
-use crate::gpu::{Arg, Buffer, Enc, Error, Gpu, Result};
+use crate::gpu::{Arg, Buffer, Enc, Error, Gpu, Pipeline, Result};
 use crate::kv::KvCache;
 use crate::mlx_kernel::{Dtype, TArg};
+use crate::store::LayerBank;
 
 use super::specs::{self, b, i, mr_for, rms_tg, t, t_gemv, Instance, Kernels};
-use super::weights::{Embeddings, HyperW, LmHead, MtpWeights, QLin};
+use super::weights::{Embeddings, HyperW, LmHead, MtpExperts, MtpWeights, QLin};
 
 pub const H: usize = 2048;
 pub const HC: usize = 8192;
@@ -40,6 +42,68 @@ pub const I: usize = 512;
 pub const MAXR: usize = 8;
 const BLOCK: usize = 2048;
 const TOPK: usize = 64;
+
+/// Rows per pass of kExpA / kExpB for the MTP expert store (the engine's decode values).
+const EXP_RP: usize = 1;
+const EXP_RB: usize = 1;
+
+/// The routed-expert kernels running the MTP expert store (crate::specs): input rotation, gate_up + SwiGLU, down.
+pub struct TrellisMoe {
+    had: Pipeline,
+    a: Pipeline,
+    b: Pipeline,
+}
+
+impl TrellisMoe {
+    /// Compiles the kernels for the part codecs `codecs` (the store's, store::codecs_of).
+    pub fn build(gpu: &Gpu, codecs: &[crate::codec::Codec]) -> Result<TrellisMoe> {
+        use crate::specs::{i, spec};
+        let insts = [
+            spec("kHadamardSin").instance(&[], &[]),
+            spec("kExpA").instance(&[("RP", i(EXP_RP as i64)), ("XDIV", i(KE as i64))], &[]),
+            spec("kExpB").instance(&[("RB", i(EXP_RB as i64))], &[]),
+        ];
+        let [had, a, b] = crate::specs::build_for(gpu, &insts, codecs)?.try_into().ok().unwrap();
+        Ok(TrellisMoe { had, a, b })
+    }
+
+    /// The routed experts of `rows` input rows x [rows][H] with the expert ids idx [rows][KE], as the base layers'
+    /// decode MoE (engine/encode.rs): xh = H(sin * x) per row (kHadamardSin), then for every pair p = r KE + k the
+    /// gate_up + SwiGLU of row p / KE (kExpA, XDIV = KE) into h [p][I] and its down projection (kExpB) into y [p][H].
+    /// `xh`: [rows][H] fp16 scratch. Barriers between the stages; none after the last.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        enc: &dyn Enc,
+        bk: &LayerBank,
+        x: Arg,
+        rows: usize,
+        idx: Arg,
+        xh: &Buffer,
+        h: &Buffer,
+        y: &Buffer,
+    ) -> Result<()> {
+        for r in 0..rows {
+            let args = [Arg { buf: x.buf, offset: x.offset + r * H * 2 }, Arg::from(&bk.sin), at(xh, r * H * 2)];
+            enc.dispatch(&self.had, &args, [128, 1, 1], [128, 1, 1])?;
+        }
+        enc.barrier();
+        let p = rows * KE;
+        let args = [Arg::from(xh), idx, Arg::from(&bk.emap), Arg::from(&bk.gv), Arg::from(&bk.gs), Arg::from(h)];
+        enc.dispatch(&self.a, &args, [(I / (8 * EXP_RP)) * 256, p, 1], [256, 1, 1])?;
+        enc.barrier();
+        let args = [
+            Arg::from(h),
+            Arg::from(&bk.sdn),
+            idx,
+            Arg::from(&bk.dmap),
+            Arg::from(&bk.dv),
+            Arg::from(&bk.ds),
+            Arg::from(y),
+        ];
+        enc.dispatch(&self.b, &args, [(H * 4 / (256 * EXP_RB)) * 256, p, 1], [256, 1, 1])
+    }
+}
 
 /// K/V of the MTP layer, [NKV][cap][row] each (rows of `kv.row_bytes()`: HD fp16 or INT8 + scales, crate::kv); row
 /// t = MTP entry of base position t.
@@ -209,11 +273,15 @@ struct Act {
     /// int32 table t[i] = i: row counts and positions are bound as offsets into it (no per-step writes)
     ntab: Buffer,
     dummy: Buffer,
+    /// rotated MoE inputs of the expert store's kernels [MAXR][H]
+    xh: Buffer,
 }
 
 pub struct MtpHead {
     pub w: MtpWeights,
     k: Kernels,
+    /// with the expert store mtp/experts/: its kernels (compiled for the store's part codecs)
+    tmoe: Option<TrellisMoe>,
     act: Act,
     bus: [Buffer; 2],
     /// which bus buffer holds the last step's output rows
@@ -336,14 +404,19 @@ impl MtpHead {
         }
         let tk = Instant::now();
         let k = Kernels::build(gpu, &insts)?;
+        let tmoe = match &w.experts {
+            MtpExperts::Store(s) => Some(TrellisMoe::build(gpu, &s.codecs)?),
+            MtpExperts::Int8 { .. } => None,
+        };
         let tw = match tw {
             Some(t) => format!("in {t:.1} s"),
             None => "read with the engine".into(),
         };
         eprintln!(
-            "MTP head: weights {:.2} GB {tw}, {} pipelines in {:.1} s",
-            w.arena.len() as f64 / 1e9,
-            k.len(),
+            "MTP head: weights {:.2} GB {tw}{}, {} pipelines in {:.1} s",
+            w.bytes() as f64 / 1e9,
+            if tmoe.is_some() { " (experts: mtp/experts/)" } else { "" },
+            k.len() + if tmoe.is_some() { 3 } else { 0 },
             tk.elapsed().as_secs_f64()
         );
         let mr = opts.max_rows.max(1);
@@ -378,9 +451,10 @@ impl MtpHead {
             fc: gpu.buffer_from(&fc)?,
             ntab: gpu.buffer_from(&ntab)?,
             dummy: gpu.buffer(256)?,
+            xh: f16b(gpu, MAXR * H)?,
         };
         let bus = [f16b(gpu, mr * HC)?, f16b(gpu, mr * HC)?];
-        Ok(MtpHead { w, k, act, bus, out: 1, opts, mpr, stats: crate::stats::on() })
+        Ok(MtpHead { w, k, tmoe, act, bus, out: 1, opts, mpr, stats: crate::stats::on() })
     }
 
     /// Switches to MTP cache capacity `cap` (live context resizing): compiles the capacity's attention kernels (kept
@@ -678,14 +752,20 @@ impl MtpHead {
         self.qmv(enc, self.ql(&w.shared_down), I, H, 8, 1, 0, Arg::from(&a.sgu), None, None, Arg::from(&a.sh), nf)?;
         enc.barrier();
         let p = nf * KE;
-        let mr = mr_for(nf);
-        let eg = &w.experts_gate_up;
-        let args = [Arg::from(&a.mixed), ix, self.wa(eg.w), self.wa(eg.s), self.wa(eg.b), Arg::from(&a.h)];
-        self.d(enc, "kMtpExpA", &[("MR", i(mr)), ("KE", i(KE))], &args, [(I / 16) * 256, p, 1], [256, 1, 1])?;
-        enc.barrier();
-        let ed = &w.experts_down;
-        let args = [Arg::from(&a.h), ix, self.wa(ed.w), self.wa(ed.s), self.wa(ed.b), Arg::from(&a.y)];
-        self.d(enc, "kMtpExpB", &[("MR", i(mr))], &args, [(H / 32) * 256, p, 1], [256, 1, 1])?;
+        match (&w.experts, &self.tmoe) {
+            (MtpExperts::Int8 { gate_up: eg, down: ed }, _) => {
+                let mr = mr_for(nf);
+                let args = [Arg::from(&a.mixed), ix, self.wa(eg.w), self.wa(eg.s), self.wa(eg.b), Arg::from(&a.h)];
+                self.d(enc, "kMtpExpA", &[("MR", i(mr)), ("KE", i(KE))], &args, [(I / 16) * 256, p, 1], [256, 1, 1])?;
+                enc.barrier();
+                let args = [Arg::from(&a.h), ix, self.wa(ed.w), self.wa(ed.s), self.wa(ed.b), Arg::from(&a.y)];
+                self.d(enc, "kMtpExpB", &[("MR", i(mr))], &args, [(H / 32) * 256, p, 1], [256, 1, 1])?;
+            }
+            (MtpExperts::Store(s), Some(k)) => {
+                k.encode(enc, &s.bank, Arg::from(&a.mixed), nf, ix, &a.xh, &a.h, &a.y)?;
+            }
+            (MtpExperts::Store(_), None) => unreachable!("expert store kernels are built with the head"),
+        }
         enc.barrier();
         let args = [Arg::from(&a.y), Arg::from(&a.w), Arg::from(&a.sh), Arg::from(&a.sg), Arg::from(&a.inj), hf, hf];
         self.d(enc, "kMtpCombine", &[("H", i(H)), ("NS", i(NS)), ("KE", i(KE))], &args, [H, nf, 1], [256, 1, 1])?;
