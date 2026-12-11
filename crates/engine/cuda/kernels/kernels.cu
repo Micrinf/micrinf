@@ -143,6 +143,10 @@ __device__ __forceinline__ void qmv_stage(const QmvP& p, int r, float* xs, float
     __syncthreads();
 }
 
+// Multi-row variants (R > 1) need ~160 registers: one 256-thread block per SM (8 warps) with the default bounds,
+// too few loads in flight on a GPU with many SMs (A100: 108). Two blocks per SM (128 registers) keep the arithmetic.
+#define QMV_MIN_BLOCKS(R) ((R) > 1 ? 2 : 1)
+
 template <int MODE, int LANES, int SPLIT, int R>
 __device__ __forceinline__ void qmv8(const QmvP& p0)
 {
@@ -363,7 +367,7 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
 }
 
 #define QMV8(name, MODE, LANES, SPLIT, R)                                                                              \
-    KERNEL void __launch_bounds__(256) name(QmvP p)                                                                    \
+    KERNEL void __launch_bounds__(256, QMV_MIN_BLOCKS(R)) name(QmvP p)                                                                    \
     {                                                                                                                  \
         qmv8<MODE, LANES, SPLIT, R>(p);                                                                                \
     }
@@ -467,11 +471,23 @@ KERNEL void __launch_bounds__(256) hyper_norm(HnP p)
     const int s = blockIdx.x, tid = threadIdx.x, row = blockIdx.y;
     const half* x = p.hx + (size_t)row * 4 * H + s * H;
     half* hno = p.hn + (size_t)row * 4 * H;
+    // every load issued before the first reduction (x, the norm weight, the inject rows): one DRAM round trip
+    const uint4 xw = *reinterpret_cast<const uint4*>(x + tid * 8);
+    const uint4 nww = *reinterpret_cast<const uint4*>(p.nw + s * H + tid * 8);
+    uint4 bww[4] = {};
+    if (p.bw != nullptr)
+    {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            bww[r] = *reinterpret_cast<const uint4*>(p.bw + (size_t)r * 4 * H + s * H + tid * 8);
+    }
+    const half* xh = reinterpret_cast<const half*>(&xw);
+    const half* nwh = reinterpret_cast<const half*>(&nww);
     float v[8], a = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
     {
-        v[j] = __half2float(x[tid * 8 + j]);
+        v[j] = __half2float(xh[j]);
         a += v[j] * v[j];
     }
     a = block_sum(a, red);
@@ -481,18 +497,20 @@ KERNEL void __launch_bounds__(256) hyper_norm(HnP p)
     for (int j = 0; j < 8; ++j)
     {
         int i = s * H + tid * 8 + j;
-        half h = __float2half(v[j] * inv * (1.0f + __half2float(p.nw[i])));
+        half h = __float2half(v[j] * inv * (1.0f + __half2float(nwh[j])));
         hno[i] = h;
         hn[j] = __half2float(h);
     }
     if (p.bw == nullptr)
         return;
+#pragma unroll
     for (int r = 0; r < 4; ++r)
     {
+        const half* bwh = reinterpret_cast<const half*>(&bww[r]);
         float d = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-            d += __half2float(p.bw[(size_t)r * 4 * H + s * H + tid * 8 + j]) * hn[j];
+            d += __half2float(bwh[j]) * hn[j];
         d = block_sum(d, red);
         if (tid == 0)
             p.bip[row * 16 + r * 4 + s] = d;
@@ -613,7 +631,7 @@ __device__ __forceinline__ void gemv16(const GemvP& p)
         }
 }
 #define GEMV16(name, SPLIT, R)                                                                                         \
-    KERNEL void __launch_bounds__(256) name(GemvP p)                                                                   \
+    KERNEL void __launch_bounds__(256, QMV_MIN_BLOCKS(R)) name(GemvP p)                                                                   \
     {                                                                                                                  \
         PDL_START();                                                                                                   \
         gemv16<SPLIT, R>(p);                                                                                           \
