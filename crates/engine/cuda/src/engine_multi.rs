@@ -226,6 +226,7 @@ impl Engine {
             let pos0 = self.pos;
             // (paged KV pool: the rows' pages mapped, shared ones copied first)
             self.kv_rows(pos0, pos0 + n)?;
+            self.slots_tick(n)?;
             if self.ngram.ctx.is_empty() {
                 self.ngram.ctx = vec![self.cfg.eos; n1];
             }
