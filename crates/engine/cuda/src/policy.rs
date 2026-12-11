@@ -102,7 +102,10 @@ impl Sizes {
             }
         }
         if let Ok(m) = std::fs::metadata(model_dir.join("mtp").join("mtp-int8.safetensors")) {
-            s.mtp_head = m.len() + 150_000_000;
+            // (a quantized head keeps its routed experts in a one-layer store, mtp/experts/)
+            let ex =
+                std::fs::metadata(model_dir.join("mtp").join("experts").join("experts.bin")).map_or(0, |e| e.len());
+            s.mtp_head = m.len() + ex + 150_000_000;
         }
         // the table the engine will read (ngram-trellis/ when present, else ngram-fp8/ + ngram-tiers/)
         if let Ok(ng) = crate::ngram::Store::locate(&cfg, model_dir) {

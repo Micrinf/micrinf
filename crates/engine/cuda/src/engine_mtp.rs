@@ -6,7 +6,9 @@
 //! e    = fc_embedding(rms(embed(next id), pre_fc_norm_embedding))                       [2048]
 //! h    = fc_hidden(rms(bus, pre_fc_norm_hidden)) per 2048 stream + e                     [4 x 2048] (one RMS over 8192)
 //! h    = h + attn(attn_hyper(h)) * inj        full attention over the MTP cache (row t = base position t)
-//! h    = h + moe(mlp_hyper(h)) * inj2         256 affine-INT8 experts, top 8, + shared expert
+//! h    = h + moe(mlp_hyper(h)) * inj2         256 experts, top 8, + shared expert: affine-INT8 expert tensors, or a
+//!                                              one-layer expert store in mtp/experts/ (any record format, fmt2
+//!                                              included) run by the routed-expert kernels
 //! bus' = h;  draft = argmax lm_head(mixer(h)) (the base two-stage lm_head with the presence penalty)
 //! ```
 //! A step of n rows appends the K/V of every row (cache rows offset .. offset + n) and runs the attention, MoE and
@@ -44,8 +46,15 @@ struct MtpW {
     router: HLin,
     sgu: QLin,
     sdown: QLin,
-    egu: QLin,
-    edn: QLin,
+    experts: MtpExperts,
+}
+
+/// The head's routed experts.
+enum MtpExperts {
+    /// affine-INT8 tensors [256][rows][..] (one expert's slice per routed pair: eidx offsets in qmv8)
+    Int8 { gu: QLin, dn: QLin },
+    /// a one-layer expert store (mtp/experts/: store.json, index.npy, experts.bin), resident
+    Store(LayerExperts),
 }
 
 pub struct Mtp {
@@ -83,6 +92,8 @@ const MTP_TAB: usize = 128;
 pub struct MtpLoad {
     arena: DevBuf,
     map: HashMap<String, (usize, Vec<usize>)>,
+    /// the routed experts as a store (mtp/experts/ next to the file), when present
+    store: Option<LayerExperts>,
 }
 
 impl MtpLoad {
@@ -129,7 +140,20 @@ impl MtpLoad {
         for (fo, ao, len) in jobs {
             plan.add_dev(f, fo, arena.at(ao), len);
         }
-        Ok(MtpLoad { arena, map })
+        // the routed experts as a one-layer store (the quantized head): read with the dense weights, resident
+        let sd = path.parent().map(|d| d.join("experts")).filter(|d| d.join("store.json").exists());
+        let store = match sd {
+            Some(sd) => {
+                crate::store::check_store(&sd)?;
+                let index = crate::store::read_index(&sd.join("index.npy"))?;
+                let ep = sd.join("experts.bin");
+                let file = std::fs::File::open(&ep).map_err(|e| Error(format!("{}: {e}", ep.display())))?;
+                let fi = plan.open(&ep)?;
+                Some(crate::store::plan_layer(&index, &file, plan, fi, 0, 256)?)
+            }
+            None => None,
+        };
+        Ok(MtpLoad { arena, map, store })
     }
 }
 
@@ -138,6 +162,7 @@ impl Mtp {
     pub fn new(l: MtpLoad, cap: usize, kv: KvCache, vocab_a: usize) -> Result<Mtp> {
         let arena = l.arena;
         let map = l.map;
+        let store = l.store;
         let q = |p: &str| ql(&arena, &map, p);
         let q2 = |a: &str, b: &str| -> Result<QLin> {
             let x = q(a)?;
@@ -190,10 +215,20 @@ impl Mtp {
             router: HLin { w: rb.ptr, n: 257, k: H },
             sgu: q2(&format!("{p}mlp.shared_expert.gate_proj"), &format!("{p}mlp.shared_expert.up_proj"))?,
             sdown: q(&format!("{p}mlp.shared_expert.down_proj"))?,
-            egu: ex(&format!("{p}mlp.experts.gate_up"))?,
-            edn: ex(&format!("{p}mlp.experts.down"))?,
+            experts: match store {
+                Some(st) => MtpExperts::Store(st),
+                None => MtpExperts::Int8 {
+                    gu: ex(&format!("{p}mlp.experts.gate_up"))?,
+                    dn: ex(&format!("{p}mlp.experts.down"))?,
+                },
+            },
         };
-        if w.egu.n != 1024 || w.egu.k != H || w.edn.n != H || w.edn.k != 512 || w.kv.n != 1024 || w.q.n != 8192 {
+        if let MtpExperts::Int8 { gu, dn } = &w.experts {
+            if gu.n != 1024 || gu.k != H || dn.n != H || dn.k != 512 {
+                return Err(Error("unexpected MTP expert shapes".into()));
+            }
+        }
+        if w.kv.n != 1024 || w.q.n != 8192 {
             return Err(Error("unexpected MTP weight shapes".into()));
         }
         let f16b = |n: usize| DevBuf::zeroed(n * 2);
@@ -231,7 +266,11 @@ impl Mtp {
     }
 
     pub fn bytes(&self) -> usize {
-        self._arena.len + self.kc.len * 2
+        let ex = match &self.w.experts {
+            MtpExperts::Store(e) => e.buf.len,
+            MtpExperts::Int8 { .. } => 0,
+        };
+        self._arena.len + self.kc.len * 2 + ex
     }
 }
 
@@ -311,30 +350,53 @@ impl Engine {
         self.hyper(&w.mlp_hc, lbus, 1)?;
         self.gemv(&w.router, a.mixed.ptr, a.rl.ptr, Some(256), 1, H, 260)?;
         self.k("router_topk", [1, 1, 1], [256, 1, 1], 0, &RouterP { logits: a.rl.ptr, idx: a.idx.ptr, w: a.w.ptr })?;
-        let (eg, ed) = (&w.egu, &w.edn);
-        let p = QmvP {
-            x: a.mixed.ptr,
-            y: m.gu.ptr,
-            eidx: a.idx.ptr,
-            ew: (eg.n * eg.k) as i64,
-            es: (eg.n * eg.k / 128) as i32,
-            xdiv: 8,
-            yrs: 1024,
-            ..Default::default()
-        };
-        self.qmv("plain", eg, p, 1)?;
-        let p = QmvP {
-            x: m.gu.ptr,
-            y: m.ye.ptr,
-            eidx: a.idx.ptr,
-            ew: (ed.n * ed.k) as i64,
-            es: (ed.n * ed.k / 128) as i32,
-            xdiv: 1,
-            xrs: 1024,
-            yrs: H as i32,
-            ..Default::default()
-        };
-        self.qmv("swiglu", ed, p, 1)?;
+        match &w.experts {
+            MtpExperts::Int8 { gu: eg, dn: ed } => {
+                let p = QmvP {
+                    x: a.mixed.ptr,
+                    y: m.gu.ptr,
+                    eidx: a.idx.ptr,
+                    ew: (eg.n * eg.k) as i64,
+                    es: (eg.n * eg.k / 128) as i32,
+                    xdiv: 8,
+                    yrs: 1024,
+                    ..Default::default()
+                };
+                self.qmv("plain", eg, p, 1)?;
+                let p = QmvP {
+                    x: m.gu.ptr,
+                    y: m.ye.ptr,
+                    eidx: a.idx.ptr,
+                    ew: (ed.n * ed.k) as i64,
+                    es: (ed.n * ed.k / 128) as i32,
+                    xdiv: 1,
+                    xrs: 1024,
+                    yrs: H as i32,
+                    ..Default::default()
+                };
+                self.qmv("swiglu", ed, p, 1)?;
+            }
+            MtpExperts::Store(ex) => {
+                // the base layers' routed-expert kernels on the head's resident records (one row): gate_up from the
+                // rotated input, SwiGLU (+ down rotation), down into the head's y rows
+                let (rec, fmt) = (ex.rec_ptr(), ex.fmt_ptr());
+                self.k("had_in", [1, 1, 1], [256, 1, 1], 0, &HadP { x: a.mixed.ptr, sign: ex.sign.ptr, xr: a.xr.ptr })?;
+                let p = ExpAP {
+                    rec,
+                    fmt,
+                    idx: a.idx.ptr,
+                    x: a.mixed.ptr,
+                    xr: a.xr.ptr,
+                    gu: a.gu.ptr,
+                    ..Default::default()
+                };
+                self.k("exp_gate_up", [32, 8, 1], [256, 1, 1], 0, &p)?;
+                let p = ExpActP { rec, fmt, idx: a.idx.ptr, gu: a.gu.ptr, act: a.act.ptr, ..Default::default() };
+                self.k("exp_act", [8, 1, 1], [256, 1, 1], 0, &p)?;
+                let p = ExpBP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, y: m.ye.ptr, ..Default::default() };
+                self.k("exp_down", [64, 8, 1], [256, 1, 1], 0, &p)?;
+            }
+        }
         self.qmv("plain", &w.sgu, QmvP { x: a.mixed.ptr, y: a.sgu.ptr, ..Default::default() }, 1)?;
         self.qmv("swiglu", &w.sdown, QmvP { x: a.sgu.ptr, y: a.sh.ptr, ..Default::default() }, 1)?;
         let p = CombineP {
