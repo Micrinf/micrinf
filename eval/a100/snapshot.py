@@ -57,7 +57,7 @@ def score(name, b):
         return (f"{100 * v:.2f}" if isinstance(v, float) and v <= 1 else str(v)), "final"
     p = b.get("partial") or {}
     if p.get("mean_over_done") is not None:
-        return f"{100 * p['mean_over_done']:.2f}", f"partial: {p['docs_done']}/{p['docs_total']} problems ({p['samples_done']} answers)"
+        return f"{100 * p['mean_over_done']:.2f}", f"partial: {p['docs_done']}/{p['docs_total']} problems ({p['samples_done']} answers)" + (f"; {p['docs_redone_by_lighteval']} more being redone (first answer cut at 128K)" if p.get('docs_redone_by_lighteval') else "")
     return "–", "running"
 
 
