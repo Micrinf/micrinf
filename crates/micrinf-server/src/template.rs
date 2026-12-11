@@ -106,7 +106,9 @@ impl ChatTemplate {
 /// request's leading system messages: the output vocabulary has no Hanja/Kanji or kana, so they could only come out as
 /// substitutes (loops and glosses like "대례(대례)" after an opening parenthesis), and Korean answers tend to slip
 /// English words into sentences. English, so that English conversations are not pulled into Korean; two separate
-/// messages, the wording that measured best (one merged paragraph did worse).
+/// messages, the wording that measured best (one merged paragraph did worse). Only conversations that contain Hangul
+/// get them: worded around Korean, they pulled short English questions into Korean answers (five short English
+/// prompts, 100 sampled answers: Qwen4-35B-A3B 3.8bit 59 started in Korean, 5.2bit 28, and 0 without the hints).
 pub const SYSTEM_HINTS: [&str; 2] = [
     "Chinese characters (Hanja/Kanji) and Japanese kana cannot be output. When answering in Korean, use natural \
      Korean words instead of mixing English words into Korean sentences; proper nouns, code and widely used technical \
@@ -116,9 +118,24 @@ pub const SYSTEM_HINTS: [&str; 2] = [
      Korean instead (e.g., 학: 배울 학).",
 ];
 
+/// Whether a message value (plain or multi-part content) contains Hangul syllables or jamo.
+fn has_hangul(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => {
+            s.chars().any(|c| matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'))
+        }
+        serde_json::Value::Array(a) => a.iter().any(has_hangul),
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| k != "role" && has_hangul(v)),
+        _ => false,
+    }
+}
+
 /// Insert [`SYSTEM_HINTS`] into template messages as separate system messages, right after the leading system
-/// messages of the request (or at the front).
+/// messages of the request (or at the front), if the conversation contains Hangul; otherwise leave them unchanged.
 pub fn add_system_hint(messages: &mut Vec<serde_json::Value>) {
+    if !messages.iter().any(has_hangul) {
+        return;
+    }
     let at = messages.iter().take_while(|m| m.get("role").and_then(|r| r.as_str()) == Some("system")).count();
     for (k, h) in SYSTEM_HINTS.iter().enumerate() {
         messages.insert(at + k, serde_json::json!({"role": "system", "content": h}));
@@ -139,13 +156,25 @@ mod tests {
     fn system_hints_follow_the_request_system_messages() {
         use serde_json::json;
         let hint = |k: usize| json!({"role": "system", "content": SYSTEM_HINTS[k]});
-        let mut m = vec![json!({"role": "user", "content": "hi"})];
+        let mut m = vec![json!({"role": "user", "content": "안녕"})];
         add_system_hint(&mut m);
-        assert_eq!(m, vec![hint(0), hint(1), json!({"role": "user", "content": "hi"})]);
+        assert_eq!(m, vec![hint(0), hint(1), json!({"role": "user", "content": "안녕"})]);
         let sys = json!({"role": "system", "content": "Be brief."});
-        let mut m = vec![sys.clone(), json!({"role": "user", "content": "hi"})];
+        let mut m = vec![sys.clone(), json!({"role": "user", "content": [{"type": "text", "text": "안녕"}]})];
         add_system_hint(&mut m);
-        assert_eq!(m, vec![sys, hint(0), hint(1), json!({"role": "user", "content": "hi"})]);
+        assert_eq!(
+            m,
+            vec![sys, hint(0), hint(1), json!({"role": "user", "content": [{"type": "text", "text": "안녕"}]})]
+        );
         assert!(SYSTEM_HINTS.iter().all(|h| !h.contains("  ")), "line continuations must not leave double spaces");
+    }
+
+    #[test]
+    fn no_system_hints_without_hangul() {
+        use serde_json::json;
+        let m0 = vec![json!({"role": "system", "content": "Be brief."}), json!({"role": "user", "content": "hi"})];
+        let mut m = m0.clone();
+        add_system_hint(&mut m);
+        assert_eq!(m, m0);
     }
 }
