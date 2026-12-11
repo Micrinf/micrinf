@@ -583,6 +583,19 @@ impl NGram {
     /// Resident rows of the token `id` that follows `ctx` written into `out` (one token's (n - 1) hpn heads of `dim`),
     /// the missing ones appended to `miss` as (offset in `out` + `base`, row); updates `ctx`.
     fn plan(&mut self, id: i64, out: &mut [f32], base: usize, miss: &mut Vec<(usize, i64)>) {
+        let mut hits = Vec::with_capacity((self.n - 1) * self.hpn);
+        self.rows(id, base, &mut hits, miss);
+        let (dim, rb) = (self.dim, self.rb);
+        for (dst, i) in hits {
+            let d = dst - base;
+            self.fmt.decode(&self.res.bytes()[i * rb..(i + 1) * rb], &mut out[d..d + dim]);
+        }
+    }
+
+    /// The rows of the token `id` that follows `ctx`, per head at offset `base` + head * dim of the token's output:
+    /// the resident ones appended to `hits` as (offset, resident row), the missing ones to `miss` as (offset, table
+    /// row); updates `ctx` and the hit counter.
+    fn rows(&mut self, id: i64, base: usize, hits: &mut Vec<(usize, usize)>, miss: &mut Vec<(usize, i64)>) {
         let (n, hpn, eos) = (self.n, self.hpn, self.eos);
         if self.ctx.is_empty() {
             self.ctx = vec![eos; n - 1];
@@ -610,7 +623,7 @@ impl NGram {
             }
         };
         let p = t - 1;
-        let (dim, rb) = (self.dim, self.rb);
+        let dim = self.dim;
         for ng in 2..=n {
             let mut mixed = (shifted(p, 0) as u64).wrapping_mul(self.mult[0] as u64);
             for q in 1..ng {
@@ -621,17 +634,17 @@ impl NGram {
                 let head = (ng - 2) * hpn + h;
                 let sz = self.sizes[head];
                 let r = ((mi % sz) + sz) % sz + self.offsets[head];
-                let dst = head * dim;
+                let dst = base + head * dim;
                 let hit = match &self.index {
                     Some(ix) => ix.get(r as usize),
                     None => Some(r as usize),
                 };
                 match hit {
                     Some(i) => {
-                        self.fmt.decode(&self.res.bytes()[i * rb..(i + 1) * rb], &mut out[dst..dst + dim]);
+                        hits.push((dst, i));
                         self.resident_hits += 1;
                     }
-                    None => miss.push((base + dst, r)),
+                    None => miss.push((dst, r)),
                 }
             }
         }
@@ -679,52 +692,87 @@ impl NGram {
         Ok(out)
     }
 
-    /// Embeddings of consecutive tokens (as `embed` for each in order, [ids.len(), width] float32); the rows missing
-    /// from the resident tiers are read by a pool of threads.
-    pub fn embed_batch(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+    /// Embeddings of consecutive tokens (as `embed` for each in order) as FP16 (util::f32_to_f16 of each value) into
+    /// `out` ([ids.len(), width]). The rows missing from RAM are read by a pool of threads first; then up to 8 threads
+    /// decode and convert the rows (a 4096-token prefill chunk has 65536 rows: ~25 ms on one Thor core for the 6-bit
+    /// trellis rows and the conversion).
+    pub fn embed_batch_f16(&mut self, ids: &[u32], out: &mut [u16]) -> Result<()> {
         let w = self.width();
-        let mut out = vec![0f32; ids.len() * w];
+        let (dim, rb) = (self.dim, self.rb);
+        let mut hits: Vec<(usize, usize)> = Vec::with_capacity(ids.len() * w / dim);
         let mut miss: Vec<(usize, i64)> = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
-            self.plan(id as i64, &mut out[i * w..(i + 1) * w], i * w, &mut miss);
+            self.rows(id as i64, i * w, &mut hits, &mut miss);
         }
         self.ssd_reads += miss.len() as u64;
-        if miss.is_empty() {
-            return Ok(out);
-        }
-        let t0 = std::time::Instant::now();
-        let reads: Vec<(usize, usize, u64)> = miss
-            .iter()
-            .map(|&(dst, r)| {
-                let (fi, off) = self.locate(r);
-                (dst, fi, off)
-            })
-            .collect();
-        let nt = 64.min(reads.len()); // SSD reads are latency-bound: queue depth 64 (prefill batches of thousands of rows)
-        let me = &*self;
-        let rows: Vec<Result<Vec<(usize, Vec<u8>)>>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..nt)
-                .map(|t| {
-                    let reads = &reads;
-                    s.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
-                        let mut v = Vec::new();
-                        for &(dst, fi, off) in reads.iter().skip(t).step_by(nt) {
-                            v.push((dst, me.read_row(fi, off)?));
-                        }
-                        Ok(v)
-                    })
+        let mut cold: Vec<(usize, Vec<u8>)> = Vec::new();
+        if !miss.is_empty() {
+            let t0 = std::time::Instant::now();
+            let reads: Vec<(usize, usize, u64)> = miss
+                .iter()
+                .map(|&(dst, r)| {
+                    let (fi, off) = self.locate(r);
+                    (dst, fi, off)
                 })
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into())))).collect()
-        });
-        let dim = self.dim;
-        for r in rows {
-            for (dst, row) in r? {
-                self.fmt.decode(&row, &mut out[dst..dst + dim]);
+            let nt = 64.min(reads.len());
+            let me = &*self;
+            let parts: Vec<Result<Vec<(usize, Vec<u8>)>>> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..nt)
+                    .map(|t| {
+                        let reads = &reads;
+                        s.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
+                            let mut v = Vec::new();
+                            for &(dst, fi, off) in reads.iter().skip(t).step_by(nt) {
+                                v.push((dst, me.read_row(fi, off)?));
+                            }
+                            Ok(v)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into())))).collect()
+            });
+            for p in parts {
+                cold.extend(p?);
             }
+            cold.sort_unstable_by_key(|c| c.0);
+            self.ssd_ns += t0.elapsed().as_nanos() as u64;
         }
-        self.ssd_ns += t0.elapsed().as_nanos() as u64;
-        Ok(out)
+        // threads over contiguous token ranges; `hits` is in output order, `cold` sorted
+        let out = &mut out[..ids.len() * w];
+        let threads =
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(ids.len().div_ceil(64)).max(1);
+        let per = ids.len().div_ceil(threads) * w;
+        let (fmt, res) = (&self.fmt, self.res.bytes());
+        let job = |lo: usize, part: &mut [u16]| {
+            let mut v = vec![0f32; dim];
+            let put = |dst: usize, row: &[u8], v: &mut [f32], part: &mut [u16]| {
+                fmt.decode(row, v);
+                for (d, &x) in part[dst - lo..dst - lo + dim].iter_mut().zip(v.iter()) {
+                    *d = crate::util::f32_to_f16(x);
+                }
+            };
+            let hi = lo + part.len();
+            let a = hits.partition_point(|h| h.0 < lo);
+            for &(dst, i) in hits[a..].iter().take_while(|h| h.0 < hi) {
+                put(dst, &res[i * rb..(i + 1) * rb], &mut v, part);
+            }
+            let a = cold.partition_point(|c| c.0 < lo);
+            for (dst, row) in cold[a..].iter().take_while(|c| c.0 < hi) {
+                put(*dst, row, &mut v, part);
+            }
+        };
+        if threads == 1 {
+            job(0, out);
+        } else {
+            std::thread::scope(|s| {
+                for (t, part) in out.chunks_mut(per).enumerate() {
+                    let job = &job;
+                    s.spawn(move || job(t * per, part));
+                }
+            });
+        }
+        Ok(())
     }
 
     fn read_row(&self, fi: usize, off: u64) -> Result<Vec<u8>> {
