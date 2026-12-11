@@ -3260,7 +3260,7 @@ pub(crate) fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Vec<String>> 
     let mut rest: Vec<&String> = st.tensors.keys().collect();
     rest.sort();
     for name in rest {
-        if used.contains(name) || name == "model.embed_tokens.weight" || name == "vocab_map" {
+        if used.contains(name) || name.starts_with("model.embed_tokens.") || name == "vocab_map" {
             continue;
         }
         groups.push(vec![name.clone()]);
@@ -3273,16 +3273,49 @@ pub(crate) fn prefill_buffer_bytes(rows: usize, cap: usize) -> usize {
     prefill::pf_bufs(rows, cap, Some(0)).map(|(_, n)| n).unwrap_or(0)
 }
 
-/// The fp16 embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live
-/// on a transient file system).
-static EMBED_RAM: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+/// The embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live on a
+/// transient file system): the fp16 rows, or the INT8 rows with their scales and biases.
+static EMBED_RAM: std::sync::OnceLock<EmbedRam> = std::sync::OnceLock::new();
+
+enum EmbedRam {
+    F16(Vec<u16>),
+    Int8 { q: Vec<u8>, s: Vec<u16>, b: Vec<u16> },
+}
+
+fn read_tensor(st: &SafeTensors, name: &str) -> Result<Vec<u8>> {
+    let t = st.info(name)?;
+    let mut v = vec![0u8; (t.end - t.begin) as usize];
+    st.file.read_exact_at(&mut v, t.begin)?;
+    Ok(v)
+}
 
 fn load_embedding_ram(st: &SafeTensors) -> Result<()> {
-    let t = st.info("model.embed_tokens.weight")?;
-    let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
-    st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
-    let _ = EMBED_RAM.set(v);
+    let e = if st.tensors.contains_key("model.embed_tokens.scales") {
+        let h = |v: Vec<u8>| v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        EmbedRam::Int8 {
+            q: read_tensor(st, "model.embed_tokens.weight")?,
+            s: h(read_tensor(st, "model.embed_tokens.scales")?),
+            b: h(read_tensor(st, "model.embed_tokens.biases")?),
+        }
+    } else {
+        let t = st.info("model.embed_tokens.weight")?;
+        let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
+        EmbedRam::F16(v)
+    };
+    let _ = EMBED_RAM.set(e);
     Ok(())
+}
+
+/// One INT8 embedding row (MLX affine 8-bit, group 128: w = scale q + bias) as fp16: each
+/// value computed in f32 and rounded once.
+fn dequant_embed_row(q: &[u8], s: &[u16], b: &[u16], out: &mut [u16]) {
+    for (g, (qs, os)) in q.chunks_exact(128).zip(out.chunks_exact_mut(128)).enumerate() {
+        let (sc, bi) = (f16_to_f32(s[g]), f16_to_f32(b[g]));
+        for (o, &x) in os.iter_mut().zip(qs) {
+            *o = f32_to_f16(x as f32 * sc + bi);
+        }
+    }
 }
 
 /// Content hash and size of the INT8 lm_head (weight, scales, biases) that a 4-bit copy must derive from.
@@ -3300,18 +3333,40 @@ fn lm4_source(st: &SafeTensors) -> Result<(u64, u64)> {
 
 /// One row of the fp16 embedding table, read from the file (or the RAM copy).
 fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()> {
-    if let Some(v) = EMBED_RAM.get() {
-        let n = out.len();
-        if (token + 1) * n > v.len() {
-            return Err(Error(format!("token {token} out of the embedding table")));
+    let n = out.len();
+    let oob = || Error(format!("token {token} out of the embedding table"));
+    match EMBED_RAM.get() {
+        Some(EmbedRam::F16(v)) => {
+            out.copy_from_slice(v.get(token * n..(token + 1) * n).ok_or_else(oob)?);
+            return Ok(());
         }
-        out.copy_from_slice(&v[token * n..(token + 1) * n]);
-        return Ok(());
+        Some(EmbedRam::Int8 { q, s, b }) => {
+            let g = n / 128;
+            let qr = q.get(token * n..(token + 1) * n).ok_or_else(oob)?;
+            dequant_embed_row(qr, &s[token * g..(token + 1) * g], &b[token * g..(token + 1) * g], out);
+            return Ok(());
+        }
+        None => {}
     }
     let t = st.info("model.embed_tokens.weight")?;
-    let row = 2 * out.len();
+    if let Ok(ts) = st.info("model.embed_tokens.scales") {
+        // INT8 rows: n bytes, n / 128 fp16 scales and biases
+        let tb = st.info("model.embed_tokens.biases")?;
+        let g = n / 128;
+        if t.begin + ((token + 1) * n) as u64 > t.end {
+            return Err(oob());
+        }
+        let mut q = vec![0u8; n];
+        st.file.read_exact_at(&mut q, t.begin + (token * n) as u64)?;
+        let (mut sc, mut bi) = (vec![0u16; g], vec![0u16; g]);
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut sc), ts.begin + (token * g * 2) as u64)?;
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut bi), tb.begin + (token * g * 2) as u64)?;
+        dequant_embed_row(&q, &sc, &bi, out);
+        return Ok(());
+    }
+    let row = 2 * n;
     if t.begin + ((token + 1) * row) as u64 > t.end {
-        return Err(Error(format!("token {token} out of the embedding table")));
+        return Err(oob());
     }
     st.file.read_exact_at(crate::util::as_bytes_mut(out), t.begin + (token * row) as u64)?;
     Ok(())
@@ -3320,4 +3375,36 @@ fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()>
 /// The text bytes of token `id` (empty without token texts or out of range).
 fn token_text(text: &Option<TokenBytes>, id: u32) -> &[u8] {
     text.as_ref().and_then(|t| t.0.get(id as usize)).map(|b| &b[..]).unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod embed_tests {
+    /// INT8 embedding rows against the reference decode (test vectors in MICRINF_TEST_FMT2_DIR): each value the fp16
+    /// rounding of the reference's f32.
+    #[test]
+    fn int8_embedding_rows() {
+        let Ok(dir) = std::env::var("MICRINF_TEST_FMT2_DIR") else {
+            eprintln!("MICRINF_TEST_FMT2_DIR not set: skipped");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let rd = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        let u16s = |b: Vec<u8>| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        let (q, sc, bi) = (rd("embed_q.u8"), u16s(rd("embed_s.f16")), u16s(rd("embed_b.f16")));
+        let want: Vec<f32> =
+            rd("embed_deq.f32").chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let rows = q.len() / 2048;
+        for r in 0..rows {
+            let mut out = vec![0u16; 2048];
+            super::dequant_embed_row(
+                &q[r * 2048..(r + 1) * 2048],
+                &sc[r * 16..(r + 1) * 16],
+                &bi[r * 16..(r + 1) * 16],
+                &mut out,
+            );
+            for j in 0..2048 {
+                assert_eq!(out[j], super::f32_to_f16(want[r * 2048 + j]), "row {r} column {j}");
+            }
+        }
+    }
 }

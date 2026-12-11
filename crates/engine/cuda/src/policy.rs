@@ -76,8 +76,10 @@ impl Sizes {
             }
         }
         s.dense_dev = off.div_ceil(256) * 256;
-        if let Ok(t) = st.info("model.embed_tokens.weight") {
-            s.embed = t.end - t.begin;
+        for part in ["weight", "scales", "biases"] {
+            if let Ok(t) = st.info(&format!("model.embed_tokens.{part}")) {
+                s.embed += t.end - t.begin;
+            }
         }
         let vocab_a = st.info("vocab_map").map(|t| (t.end - t.begin) / 4).unwrap_or(0);
         let h = cfg.hidden as u64;
