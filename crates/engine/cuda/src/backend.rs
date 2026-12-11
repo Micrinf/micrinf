@@ -553,7 +553,10 @@ fn worker(mut e: Engine, rx: Receiver<Cmd>, cancel: Arc<AtomicBool>) {
                 let r = match cps.get(&n) {
                     None => Err(Error(format!("no such checkpoint {n}"))),
                     Some(cp) => guard(|| {
-                        if !e.reserve(cp.pos + 1)? {
+                        // (another sequence's prefix in the paged pool: its pages are shared, none are needed up front;
+                        // the next reservation maps the rows past it)
+                        let shared = matches!(kv, KvSource::Seq(_)) && e.kv_seqs() > 1;
+                        if !shared && !e.reserve(cp.pos + 1)? {
                             return Err(Error("KV pool full: the checkpoint does not fit".into()));
                         }
                         let src = match &kv {

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.3 - 2026-12-11
+
+Linux (the CUDA engine) only; the Mac app and engine are as in 0.2.2.
+
+- **Fix: later turns of long conversations on Linux.** When a prompt continued a conversation past about 2,000
+  tokens at a position that was not a multiple of 4, part of the attention index for that stretch was left unset, and
+  the answers of later turns could drift. Affected Jetson Thor and RTX since 0.1.2.
+- **Shared prompts on an RTX 3080:** two requests that start with the same text now share that part of the context
+  memory there too, as on Thor: with a 20K-token shared prompt the second request starts answering after 0.75 s
+  instead of 12 s, and both conversations take 0.32 GB of context memory instead of 0.71 GB.
+- **RTX 3080: memory back after a conversation ends.** A new conversation replacing a long one gives that one's
+  context memory back to the experts: single requests after a 33K-token conversation run at about 77 tok/s again
+  (were 71-73).
+- **Smaller n-gram table on Linux:** the CUDA engine reads a 6-bit trellis n-gram store (`ngram-trellis/`, made from
+  the BF16 table by `tools/ngram-trellis/convert.py`) when the model has one: 16.0 GB instead of 20.5 GB in FP8
+  (Jetson Thor keeps it whole in RAM), and 1.6 GB instead of 2.05 GB for the RAM tiers of an RTX machine. Each row's
+  error against the BF16 table is below FP8's: 0.38x on average, and no row is worse. The teacher-forced KL against
+  BF16 is unchanged within noise (-0.0009, 95 % CI [-0.0022, +0.0002]). The decode speed on the same tokens and the
+  load time are unchanged. `MICRINF_NGRAM_FORMAT=fp8` reads the FP8 table instead.
+
 ## 0.2.2 - 2026-12-10
 
 Linux (the CUDA engine: Jetson Thor, RTX) gets the 0.2 features; the Mac app and engine are as in 0.2.1.

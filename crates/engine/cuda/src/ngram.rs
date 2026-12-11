@@ -1,12 +1,23 @@
-//! FP8 n-gram embedding table (PLE input), a port of the reference's `NGram::embed` (copied from micrinf-engine).
+//! N-gram embedding table (PLE input), a port of the reference's `NGram::embed` (copied from micrinf-engine).
 //!
-//! Rows in RAM: the resident tiers 0+1 (ngram-tiers/: sorted row ids + rows, ~2 GB, found through micrinf-engine's
-//! O(1) [`ResIndex`]), or the whole table (~20 GB, [`NGram::load_full`]) when the memory allows it (the engine decides
-//! after the expert store is in; MICRINF_NGRAM_FULL=1|0 forces it). The rows in RAM are mlock'ed when RLIMIT_MEMLOCK
-//! allows (crate::mlock). Other rows (tiers 2+3) are read per token from the flat FP8 shards without filling the page
-//! cache (MICRINF_NGRAM_COLD: `direct` = O_DIRECT reads of the aligned block, `dontneed` = pread then
-//! posix_fadvise(DONTNEED), `cache` = plain pread as before; missing rows of one token read in parallel).
-use std::{fs::File, os::fd::AsRawFd, os::unix::fs::FileExt, path::Path};
+//! Two row formats ([`Store::locate`]): FP8 E4M3 with one table-wide scale (ngram-fp8/ + ngram-tiers/, 128 bytes per
+//! row), or the trellis store (ngram-trellis/, written by tools/ngram-trellis/convert.py; 100 bytes per row at 6 bits),
+//! used when ngram-trellis/format.json exists (MICRINF_NGRAM_FORMAT=fp8 forces the FP8 table). Rows stay in their
+//! stored format in RAM and on disk and are decoded on the CPU when a token looks them up ([`RowFmt::decode`]).
+//!
+//! Rows in RAM: the resident tiers 0+1 (resident.bin: sorted row ids + rows, ~2 GB in FP8, found through
+//! micrinf-engine's O(1) [`ResIndex`]), or the whole table (~20 GB in FP8, [`NGram::load_full`]) when the memory allows
+//! it (the engine decides after the expert store is in; MICRINF_NGRAM_FULL=1|0 forces it). The rows in RAM are
+//! mlock'ed when RLIMIT_MEMLOCK allows (crate::mlock). Other rows (tiers 2+3) are read per token from the flat shards
+//! without filling the page cache (MICRINF_NGRAM_COLD: `direct` = O_DIRECT reads of the aligned block(s) holding the
+//! row, `dontneed` = pread then posix_fadvise(DONTNEED), `cache` = plain pread as before; missing rows of one token
+//! read in parallel).
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+};
 
 use crate::config::Config;
 use crate::loader::Plan;
@@ -90,6 +101,212 @@ impl ResIndex {
     }
 }
 
+/// Trellis store format id (ngram-trellis/format.json `format`).
+pub const TRELLIS_FORMAT: &str = "micrinf-ngram-trellis-v1";
+
+/// How one stored row becomes `dim` values.
+pub enum RowFmt {
+    /// FP8 E4M3 bytes, the LUT holding value x table scale
+    Fp8(Box<[f32; 256]>),
+    /// trellis record (tools/ngram-trellis/convert.py): FP16 scale, u16 initial state, 127 k-bit symbols MSB first;
+    /// state_t = (symbol_t << (16 - k)) | (state_{t-1} >> k), value_t = cb[state_t] * scale
+    Trellis { k: u32, cb: Vec<f32> },
+}
+
+impl RowFmt {
+    fn fp8(scale: f32) -> RowFmt {
+        let mut lut = Box::new([0f32; 256]);
+        for (b, l) in lut.iter_mut().enumerate() {
+            let s = if b & 0x80 != 0 { -1f32 } else { 1f32 };
+            let e = ((b >> 3) & 0xF) as i32;
+            let m = (b & 7) as f32;
+            let v = if e == 15 && m == 7.0 {
+                f32::NAN
+            } else if e == 0 {
+                s * (m / 8.0) * 2f32.powi(-6)
+            } else {
+                s * (1.0 + m / 8.0) * 2f32.powi(e - 7)
+            };
+            *l = v * scale;
+        }
+        RowFmt::Fp8(lut)
+    }
+
+    /// Bytes of one stored row of `dim` values.
+    pub fn row_bytes(&self, dim: usize) -> usize {
+        match self {
+            RowFmt::Fp8(_) => dim,
+            RowFmt::Trellis { k, .. } => 4 + ((dim - 1) * *k as usize).div_ceil(8),
+        }
+    }
+
+    /// Values of the stored row `row` into `out` (`dim` values).
+    #[inline]
+    pub fn decode(&self, row: &[u8], out: &mut [f32]) {
+        match self {
+            RowFmt::Fp8(lut) => {
+                for (o, &b) in out.iter_mut().zip(row) {
+                    *o = lut[b as usize];
+                }
+            }
+            RowFmt::Trellis { k, cb } => {
+                let k = *k;
+                let scale = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
+                let mut st = u16::from_le_bytes([row[2], row[3]]) as u32;
+                out[0] = cb[st as usize] * scale;
+                let (mut acc, mut nb, mut p) = (0u32, 0u32, 4usize);
+                let mask = (1u32 << k) - 1;
+                for o in out[1..].iter_mut() {
+                    if nb < k {
+                        acc = (acc << 8) | row[p] as u32;
+                        p += 1;
+                        nb += 8;
+                    }
+                    nb -= k;
+                    st = (((acc >> nb) & mask) << (16 - k)) | (st >> k);
+                    acc &= (1u32 << nb) - 1;
+                    *o = cb[st as usize] * scale;
+                }
+            }
+        }
+    }
+}
+
+/// The "mul1" trellis codebook (ExLlamaV3's): for state s, x = s * 0x83DCD12D mod 2^32, value =
+/// FP16((1024 + the sum of x's 4 bytes) * FP16(0x1EEE) + FP16(0xC931)), as f32.
+pub fn codebook_mul1() -> Vec<f32> {
+    let (c1, c2) = (f16_to_f32(0x1EEE) as f64, f16_to_f32(0xC931) as f64);
+    (0..1u32 << 16)
+        .map(|s| {
+            let x = s.wrapping_mul(0x83DC_D12D);
+            let bsum = x.to_le_bytes().iter().map(|&b| b as u32).sum::<u32>();
+            // exact in f32 (a multiple of 2^-18 below 2^4), so one rounding to FP16
+            f16_to_f32(f32_to_f16(((1024 + bsum) as f64 * c1 + c2) as f32))
+        })
+        .collect()
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1f32 } else { 1f32 };
+    let (e, m) = (((h >> 10) & 0x1F) as i32, (h & 0x3FF) as f32);
+    match e {
+        0 => sign * m * 2f32.powi(-24),
+        31 if m == 0.0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        _ => sign * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// f32 -> FP16 bits, round to nearest even.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 0xFF) as i32;
+    let m = b & 0x7F_FFFF;
+    if e == 255 {
+        return sign | 0x7C00 | if m != 0 { 0x200 } else { 0 };
+    }
+    let e16 = e - 127 + 15;
+    if e16 >= 31 {
+        return sign | 0x7C00;
+    }
+    let (mant, shift) = if e16 <= 0 {
+        if e16 < -10 {
+            return sign;
+        }
+        (m | 0x80_0000, (14 - e16) as u32)
+    } else {
+        (((e16 as u32) << 23) | m, 13)
+    };
+    let (half, rem) = (1u32 << (shift - 1), mant & ((1u32 << shift) - 1));
+    let mut r = mant >> shift;
+    if rem > half || (rem == half && r & 1 == 1) {
+        r += 1; // a carry into the exponent is the correct rounding
+    }
+    sign | r as u16
+}
+
+/// Where the table is and how its rows are stored.
+pub struct Store {
+    /// directory of the shard files
+    pub dir: PathBuf,
+    /// (file name, data offset, rows), in row order
+    pub shards: Vec<(String, u64, i64)>,
+    /// directory of resident.bin + resident-ids.npy (tiers 0+1)
+    pub tiers: PathBuf,
+    pub fmt: RowFmt,
+    pub dim: usize,
+}
+
+impl Store {
+    /// The trellis store when `wd`/ngram-trellis/format.json exists (unless MICRINF_NGRAM_FORMAT=fp8), else the FP8
+    /// table of cpp-meta.txt (ngram-fp8/, ngram-tiers/).
+    pub fn locate(c: &Config, wd: &Path) -> Result<Store> {
+        let td = wd.join("ngram-trellis");
+        let force_fp8 = std::env::var("MICRINF_NGRAM_FORMAT").is_ok_and(|v| v == "fp8");
+        if !force_fp8 && td.join("format.json").exists() {
+            return Store::trellis(c, &td);
+        }
+        let dim = c.shards.last().map_or(128, |sh| sh.dim);
+        Ok(Store {
+            dir: wd.join("ngram-fp8"),
+            shards: c.shards.iter().map(|sh| (sh.file.clone(), sh.offset, sh.rows)).collect(),
+            tiers: wd.join("ngram-tiers"),
+            fmt: RowFmt::fp8(c.ngram_scale),
+            dim,
+        })
+    }
+
+    fn trellis(c: &Config, td: &Path) -> Result<Store> {
+        let p = td.join("format.json");
+        let bad = |m: &str| Error(format!("{}: {m}", p.display()));
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| bad(&e.to_string()))?)
+            .map_err(|e| bad(&e.to_string()))?;
+        if j["format"].as_str() != Some(TRELLIS_FORMAT) || j["codebook"].as_str() != Some("mul1") {
+            return Err(bad(&format!("not a {TRELLIS_FORMAT} store with the mul1 codebook")));
+        }
+        let k = j["k"].as_u64().filter(|k| (1..=8).contains(k)).ok_or_else(|| bad("k"))? as u32;
+        let dim = j["dim"].as_u64().ok_or_else(|| bad("dim"))? as usize;
+        let fmt = RowFmt::Trellis { k, cb: codebook_mul1() };
+        if j["record_bytes"].as_u64() != Some(fmt.row_bytes(dim) as u64) {
+            return Err(bad("record_bytes"));
+        }
+        let mut shards = Vec::new();
+        for f in j["files"].as_array().ok_or_else(|| bad("files"))? {
+            let name = f["name"].as_str().ok_or_else(|| bad("files.name"))?.to_string();
+            let rows = f["rows"].as_i64().ok_or_else(|| bad("files.rows"))?;
+            let len = std::fs::metadata(td.join(&name)).map_err(|e| bad(&format!("{name}: {e}")))?.len();
+            if len != rows as u64 * fmt.row_bytes(dim) as u64 {
+                return Err(bad(&format!("{name}: {len} bytes, expected {} rows", rows)));
+            }
+            shards.push((name, 0, rows));
+        }
+        let rows: i64 = shards.iter().map(|s| s.2).sum();
+        let need: i64 = c.ngram_sizes.iter().sum();
+        if j["rows"].as_i64() != Some(rows) || rows < need {
+            return Err(bad(&format!("{rows} rows, the model's n-gram heads need {need}")));
+        }
+        Ok(Store { dir: td.to_path_buf(), shards, tiers: td.to_path_buf(), fmt, dim })
+    }
+
+    pub fn resident_path(&self) -> PathBuf {
+        self.tiers.join("resident.bin")
+    }
+
+    /// Bytes of the whole table.
+    pub fn full_bytes(&self) -> u64 {
+        self.shards.iter().map(|s| s.2 as u64).sum::<u64>() * self.fmt.row_bytes(self.dim) as u64
+    }
+
+    /// Short name of the row format.
+    pub fn describe(&self) -> String {
+        match &self.fmt {
+            RowFmt::Fp8(_) => "FP8".into(),
+            RowFmt::Trellis { k, .. } => format!("trellis {k}-bit"),
+        }
+    }
+}
+
 pub struct NGram {
     files: Vec<File>,
     /// O_DIRECT descriptors of `files` (Cold::Direct)
@@ -105,8 +322,11 @@ pub struct NGram {
     res: Res,
     /// whether `res` is mlock'ed
     locked: bool,
-    lut: [f32; 256],
+    fmt: RowFmt,
+    fmt_name: String,
     dim: usize,
+    /// bytes of a stored row
+    rb: usize,
     mult: Vec<i64>,
     sizes: Vec<i64>,
     eos: i64,
@@ -121,28 +341,29 @@ pub struct NGram {
 }
 
 impl NGram {
-    /// Opens the shards; the read of the resident tiers (ngram-tiers/resident.bin) is added to `plan`: the table must
+    /// Opens the shards of `store`; the read of the resident tiers (resident.bin) is added to `plan`: the table must
     /// not be used before the plan ran.
-    pub fn new(c: &Config, dir: &Path, tiers: &Path, plan: &mut Plan) -> Result<NGram> {
+    pub fn new(c: &Config, store: Store, plan: &mut Plan) -> Result<NGram> {
+        let (dir, tiers) = (store.dir.as_path(), store.tiers.as_path());
+        let dim = store.dim;
+        let rb = store.fmt.row_bytes(dim);
         let mut files: Vec<File> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut shards = Vec::new();
         let mut starts = Vec::new();
         let mut start = 0i64;
-        let mut dim = 128;
-        for sh in &c.shards {
-            let fi = match names.iter().position(|n| *n == sh.file) {
+        for (file, offset, rows) in &store.shards {
+            let fi = match names.iter().position(|n| n == file) {
                 Some(i) => i,
                 None => {
-                    files.push(open_nocache(&dir.join(&sh.file))?);
-                    names.push(sh.file.clone());
+                    files.push(open_nocache(&dir.join(file))?);
+                    names.push(file.clone());
                     files.len() - 1
                 }
             };
-            shards.push((fi, sh.offset));
+            shards.push((fi, *offset));
             starts.push(start);
-            start += sh.rows;
-            dim = sh.dim;
+            start += rows;
         }
         starts.push(start);
         let mut offsets = Vec::new();
@@ -150,20 +371,6 @@ impl NGram {
         for s in &c.ngram_sizes {
             offsets.push(acc);
             acc += s;
-        }
-        let mut lut = [0f32; 256];
-        for (b, l) in lut.iter_mut().enumerate() {
-            let s = if b & 0x80 != 0 { -1f32 } else { 1f32 };
-            let e = ((b >> 3) & 0xF) as i32;
-            let m = (b & 7) as f32;
-            let v = if e == 15 && m == 7.0 {
-                f32::NAN
-            } else if e == 0 {
-                s * (m / 8.0) * 2f32.powi(-6)
-            } else {
-                s * (1.0 + m / 8.0) * 2f32.powi(e - 7)
-            };
-            *l = v * c.ngram_scale;
         }
         let cold = match std::env::var("MICRINF_NGRAM_COLD").as_deref() {
             Ok("cache") => Cold::Cache,
@@ -183,7 +390,7 @@ impl NGram {
             let (_, ids) = npy::read::<i32>(&ids_path, "'<i4'")?;
             let f = plan.open(&tiers.join("resident.bin"))?;
             let len = std::fs::metadata(tiers.join("resident.bin"))?.len() as usize;
-            if len != ids.len() * dim {
+            if len != ids.len() * rb {
                 return Err(Error("resident.bin size mismatch".into()));
             }
             if std::env::var("MICRINF_NGRAM_MMAP").map(|v| v == "1").unwrap_or(false) {
@@ -226,8 +433,10 @@ impl NGram {
             n_res: res_ids.len(),
             res,
             locked: false,
-            lut,
+            fmt_name: store.describe(),
+            fmt: store.fmt,
             dim,
+            rb,
             mult: c.ngram_mult.clone(),
             sizes: c.ngram_sizes.clone(),
             eos: c.eos,
@@ -242,7 +451,7 @@ impl NGram {
 
     /// Bytes of the whole table (every row of every shard).
     pub fn full_bytes(&self) -> u64 {
-        *self.starts.last().unwrap() as u64 * self.dim as u64
+        *self.starts.last().unwrap() as u64 * self.rb as u64
     }
 
     /// Bytes of rows in RAM now.
@@ -270,11 +479,11 @@ impl NGram {
         let mut pieces = Vec::new();
         for (sh, &(fi, off)) in self.shards.iter().enumerate() {
             let (r0, r1) = (self.starts[sh] as usize, self.starts[sh + 1] as usize);
-            let len = (r1 - r0) * self.dim;
+            let len = (r1 - r0) * self.rb;
             let mut o = 0;
             while o < len {
                 let m = PIECE.min(len - o);
-                pieces.push((r0 * self.dim + o, fi, off + o as u64, m));
+                pieces.push((r0 * self.rb + o, fi, off + o as u64, m));
                 o += m;
             }
         }
@@ -308,9 +517,10 @@ impl NGram {
         self.unlock();
         self.res = Res::Vec(buf);
         self.index = None;
-        self.n_res = n / self.dim;
+        self.n_res = n / self.rb;
         eprintln!(
-            "n-gram: the whole table ({:.2} GB) read into RAM in {:.1} s (no SSD reads per token)",
+            "n-gram: the whole table ({}, {:.2} GB) read into RAM in {:.1} s (no SSD reads per token)",
+            self.fmt_name,
             n as f64 / 1e9,
             t0.elapsed().as_secs_f64()
         );
@@ -343,13 +553,15 @@ impl NGram {
     pub fn describe(&self) -> String {
         if self.is_full() {
             format!(
-                "whole table in RAM ({:.2} GB{})",
+                "whole table in RAM ({}, {:.2} GB{})",
+                self.fmt_name,
                 self.ram_bytes() as f64 / 1e9,
                 if self.locked { ", mlocked" } else { "" }
             )
         } else {
             format!(
-                "tiers 0+1 in RAM ({} rows, {:.2} GB{}), other rows from the SSD ({})",
+                "tiers 0+1 in RAM ({}, {} rows, {:.2} GB{}), other rows from the SSD ({})",
+                self.fmt_name,
                 self.n_res,
                 self.ram_bytes() as f64 / 1e9,
                 if self.locked { ", mlocked" } else { "" },
@@ -398,7 +610,7 @@ impl NGram {
             }
         };
         let p = t - 1;
-        let dim = self.dim;
+        let (dim, rb) = (self.dim, self.rb);
         for ng in 2..=n {
             let mut mixed = (shifted(p, 0) as u64).wrapping_mul(self.mult[0] as u64);
             for q in 1..ng {
@@ -416,10 +628,7 @@ impl NGram {
                 };
                 match hit {
                     Some(i) => {
-                        let row = &self.res.bytes()[i * dim..(i + 1) * dim];
-                        for d in 0..dim {
-                            out[dst + d] = self.lut[row[d] as usize];
-                        }
+                        self.fmt.decode(&self.res.bytes()[i * rb..(i + 1) * rb], &mut out[dst..dst + dim]);
                         self.resident_hits += 1;
                     }
                     None => miss.push((base + dst, r)),
@@ -432,7 +641,7 @@ impl NGram {
     fn locate(&self, r: i64) -> (usize, u64) {
         let sh = self.starts.partition_point(|&s| s <= r) - 1;
         let (fi, off) = self.shards[sh];
-        (fi, off + ((r - self.starts[sh]) as u64) * self.dim as u64)
+        (fi, off + ((r - self.starts[sh]) as u64) * self.rb as u64)
     }
 
     /// Embedding (float32, head-major) of the token `id` that follows `ctx`; updates `ctx`.
@@ -463,10 +672,7 @@ impl NGram {
             };
             let dim = self.dim;
             for ((dst, _, _), row) in reads.iter().zip(rows) {
-                let row = row?;
-                for d in 0..dim {
-                    out[dst + d] = self.lut[row[d] as usize];
-                }
+                self.fmt.decode(&row?, &mut out[*dst..dst + dim]);
             }
             self.ssd_ns += t0.elapsed().as_nanos() as u64;
         }
@@ -514,9 +720,7 @@ impl NGram {
         let dim = self.dim;
         for r in rows {
             for (dst, row) in r? {
-                for d in 0..dim {
-                    out[dst + d] = self.lut[row[d] as usize];
-                }
+                self.fmt.decode(&row, &mut out[dst..dst + dim]);
             }
         }
         self.ssd_ns += t0.elapsed().as_nanos() as u64;
@@ -524,7 +728,7 @@ impl NGram {
     }
 
     fn read_row(&self, fi: usize, off: u64) -> Result<Vec<u8>> {
-        let dim = self.dim;
+        let dim = self.rb;
         if let (Cold::Direct, Some(f)) = (self.cold, &self.direct[fi]) {
             // the aligned block(s) holding the row, into an aligned buffer
             let a = off & !(DIRECT_ALIGN as u64 - 1);
@@ -597,7 +801,46 @@ impl Drop for Res {
 
 #[cfg(test)]
 mod tests {
-    use super::ResIndex;
+    use super::{codebook_mul1, f16_to_f32, f32_to_f16, ResIndex, RowFmt};
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn f16_round_trip() {
+        for h in (0u16..=0xFFFF).filter(|h| (h >> 10) & 0x1F != 0x1F) {
+            assert_eq!(f32_to_f16(f16_to_f32(h)), h, "{h:#x}");
+        }
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3C00); // tie to even
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3C02);
+        assert_eq!(f32_to_f16(65520.0), 0x7C00);
+    }
+
+    /// Values of tools/ngram-trellis/convert.py (codebook_raw, Coder + pack + decode on N(0, 0.25^2) rows).
+    #[test]
+    fn trellis_matches_the_converter() {
+        let cb = codebook_mul1();
+        let bits = |i: usize| f32_to_f16(cb[i]);
+        assert_eq!([bits(0), bits(1), bits(12345), bits(65535)], [0xc2e8, 0x3921, 0xbda3, 0xb936]);
+        assert_eq!(cb.iter().map(|&v| v as f64).sum::<f64>(), -126.55587005615234);
+        assert_eq!(cb.iter().map(|&v| v.abs() as f64).sum::<f64>(), 52981.75151824951);
+        let cases = [
+            (6, "ec345cf358a944551c0664698a7da7dd201c277ebc0b4ba64d444c6cb7744c0bfabf607db37375e199e6e51158f6a866bd47771d325c8a9abeb7dd60d3d6beb04b7b6cd81ee8b5d55327f1c7aade3671f026243f7a27eba30ede93f5bda46f87ed1aaa80",
+             [0x3f02f7d0u32, 0xbf22bac0, 0x3ddc8fc0, 0x3e437da0, 0x3d30b9e0], -0.4622120037674904),
+            (5, "5e34cb552dfca0fa5bdf163b12a4d5f999d78c81b45d680ebff14e813aa69dadfa7b1527fb6ac805dc761dfb64ecb983112a49c54858e1681f8b86a748c99e0216e49fa5ecc4e7eb67edc9bd82e263eb4bc99a20",
+             [0x3ee0c610, 0x3e425700, 0x3eb55ff0, 0x3e833868, 0x3d0da920], 1.9156132265925407),
+        ];
+        for (k, rec, want, sum) in cases {
+            let fmt = RowFmt::Trellis { k, cb: cb.clone() };
+            let rec = hex(rec);
+            assert_eq!(rec.len(), fmt.row_bytes(128));
+            let mut out = [0f32; 128];
+            fmt.decode(&rec, &mut out);
+            assert_eq!([0, 1, 2, 63, 127].map(|i| out[i].to_bits()), want, "k = {k}");
+            assert_eq!(out.iter().map(|&v| v as f64).sum::<f64>(), sum, "k = {k}");
+        }
+    }
 
     #[test]
     fn res_index_matches_binary_search() {

@@ -910,6 +910,8 @@ impl Engine {
                 if !self.kv_reserve(sw.f.rows.max(1))? {
                     return Err(Error(format!("swap in: no room for {} rows in the KV pool", sw.f.rows)));
                 }
+                // the rows are written below: their elastic backing (Offload) first
+                self.kv_back()?;
                 let q = self.selected();
                 self.seqs.rows[q] = self.kv_mapped_rows(q);
             } else {

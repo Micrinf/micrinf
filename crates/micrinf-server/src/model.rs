@@ -1,8 +1,8 @@
 //! Where the model lives, and the start-up checks (hardware, OS, model files) with friendly errors.
 //!
 //! A model directory is laid out like the Hugging Face upload (`hf download Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac
-//! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, `ngram-fp8/`, `ngram-tiers/`,
-//! `tokenizer/`, optional `mtp/`. By default it is `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac` (`micrinf
+//! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, `ngram-fp8/` + `ngram-tiers/` (or the
+//! trellis n-gram store `ngram-trellis/`, CUDA engine), `tokenizer/`, optional `mtp/`. By default it is `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac` (`micrinf
 //! download` puts it there); `--model <dir>` or the `MICRINF_MODEL` environment variable override it.
 use std::path::{Path, PathBuf};
 
@@ -235,15 +235,43 @@ pub const REQUIRED_FILES: &[(&str, u64)] = &[
     ("d4p-rows4/experts.bin", 10 << 30),
     ("d4p-rows4/index.npy", 1),
     ("d4p-rows4/store.json", 1),
+    ("tokenizer/tokenizer.json", 1 << 20),
+    ("tokenizer/chat_template.jinja", 100),
+];
+/// The FP8 n-gram table (required unless the model has the trellis store, `ngram-trellis/format.json`)
+pub const NGRAM_FP8_FILES: &[(&str, u64)] = &[
     ("ngram-fp8/ngram-fp8-00.safetensors", 1 << 30),
     ("ngram-fp8/ngram-fp8-01.safetensors", 1 << 30),
     ("ngram-fp8/ngram-fp8-02.safetensors", 1 << 30),
     ("ngram-fp8/ngram-fp8-03.safetensors", 1 << 30),
     ("ngram-tiers/resident.bin", 1 << 20),
     ("ngram-tiers/resident-ids.npy", 1),
-    ("tokenizer/tokenizer.json", 1 << 20),
-    ("tokenizer/chat_template.jinja", 100),
 ];
+/// The trellis n-gram store (tools/ngram-trellis/convert.py); its shard files are listed in format.json
+pub const NGRAM_TRELLIS_FILES: &[(&str, u64)] = &[
+    ("ngram-trellis/format.json", 100),
+    ("ngram-trellis/resident.bin", 1 << 20),
+    ("ngram-trellis/resident-ids.npy", 1),
+];
+
+/// The n-gram files of `dir` (relative path, minimum size): the trellis store when its format.json is there (with the
+/// shard files it lists, at their exact sizes), else the FP8 table.
+fn ngram_files(dir: &Path) -> Vec<(String, u64)> {
+    let fj = dir.join("ngram-trellis/format.json");
+    if !fj.exists() {
+        return NGRAM_FP8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+    }
+    let mut v: Vec<(String, u64)> = NGRAM_TRELLIS_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+    let j: serde_json::Value =
+        std::fs::read_to_string(&fj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let rb = j["record_bytes"].as_u64().unwrap_or(0);
+    for f in j["files"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(rows)) = (f["name"].as_str(), f["rows"].as_u64()) {
+            v.push((format!("ngram-trellis/{name}"), rows * rb));
+        }
+    }
+    v
+}
 pub const OPTIONAL_FILES: &[&str] = &["mtp/mtp-int8.safetensors"];
 /// `cpp-meta.txt` lines that identify Qwen4-35B-A3B
 pub const EXPECTED_CONFIG: &[&str] = &[
@@ -258,12 +286,13 @@ pub const EXPECTED_CONFIG: &[&str] = &[
 pub fn check_model(dir: &Path) -> Report {
     let mut r = Report::default();
     let mut missing = vec![];
-    for (rel, min) in REQUIRED_FILES {
-        let p = dir.join(rel);
+    let files = REQUIRED_FILES.iter().map(|(p, n)| (p.to_string(), *n)).chain(ngram_files(dir));
+    for (rel, min) in files {
+        let p = dir.join(&rel);
         match std::fs::metadata(&p) {
-            Ok(m) if m.len() >= *min => {}
+            Ok(m) if m.len() >= min => {}
             Ok(m) => r.errors.push(format!("{} is only {} bytes (incomplete download?)", p.display(), m.len())),
-            Err(_) => missing.push(*rel),
+            Err(_) => missing.push(rel),
         }
     }
     if !missing.is_empty() {
@@ -491,6 +520,20 @@ mod tests {
         assert!(r.errors.iter().any(|e| e.contains("does not describe")), "{r:?}");
         assert!(r.warnings[0].contains("mtp"));
         assert!(r.clone().into_result().unwrap_err().to_string().contains("--skip-checks"));
+        assert!(r.errors.iter().any(|e| e.contains("ngram-fp8/ngram-fp8-00.safetensors")), "{r:?}");
+        // with the trellis n-gram store: its files (shards from format.json, exact sizes) instead of the FP8 table
+        std::fs::create_dir_all(m.join("ngram-trellis")).unwrap();
+        std::fs::write(
+            m.join("ngram-trellis/format.json"),
+            r#"{"format": "micrinf-ngram-trellis-v1", "record_bytes": 100, "files": [{"name": "ngram-t6-00.bin", "rows": 3}]}"#,
+        )
+        .unwrap();
+        std::fs::write(m.join("ngram-trellis/ngram-t6-00.bin"), [0u8; 200]).unwrap();
+        let r = check_model(&m);
+        assert!(!r.errors.iter().any(|e| e.contains("ngram-fp8")), "{r:?}");
+        assert!(r.errors.iter().any(|e| e.contains("ngram-t6-00.bin is only 200 bytes")), "{r:?}");
+        assert!(r.errors.iter().any(|e| e.contains("ngram-trellis/resident.bin")), "{r:?}");
+        std::fs::remove_dir_all(m.join("ngram-trellis")).unwrap();
 
         // --model wins over the environment; the environment is used without --model
         let other = tmp.join("Other");

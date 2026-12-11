@@ -106,6 +106,8 @@ pub struct PoolInfo {
     pub free_rows: usize,
     /// rows of pages mapped by more than one sequence, counted once (paged KV pool; 0 with regions)
     pub shared_rows: usize,
+    /// Offload: device bytes backing the elastic KV of every sequence (0 without elastic KV)
+    pub backed_bytes: usize,
 }
 
 /// Sequences by default with the Offload strategy: two requests at once, time-sliced (one sequence's pass at a time,
@@ -116,14 +118,24 @@ pub const OFFLOAD_SEQS: usize = 2;
 /// Device bytes of one further sequence with the Offload strategy's elastic KV: its recurrent state slots, indexer key
 /// ring, PLE slots and MTP rows, plus one KV step (K, V, group keys) backed at its first pass (the rest of its KV is
 /// backed as it fills, from the shared pool).
-pub fn seq_bytes_elastic(cfg: &Config, cap: usize, nds: usize, ncs: usize, mtp: bool, kv: KvCache) -> usize {
+/// `pooled`: its KV rows are pages of the shared pool (no ranges of its own: recurrent state, ring and PLE only).
+pub fn seq_bytes_elastic(
+    cfg: &Config,
+    cap: usize,
+    nds: usize,
+    ncs: usize,
+    mtp: bool,
+    kv: KvCache,
+    pooled: bool,
+) -> usize {
     let cd = 2 * cfg.lin_nk * cfg.lin_dk + cfg.lin_nv * cfg.lin_dv;
     let lin = cfg.linear.iter().filter(|&&l| l).count();
     let attn = cfg.layers - lin;
+    let own = if pooled { 0 } else { KV_STEP / 4 * 256 + KV_STEP * 2 * 2 * kv.row_bytes() };
     lin * (nds * cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4 + ncs * (cfg.conv_k - 1) * cd * 2)
-        + attn * (crate::kv::IK_RING * 256 + KV_STEP / 4 * 256 + KV_STEP * 2 * 2 * kv.row_bytes())
+        + attn * (crate::kv::IK_RING * 256 + own)
         + ncs * 9 * HC * 2
-        + if mtp { 2 * 2 * cap * kv.row_bytes() + HC * 2 } else { 0 }
+        + if mtp && !pooled { 2 * 2 * cap * kv.row_bytes() + HC * 2 } else { 0 }
 }
 
 /// Device bytes of one sequence's state beyond the first (KV region, recurrent state slots, PLE slots, MTP cache).
@@ -255,18 +267,30 @@ impl Engine {
     /// [`Engine::seq_init`] with the Offload strategy's elastic KV (regions, no paged pool). The further sequences'
     /// state is allocated when they are first selected ([`Engine::select`]): every MB of it comes from the expert
     /// slots (RTX 3080: ~1 % decode per 100 MB), so one request at a time costs nothing.
+    /// With several sequences the KV is the paged pool (engine_pages.rs) over the elastic ranges of one capacity:
+    /// prefixes shared by page, the backing grows with the highest page handed out and shrinks when the top pages
+    /// free (`kv_trim`); MICRINF_KV_PAGED=0: a region of elastic ranges per sequence (prefixes copied).
     fn seq_init_elastic(&mut self, n: usize, pool: usize) -> Result<usize> {
-        let per = seq_bytes_elastic(&self.cfg, self.capacity, self.nds, self.ncs, self.mtp.is_some(), self.kv);
+        let paged = n > 1 && std::env::var("MICRINF_KV_PAGED").map_or(true, |v| v != "0");
+        let per = seq_bytes_elastic(&self.cfg, self.capacity, self.nds, self.ncs, self.mtp.is_some(), self.kv, paged);
         self.seqs = Seqs::one();
         self.kv_pages_init(0)?;
+        if paged {
+            // (the pool rows are the capacity: the elastic ranges as they are)
+            self.kv_pool_alloc(self.kv_cap)?;
+            self.kv_pages_init(n)?;
+            // the backing so far covered sequence 0's identity rows: the pages start empty
+            self.kv_trim()?;
+        }
         let parked: Vec<Option<Parked>> = (0..n).map(|_| None).collect();
         let tmp = if n > 1 && self.mtp.is_some() { Some(DevBuf::new(HC * 2)?) } else { None };
         // the pool: one capacity shared (the KV the load plan sized the slot pool for), unless asked otherwise
-        let pool = if pool == 0 { self.capacity } else { pool };
+        let pool = if pool == 0 || paged { self.capacity } else { pool };
         self.seqs = Seqs { slot: 0, parked, rows: vec![0; n], pool, tmp };
         if n > 1 {
             eprintln!(
-                "sequences: {n} sharing a KV pool of {pool} tokens (elastic: backed as used, from the expert slots; {:.2} GB of state each beyond the first, allocated at its first use)",
+                "sequences: {n} sharing a KV pool of {pool} tokens ({}elastic: backed as used, from the expert slots; {:.2} GB of state each beyond the first, allocated at its first use)",
+                if paged { "16-token pages, prefixes shared; " } else { "" },
                 per as f64 / 1e9
             );
         }
@@ -378,9 +402,18 @@ impl Engine {
             Some(p) => p,
             // Offload: allocated at the first use (seq_init_elastic)
             None if self.kv_el.is_some() => {
-                let per = seq_bytes_elastic(&self.cfg, self.capacity, self.nds, self.ncs, self.mtp.is_some(), self.kv);
+                let pooled = self.kv_seqs() > 1;
+                let per = seq_bytes_elastic(
+                    &self.cfg,
+                    self.capacity,
+                    self.nds,
+                    self.ncs,
+                    self.mtp.is_some(),
+                    self.kv,
+                    pooled,
+                );
                 self.slots_make_room(per)?;
-                self.new_parked(self.vocab_a.div_ceil(32), false)?
+                self.new_parked(self.vocab_a.div_ceil(32), pooled)?
             }
             None => return Err(Error(format!("sequence {slot} has no state"))),
         };
@@ -458,12 +491,24 @@ impl Engine {
             // the paged pool: rows mapped per sequence, shared pages once
             let k = self.kv_pool();
             let seqs = (0..self.seqs()).map(|i| (k.seqs[i].len, self.pos_of(i))).collect();
-            return PoolInfo { capacity: k.capacity, seqs, free_rows: k.free_rows, shared_rows: k.shared_rows };
+            return PoolInfo {
+                capacity: k.capacity,
+                seqs,
+                free_rows: k.free_rows,
+                shared_rows: k.shared_rows,
+                backed_bytes: self.kv_backed_bytes(),
+            };
         }
         let cap = self.pool_cap();
         let seqs: Vec<(usize, usize)> = (0..self.seqs()).map(|i| (self.seqs.rows[i], self.pos_of(i))).collect();
         let used: usize = seqs.iter().map(|s| s.0).sum();
-        PoolInfo { capacity: cap, seqs, free_rows: cap.saturating_sub(used), shared_rows: 0 }
+        PoolInfo {
+            capacity: cap,
+            seqs,
+            free_rows: cap.saturating_sub(used),
+            shared_rows: 0,
+            backed_bytes: self.kv_backed_bytes(),
+        }
     }
 
     /// Makes the selected sequence's region hold `tokens` rows (capped at the capacity: a pass past it fails with
@@ -521,7 +566,9 @@ impl Engine {
                     Err(Error("copy_prefix: the KV pool is full".into()))
                 };
             }
-            return self.kv_share_prefix(src, rows);
+            self.kv_share_prefix(src, rows)?;
+            // Offload: the pages reserved before and replaced by the shared ones give their backing back
+            return self.kv_trim();
         }
         let slot = self.seqs.slot;
         if src >= self.seqs() || src == slot || rows > self.pos_of(src) {

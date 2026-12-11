@@ -278,7 +278,21 @@ impl Engine {
     /// (call on an empty engine); the captured graphs go (they hold the buffers and the stride).
     pub(super) fn kv_pool_alloc(&mut self, rows: usize) -> Result<()> {
         if self.kv_el.is_some() {
-            return Err(Error("the paged KV pool needs the Resident strategy (elastic KV holds one sequence)".into()));
+            // Offload: the pool is the elastic K / V / group-key ranges of one capacity (VMM reservations, backed
+            // up to the highest page handed out: kv_back, kv_trim); they stay
+            if rows != self.kv_cap {
+                return Err(Error(format!(
+                    "the elastic KV pool holds one capacity ({} rows), not {rows} (Offload: MICRINF_KV_POOL ignored)",
+                    self.kv_cap
+                )));
+            }
+            self.cuda.stream.sync()?;
+            if let Some(m) = self.mtp.as_mut() {
+                m.offset = 0;
+                m.pending = false;
+            }
+            self.pos = 0;
+            return Ok(());
         }
         self.cuda.stream.sync()?;
         let row = self.kv.row_bytes();
@@ -427,19 +441,32 @@ impl Engine {
         if !self.make_private(cur, from, tokens.max(from))? {
             return Ok(false);
         }
-        self.kv_back()?;
+        // (the elastic backing (Offload) follows the writes: kv_rows / make_private back the pages they write, so pages
+        // reserved and then replaced by a shared prefix cost no VRAM)
         Ok(true)
     }
 
     /// Frees the selected sequence's pages (its rows are gone; with one sequence nothing changes: the identity table
-    /// covers the pool).
+    /// covers the pool). Offload: the elastic backing above the pages still in use goes back to the expert slots.
     pub fn kv_release(&mut self) {
         if let Some(k) = self.kvp.as_mut() {
             if k.tabs.len() > 1 {
                 let cur = k.cur;
                 k.unmap_from(cur, 0);
+                if let Err(e) = self.kv_trim() {
+                    eprintln!("KV pool: trimming the elastic backing failed: {e}");
+                }
             }
         }
+    }
+
+    /// One more than the highest physical page any sequence maps (None: no pool); also lowers the pool's high-water
+    /// mark to it, so the elastic backing ([`Engine::kv_back`]) follows the pages in use again.
+    pub(super) fn kv_pages_live_hi(&mut self) -> Option<usize> {
+        let k = self.kvp.as_mut()?;
+        let hi = k.refc.iter().rposition(|&r| r > 0).map_or(0, |p| p + 1);
+        k.hi = hi;
+        Some(hi)
     }
 
     /// Whether other sequences hold pages of the pool (a reset must keep the pool rows and their backing).
@@ -471,7 +498,7 @@ impl Engine {
     }
 
     /// Grows the elastic KV backing over every page handed out so far.
-    fn kv_back(&mut self) -> Result<()> {
+    pub(super) fn kv_back(&mut self) -> Result<()> {
         let hi = self.kvp.as_ref().map_or(0, |k| k.hi);
         self.kv_need((hi << LP).min(self.kv_cap).max(1))
     }
