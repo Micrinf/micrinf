@@ -232,7 +232,8 @@ pub fn check_system(s: &SystemInfo) -> Report {
 pub const REQUIRED_FILES: &[(&str, u64)] = &[
     ("cpp-meta.txt", 100),
     ("dense-remote.safetensors", 1 << 30),
-    ("d4p-rows4/experts.bin", 10 << 30),
+    // (the smallest published store, 2.5bit, is 10.0 GB; all experts at 1.5 bits would be 6.2 GB)
+    ("d4p-rows4/experts.bin", 4 << 30),
     ("d4p-rows4/index.npy", 1),
     ("d4p-rows4/store.json", 1),
     ("tokenizer/tokenizer.json", 1 << 20),
