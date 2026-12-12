@@ -1,11 +1,12 @@
 //! Expert store (`d4p-rows4/` of the model directory): `index.npy` (structured array) + `experts.bin` (4096-aligned records).
 //!
 //! # Record formats
-//! [`FORMATS`] is the one table of the store's record formats (id ranges: 0..6 one row each, fmt2 64..127 one row):
-//! everything format-specific derives from its rows.
+//! [`FORMATS`] is the one table of the store's record formats (id ranges: 0..6 one row each, fmt2 64..127 and its 3INST
+//! variant 192..255 one row per codebook family): everything format-specific derives from its rows.
 //! * a trellis format's two parts (gate_up, down) each have a part codec (crate::codec: stream bits and words per
-//!   segment; mul1 codebook): free-first-state k-bit streams for formats 2, 3, 5, 6; for fmt2 tail-biting streams of
-//!   the rate codes in the id (64 + 8 c_gu + c_dn), one per part;
+//!   segment, codebook): free-first-state k-bit mul1 streams for formats 2, 3, 5, 6; for fmt2 tail-biting streams of
+//!   the rate codes in the id (first id + 8 c_gu + c_dn), one per part, the codebook from the row's family and the
+//!   part's rate (codec::Codebook::of_rate: 3INST ids use 3INST up to 3.5 bits, mul1 above);
 //! * the record layout and size ([`Format::layout`], [`Format::bytes`], [`Format::part_bytes`]);
 //! * the distinct part codecs ([`trellis_codecs`]): a codec's index there is what the banks' per-expert maps hold;
 //! * the bank of a layer ([`LayerBank`]): the trellis experts of every format in one gate_up and one down bank, each
@@ -15,7 +16,7 @@
 //!   compile-time constants (one template instance of `seg_dot` / the NAX K loop per codec); every kernel decodes one
 //!   part, so gate_up and down kernels dispatch on their own part's codec.
 //!
-//! A new rate is a codec plus a row of [`FORMATS`]; nothing else names the formats.
+//! A new rate or codebook is a codec plus a row of [`FORMATS`]; nothing else names the formats.
 //!
 //! Trellis records (two parts back to back, no padding), all little endian:
 //!   gu_vals  u32 [1024/4][NW_gu][4][16]   (rows4 word order; NW_gu: words per segment of the gate_up codec)
@@ -27,7 +28,7 @@
 //! `store.json` is checked against the index ([`check_store_json`]).
 use std::{fs::File, path::Path};
 
-use crate::codec::Codec;
+use crate::codec::{Codebook, Codec};
 use crate::loader::Plan;
 
 use crate::gpu::{Buffer, Error, Gpu, Result};
@@ -90,14 +91,15 @@ pub enum Kind {
 pub enum Rows {
     /// one kind for every id of the range
     Fixed(Kind),
-    /// fmt2: id = first id of the range + 8 c_gu + c_dn, both parts tail-biting with the rate codes c_gu / c_dn
-    Fmt2,
+    /// fmt2: id = first id of the range + 8 c_gu + c_dn, both parts tail-biting with the rate codes c_gu / c_dn; the
+    /// codebook family (each part's codebook: `family.of_rate(c)`)
+    Fmt2(Codebook),
 }
 
 /// The store's record formats: (first id, last id, rows). Everything format-specific derives from this table: the
 /// record layout and size ([`Format::layout`], [`Format::bytes`]), the part codecs and with them the kernels' decode
 /// dispatch ([`trellis_codecs`], [`metal_header`]), the bank of a layer ([`LayerBank`]).
-pub const FORMATS: [(i32, i32, Rows); 8] = [
+pub const FORMATS: [(i32, i32, Rows); 9] = [
     (0, 0, Rows::Fixed(Kind::F16)),
     (1, 1, Rows::Fixed(Kind::Int8)),
     (2, 2, Rows::Fixed(Kind::Trellis { gu: Codec::free(4), dn: Codec::free(4) })),
@@ -105,7 +107,8 @@ pub const FORMATS: [(i32, i32, Rows); 8] = [
     (4, 4, Rows::Fixed(Kind::Int4)),
     (5, 5, Rows::Fixed(Kind::Trellis { gu: Codec::free(3), dn: Codec::free(3) })),
     (6, 6, Rows::Fixed(Kind::Trellis { gu: Codec::free(2), dn: Codec::free(2) })),
-    (64, 127, Rows::Fmt2),
+    (64, 127, Rows::Fmt2(Codebook::Mul1)),
+    (192, 255, Rows::Fmt2(Codebook::Inst3)),
 ];
 
 /// The row of [`FORMATS`] holding id `id`: (first id, last id, rows).
@@ -171,9 +174,9 @@ impl Format {
         let (first, _, rows) = row_of(id)?;
         let kind = match rows {
             Rows::Fixed(k) => k,
-            Rows::Fmt2 => {
+            Rows::Fmt2(cb) => {
                 let c = id - first;
-                Kind::Trellis { gu: Codec::tail((c >> 3) as usize), dn: Codec::tail((c & 7) as usize) }
+                Kind::Trellis { gu: Codec::tail((c >> 3) as usize, cb), dn: Codec::tail((c & 7) as usize, cb) }
             }
         };
         Some(Format { id, kind })
@@ -274,7 +277,7 @@ pub fn check_store_json(text: &[u8], index: &[IndexEntry]) -> Result<()> {
             _ => None,
         }
     };
-    let fmt2: Vec<i32> = ids.iter().copied().filter(|&id| matches!(row_of(id), Some((_, _, Rows::Fmt2)))).collect();
+    let fmt2: Vec<i32> = ids.iter().copied().filter(|&id| matches!(row_of(id), Some((_, _, Rows::Fmt2(_))))).collect();
     if !fmt2.is_empty() {
         let f = j.get("trellis").and_then(|t| t.get("fmt2"));
         let rates: Vec<u64> = crate::codec::RATE_BITS.iter().map(|&n| n as u64).collect();
@@ -313,7 +316,7 @@ pub fn check_store_json(text: &[u8], index: &[IndexEntry]) -> Result<()> {
     Ok(())
 }
 
-/// The format ids of [`FORMATS`], for messages ("0-6, 64-127").
+/// The format ids of [`FORMATS`], for messages ("0-6, 64-127, 192-255").
 pub fn known_formats() -> String {
     let mut r: Vec<(i32, i32)> = Vec::new();
     for &(a, b, _) in &FORMATS {
@@ -344,7 +347,7 @@ pub fn codecs_of(index: &[IndexEntry]) -> Vec<Codec> {
 /// kernels decode exactly these): `TRELLIS_SWITCH` with one case per codec (labelled with its index in
 /// [`trellis_codecs`], as the banks' per-expert maps hold it), the per-expert map entry and the bank addressing, then the
 /// codec type and its decode helpers (kernels/trellis.metal `kCodec`). Every case instantiates each kernel's decode
-/// (compile time grows with the codecs: ~0.7 s for the 4 codecs of the published stores, several seconds for all 12),
+/// (compile time grows with the codecs: ~0.7 s for the 4 codecs of the published stores, several seconds for all 17),
 /// so an engine compiles for its store's codecs ([`codecs_of`]); tests and tools compile for all.
 pub fn metal_header(codecs: &[Codec]) -> &'static str {
     type Memo = Vec<(Vec<Codec>, &'static str)>;
@@ -368,8 +371,9 @@ fn header_text(codecs: &[Codec]) -> String {
             0 => format!("{}-bit tail-biting", c.nb / 128),
             _ => format!("{}.5-bit tail-biting", c.nb / 128),
         };
+        let cb = if c.cb == Codebook::Inst3 { "3INST" } else { "mul1" };
         cases += &format!(
-            "  {label}: {{ using TC = {}; constexpr uint NW = TC::NW; __VA_ARGS__ }} break; /* {} {what} */ \\\n",
+            "  {label}: {{ using TC = {}; constexpr uint NW = TC::NW; __VA_ARGS__ }} break; /* {} {what}, {cb} */ \\\n",
             c.metal_type(),
             codec_index(c)
         );
@@ -571,26 +575,31 @@ mod tests {
     #[test]
     fn format_table() {
         // record sizes of the published stores (index.npy), the CUDA engine's INT8 / INT4 layouts and the fmt2 examples
-        // of the remote spec
+        // of the remote spec (3INST ids: the layout of the mul1 id 128 lower)
         let bytes = [(0, 6291456), (1, 3194880), (2, 1686016), (3, 2472448), (4, 1769472), (5, 1292800), (6, 899584)];
         let fmt2 = [(73, 801280), (91, 1194496), (109, 1587712), (127, 2374144), (64, 604672)];
-        for (id, b) in bytes.into_iter().chain(fmt2) {
+        for (id, b) in bytes.into_iter().chain(fmt2).chain(fmt2.map(|(i, b)| (i + 128, b))) {
             assert_eq!(Format::of(id).unwrap().bytes(), b, "format {id}");
         }
-        for id in [-1, 7, 8, 63, 128, 174, 191, 192, 255] {
+        for id in [-1, 7, 8, 63, 128, 174, 191, 256] {
             assert_eq!(Format::of(id), None, "format {id}");
         }
-        assert_eq!(known_formats(), "0-6, 64-127");
-        assert_eq!(Format::all().count(), 7 + 64);
-        // part codecs: rate codes from the id
+        assert_eq!(known_formats(), "0-6, 64-127, 192-255");
+        assert_eq!(Format::all().count(), 7 + 64 + 64);
+        // part codecs: rate codes from the id; 3INST ids: 3INST up to 3.5 bits (rate code 4), mul1 from 4 bits on
         let parts = |id: i32| Format::of(id).unwrap().codecs().unwrap();
-        let tail = Codec::tail;
-        assert_eq!(parts(64 + 8 * 2 + 4), (tail(2), tail(4)));
-        assert_eq!(parts(126), (tail(7), tail(6)));
+        let (tail, mul1, inst3) = (Codec::tail, Codebook::Mul1, Codebook::Inst3);
+        assert_eq!(parts(64 + 8 * 2 + 4), (tail(2, mul1), tail(4, mul1)));
+        assert_eq!(parts(126), (tail(7, mul1), tail(6, mul1)));
         assert_eq!(parts(6), (Codec::free(2), Codec::free(2)));
-        // codec indices: formats 2, 3, 5, 6 keep 0..3; 12 codecs in all (4 free-first-state + 8 tail-biting rates)
+        assert_eq!(parts(192 + 8 * 2 + 4).1.cb, inst3);
+        assert_eq!(parts(192 + 8 * 4 + 5), (tail(4, inst3), tail(5, mul1)));
+        assert_eq!(parts(192 + 8 * 5 + 5), parts(64 + 8 * 5 + 5));
+        // codec indices: formats 2, 3, 5, 6 keep 0..3, the mul1 tail-biting rates 4..11; 17 codecs in all (+ 5 3INST
+        // rates)
         let cs = trellis_codecs();
-        assert_eq!(cs.len(), 12);
+        assert_eq!(cs.len(), 17);
+        assert_eq!(codec_index(tail(7, mul1)), 11);
         assert_eq!([2, 3, 5, 6].map(|id| codec_index(parts(id).0)), [0, 1, 2, 3]);
         for f in Format::all() {
             let Some((gu, dn)) = f.layout() else { continue };
@@ -602,18 +611,18 @@ mod tests {
         assert!(std::ptr::eq(h, metal_header(cs)), "memoized");
         for (i, c) in cs.iter().enumerate() {
             let label = if i + 1 < cs.len() { format!("case {i}") } else { "default".into() };
-            let case = format!("{label}: {{ using TC = TrellisCodec<{}, {}>;", c.nb, c.nw);
+            let case = format!("{label}: {{ using TC = TrellisCodec<{}, {}, {}>;", c.nb, c.nw, (c.cb == inst3) as u32);
             assert!(h.contains(&case), "{case}");
         }
         // a store's codec set: cases labelled with the global codec index, the last one the default
         let idx = |e: i32, format: i32| IndexEntry { layer: 0, expert: e, format, offset: 0, size: 0 };
-        let set = codecs_of(&[idx(0, 126), idx(1, 2), idx(2, 0), idx(3, 109)]);
-        assert_eq!(set, [Codec::free(4), tail(5), tail(6), tail(7)]);
+        let set = codecs_of(&[idx(0, 126), idx(1, 2), idx(2, 0), idx(3, 109), idx(4, 192 + 8 * 6 + 1)]);
+        assert_eq!(set, [Codec::free(4), tail(5, mul1), tail(6, mul1), tail(7, mul1), tail(1, inst3)]);
         let h = metal_header(&set);
         let ids: Vec<usize> = set.iter().map(|&c| codec_index(c)).collect();
-        assert!(h.contains(&format!("case {}: {{ using TC = TrellisCodec<640, 20>;", ids[2])), "{h}");
-        assert!(h.contains("default: { using TC = TrellisCodec<768, 24>;"));
-        assert_eq!(h.matches("using TC =").count(), 4);
+        assert!(h.contains(&format!("case {}: {{ using TC = TrellisCodec<640, 20, 0>;", ids[2])), "{h}");
+        assert!(h.contains("default: { using TC = TrellisCodec<256, 8, 1>;"));
+        assert_eq!(h.matches("using TC =").count(), 5);
         assert_eq!(RATE_BITS.len(), 8);
     }
 
@@ -673,12 +682,15 @@ mod tests {
         // published stores: only the layout is checked
         assert!(ok(&js(r#""parts": {"2": "anything"}"#), &[0, 2, 3, 5, 6]).is_ok());
         assert!(ok(r#"{"trellis_layout": "rows"}"#, &[2]).unwrap_err().0.contains("rows4"));
-        let all = format!(r#"{fmt2}, "parts": {{{}, {}}}"#, parts(109), parts(126));
-        assert!(ok(&js(&all), &[2, 6, 109, 126]).is_ok());
+        let all = format!(r#"{fmt2}, "parts": {{{}, {}, {}}}"#, parts(109), parts(126), parts(210));
+        assert!(ok(&js(&all), &[2, 6, 109, 126, 210]).is_ok());
         // unknown formats, missing fmt2 parameters, a wrong part size, missing parts
         for id in [7, 8, 128, 174] {
             let e = ok(&js(&all), &[2, id]).unwrap_err().0;
-            assert!(e.contains(&format!("format {id} is not supported")) && e.contains("known: 0-6, 64-127"), "{e}");
+            assert!(
+                e.contains(&format!("format {id} is not supported")) && e.contains("known: 0-6, 64-127, 192-255"),
+                "{e}"
+            );
         }
         let no_fmt2 = format!(r#""parts": {{{}}}"#, parts(109));
         assert!(ok(&js(&no_fmt2), &[109]).unwrap_err().0.contains("trellis.fmt2"));

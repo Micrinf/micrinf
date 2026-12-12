@@ -107,9 +107,14 @@ pub fn via_brew() -> bool {
     ["/opt/homebrew/Caskroom/micrinf", "/usr/local/Caskroom/micrinf"].iter().any(|p| std::path::Path::new(p).is_dir())
 }
 
+/// Linux: the upgrade command (the install script replaces the binaries in place; a Docker server pulls its image).
+pub const LINUX_UPGRADE: &str = "curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh";
+
 /// The one line that says a newer version exists and how to get it.
 pub fn notice(latest: &str, url: &str) -> String {
-    if via_brew() {
+    if cfg!(not(target_os = "macos")) {
+        format!("micrinf v{latest} is available: {LINUX_UPGRADE} (release notes: {url})")
+    } else if via_brew() {
         format!("micrinf v{latest} is available: {BREW_UPGRADE} (release notes: {url})")
     } else {
         format!("micrinf v{latest} is available: {url}")
@@ -119,6 +124,14 @@ pub fn notice(latest: &str, url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_says_how_to_upgrade() {
+        let n = notice("0.2.7", RELEASES_PAGE);
+        assert!(n.starts_with("micrinf v0.2.7 is available: ") && n.contains(RELEASES_PAGE), "{n}");
+        #[cfg(not(target_os = "macos"))]
+        assert!(n.contains(LINUX_UPGRADE), "{n}");
+    }
 
     #[test]
     fn versions() {
