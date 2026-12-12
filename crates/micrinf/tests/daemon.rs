@@ -39,6 +39,8 @@ impl Env {
             // models/ in the test's folder (never the user's), and no download can reach Hugging Face
             .env("MICRINF_HOME", &self.state)
             .env("HF_ENDPOINT", "http://127.0.0.1:9")
+            // no update check (a request to api.github.com) from a test
+            .env("MICRINF_NO_UPDATE_CHECK", "1")
             .env_remove("MICRINF_MODEL")
             // the memory checks see a 64 GB Mac whatever runs the test (CI runners have a few GB)
             .env("MICRINF_WORKING_SET", (48u64 << 30).to_string())

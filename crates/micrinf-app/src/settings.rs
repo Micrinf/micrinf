@@ -59,6 +59,10 @@ pub struct Settings {
     pub auto_compact: bool,
     /// contexts beyond memory with the KV on the SSD (`serve --kv-tier ssd`; experimental, off by default)
     pub kv_tier: bool,
+    /// look for a newer release once a day (one request to api.github.com; the CLI reads it too)
+    pub check_updates: bool,
+    /// the release the user asked not to be reminded of
+    pub update_dismissed: String,
     /// see SETTINGS_VERSION (files without it are older)
     pub settings_version: u32,
 }
@@ -80,6 +84,8 @@ impl Default for Settings {
             menubar_with_cli: true,
             auto_compact: true,
             kv_tier: false,
+            check_updates: true,
+            update_dismissed: String::new(),
             settings_version: SETTINGS_VERSION,
         }
     }

@@ -106,6 +106,9 @@ pub enum Cmd {
     /// ~/.micrinf/claude-code.json for `claude --settings ~/.micrinf/claude-code.json` (`--print-env`: shell exports)
     #[cfg(not(target_os = "macos"))]
     Connect(connect::ConnectArgs),
+    /// Check for a newer release if a check is due (once a day) and print the result as JSON (for the Mac app)
+    #[command(hide = true)]
+    UpdateCheck,
 }
 
 /// `micrinf`
@@ -122,6 +125,7 @@ pub fn main() -> Result<()> {
             serve::run(a)
         }
         Some(Cmd::Start { state_dir, timeout, no_menubar, serve_args }) => {
+            crate::update::spawn_check();
             let dir = daemon::state_dir(state_dir.as_deref());
             let mut args = vec!["--state-dir".to_string(), dir.to_string_lossy().into_owned()];
             let has_model = serve_args.iter().any(|s| s == "--model" || s.starts_with("--model="));
@@ -141,6 +145,7 @@ pub fn main() -> Result<()> {
             if let Some(app) = crate::menubar::ensure(&dir, no_menubar) {
                 println!("menu bar status: {} (--no-menubar skips it)", app.display());
             }
+            crate::update::print_notice();
             Ok(())
         }
         Some(Cmd::Stop { state_dir, timeout }) => {
@@ -149,6 +154,10 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Download(a)) => crate::download::run(a),
+        Some(Cmd::UpdateCheck) => {
+            crate::update::run_json();
+            Ok(())
+        }
         #[cfg(not(target_os = "macos"))]
         Some(Cmd::Connect(a)) => connect::run(a),
         Some(Cmd::Stats { state_dir, reset, json }) => {

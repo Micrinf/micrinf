@@ -366,14 +366,19 @@ pub fn run(a: ChatArgs) -> Result<()> {
         bail!("the chat needs a terminal; in scripts use micrinf -p \"question\" (or -p - to read it from stdin)");
     }
     let logs = init_logging(&a, true)?;
+    crate::update::spawn_check();
     let mut session = build_session(&a, false)?;
     let mut app = App::new(session, a.show_thinking, logs);
+    if let Some(line) = crate::update::notice_line() {
+        app.note(line);
+    }
     let result = tui::run(&mut app, &TuiOptions { mouse: a.mouse });
     session = app.session;
     if session.is_busy() && session.attached.is_none() {
         eprintln!("stopping the model…");
     }
     session.shutdown(Duration::from_secs(5));
+    crate::update::print_notice();
     result
 }
 

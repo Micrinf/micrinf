@@ -13,3 +13,4 @@ pub mod cli;
 pub mod download;
 pub mod menubar;
 pub mod tui;
+pub mod update;

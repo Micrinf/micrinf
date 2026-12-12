@@ -21,6 +21,10 @@ platform.
   model already downloaded in `~/.micrinf/models` is used. A 3.8-bit model already downloaded starts as before.
   The app's settings file follows `$MICRINF_HOME`.
 - **App:** ↑ / ↓ in the message box bring back earlier requests, like a shell history.
+- **Update notice:** once a day the app and the interactive `micrinf` / `micrinf start` look for a newer release
+  (one request to api.github.com, in the background) and say how to upgrade (`brew upgrade --cask micrinf`, or the
+  release page); the app's notice can be dismissed per version. Nothing is downloaded or installed. Off with
+  Settings › Updates or `MICRINF_NO_UPDATE_CHECK=1`.
 - **Thinking budget:** thinking that runs too long (at effort low the model could circle in its thinking for
   paragraphs) is ended with Qwen's early-stop sentence after 2048 / 16384 / 32768 tokens at effort low / high /
   xhigh, and the model then answers. `--think-budget` changes the budgets; requests can set their own

@@ -30,6 +30,7 @@
 </div>
 
 <main id="scroll">
+  <div id="update" class="update hidden"></div>
   <div id="log"></div>
   <div id="panel" class="panel hidden">
     <div id="panel-title" class="panel-title"></div>
@@ -113,6 +114,12 @@
       <label>Menu bar</label>
       <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> show the status item when the server is started in a terminal (<code>micrinf start</code>)</label></div>
       <div class="hint">The app then runs as a menu bar item only (no window, no Dock icon) and quits a few seconds after the server stops. <code>micrinf start --no-menubar</code> skips it once.</div>
+    </div>
+
+    <div class="row" data-field="check_updates">
+      <label>Updates</label>
+      <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> check for a newer Micrinf once a day</label></div>
+      <div class="hint">One request to api.github.com (the Micrinf version, nothing else); a notice shows how to upgrade. Nothing is downloaded or installed. <code>MICRINF_NO_UPDATE_CHECK=1</code> also turns it off.</div>
     </div>
 
     <h3>Replies</h3>

@@ -9,6 +9,8 @@
 //!      says how to download one. Nothing is downloaded without that choice.
 use std::path::{Path, PathBuf};
 
+pub mod update;
+
 /// Micrinf's home directory (`$MICRINF_HOME`, else `~/.micrinf`): models/, the app's settings, the server's state.
 pub const HOME_ENV: &str = "MICRINF_HOME";
 /// The model directory to use instead of the remembered one (`--model` wins over it).

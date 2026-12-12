@@ -393,6 +393,9 @@ function onEvent(e) {
       else if (e.section) $('s-connect-h').scrollIntoView({ block: 'start' });
       return;
     case 'download': return onDownload(e);
+    case 'update':
+      if (e.show) S.updateHidden = null;
+      return renderUpdate(e.update);
     case 'connect': return renderConnect(e.snippets);
     case 'connect_status': return renderConnectStatus(e);
     case 'confirm_quit':
@@ -692,6 +695,7 @@ function showSettings(d) {
   $('s-pp').value = s.sampling.presence_penalty;
   $('s-maxtok').value = s.max_tokens;
   $('s-auto').checked = s.auto_compact !== false;
+  $('s-updates').checked = s.check_updates !== false;
   $('s-auto-label').textContent = tr('Auto-summarize (90%)', '자동 요약 (90%)');
   $('s-auto-text').textContent = tr('when a message would take the chat over 90% of the context, summarize it first and continue from the summary (the original stays in History)',
     '메시지를 보내면 문맥이 90%를 넘을 때, 먼저 대화를 요약하고 요약에서 이어갑니다 (원래 대화는 기록에 남음)');
@@ -795,6 +799,7 @@ function buildSettings() {
   }
   s.max_tokens = n('s-maxtok', 'max_tokens', true);
   s.auto_compact = $('s-auto').checked;
+  s.check_updates = $('s-updates').checked;
   if (s.port > 65535) bad.push(['port', 'between 1024 and 65535']);
   return { s, bad };
 }
@@ -1269,6 +1274,32 @@ function onChoiceDownload(e, dl) {
       paused ? tr('Resume continues where it stopped.', '이어서 다운로드하면 멈춘 곳부터 받습니다.') : '⚠ ' + (e.msg || tr('the download failed', '다운로드에 실패했습니다')),
       e.log, [[tr('Close', '닫기'), closeDl], [tr('Resume download', '이어서 다운로드'), resume, 'primary']]);
   }
+}
+
+// ---------------------------------------------------------------- a newer release (the update check)
+
+// a line above the chat: the version, how to upgrade (brew, else the release page), and "don't remind me" for this
+// version; × hides it until the app starts again
+function renderUpdate(u) {
+  const box = $('update');
+  box.innerHTML = '';
+  if (!u || !u.latest || S.updateHidden === u.latest) { box.classList.add('hidden'); return; }
+  box.append(el('b', null, tr(`Micrinf v${u.latest} is available.`, `Micrinf v${u.latest}이(가) 나왔습니다.`)));
+  if (u.brew) {
+    box.append(el('code', null, u.upgrade));
+    const copy = el('button', null, tr('Copy', '복사'));
+    copy.onclick = () => post({ cmd: 'copy', text: u.upgrade });
+    box.append(copy);
+  }
+  const notes = el('button', null, u.brew ? tr('Release notes', '릴리스 노트') : tr('Download page', '다운로드 페이지'));
+  notes.onclick = () => post({ cmd: 'open_url', url: u.url });
+  const later = el('button', null, tr("Don't remind me for this version", '이 버전은 다시 알리지 않기'));
+  later.onclick = () => post({ cmd: 'dismiss_update', version: u.latest });
+  const x = el('button', 'x', '×');
+  x.title = tr('Hide', '숨기기');
+  x.onclick = () => { S.updateHidden = u.latest; box.classList.add('hidden'); };
+  box.append(notes, later, x);
+  box.classList.remove('hidden');
 }
 
 // ---------------------------------------------------------------- server start / stop (header)

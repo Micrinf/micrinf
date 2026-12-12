@@ -114,6 +114,7 @@ Everything lives in `~/.micrinf` (`$MICRINF_HOME` moves it):
 ~/.micrinf/kvcache/      saved conversations (above)
 ~/.micrinf/longctx/      the attention cache of a conversation beyond memory, while it runs
 ~/.micrinf/cache/, stats/     derived files and usage statistics
+~/.micrinf/update-check.json  the last update check (time, latest version)
 ```
 
 ## Memory and context size
@@ -152,6 +153,17 @@ does. `micrinf context N` (or the app's Settings › Context size) changes it wi
   question starts within a few seconds.
 - Approximate: each answer token attends to the best parts of the document that are in memory, not always to all of
   them (see the measured quality in the release notes); results can differ slightly from a Mac with enough memory.
+
+## Update check
+
+The app, the interactive chat and `micrinf start` look for a newer release at most once a day, in the background:
+one unauthenticated `GET https://api.github.com/repos/Micrinf/micrinf/releases/latest` with the headers
+`User-Agent: micrinf/<version>` and `Accept: application/vnd.github+json`, nothing else. The answer's version and
+release page are kept in `~/.micrinf/update-check.json`; a failure (offline, rate limit) waits for the next day. When
+a newer version exists the chat and `micrinf start` print one line, and the app shows a notice (dismissable per
+version) with `brew upgrade --cask micrinf` or the release page. Nothing is downloaded or installed. `micrinf serve`
+and `micrinf -p` never check. Off: the app's Settings › Updates (`check_updates: false` in app.json, read by the CLI
+too) or `MICRINF_NO_UPDATE_CHECK=1`.
 
 ## Troubleshooting
 
