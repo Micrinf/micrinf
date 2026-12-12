@@ -143,15 +143,29 @@ input:focus, select:focus { border-color: var(--accent); }
 .row.sub .grid4 label { display: block; font-size: 11.5px; color: var(--dim); }
 .row.sub .grid4 input { width: 100%; }
 .row.sub.disabled, .row.off { opacity: .45; }
-/* Settings > Model: one button per published model */
-.models { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.models button.model { text-align: left; padding: 7px 10px; border-radius: 8px; background: var(--bg); }
-.models button.model.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.models .model-head { display: flex; gap: 8px; align-items: baseline; }
-.models .model-state { margin-left: auto; font-size: 11px; color: var(--dim); }
-.models .model.sel .model-state { color: var(--accent); }
-.models .model-note { font-size: 12px; color: var(--dim); margin-top: 2px; }
-.models .model-rec { font-size: 11px; padding: 0 6px; border-radius: 6px; background: var(--accent); color: #fff; }
+/* Settings > Model: a table, one row per published model */
+.models { display: block; }
+.models .model-table { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.models .model-row { display: grid; grid-template-columns: 18px 1fr 7.5em 5.5em 7.5em; gap: 10px; align-items: center;
+  width: 100%; padding: 7px 12px; border: 0; border-radius: 0; background: transparent; text-align: left;
+  font-size: 13px; }
+.models .model-row + .model-row { border-top: 1px solid var(--line); }
+.models .model-headrow { padding: 5px 12px; font-size: 11px; color: var(--dim); background: var(--panel); }
+.models button.model { cursor: pointer; }
+.models button.model:hover { background: var(--code); }
+.models button.model.sel { background: color-mix(in srgb, var(--accent) 9%, transparent); box-shadow: none; }
+.models .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.models .dim { color: var(--dim); }
+.models .state { font-size: 11.5px; color: var(--dim); }
+.models .state.ok { color: var(--fg); }
+.models .model.sel .state { color: var(--accent); }
+.models .model-name { display: flex; gap: 6px; align-items: center; white-space: nowrap; overflow: hidden; }
+.models .tag { font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line);
+  color: var(--dim); }
+.models .tag-rec { border-color: var(--accent); background: var(--accent); color: #fff; }
+.models .radio { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--dim); justify-self: center; }
+.models .model.sel .radio { border-color: var(--accent); background: radial-gradient(var(--accent) 45%, transparent 50%); }
+.models .model-hint { font-size: 12px; color: var(--dim); margin: 6px 2px 0; min-height: 1.4em; }
 /* only the selected model is outlined; a clicked (focused) button is not */
 .models button.model:focus { outline: none; }
 .models button.model:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

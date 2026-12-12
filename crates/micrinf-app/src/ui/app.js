@@ -1061,21 +1061,40 @@ function renderModels(models) {
   const box = $('s-models');
   box.innerHTML = '';
   const loaded = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading') && S.conn.model_label;
-  for (const [i, m] of (models || []).entries()) {
-    const b = el('button', 'model' + (m.selected ? ' sel' : ''));
-    const state = loaded === m.label ? tr('in use', '사용 중')
+  // a table by bits: name (+ tags), memory at 64K, size on disk, state; the note of the hovered (else the selected,
+  // else the recommended) model under it. The first model of the list is the default and the recommended one.
+  const list = models || [];
+  const rec = list[0] && list[0].repo;
+  const sorted = [...list].sort((a, b) => parseFloat(a.label) - parseFloat(b.label));
+  const table = el('div', 'model-table');
+  const head = el('div', 'model-row model-headrow');
+  head.append(el('span'), el('span', null, tr('Model', '모델')), el('span', 'num', tr('Memory (64K)', '메모리 (64K)')),
+    el('span', 'num', tr('On disk', '용량')), el('span', 'num', tr('State', '상태')));
+  table.append(head);
+  const hint = el('div', 'model-hint');
+  const noteOf = (m) => `${m.label} · ${tr(m.note[0], m.note[1])}`;
+  const base = sorted.find((m) => m.selected) || sorted.find((m) => m.repo === rec) || sorted[0];
+  if (base) hint.textContent = noteOf(base);
+  for (const m of sorted) {
+    const b = el('button', 'model-row model' + (m.selected ? ' sel' : ''));
+    const inUse = loaded === m.label;
+    const state = inUse ? tr('in use', '사용 중')
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
         : m.partial_bytes > 1e8 ? tr(`${gbs(m.partial_bytes)} downloaded`, `${gbs(m.partial_bytes)} 받음`) : tr('not downloaded', '받지 않음');
-    const head = el('div', 'model-head');
-    head.append(el('b', null, m.label), el('span', 'dim', `${Math.round(m.size_bytes / 1e9)} GB`));
-    // the first model is the default and the recommended one
-    if (i === 0) head.append(el('span', 'model-rec', tr('recommended', '추천')));
-    head.append(el('span', 'model-state', state));
-    b.append(head, el('div', 'model-note', tr(m.note[0], m.note[1])));
+    const name = el('span', 'model-name');
+    name.append(el('b', null, m.label));
+    if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
+    if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
+    b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
+      el('span', 'num dim', `${Math.round(m.size_bytes / 1e9)} GB`),
+      el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state));
     b.title = m.dir;
+    b.onmouseenter = () => { hint.textContent = noteOf(m); };
+    b.onmouseleave = () => { if (base) hint.textContent = noteOf(base); };
     b.onclick = () => chooseModel(m);
-    box.append(b);
+    table.append(b);
   }
+  box.append(table, hint);
 }
 function chooseModel(m) {
   if (S.dl && S.dl.state === 'running') { setMsg(tr('A download is running.', '다운로드 중입니다.'), true); return; }

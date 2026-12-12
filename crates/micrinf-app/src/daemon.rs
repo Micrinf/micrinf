@@ -35,7 +35,9 @@ pub struct Model {
     pub repo: &'static str,
     /// in the Settings page, the menu bar item and the status line
     pub label: &'static str,
-    /// the line under the label (English, Korean)
+    /// about the memory it needs at a 64K context (GB), shown in its row
+    pub memory_gb: f32,
+    /// a few words after the numbers (English, Korean)
     pub note: (&'static str, &'static str),
     /// about the download size (`micrinf download` reports the exact total when it starts)
     pub bytes: u64,
@@ -43,59 +45,53 @@ pub struct Model {
     pub experts: u64,
 }
 
-/// The first is the default (the first-run download).
+/// The first is the default (the first-run download); Settings lists them by bits.
 pub const MODELS: &[Model] = &[
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac",
         label: "3.8-bit",
-        note: ("default · about 22 GB of memory", "기본 · 메모리 약 22 GB"),
+        memory_gb: 22.0,
+        note: ("default", "기본"),
         bytes: 41_800_000_000,
         experts: 16_545_430_016,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac",
         label: "4-bit",
-        note: (
-            "about 23.5 GB of memory · slightly closer to the original",
-            "메모리 약 23.5 GB · 원본에 조금 더 가까움",
-        ),
+        memory_gb: 23.5,
+        note: ("slightly closer to the original", "원본에 조금 더 가까움"),
         bytes: 43_530_000_000,
         experts: 18_274_793_984,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac",
         label: "3-bit",
-        note: (
-            "about 18 GB of memory · smaller, more room for long context",
-            "메모리 약 18 GB · 더 작음, 긴 문맥에 여유",
-        ),
+        memory_gb: 18.0,
+        note: ("smaller, room for long context", "더 작음, 긴 문맥에 여유"),
         bytes: 32_260_000_000,
         experts: 12_499_991_040,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
-        note: ("about 15.5 GB of memory · the smallest", "메모리 약 15.5 GB · 가장 작음"),
+        memory_gb: 15.5,
+        note: ("the smallest", "가장 작음"),
         bytes: 29_760_000_000,
         experts: 9_999_989_248,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
         label: "5.2-bit",
-        note: (
-            "about 27.5 GB of memory · for Macs with 48 GB or more, closer to the original",
-            "메모리 약 27.5 GB · 48 GB 이상 Mac용, 원본에 더 가까움",
-        ),
+        memory_gb: 27.5,
+        note: ("48 GB+ Macs, closer to the original", "48 GB 이상 Mac, 원본에 더 가까움"),
         bytes: 47_420_000_000,
         experts: 22_169_991_680,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
         label: "6-bit",
-        note: (
-            "about 31 GB of memory · for Macs with 48 GB or more, closest to the original",
-            "메모리 약 31 GB · 48 GB 이상 Mac용, 원본에 가장 가까움",
-        ),
+        memory_gb: 31.0,
+        note: ("48 GB+ Macs, closest to the original", "48 GB 이상 Mac, 원본에 가장 가까움"),
         bytes: 50_600_000_000,
         experts: 25_352_681_984,
     },
@@ -154,7 +150,7 @@ pub fn model_choices(selected: Option<&Path>) -> Value {
             // the chosen folder may be elsewhere (the older ~/models/<name>, or a folder picked by hand)
             let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| m.dir());
             let complete = has_model(&dir);
-            json!({"repo": m.repo, "label": m.label, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
+            json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
                    "downloaded": complete, "partial_bytes": if complete { 0 } else { dir_bytes(&dir) },
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
