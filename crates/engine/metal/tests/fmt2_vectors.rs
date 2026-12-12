@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use micrinf_engine_metal::{
-    codec::{Codec, RATE_BITS},
+    codec::{Codebook, Codec, RATE_BITS},
     engine::weights::{dequant_int8_row, EmbedTable},
     npy::{f16_to_f32, f32_to_f16, Npz},
     safetensors::SafeTensors,
@@ -35,7 +35,7 @@ fn segments_all_rates() {
         assert_eq!(shape, [4, n / 32]);
         let (_, states) = z.get::<u16>(&format!("seg_states_c{c}"), "'<u2'").unwrap();
         let (_, mul1) = z.get::<u16>(&format!("seg_values_c{c}"), "'<f2'").unwrap();
-        let codec = Codec::tail(c);
+        let codec = Codec::tail(c, Codebook::Mul1);
         for (si, seg) in words.chunks(n / 32).enumerate() {
             let st = codec.states(seg);
             for t in 0..128 {
@@ -77,7 +77,7 @@ fn full_vectors() {
     };
     let z = Npz::open(Path::new(&path)).unwrap();
     let (_, want) = z.get::<u16>("cb_raw", "'<f2'").unwrap();
-    let codec = Codec::tail(5);
+    let codec = Codec::tail(5, Codebook::Mul1);
     assert!((0..1u32 << 16).all(|s| codec.value(s) == want[s as usize]), "cb_raw");
     let mut ids = Vec::new();
     for n in z.names().filter(|n| n.starts_with("rec_") && n.matches('_').count() == 1) {
