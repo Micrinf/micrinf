@@ -566,11 +566,11 @@ impl Drop for LockedBytes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// the tests that count locked GPU bytes run one at a time
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// the tests that count locked GPU bytes or allocate GPU buffers that a lock may catch run one at a time
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn mode_parse() {

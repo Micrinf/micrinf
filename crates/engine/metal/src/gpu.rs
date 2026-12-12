@@ -756,6 +756,8 @@ mod tests {
     /// buffers of every long conversation, engine/tiered.rs). Needs a Metal device (8 MB, no kernels).
     #[test]
     fn last_handle_drop_releases_the_buffer() {
+        // not while mlock's tests count locked GPU bytes (their lock_pending would lock this buffer too)
+        let _g = crate::mlock::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = Gpu::new() else { return };
         if gpu.residency.is_none() {
             return;
