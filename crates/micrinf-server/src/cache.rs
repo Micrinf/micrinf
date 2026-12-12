@@ -746,11 +746,17 @@ impl StateCache {
     /// After a successful gen of prompt `ids` that produced `generated` (EOS included). `context` is the runner's
     /// reported live length, used as a consistency check.
     pub fn after_gen(&mut self, ids: &[u32], generated: &[u32], context: Option<usize>) {
+        self.after_gen_resumed(ids, generated, context, 0)
+    }
+
+    /// As `after_gen`, for a response the backend generated in two parts (the thinking budget, `crate::engine`): the
+    /// second continued live with `generated[..resumed]`, so snap is the state after that prefill.
+    pub fn after_gen_resumed(&mut self, ids: &[u32], generated: &[u32], context: Option<usize>, resumed: usize) {
         let mut live = ids.to_vec();
         if generated.len() > 1 {
             live.extend_from_slice(&generated[..generated.len() - 1]);
         }
-        self.snap = Some(ids.to_vec());
+        self.snap = Some(live[..ids.len() + resumed.min(generated.len().saturating_sub(1))].to_vec());
         if let Some(c) = context {
             if c != live.len() {
                 tracing::warn!("runner context {c} != tracked live length {}; live state marked unknown", live.len());

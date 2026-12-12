@@ -71,6 +71,8 @@ pub struct SessionConfig {
     pub script_penalty: f32,
     /// repetition guard (`--dry-multiplier` etc.)
     pub repeat: micrinf_server::backend::Repeat,
+    /// thinking budget per effort (`--think-budget`)
+    pub think_budgets: micrinf_server::sampling::ThinkBudgets,
     /// max new tokens per turn
     pub max_new: u32,
     /// runner KV capacity (prompt + output)
@@ -88,6 +90,7 @@ impl Default for SessionConfig {
             sampling: Default::default(),
             script_penalty: micrinf_server::sampling::SCRIPT_PENALTY,
             repeat: micrinf_server::sampling::REPEAT,
+            think_budgets: micrinf_server::sampling::THINK_BUDGETS,
             max_new: 32768,
             max_context: micrinf_server::brand::DEFAULT_MAX_CONTEXT,
             compact_at: 0.9,

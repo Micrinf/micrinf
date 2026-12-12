@@ -33,6 +33,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--max-context` | `65536` | Context size in tokens (see the table below). |
 | `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`. |
 | `--force-effort` | | One effort for every request. |
+| `--think-budget` | `low=2048,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
 | `--api-key` | | Require this key (`x-api-key` or `Authorization: Bearer`). |
 | `--model <dir>` | the downloaded model | Model directory (or `$MICRINF_MODEL`). |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | by mode | Server defaults when a request sets none. |

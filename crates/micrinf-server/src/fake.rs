@@ -9,7 +9,8 @@
 //!   * the prompt declares <tools>                      -> a Bash tool call (command "ls -la", timeout 5000);
 //!   * otherwise                                        -> "The user greets me.</think>Hello! How can I help?".
 //!
-//! With effort off (prompt ends in `<think></think>`) the reasoning part is cut off. The reply is tokenized in pieces
+//! With effort off (prompt ends in `<think></think>`) the reasoning part is cut off, as it is when the response so far
+//! already holds `</think>` (a continuation after the thinking budget, `crate::engine::ThinkBudget`). The reply is tokenized in pieces
 //! split at `~|~` (removed), which gives the non-canonical tokens a sampled reply may have (e.g. `wonder~|~ful`).
 //! Tokens the request bans (`Sampling::ban`) are left out. EOS (248046) is appended.
 //! A raw prompt (no chat template, `/v1/completions`) gets the `FAKE_REPLY<<...>>` text of the prompt or " world".
@@ -161,7 +162,7 @@ pub fn choose_reply(prompt: &str) -> String {
     } else {
         "The user greets me.</think>Hello! How can I help?".to_string()
     };
-    if prompt.ends_with("<think></think>") {
+    if prompt.ends_with("<think></think>") || prompt[gen_at..].contains("</think>") {
         if let Some(i) = reply.find("</think>") {
             reply = reply[i + "</think>".len()..].to_string();
         }

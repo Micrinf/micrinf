@@ -10,7 +10,8 @@
 //! | non-thinking | off | 0.7 | 0.8 | 20 | 0 |
 //!
 //! A value set explicitly (command line, chat command, request field) overrides the mode default; the others follow
-//! the effort of each request / turn.
+//! the effort of each request / turn. So does the thinking budget ([`THINK_BUDGETS`]: low 2048, high 16384, xhigh
+//! 32768 reasoning tokens).
 use serde_json::Value;
 
 /// Resolved sampling parameters (the seed is chosen per request).
@@ -44,6 +45,105 @@ pub const REPEAT: micrinf_engine::backend::Repeat =
 
 pub const MAX_DRY_ALLOWED_LENGTH: u32 = 64;
 pub const MAX_LOOP_STOP: u32 = 100;
+
+/// Thinking budget per effort (`--think-budget`): reasoning tokens after which the server ends the reasoning with
+/// Qwen's early-stop text and lets the model answer (`crate::engine::ThinkBudget`); 0 = unlimited. Against reasoning
+/// that loops for paragraphs (the repetition guard only catches short patterns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkBudgets {
+    pub low: u32,
+    pub high: u32,
+    pub xhigh: u32,
+}
+
+pub const THINK_BUDGETS: ThinkBudgets = ThinkBudgets { low: 2048, high: 16384, xhigh: 32768 };
+/// Tokens a thinking budget leaves for the answer within max_tokens ([`think_budget`]).
+pub const ANSWER_ROOM: u32 = 256;
+/// Smallest budget when max_tokens is short.
+pub const MIN_THINK_BUDGET: u32 = 128;
+
+impl Default for ThinkBudgets {
+    fn default() -> Self {
+        THINK_BUDGETS
+    }
+}
+
+impl ThinkBudgets {
+    /// The budget of a template effort (0: unlimited; `off` has no reasoning).
+    pub fn of(&self, effort: &str) -> u32 {
+        match effort {
+            "low" => self.low,
+            "high" => self.high,
+            "xhigh" => self.xhigh,
+            _ => 0,
+        }
+    }
+
+    /// `low=2048,high=16384,xhigh=32768`: the efforts given (API names medium / max accepted) replace these values;
+    /// a bare number sets every effort.
+    pub fn parse_over(mut self, s: &str) -> Result<ThinkBudgets, String> {
+        let num = |v: &str| v.trim().parse::<u32>().map_err(|_| format!("expected a token count, got {v:?}"));
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let Some((effort, n)) = part.split_once('=') else {
+                let n = num(part)?;
+                self = ThinkBudgets { low: n, high: n, xhigh: n };
+                continue;
+            };
+            let n = num(n)?;
+            match crate::server::parse_effort(effort) {
+                Some("low") => self.low = n,
+                Some("high") => self.high = n,
+                Some("xhigh") => self.xhigh = n,
+                _ => return Err(format!("expected low, high or xhigh before '=', got {effort:?}")),
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl std::fmt::Display for ThinkBudgets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "low={},high={},xhigh={}", self.low, self.high, self.xhigh)
+    }
+}
+
+/// The thinking budget of a request: its own value (`requested`, [`requested_think_budget`]), else its effort's
+/// (`default`); 0 = unlimited (None). The answer keeps room: when max_new < budget + [`ANSWER_ROOM`] the budget is
+/// max_new - [`ANSWER_ROOM`], at least [`MIN_THINK_BUDGET`] (None when even that does not end before max_new).
+pub fn think_budget(default: u32, requested: Option<u32>, max_new: u32) -> Option<u32> {
+    let b = requested.unwrap_or(default);
+    if b == 0 {
+        return None;
+    }
+    let b = if max_new < b.saturating_add(ANSWER_ROOM) {
+        max_new.saturating_sub(ANSWER_ROOM).max(MIN_THINK_BUDGET)
+    } else {
+        b
+    };
+    (b < max_new).then_some(b)
+}
+
+/// The thinking budget a request asks for: Anthropic `thinking.budget_tokens`, else `thinking_budget` or
+/// `chat_template_kwargs.thinking_budget` (OpenAI-style requests); 0 or negative = unlimited (Some(0)). None: not set.
+pub fn requested_think_budget(v: &Value) -> Result<Option<u32>, String> {
+    let (key, x) = match (
+        v.get("thinking").and_then(|t| t.get("budget_tokens")),
+        v.get("thinking_budget"),
+        v.get("chat_template_kwargs").and_then(|k| k.get("thinking_budget")),
+    ) {
+        (Some(x), _, _) => ("thinking.budget_tokens", x),
+        (None, Some(x), _) => ("thinking_budget", x),
+        (None, None, Some(x)) => ("chat_template_kwargs.thinking_budget", x),
+        (None, None, None) => return Ok(None),
+    };
+    match x {
+        Value::Null => Ok(None),
+        x => match x.as_i64() {
+            Some(n) => Ok(Some(n.clamp(0, u32::MAX as i64) as u32)),
+            None => Err(format!("{key}: must be an integer, got {x}")),
+        },
+    }
+}
 
 /// Checks the repetition guard values: multiplier 0..=5, base 1..=4, allowed length 1..=[`MAX_DRY_ALLOWED_LENGTH`],
 /// loop stop 0 (off) or 2..=[`MAX_LOOP_STOP`] (1 would end any response at once).
@@ -178,5 +278,34 @@ mod tests {
             openai_penalties(&json!({"frequency_penalty": 0.5, "repetition_penalty": 1.1, "min_p": 0.05})).unwrap();
         assert_eq!(ig.len(), 3);
         assert_eq!(openai_penalties(&json!({"repetition_penalty": 1.0})).unwrap(), (None, vec![]));
+    }
+
+    #[test]
+    fn think_budget_resolution() {
+        let b = THINK_BUDGETS;
+        // effort defaults; off has no reasoning
+        assert_eq!(think_budget(b.of("low"), None, 32768), Some(2048));
+        assert_eq!(think_budget(b.of("xhigh"), None, 64000), Some(32768));
+        assert_eq!(think_budget(b.of("off"), None, 32768), None);
+        // a request's value wins; 0 = unlimited
+        assert_eq!(think_budget(b.of("low"), Some(5000), 32768), Some(5000));
+        assert_eq!(think_budget(b.of("high"), Some(0), 32768), None);
+        // room for the answer within max_tokens
+        assert_eq!(think_budget(b.of("high"), None, 16384), Some(16128));
+        assert_eq!(think_budget(b.of("low"), None, 1000), Some(744));
+        assert_eq!(think_budget(b.of("low"), None, 300), Some(128));
+        assert_eq!(think_budget(b.of("low"), None, 100), None);
+        // request fields
+        let r = |v: Value| requested_think_budget(&v);
+        assert_eq!(r(json!({"thinking": {"type": "enabled", "budget_tokens": 4096}})), Ok(Some(4096)));
+        assert_eq!(r(json!({"thinking_budget": 512})), Ok(Some(512)));
+        assert_eq!(r(json!({"chat_template_kwargs": {"thinking_budget": -1}})), Ok(Some(0)));
+        assert_eq!(r(json!({"thinking": {"type": "adaptive"}})), Ok(None));
+        assert!(r(json!({"thinking_budget": "lots"})).is_err());
+        // --think-budget
+        assert_eq!(b.parse_over("low=4096,max=0").unwrap(), ThinkBudgets { low: 4096, high: 16384, xhigh: 0 });
+        assert_eq!(b.parse_over("0").unwrap().of("high"), 0);
+        assert_eq!(THINK_BUDGETS.parse_over(&ThinkBudgets { low: 1, high: 2, xhigh: 3 }.to_string()).unwrap().xhigh, 3);
+        assert!(b.parse_over("off=10").is_err() && b.parse_over("low=x").is_err());
     }
 }

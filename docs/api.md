@@ -119,6 +119,21 @@ chat). `serve --default-effort high` changes the default.
 Values in the request win; `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` set the server's own
 defaults, and `--force-sampling` ignores the request's values. Text completions default to temperature 0.2.
 
+### Thinking budget
+
+Each effort has a budget of thinking tokens: `low` 2048, `high` 16384, `xhigh` 32768. When the thinking reaches it,
+the server ends it with Qwen's own early-stop sentence ("Considering the limited time, I have to give the solution
+based on the thinking directly now.", shown as part of the thinking) and the model writes its answer. The answer ends
+as usual (no special stop reason); the server log has a `thinking budget reached` line.
+
+- A request can set its own budget: Anthropic `thinking.budget_tokens`, or `thinking_budget` (also inside
+  `chat_template_kwargs`) in OpenAI requests; 0 means no limit. An effort pinned by the server (`x-micrinf-effort`,
+  `--force-effort`, `--anthropic-effort`) brings its own budget instead.
+- The budget leaves 256 tokens of `max_tokens` for the answer (at least 128 tokens of thinking).
+- `serve --think-budget low=4096,high=0` changes the budgets (`0` alone: no limit for any effort); `micrinf chat`
+  takes the same option.
+- Requests with structured outputs (`response_format` / `output_format`) have no budget.
+
 ## Built-in guards (chat requests)
 
 - **System hints:** two short system messages ask for natural Korean without Chinese characters, kana or Hanja

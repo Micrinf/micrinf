@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.5 - unreleased
+
+- **Thinking budget:** thinking that runs too long (at effort low the model could circle in its thinking for
+  paragraphs) is ended with Qwen's early-stop sentence after 2048 / 16384 / 32768 tokens at effort low / high /
+  xhigh, and the model then answers. `--think-budget` changes the budgets; requests can set their own
+  (`thinking.budget_tokens`, `thinking_budget`). See [docs/api.md](docs/api.md#thinking-budget).
+
 ## 0.2.4 - 2026-12-12
 
 Linux (the CUDA engine) gets the RTX 3080 speed-ups; the server fix applies to every platform, the Mac included. The

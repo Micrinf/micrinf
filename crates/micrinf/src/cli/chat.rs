@@ -186,6 +186,7 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
         },
         script_penalty: a.script_penalty,
         repeat: a.repeat.get(),
+        think_budgets: a.repeat.think_budget,
         max_new: a.max_tokens,
         max_context,
         compact_at: a.compact_at,

@@ -448,6 +448,67 @@ async fn loop_stop_ends_a_looping_reply() {
     assert!(opts.as_array().unwrap().iter().any(|x| x == "dry=0/1.75/2"), "{opts}");
 }
 
+/// The thinking budget: a reasoning that reaches it is ended with Qwen's early-stop text (streamed as reasoning) and
+/// the model answers. The first generation stops at the budget (cancelled at a unit boundary), the second continues
+/// live with its last token and the early-stop text; the client sees one response with a normal stop. The budget
+/// comes from the effort (`--think-budget`) or the request (`thinking_budget`), also for requests decoded together.
+#[tokio::test]
+async fn thinking_budget_ends_a_long_reasoning() {
+    let long = format!("FAKE_REPLY<<{}</think>The answer is 42.>>", "Let me think again. ".repeat(100));
+    let s = Server::start("think", &["--think-budget", "low=64"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "3")]);
+    let c = client();
+    let body = json!({"model": "m", "max_tokens": 4000, "stream": true, "output_config": {"effort": "low"},
+                      "thinking": {"type": "adaptive"}, "messages": [{"role": "user", "content": long}]});
+    let (m, _, _) = stream(&s, &body).await;
+    let thinking = m["content"][0]["thinking"].as_str().unwrap();
+    assert!(thinking.trim_end().ends_with("based on the thinking directly now."), "{m}");
+    assert!((5..30).contains(&thinking.matches("think again").count()), "{m}");
+    assert_eq!(
+        (m["content"][1]["text"].as_str(), m["stop_reason"].as_str()),
+        (Some("The answer is 42."), Some("end_turn"))
+    );
+    let log = s.full_log();
+    let gens: Vec<&Value> = log.iter().filter(|c| c["cmd"] == "gen").collect();
+    let ends: Vec<&Value> = log.iter().filter(|c| c["cmd"] == "end").collect();
+    assert_eq!(
+        (gens.len(), ends[0]["reason"].as_str(), ends[1]["reason"].as_str()),
+        (2, Some("cancelled"), Some("eos"))
+    );
+    let (n1, forced) = (ends[0]["n_gen"].as_u64().unwrap(), gens[1]["n_ids"].as_u64().unwrap() - 1);
+    assert!((64..70).contains(&n1), "{log:?}");
+    assert_eq!(gens[1]["from"], "live");
+    assert_eq!(gens[1]["max_new"].as_u64().unwrap(), 4000 - n1 - forced);
+    // `</think>` was allowed once in the reasoning; banned in the answer
+    assert!(gens[1]["ban_once"].is_null() && gens[1]["ban"].as_array().unwrap().contains(&gens[0]["ban_once"]));
+    let n_gen = n1 + forced + ends[1]["n_gen"].as_u64().unwrap();
+    assert_eq!(m["usage"]["output_tokens"].as_u64().unwrap(), n_gen);
+    let st: Value = c.get(s.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((st["last"]["think_budget"].as_u64(), st["last"]["gen_tokens"].as_u64()), (Some(64), Some(n_gen)));
+    let lines = s.stderr.lock().unwrap().clone();
+    assert!(lines.iter().any(|l| l.contains("thinking budget reached") && l.contains("effort low")), "{lines:#?}");
+    // the prefix cache tracks both generations
+    assert!(!lines.iter().any(|l| l.contains("marked unknown")), "{lines:#?}");
+
+    // OpenAI: the request's budget over the effort's (high: 16384), two requests decoded together
+    let ob = json!({"model": "m", "reasoning_effort": "high", "thinking_budget": 40,
+                    "messages": [{"role": "user", "content": long}]});
+    let post = || async { c.post(s.url("/v1/chat/completions")).json(&ob).send().await.unwrap().json::<Value>().await };
+    let (a, b) = tokio::join!(post(), post());
+    for r in [a.unwrap(), b.unwrap()] {
+        let msg = &r["choices"][0]["message"];
+        assert!(msg["reasoning_content"].as_str().unwrap().trim_end().ends_with("directly now."), "{r}");
+        assert_eq!(
+            (msg["content"].as_str(), r["choices"][0]["finish_reason"].as_str()),
+            (Some("The answer is 42."), Some("stop"))
+        );
+    }
+    assert!(s.full_log().iter().any(|c| c["cmd"] == "merged"), "decoded together");
+    // without a budget the reasoning runs to its end
+    let ob = json!({"model": "m", "reasoning_effort": "high", "messages": [{"role": "user", "content": long}]});
+    let r: Value = c.post(s.url("/v1/chat/completions")).json(&ob).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["choices"][0]["message"]["reasoning_content"].as_str().unwrap().matches("think again").count(), 100);
+}
+
 #[tokio::test]
 async fn snap_reuse_slots_and_aux_requests() {
     // one sequence: aux requests make it save / load slots (with several they run on other sequences)
