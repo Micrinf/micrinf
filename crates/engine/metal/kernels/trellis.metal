@@ -90,6 +90,38 @@ inline uint trellis_win(const thread uint* wv, uint o) {
   if (sh > 16) v |= wv[w + 1] << (32 - sh);
   return v & 0xFFFFu;
 }
+// The routed experts' down-projection input of one pair, by one simdgroup: v = H (sdn * h) over 512 values
+// (unnormalized Hadamard with the butterflies in increasing span, every add / subtract as the threadgroup version did:
+// bit-identical); lane l holds values 16 l .. 16 l + 15 (spans 1-8 in registers, 16-256 across lanes); written as fp16
+// pairs to hs[(i / 64) * 65 + i % 64].
+template <typename PH, typename PS> inline void had512_sg(PH h, PS sdn, threadgroup half2* hs, uint lane) {
+  float v[16];
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < 16; ++j) v[j] = float(half(float(h[lane * 16 + j]) * float(sdn[lane * 16 + j])));
+  _Pragma("clang loop unroll(full)")
+  for (uint len = 1; len < 16; len <<= 1)
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 16; ++j)
+      if ((j & len) == 0) {
+        float a = v[j], b = v[j + len];
+        v[j] = a + b;
+        v[j + len] = a - b;
+      }
+  _Pragma("clang loop unroll(full)")
+  for (uint m = 1; m < 32; m <<= 1) {
+    const bool up = (lane & m) != 0;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 16; ++j) {
+      float o = simd_shuffle_xor(v[j], ushort(m));
+      v[j] = up ? o - v[j] : v[j] + o;
+    }
+  }
+  _Pragma("clang loop unroll(full)")
+  for (uint q = 0; q < 8; ++q) {
+    uint i = lane * 8 + q;
+    hs[(i / 64) * 65 + i % 64] = half2(half(v[2 * q]), half(v[2 * q + 1]));
+  }
+}
 // dot of one 128-value segment of codec C (word stride S) with xs (64 half2), MLX-free trellis arithmetic: per block of
 // 8 values an fp16 accumulator, then summed into float in block order. The stream is walked in groups of whole words
 // (C::GB blocks in C::WPG words, e.g. 4 bits: 1 word = 1 block; 6: 3 words = 2 blocks; 3: 3 words = 4 blocks; 2: 1
@@ -257,19 +289,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     }
     return;
   }
-  threadgroup float fv[I];
   threadgroup half2 hs[4 * SEG];
-  for (uint i = tid; i < I; i += 256) fv[i] = float(h[k * I + i]);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = tid; i < I; i += 256) fv[i] = float(half(fv[i] * float(sdn[i])));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint len = 1; len < I; len <<= 1) {
-    uint i = (tid / len) * (2 * len) + tid % len;
-    float a = fv[i], b = fv[i + len];
-    fv[i] = a + b; fv[i + len] = a - b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  for (uint i = tid; i < I / 2; i += 256) hs[(i / 64) * SEG + i % 64] = half2(half(fv[2 * i]), half(fv[2 * i + 1]));
+  if (sg == 0) had512_sg(h + k * I, sdn, hs, lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint pass = 0; pass < RB; ++pass) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
@@ -369,23 +390,9 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     }
     return;
   }
-  threadgroup float fv[I];
   threadgroup half2 hs[2 * 4 * SEG];
-  for (uint m = 0; m < nm; ++m) {
-    const uint pm = m == 0 ? p : uint(p1);
-    for (uint i = tid; i < I; i += 256) fv[i] = float(h[pm * I + i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < I; i += 256) fv[i] = float(half(fv[i] * float(sdn[i])));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint len = 1; len < I; len <<= 1) {
-      uint i = (tid / len) * (2 * len) + tid % len;
-      float a = fv[i], b = fv[i + len];
-      fv[i] = a + b; fv[i + len] = a - b;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint i = tid; i < I / 2; i += 256) hs[m * 4 * SEG + (i / 64) * SEG + i % 64] = half2(half(fv[2 * i]), half(fv[2 * i + 1]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  if (sg < nm) had512_sg(h + (sg == 0 ? p : uint(p1)) * I, sdn, hs + sg * 4 * SEG, lane);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint pass = 0; pass < RB; ++pass) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
     uint r = g / 4, s = g % 4;
@@ -481,23 +488,9 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
     }
     return;
   }
-  threadgroup float fv[I];
   threadgroup half2 hs[4 * 4 * SEG];
-  for (uint m = 0; m < nm; ++m) {
-    const uint pmm = pm[m];
-    for (uint i = tid; i < I; i += 256) fv[i] = float(h[pmm * I + i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < I; i += 256) fv[i] = float(half(fv[i] * float(sdn[i])));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint len = 1; len < I; len <<= 1) {
-      uint i = (tid / len) * (2 * len) + tid % len;
-      float a = fv[i], b = fv[i + len];
-      fv[i] = a + b; fv[i + len] = a - b;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint i = tid; i < I / 2; i += 256) hs[m * 4 * SEG + (i / 64) * SEG + i % 64] = half2(half(fv[2 * i]), half(fv[2 * i + 1]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  if (sg < nm) had512_sg(h + pm[sg] * I, sdn, hs + sg * 4 * SEG, lane);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint pass = 0; pass < RB; ++pass) {
     uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
     uint r = g / 4, s = g % 4;
