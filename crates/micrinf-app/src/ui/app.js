@@ -1378,11 +1378,47 @@ function autosize() {
   input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.4) + 'px';
 }
 
+// Up / Down in the input walk back through the requests sent before (this chat's, then the ones sent from this
+// window in other chats), like a shell history; Down past the newest brings back what was being typed.
+const sentLog = [];
+let recall = null; // {list, i, draft} while walking
+function recallList() {
+  const list = [];
+  const add = (t) => { if (t && t.trim()) { const k = list.indexOf(t); if (k >= 0) list.splice(k, 1); list.push(t); } };
+  sentLog.forEach(add);
+  (S.history || []).forEach((m) => { if (m.role === 'user' && !m.summary && typeof m.content === 'string') add(m.content); });
+  S.queue.forEach(add);
+  return list;
+}
+function recallStep(dir) {
+  if (!recall) {
+    if (dir > 0) return false;
+    const list = recallList();
+    if (!list.length) return false;
+    recall = { list, i: list.length, draft: input.value };
+  }
+  const i = recall.i + dir;
+  if (i < 0) return true;
+  if (i >= recall.list.length) {
+    input.value = recall.draft;
+    recall = null;
+  } else {
+    recall.i = i;
+    input.value = recall.list[i];
+  }
+  const end = input.value.length;
+  input.setSelectionRange(end, end);
+  autosize();
+  return true;
+}
+
 function submit() {
   S.lastSubmit = performance.now();
   const text = input.value.replace(/\s+$/, '');
   input.value = '';
+  recall = null;
   autosize();
+  if (text.trim()) { const k = sentLog.indexOf(text); if (k >= 0) sentLog.splice(k, 1); sentLog.push(text); }
   if (!text.trim()) {
     if (S.paused) { S.paused = false; pump(); } // Enter on an empty input resumes a paused queue
     return;
@@ -1418,6 +1454,12 @@ input.addEventListener('keydown', (e) => {
   } else if (e.key === 'Backspace' && !input.value && S.queue.length && (e.metaKey || e.ctrlKey)) {
     S.queue.pop();
     renderQueue();
+  } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
+    !e.isComposing && !composing && input.selectionStart === input.selectionEnd) {
+    // only from the first line (Up) / the last line (Down), so moving the caret in a long text still works
+    const up = e.key === 'ArrowUp', v = input.value, at = input.selectionStart;
+    const edge = up ? !v.slice(0, at).includes('\n') : !v.slice(at).includes('\n');
+    if (edge && recallStep(up ? -1 : 1)) e.preventDefault();
   }
 });
 input.addEventListener('beforeinput', (e) => {
@@ -1429,7 +1471,7 @@ input.addEventListener('beforeinput', (e) => {
   }
 });
 input.addEventListener('keyup', (e) => { if (e.key === 'Enter') enterShift = false; });
-input.addEventListener('input', autosize);
+input.addEventListener('input', () => { recall = null; autosize(); });
 
 // ---------------------------------------------------------------- saved chats (History)
 
