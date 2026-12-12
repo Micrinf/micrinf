@@ -383,7 +383,8 @@ impl Files {
             experts: size("d4p-rows4/experts.bin", published.experts),
             dense: size("dense-remote.safetensors", 3_277_197_792),
             lm4: size("lm_head-q4.bin", 161_141_248),
-            mtp: size("mtp/mtp-int8.safetensors", 887_341_795),
+            // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
+            mtp: size("mtp/mtp-int8.safetensors", 887_341_795) + size("mtp/experts/experts.bin", 0),
             ngram: {
                 // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
                 let t = match model {
