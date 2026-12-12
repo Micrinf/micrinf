@@ -489,7 +489,7 @@ impl GemmCfg {
         GemmCfg { bm, wm }
     }
     /// MLX's tile for M > 16 (affine_qmm_t_nax bm 64 bn 64 wm 4 wn 1), the fastest measured on the M5 for every
-    /// prefill shape (tests/prefill_gemm.rs).
+    /// prefill shape.
     pub fn pick(_k: usize, _n: usize) -> Self {
         GemmCfg::new(64, 4)
     }

@@ -84,7 +84,8 @@ fn three_turns_reuse_the_prefix() {
     assert_eq!(a1.role, Role::Assistant);
     assert_eq!(a1.reasoning, "I will show a snippet.");
     assert_eq!(a1.content(), "Here:\n\n```rust\nfn main() {}\n```");
-    assert!(a1.thinking_tokens > 0);
+    assert_eq!(a1.thinking_tokens, f.session.tokenizer().encode("I will show a snippet.</think>").unwrap().len());
+    assert!(!a1.interrupted && !a1.truncated && a1.in_history);
     assert_eq!((s1.base.as_str(), s1.reused, s1.sent), ("reset", 0, s1.prompt_tokens));
     assert!(s1.gen_tokens > 5 && s1.context == s1.prompt_tokens + s1.gen_tokens - 1);
 
@@ -94,6 +95,15 @@ fn three_turns_reuse_the_prefix() {
     assert_eq!((s2.base.as_str(), s2.reused), ("live", s1.context));
     assert_eq!(s2.sent, s2.prompt_tokens - s1.context);
     assert!(s2.sent < 20, "sent {} of {}", s2.sent, s2.prompt_tokens);
+    let (prompt, in_thinking) = f.session.render_prompt().unwrap();
+    assert!(in_thinking);
+    assert!(prompt.starts_with(
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+    ));
+    assert!(prompt.contains("<|im_start|>assistant\n<think>I will show a snippet.</think>Here:"));
+    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+    assert_eq!(f.session.context_used, s2.context);
+    assert_eq!(f.session.history_stats.len(), 2);
 
     // turn 3: again only the remainder
     let (s3, _) = f.turn("Thanks! FAKE_REPLY<<Wrap up.</think>You're welcome.>>");
@@ -164,6 +174,9 @@ fn interrupt_cancels_then_reuses_the_prefix() {
     let mut f = Fake::start("interrupt", &["MICRINF_FAKE_TOKEN_DELAY_MS=15"], thinking());
     let long = format!("FAKE_REPLY<<{}</think>{}>>", "reason ".repeat(10), "answer ".repeat(40));
     f.session.submit(&long).unwrap();
+    assert!(f.session.is_busy());
+    assert!(f.session.submit("second").unwrap_err().contains("Ctrl+C"));
+    assert!(f.session.reset().is_err());
     // runner is still loading: the prompt is queued
     loop {
         let evs = f.session.wait();
@@ -174,11 +187,14 @@ fn interrupt_cancels_then_reuses_the_prefix() {
     assert!(f.session.can_cancel());
     let t0 = std::time::Instant::now();
     assert!(f.session.interrupt());
+    assert!(!f.session.interrupt());
     assert!(f.session.is_busy() && f.session.is_finishing());
-    assert!(f.session.submit("too early").is_err());
+    assert!(f.session.submit("too early").unwrap_err().contains("finishing"));
     let shown = f.session.messages[1].content();
     let evs = f.session.wait_turn();
     let Some(SessionEvent::Finished { stats, interrupted: true, .. }) = evs.last() else { panic!("{evs:?}") };
+    // no more output after the interrupt
+    assert!(!evs.iter().any(|e| matches!(e, SessionEvent::Text(_) | SessionEvent::Thinking(_))));
     // the backend stopped right away (the rest of the reply would take ~0.5 s more)
     assert!(
         t0.elapsed().as_secs_f64() < 0.2 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 }),
@@ -195,6 +211,7 @@ fn interrupt_cancels_then_reuses_the_prefix() {
     assert!(stats.gen_tokens < full - 10, "{} of {full}", stats.gen_tokens);
     assert_eq!(f.session.messages[1].content(), shown);
     assert!(shown.len() < "answer ".repeat(40).trim().len());
+    assert!(f.session.messages[1].interrupted && f.session.messages[1].in_history);
 
     // next turn: the shown part of the reply stays in the history; the cached prefix is reused (snap = the
     // interrupted prompt, or live if the reply re-renders exactly as generated)
@@ -202,6 +219,7 @@ fn interrupt_cancels_then_reuses_the_prefix() {
     assert!(matches!(s2.base.as_str(), "snap" | "live"), "{s2:?}");
     assert!(s2.reused >= stats.prompt_tokens, "{s2:?}");
     assert_eq!(f.session.messages[3].content(), "Hello! How can I help?");
+    assert!(f.session.render_prompt().unwrap().0.contains(&format!("{}<|im_end|>", shown.trim())));
 }
 
 #[test]
