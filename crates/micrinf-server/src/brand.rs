@@ -34,6 +34,19 @@ pub const MODELS: &[(&str, &str)] = &[
         "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac",
         "4-bit experts: about 44 GB on disk, about 23.5 GB of memory at 64K, slightly closer to the original",
     ),
+    ("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac", "3-bit experts: about 32 GB on disk, about 18 GB of memory at 64K"),
+    (
+        "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
+        "2.5-bit experts: about 30 GB on disk, about 15.5 GB of memory at 64K, the smallest",
+    ),
+    (
+        "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
+        "5.2-bit experts: about 47 GB on disk, about 27.5 GB of memory at 64K (48 GB Macs and up)",
+    ),
+    (
+        "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
+        "6-bit experts: about 51 GB on disk, about 31 GB of memory at 64K (48 GB Macs and up)",
+    ),
 ];
 #[cfg(not(target_os = "macos"))]
 pub const MODELS: &[(&str, &str)] = &[(MODEL_REPO, "3.8-bit experts (default): about 43 GB on disk")];

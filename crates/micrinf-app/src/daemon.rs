@@ -62,6 +62,43 @@ pub const MODELS: &[Model] = &[
         bytes: 43_530_000_000,
         experts: 18_274_793_984,
     },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac",
+        label: "3-bit",
+        note: (
+            "about 18 GB of memory · smaller, more room for long context",
+            "메모리 약 18 GB · 더 작음, 긴 문맥에 여유",
+        ),
+        bytes: 32_260_000_000,
+        experts: 12_499_991_040,
+    },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
+        label: "2.5-bit",
+        note: ("about 15.5 GB of memory · the smallest", "메모리 약 15.5 GB · 가장 작음"),
+        bytes: 29_760_000_000,
+        experts: 9_999_989_248,
+    },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
+        label: "5.2-bit",
+        note: (
+            "about 27.5 GB of memory · for Macs with 48 GB or more, closer to the original",
+            "메모리 약 27.5 GB · 48 GB 이상 Mac용, 원본에 더 가까움",
+        ),
+        bytes: 47_420_000_000,
+        experts: 22_169_991_680,
+    },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
+        label: "6-bit",
+        note: (
+            "about 31 GB of memory · for Macs with 48 GB or more, closest to the original",
+            "메모리 약 31 GB · 48 GB 이상 Mac용, 원본에 가장 가까움",
+        ),
+        bytes: 50_600_000_000,
+        experts: 25_352_681_984,
+    },
 ];
 
 impl Model {
