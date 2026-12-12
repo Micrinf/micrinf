@@ -28,7 +28,7 @@ pub struct ChatArgs {
     #[arg(long, default_value = "auto")]
     pub engine: String,
     /// Same as --engine fake
-    #[arg(long, alias = "fake-runner")]
+    #[arg(long)]
     pub fake: bool,
     /// Attach to the server at this URL (e.g. http://127.0.0.1:8484) instead of the one in the state file
     #[cfg_attr(not(target_os = "macos"), doc = " (Linux: default $MICRINF_SERVER)")]
@@ -90,7 +90,7 @@ pub struct ChatArgs {
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
     )]
-    #[arg(long, alias = "capacity", default_value_t = model::MAX_CONTEXT_ARG)]
+    #[arg(long, default_value_t = model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format of an in-process engine or of a server started here: int8 (half the memory per token) or f16
     /// (bit-identical to the reference)

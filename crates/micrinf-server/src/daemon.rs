@@ -1,7 +1,6 @@
 //! The resident server as a background daemon: state file, start (detached), stop, status.
 //!
-//! State directory (`--state-dir`, `$MICRINF_STATE_DIR`, default the home directory `$MICRINF_HOME` or `~/.micrinf`;
-//! a server started in the former default `~/.cache/micrinf` is still found):
+//! State directory (`--state-dir`, `$MICRINF_STATE_DIR`, default the home directory `$MICRINF_HOME` or `~/.micrinf`):
 //!   * `server.json` - written by `serve` once it listens: pid, url, model, engine (0600: may hold the API key);
 //!     removed when it exits;
 //!   * `server.log`  - stdout / stderr of a daemon started in the background;
@@ -259,12 +258,7 @@ pub fn find_running(dir: &Path) -> Option<Running> {
     if let Some(url) = mode().url() {
         return find_env(url);
     }
-    find_in(dir).or_else(|| {
-        // the former default state directory, when the default is used
-        (dir == home_dir())
-            .then(|| user_home().join(".cache").join(brand::LEGACY_STATE_DIR_NAME))
-            .and_then(|d| find_in(&d))
-    })
+    find_in(dir)
 }
 
 fn find_in(dir: &Path) -> Option<Running> {

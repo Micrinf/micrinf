@@ -6,6 +6,9 @@
   paragraphs) is ended with Qwen's early-stop sentence after 2048 / 16384 / 32768 tokens at effort low / high /
   xhigh, and the model then answers. `--think-budget` changes the budgets; requests can set their own
   (`thinking.budget_tokens`, `thinking_budget`). See [docs/api.md](docs/api.md#thinking-budget).
+- **Removed:** the option aliases `--fake-runner` and `--capacity` (use `--fake` and `--max-context`), and the
+  fallbacks for files of builds before 0.1.0 (state in `~/.cache/micrinf`, app settings in
+  `~/Library/Application Support/Micrinf`, a model in `~/models`, the old 8080 default port).
 
 ## 0.2.4 - 2026-12-12
 

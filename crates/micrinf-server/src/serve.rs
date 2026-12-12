@@ -38,7 +38,7 @@ pub struct ServeArgs {
     #[arg(long, default_value = "metal")]
     pub engine: String,
     /// Same as --engine fake
-    #[arg(long, alias = "fake-runner")]
+    #[arg(long)]
     pub fake: bool,
     /// MTP speculative decoding: draft tokens per cycle (0 = off; greedy output is identical either way)
     #[arg(long, default_value_t = micrinf_engine::engine::DEFAULT_MTP)]
@@ -95,7 +95,7 @@ pub struct ServeArgs {
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
     )]
-    #[arg(long, alias = "capacity", default_value_t = crate::model::MAX_CONTEXT_ARG)]
+    #[arg(long, default_value_t = crate::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]

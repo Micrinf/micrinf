@@ -11,8 +11,6 @@ pub const HOME_ENV: &str = "MICRINF_HOME";
 /// Linux: environment variable for the models directory (default `<home>/models`)
 #[cfg(not(target_os = "macos"))]
 pub const MODELS_DIR_ENV: &str = "MICRINF_MODELS_DIR";
-/// The former state directory under ~/.cache (a server started there is still found).
-pub const LEGACY_STATE_DIR_NAME: &str = "micrinf";
 /// Environment variable that overrides the state directory.
 pub const STATE_DIR_ENV: &str = "MICRINF_STATE_DIR";
 /// The model: its Hugging Face repository (`micrinf download`) and its directory under `<home>/models/`.

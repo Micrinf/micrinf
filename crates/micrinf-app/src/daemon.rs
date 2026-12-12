@@ -139,7 +139,7 @@ pub fn model_choices(selected: Option<&Path>) -> Value {
         .iter()
         .map(|m| {
             let is = chosen.is_some_and(|c| c.repo == m.repo);
-            // the chosen folder may be elsewhere (the older ~/models/<name>, or a folder picked by hand)
+            // the chosen folder may be elsewhere (a folder picked by hand)
             let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| m.dir());
             let complete = has_model(&dir);
             json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
@@ -158,33 +158,20 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
     })
 }
 
-/// The CLI's state directory (server.json, server.log): `$MICRINF_STATE_DIR`, else Micrinf's home; a server
-/// started by an older CLI (state in `~/.cache/micrinf`) is still found when its files there are newer.
+/// The CLI's state directory (server.json, server.log): `$MICRINF_STATE_DIR`, else Micrinf's home.
 pub fn state_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os(STATE_DIR_ENV).filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
+    match std::env::var_os(STATE_DIR_ENV).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => micrinf_home(),
     }
-    let candidates = [micrinf_home(), home().join(".cache").join("micrinf")];
-    let newest = |d: &PathBuf| {
-        ["server.json", "server.log"]
-            .iter()
-            .filter_map(|f| std::fs::metadata(d.join(f)).and_then(|m| m.modified()).ok())
-            .max()
-    };
-    candidates
-        .iter()
-        .filter_map(|d| newest(d).map(|t| (t, d)))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, d)| d.clone())
-        .unwrap_or_else(|| candidates[0].clone())
 }
 
-/// The model directory: the app setting, else `$MICRINF_MODEL`, else `~/.micrinf/models/<model>` or the older
-/// `~/models/<model>` if they hold a complete model ([`has_model`]; a half-done download is offered to resume instead).
+/// The model directory: the app setting, else `$MICRINF_MODEL`, else `~/.micrinf/models/<model>` if it holds a
+/// complete model ([`has_model`]; a half-done download is offered to resume instead).
 pub fn model_dir() -> Option<PathBuf> {
     let set = crate::settings::load().model_dir.filter(|d| !d.is_empty()).map(PathBuf::from);
     let env = std::env::var_os(MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let guess = [default_model_dir(), home().join("models").join(MODELS[0].name())].into_iter().find(|p| has_model(p));
+    let guess = Some(default_model_dir()).filter(|p| has_model(p));
     set.filter(|p| p.is_dir()).or(env).or(guess)
 }
 

@@ -756,7 +756,7 @@ impl App {
     /// after the page asked).
     fn select_model(self: &Arc<Self>, repo: &str, restart: bool) {
         let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
-        // where it is: the folder in use when it is this model (e.g. the older ~/models/<name>), else ~/.micrinf/models
+        // where it is: the folder in use when it is this model (e.g. one picked by hand), else ~/.micrinf/models
         let current =
             settings::load().model_dir.filter(|d| !d.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
         let dir =

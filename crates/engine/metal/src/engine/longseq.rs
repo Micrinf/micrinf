@@ -44,9 +44,6 @@ pub struct LongOpts {
     pub workers: usize,
     /// free disk space to keep (bytes)
     pub min_free: u64,
-    /// read the pages a step wanted while the NEXT step runs (published for the one after it) instead of before it
-    /// (`MICRINF_LONG_OVERLAP=1`)
-    pub overlap: bool,
 }
 
 impl LongOpts {
@@ -58,7 +55,6 @@ impl LongOpts {
             pf_rows: if lcap > 524_288 { 1024 } else { 2048 },
             workers: 16,
             min_free: 3 << 30,
-            overlap: std::env::var("MICRINF_LONG_OVERLAP").is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -129,8 +125,6 @@ pub struct LongSeq {
     fill: bool,
     /// decode steps wrote rows of the current (incomplete) page that the file does not have yet
     tail_dirty: bool,
-    /// overlap mode: (layer, page, slot) reserved after a step, read during the next one, mapped after it
-    pending: Vec<(usize, usize, usize)>,
     pub stats: LongStats,
 }
 
@@ -299,8 +293,7 @@ impl LongSeq {
                         }
                         for q in 0..4 {
                             // SAFETY: slot rows of the pool buffer (bounds checked by slot_piece); jobs name distinct
-                            // slots (one page per slot, duplicates removed), so the threads write disjoint ranges; the GPU is idle, or (overlap mode, during a
-                            // step) the slot is in no page-table entry of the running step, so the GPU does not read it
+                            // slots (one page per slot, duplicates removed), so the threads write disjoint ranges; the GPU is idle
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
                                     buf[q * self.piece..].as_ptr(),
@@ -585,7 +578,6 @@ impl Engine {
             cold: true,
             fill: false,
             tail_dirty: false,
-            pending: Vec::new(),
             stats: LongStats::default(),
             o: LongOpts { lcap, ..o },
         });
@@ -738,7 +730,6 @@ impl Engine {
             }
         }
         ls.fill = true;
-        ls.pending.clear();
         // the pool buffers are gone: slot_piece refuses every slot until long_pool_back
         ls.pool_len = 0;
         Ok(())
@@ -976,15 +967,6 @@ impl Engine {
             self.restore_state(&cp, None)?;
             let ls = self.long.as_mut().unwrap();
             ls.cold = false; // (restore_state marks it cold)
-                             // overlap mode: what the probe wanted must be resident for the first real step (the answer's first
-                             // tokens are where the document is read: tested, a probe whose pages arrive one step late is no probe)
-            let pending = std::mem::take(&mut ls.pending);
-            ls.read_pages(&pending)?;
-            for &(l, pg, s) in &pending {
-                if ls.page_of[l][s] == pg as i32 {
-                    ls.set_map(l, pg, s as i32);
-                }
-            }
         }
         self.long_step_inner(token)
     }
@@ -1010,24 +992,13 @@ impl Engine {
             // write-back of the page completed by the previous step, overlapping this step's GPU work
             let wb = (pos > 0 && pos.is_multiple_of(p) && pos / p > ls.on_ssd).then(|| pos / p - 1);
             let mut wr = Ok(());
-            let mut rd = Ok(());
-            let pending = std::mem::take(&mut ls.pending);
             let lsr = &ls;
             let st = self.step_tiered(token, wrow, &mut || {
                 if let Some(pg) = wb {
                     wr = lsr.write_page(pg);
                 }
-                // overlap mode: the slots reserved after the previous step are not in this step's table
-                rd = lsr.read_pages(&pending);
             })?;
             wr?;
-            rd?;
-            for &(l, pg, s) in &pending {
-                if ls.page_of[l][s] == pg as i32 {
-                    ls.set_map(l, pg, s as i32);
-                }
-            }
-            ls.stats.loads += pending.len() as u64; // (read while the GPU ran: no time on the critical path)
             if let Some(pg) = wb {
                 ls.on_ssd = ls.on_ssd.max(pg + 1);
                 ls.stats.written_pages += 1;
@@ -1068,17 +1039,6 @@ impl Engine {
                     if pg >= ls.on_ssd {
                         continue; // newest page: pinned, already resident
                     }
-                    if ls.o.overlap && !ls.recent(pg, npos) {
-                        // reserve a slot now (evicted from the table), read it during the next step
-                        if ls.slot_of[l][pg] == -1 {
-                            let s = ls.take_slot(l, npos)?;
-                            ls.page_of[l][s] = pg as i32;
-                            ls.rbit[l][s] = true;
-                            ls.slot_of[l][pg] = -2; // pending (the GPU table keeps -1)
-                            ls.pending.push((l, pg, s));
-                        }
-                        continue;
-                    }
                     let (s, new) = ls.map(l, pg, npos)?;
                     if new {
                         jobs.push((l, pg, s));
@@ -1090,9 +1050,6 @@ impl Engine {
             }
             // a slot loaded and then given to another page in the same pass: only its final page is read
             let jobs = final_jobs(jobs, &ls.page_of);
-            let lsp = &mut ls.pending;
-            let po = &ls.page_of;
-            lsp.retain(|&(l, pg, s)| po[l][s] == pg as i32);
             ls.read_pages(&jobs)?;
             ls.stats.loads += jobs.len() as u64;
             ls.stats.load_s += tl.elapsed().as_secs_f64();
@@ -1237,15 +1194,6 @@ impl Engine {
         self.restore_state(&cp, None)?;
         // restore_state lowered on_ssd to pos / p: the saved value is the same or lower
         Ok(pos)
-    }
-}
-
-impl Engine {
-    /// Overlapped page reads on / off for the long sequence (see [`LongOpts::overlap`]).
-    pub fn long_set_overlap(&mut self, on: bool) {
-        if let Some(l) = self.long.as_mut() {
-            l.o.overlap = on;
-        }
     }
 }
 

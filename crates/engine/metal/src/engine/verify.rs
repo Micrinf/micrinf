@@ -119,10 +119,6 @@ pub(crate) struct Verify {
     mlast: Vec<Option<(usize, usize)>>,
     /// embedding rows read for merged passes and their MTP head pass (token -> fp16 row)
     memb: std::sync::RwLock<HashMap<u32, Box<[u16]>>>,
-    /// GPU time of the last merged pass
-    mgpu_s: f64,
-    mhost_s: f64,
-    mhost_in_s: f64,
     /// a merged pass is being recorded (engine/multi.rs): the multi-row kernels for up to MMAX rows (kMQmv with half
     /// inputs for the INT8 linears and the 4-bit lm_head, kMGemvM, the split-K kernels with the weights converted
     /// once, in 4-row chunks, routed experts per sequence)
@@ -369,9 +365,6 @@ impl Engine {
             mpend: Vec::new(),
             mlast: Vec::new(),
             memb: Default::default(),
-            mgpu_s: 0.0,
-            mhost_s: 0.0,
-            mhost_in_s: 0.0,
             merged: std::cell::Cell::new(false),
             mgrp: Default::default(),
             mq_built: false,
