@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(labels, ["2.5-bit", "3-bit", "3.8-bit", "5.2-bit", "6-bit"]);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(labels, ["3.8-bit"]);
-        assert_eq!(known(Path::new("/x/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).map(|m| m.label), Some("3.8-bit"));
+        assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
         {
