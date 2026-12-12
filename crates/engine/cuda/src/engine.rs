@@ -301,6 +301,11 @@ struct Act {
     idx: DevBuf,
     w: DevBuf,
     xr: DevBuf,
+    /// expert_tc: INT8 B fragments of xr (per row) / of the down activations (per routed pair), with (1 / S, sum q)
+    xq: DevBuf,
+    xs: DevBuf,
+    aq: DevBuf,
+    aqs: DevBuf,
     gu: DevBuf,
     y: DevBuf,
     sgu: DevBuf,
@@ -432,6 +437,9 @@ pub struct Engine {
     pf: Option<prefill::Pf>,
     /// Offload strategy state (None: every record resident)
     off: Option<Off>,
+    /// Routed experts on the INT8 tensor cores (exp_gate_up_tc / exp_down_tc): many-SM GPUs (Resident) unless
+    /// MICRINF_EXPERT_TC=0; MICRINF_EXPERT_TC=1 forces it on any SM 8.0+ GPU.
+    expert_tc: bool,
     /// elastic KV cache (VMM-backed up to `tokens`)
     kv_el: Option<KvElastic>,
     /// load-time decisions (policy.rs)
@@ -969,6 +977,10 @@ impl Engine {
             idx: DevBuf::zeroed(BM * 8 * 4)?,
             w: f16b(BM * 8)?,
             xr: f16b(BM * H)?,
+            xq: DevBuf::zeroed(BM * 4096 * 4)?,
+            xs: DevBuf::zeroed(BM * 8)?,
+            aq: DevBuf::zeroed(BM * 8 * 1024 * 4)?,
+            aqs: DevBuf::zeroed(BM * 8 * 8)?,
             gu: DevBuf::zeroed(BM * 8 * 1024 * 4)?,
             y: f16b(BM * 8 * H)?,
             sgu: f16b(BM * 1024)?,
@@ -1110,7 +1122,14 @@ impl Engine {
             swap: swap::SwapState::new(o.cache_dir.as_deref(), model_id),
             kvp: None,
             kv_cap: cap,
+            expert_tc: false,
         };
+        e.expert_tc = e.cuda.sm.0 >= 8
+            && match std::env::var("MICRINF_EXPERT_TC").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => e.many_sm(),
+            };
         e.init_lm4(o)?;
         // offload (10 GB class GPUs): smaller prefill chunks and no FP16 weight copies (prefill dequantizes per GEMM)
         let rows = match std::env::var("MICRINF_PREFILL_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -2477,6 +2496,8 @@ impl Engine {
             (Some(o), Some(_)) => (o.shared.src(), o.shared.dst(), o.shared.cpu()),
             _ => (0, 0, 0),
         };
+        // INT8 tensor-core experts (resident records only: no offload sources)
+        let tc = self.expert_tc && src == 0;
         let routed = || -> Result<()> {
             // router logits (rows 0..256) and the shared expert gate sigmoid (row 256) in one GEMV
             self.gemv(&m.router, a.mixed.ptr, a.rl.ptr, Some(256), n, H, 260)?;
@@ -2516,22 +2537,33 @@ impl Engine {
                 self.k("off_plan", [1, 1, 1], [32, 1, 1], 0, &p)?;
             }
             let (rec, fmt) = (m.ex.rec_ptr(), m.ex.fmt_ptr());
-            let p = ExpAP { rec, fmt, idx: a.idx.ptr, x: a.mixed.ptr, xr: a.xr.ptr, gu: a.gu.ptr, src, dst, cpu };
-            self.k("exp_gate_up", [32, 8 * nu, 1], [256, 1, 1], 0, &p)?;
+            if tc {
+                let p = ExpATcP { rec, fmt, idx: a.idx.ptr, x: a.mixed.ptr, xq: a.xq.ptr, xs: a.xs.ptr, gu: a.gu.ptr };
+                self.k("exp_gate_up_tc", [64, 8 * nu, 1], [128, 1, 1], 0, &p)?;
+            } else {
+                let p = ExpAP { rec, fmt, idx: a.idx.ptr, x: a.mixed.ptr, xr: a.xr.ptr, gu: a.gu.ptr, src, dst, cpu };
+                self.k("exp_gate_up", [32, 8 * nu, 1], [256, 1, 1], 0, &p)?;
+            }
+            let (aq, r#as) = if tc { (a.aq.ptr, a.aqs.ptr) } else { (0, 0) };
             self.k(
                 "exp_act",
                 [8 * nu, 1, 1],
                 [256, 1, 1],
                 0,
-                &ExpActP { rec, fmt, idx: a.idx.ptr, gu: a.gu.ptr, act: a.act.ptr, src, cpu },
+                &ExpActP { rec, fmt, idx: a.idx.ptr, gu: a.gu.ptr, act: a.act.ptr, src, cpu, aq, r#as },
             )?;
-            self.k(
-                "exp_down",
-                [64, 8 * nu, 1],
-                [256, 1, 1],
-                0,
-                &ExpBP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, y: a.y.ptr, src, dst, cpu },
-            )
+            if tc {
+                let p = ExpBTcP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, aq, r#as, y: a.y.ptr };
+                self.k("exp_down_tc", [64, 8 * nu, 1], [128, 1, 1], 0, &p)
+            } else {
+                self.k(
+                    "exp_down",
+                    [64, 8 * nu, 1],
+                    [256, 1, 1],
+                    0,
+                    &ExpBP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, y: a.y.ptr, src, dst, cpu },
+                )
+            }
         };
         let shared = || -> Result<()> {
             self.qmv(
@@ -2548,7 +2580,14 @@ impl Engine {
             )
         };
         // the input rotation is tiny: before the fork, on the main stream
-        self.k("had_in", [nu, 1, 1], [256, 1, 1], 0, &HadP { x: a.mixed.ptr, sign: m.ex.sign.ptr, xr: a.xr.ptr })?;
+        self.k("had_in", [nu, 1, 1], [256, 1, 1], 0, &HadP {
+                x: a.mixed.ptr,
+                sign: m.ex.sign.ptr,
+                xr: a.xr.ptr,
+                xq: if tc { a.xq.ptr } else { 0 },
+                xs: if tc { a.xs.ptr } else { 0 },
+            },
+        )?;
         self.branches(&[&routed, &shared])?;
         let p = match &self.off {
             Some(o) if cpu != 0 => CombineP {

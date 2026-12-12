@@ -59,6 +59,9 @@ pub struct ExpActP {
     pub act: P,
     pub src: P,
     pub cpu: P,
+    /// expert_tc: INT8 B fragments of the rotated activation and (1 / S, sum q) per pair (0: none)
+    pub aq: P,
+    pub r#as: P,
 }
 
 #[repr(C)]
@@ -234,6 +237,9 @@ pub struct HadP {
     pub x: P,
     pub sign: P,
     pub xr: P,
+    /// expert_tc: INT8 B fragments of xr and (1 / S, sum q) per row (0: none)
+    pub xq: P,
+    pub xs: P,
 }
 
 #[repr(C)]
@@ -249,6 +255,30 @@ pub struct ExpAP {
     pub src: P,
     pub dst: P,
     pub cpu: P,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ExpATcP {
+    pub rec: P,
+    pub fmt: P,
+    pub idx: P,
+    pub x: P,
+    pub xq: P,
+    pub xs: P,
+    pub gu: P,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ExpBTcP {
+    pub rec: P,
+    pub fmt: P,
+    pub idx: P,
+    pub act: P,
+    pub aq: P,
+    pub r#as: P,
+    pub y: P,
 }
 
 #[repr(C)]

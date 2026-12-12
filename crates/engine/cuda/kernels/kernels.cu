@@ -9,6 +9,7 @@
 // are under the MIT license, Copyright (c) 2023 Apple Inc. (full text in NOTICE).
 #include "common.cuh"
 #include "trellis.cuh"
+#include "expert_tc.cuh"
 
 // ====================================================================================================== INT8 GEMV
 // y = W x for MLX affine INT8 g128 weights (w u8 [N][K], s / b fp16 [N][K / 128]: w = s q + b), with an input
@@ -1947,7 +1948,11 @@ struct HadP
     const half* x;
     const int8_t* sign;
     half* xr;
+    // expert_tc: xr quantized for exp_gate_up_tc (etc::kGU_BWORDS words per row) and (1 / S, -) per row; null: none
+    uint32_t* xq;
+    float2* xs;
 };
+
 KERNEL void __launch_bounds__(256) had_in(HadP p0)
 {
     PDL_START();
@@ -1975,6 +1980,35 @@ KERNEL void __launch_bounds__(256) had_in(HadP p0)
     for (int i = 0; i < 4; ++i)
         r2[i] = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
     *reinterpret_cast<uint4*>(p.xr + t * 8) = result;
+    if (p.xq != nullptr)
+    {
+        // 16-bit quantization of the rotated row for exp_gate_up_tc: (lo, hi) pairs at [segment][state % 64][state / 64],
+        // the partial sums of q per warp in a pad word
+        __shared__ float red[8];
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            m = fmaxf(m, fabsf(v[i]));
+        m = etc::block_max(m, red);
+        const float s = m > 0.0f ? float(etc::kQMAX) / m : 0.0f;
+        uint32_t* xq = p.xq + blockIdx.x * etc::kGU_BWORDS;
+        uint16_t* xq16 = reinterpret_cast<uint16_t*>(xq);
+        const int seg = t >> 4;
+        int sq = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            const int q = __float2int_rn(v[i] * s);
+            const int st = (t & 15) * 8 + i;
+            sq += q;
+            xq16[(seg * etc::kDN_ROW + (st & 63)) * 2 + (st >> 6)] = etc::split(q);
+        }
+        sq = etc::warp_isum(sq);
+        if ((t & 31) == 0)
+            xq[(2 * (t >> 5)) * etc::kDN_ROW + 64] = static_cast<uint32_t>(sq); // warp w: segments 2w, 2w + 1
+        if (t == 0)
+            p.xs[blockIdx.x] = make_float2(m > 0.0f ? m / float(etc::kQMAX) : 0.0f, 0.0f);
+    }
 }
 
 // Record layout of one expert (gate_up [1024][2048], down [2048][512]) per store format: byte offsets of
@@ -2173,6 +2207,10 @@ struct ExpActP
     float* act;
     const uint64_t* src;
     const int* cpu;
+    // expert_tc: the rotated activation quantized for exp_down_tc (etc::kDN_BWORDS words per pair) and (1 / S, -)
+    // per pair (trellis records); null: none
+    uint32_t* aq;
+    float2* as;
 };
 KERNEL void __launch_bounds__(256) exp_act(ExpActP p)
 {
@@ -2208,6 +2246,34 @@ KERNEL void __launch_bounds__(256) exp_act(ExpActP p)
     const float nrm = trel ? rsqrtf(512.0f) : 1.0f;
     for (int i = tid; i < 512; i += 256)
         p.act[k * 512 + i] = a[i] * nrm;
+    if (p.aq != nullptr && trel)
+    {
+        // exp_down_tc's B: (lo, hi) pairs at [segment][state % 64][state / 64], the partial sums of q per warp in the
+        // pads ([w % 4][64 + w / 4])
+        __shared__ float red[8];
+        const float v0 = a[tid] * nrm, v1 = a[tid + 256] * nrm;
+        const float m = etc::block_max(fmaxf(fabsf(v0), fabsf(v1)), red);
+        const float s = m > 0.0f ? float(etc::kQMAX) / m : 0.0f;
+        uint32_t* aq = p.aq + k * etc::kDN_BWORDS;
+        uint16_t* aq16 = reinterpret_cast<uint16_t*>(aq);
+        int sq = 0;
+#pragma unroll
+        for (int u = 0; u < 2; ++u)
+        {
+            const int i = tid + 256 * u;
+            const int q = __float2int_rn((u == 0 ? v0 : v1) * s);
+            sq += q;
+            aq16[((i >> 7) * etc::kDN_ROW + (i & 63)) * 2 + ((i >> 6) & 1)] = etc::split(q);
+        }
+        sq = etc::warp_isum(sq);
+        if ((tid & 31) == 0)
+        {
+            const int w = tid >> 5;
+            aq[(w & 3) * etc::kDN_ROW + 64 + (w >> 2)] = static_cast<uint32_t>(sq);
+        }
+        if (tid == 0)
+            p.as[k] = make_float2(m > 0.0f ? m / float(etc::kQMAX) : 0.0f, 0.0f);
+    }
 }
 
 // routed experts, down: y[k][2048] = W_down act[k] (exp_act's output). Grid (64, 8), 32 rows per block.
@@ -2881,6 +2947,7 @@ KERNEL void __launch_bounds__(256) lm4_build(Lm4P p)
 }
 
 // ====================================================================================================== prefill
+#include "expert_tc_kernels.cuh"
 #include "prefill.cuh"
 #include "offload.cuh"
 #include "pages.cuh"

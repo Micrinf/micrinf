@@ -706,7 +706,7 @@ impl Engine {
             0,
             &PfRouterP { logits: b.rl.ptr, idx: b.idx.ptr, w: b.w.ptr },
         )?;
-        self.k("pf_had", [su, 1, 1], [256, 1, 1], 0, &HadP { x: b.mixed.ptr, sign: m.ex.sign.ptr, xr: b.xr.ptr })?;
+        self.k("pf_had", [su, 1, 1], [256, 1, 1], 0, &HadP { x: b.mixed.ptr, sign: m.ex.sign.ptr, xr: b.xr.ptr, ..Default::default() })?;
         let per = pairs / 256;
         let tile = match std::env::var("MICRINF_PF_TILE").ok().and_then(|v| v.parse::<i32>().ok()) {
             // 128-pair tiles (MICRINF_PF_TILE=128) halve the weight decoding of long prompts, but the down projection
