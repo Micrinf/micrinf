@@ -155,6 +155,35 @@ inline float seg_dot(P W, const threadgroup half2* xs) {
   return acc;
 }
 
+// seg_dot with the input read from device memory (block b of 8 values = xv[b], one 16-byte load): same arithmetic
+template <typename C, uint S, typename P>
+inline float seg_dot_d(P W, const device uint4* xv) {
+  constexpr uint GB = C::GB, WPG = C::WPG;
+  uint wv[WPG + 1];
+  wv[0] = W[0];
+  float acc = 0.0f;
+  for (uint g = 0; g < 16 / GB; ++g) {
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 1; q <= WPG; ++q) {
+      uint wi = g * WPG + q;
+      wv[q] = W[trellis_wrap<C>(wi) * S];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint bb = 0; bb < GB; ++bb) {
+      const uint4 x4 = xv[g * GB + bb];
+      half2 a2 = half2(0.0h);
+      _Pragma("clang loop unroll(full)")
+      for (uint j = 0; j < 4; ++j) {
+        uint t = bb * 8 + 2 * j;
+        half2 v = mul1_pair(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        a2 = fma(v, as_type<half2>(x4[j]), a2);
+      }
+      acc += float(a2.x) + float(a2.y);
+    }
+    wv[0] = wv[WPG];
+  }
+  return acc;
+}
 // seg_dot for exactly two input vectors (x0 at xs, x1 at xs + XST) sharing one decode; both always computed (no
 // predicates: the caller ignores an absent row). Each vector's arithmetic is exactly seg_dot's.
 template <typename C, uint S, typename P>
@@ -189,6 +218,37 @@ inline float2 seg_dot2(P W, const threadgroup half2* xs, uint XST) {
   return float2(acc0, acc1);
 }
 
+// seg_dot2 with the inputs read from device memory (block b of 8 values of vector m = xm[b]): same arithmetic
+template <typename C, uint S, typename P>
+inline float2 seg_dot2_d(P W, const device uint4* x0, const device uint4* x1) {
+  constexpr uint GB = C::GB, WPG = C::WPG;
+  uint wv[WPG + 1];
+  wv[0] = W[0];
+  float acc0 = 0.0f, acc1 = 0.0f;
+  for (uint g = 0; g < 16 / GB; ++g) {
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 1; q <= WPG; ++q) {
+      uint wi = g * WPG + q;
+      wv[q] = W[trellis_wrap<C>(wi) * S];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint bb = 0; bb < GB; ++bb) {
+      const uint4 y0 = x0[g * GB + bb], y1 = x1[g * GB + bb];
+      half2 a0 = half2(0.0h), a1 = half2(0.0h);
+      _Pragma("clang loop unroll(full)")
+      for (uint j = 0; j < 4; ++j) {
+        uint t = bb * 8 + 2 * j;
+        half2 v = mul1_pair(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        a0 = fma(v, as_type<half2>(y0[j]), a0);
+        a1 = fma(v, as_type<half2>(y1[j]), a1);
+      }
+      acc0 += float(a0.x) + float(a0.y);
+      acc1 += float(a1.x) + float(a1.y);
+    }
+    wv[0] = wv[WPG];
+  }
+  return float2(acc0, acc1);
+}
 // seg_dot for NM input vectors (vector m at xs + m XST) sharing one decode; each vector's arithmetic is exactly
 // seg_dot's (merged decode passes: one decode per distinct expert for the rows that picked it).
 template <typename C, uint S, uint NM, typename P>
@@ -241,19 +301,13 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
 // ===== kExpA
 
   constexpr uint I = 512;
-  constexpr uint SEG = 65;
   uint k = threadgroup_position_in_grid.y;
   int e = idx[k];
   const uint XO = (k / XDIV) * 2048;   // input row of this pair (decode: XDIV = K -> row 0)
   const TrellisExpert te = trellis_expert(emap, e);
   const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
+  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
-  threadgroup half2 xs[16 * SEG];
-  if (tr) {
-    for (uint i = tid; i < 1024; i += 256) xs[(i / 64) * SEG + i % 64] = half2(xh[XO + 2 * i], xh[XO + 2 * i + 1]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
   for (uint q = 0; q < RP; ++q) {
     uint rp = rp0 + q;
     float vg = 0.0f, vu = 0.0f;
@@ -261,7 +315,7 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       uint s = lane % 16, which = lane / 16;
       uint row = which * I + rp;
       float acc;
-      TRELLIS_SWITCH(te.f, acc = seg_dot<TC, 64>(trellis_row<NW, 16>(gv, te, 1024, row) + s, xs + s * SEG) * gs[size_t(te.slot) * 1024 + row];)
+      TRELLIS_SWITCH(te.f, acc = seg_dot_d<TC, 64>(trellis_row<NW, 16>(gv, te, 1024, row) + s, (const device uint4*)(xh + XO) + s * 16) * gs[size_t(te.slot) * 1024 + row];)
       for (uint o = 8; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, o);
       vg = simd_shuffle(acc, 0);
       vu = simd_shuffle(acc, 16);
@@ -309,7 +363,6 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   // (trellis experts; other experts give h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
   // Grid ((512 / (8 RP)) * 256, 16, 1), threadgroup (256, 1, 1).
   constexpr uint I = 512;
-  constexpr uint SEG = 65;
   const uint p = threadgroup_position_in_grid.y;
   const int e = idx[p];
   // pair of the same expert in row 1 (only looked for from row 0; row 1's pair exits when row 0 has the expert)
@@ -322,17 +375,10 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
   const bool two = p1 >= 0;
   const TrellisExpert te = trellis_expert(emap, e);
   const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
+  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
-  threadgroup half2 xs[2 * 16 * SEG];
-  if (tr) {
-    const uint XO = (p / 8) * 2048;
-    for (uint i = tid; i < 1024; i += 256) xs[(i / 64) * SEG + i % 64] = half2(xh[XO + 2 * i], xh[XO + 2 * i + 1]);
-    if (two) {
-      for (uint i = tid; i < 1024; i += 256) xs[16 * SEG + (i / 64) * SEG + i % 64] = half2(xh[2048 + 2 * i], xh[2048 + 2 * i + 1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  const device uint4* xv0 = (const device uint4*)(xh + (p / 8) * 2048);
+  const device uint4* xv1 = (const device uint4*)(xh + 2048);
   for (uint q = 0; q < RP; ++q) {
     uint rp = rp0 + q;
     float2 vg = 0.0f, vu = 0.0f;
@@ -343,8 +389,8 @@ inline float4 seg_dotn(P W, const threadgroup half2* xs, uint XST, uint nm) {
       float scl;
       TRELLIS_SWITCH(te.f,
         auto W = trellis_row<NW, 16>(gv, te, 1024, row) + s;
-        if (two) acc = seg_dot2<TC, 64>(W, xs + s * SEG, 16 * SEG);
-        else acc = float2(seg_dot<TC, 64>(W, xs + s * SEG), 0.0f);
+        if (two) acc = seg_dot2_d<TC, 64>(W, xv0 + s * 16, xv1 + s * 16);
+        else acc = float2(seg_dot_d<TC, 64>(W, xv0 + s * 16), 0.0f);
       )
       scl = gs[size_t(te.slot) * 1024 + row];
       float a0 = acc.x * scl, a1 = acc.y * scl;
