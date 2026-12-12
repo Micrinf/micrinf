@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **2.5-bit CUDA model in the model choice** ([Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda)):
+  the smallest edition can be chosen at the first run and with `micrinf download --repo` (its files need 0.2.6 or
+  later).
+
 ## 0.2.6 - 2026-12-12
 
 The 2.5-bit Mac model is out (the smallest, and faster than 3.8-bit on the Mac); Linux reads the newer model file
