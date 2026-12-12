@@ -34,6 +34,7 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 - **대화 저장:** 다른 대화에 밀려난 대화는 디스크로 옮겨 두고, 서버를 끌 때 최근 대화를 `~/.micrinf/kvcache`(Docker는 `~/.micrinf/docker/kvcache`, 최대 4 GB)에 저장해 다시 켜도 처음부터 읽지 않습니다. 끄려면 `MICRINF_PERSIST_KV_GB=0`.
 - Linux에서는 JSON 스키마 출력(`response_format`)과 SSD 문맥(`--kv-tier ssd`)을 아직 지원하지 않습니다.
 - **환경 변수:** `MICRINF_HOME`(기본 `~/.micrinf`: 실행 파일·cuBLAS·모델·설정), `MICRINF_MODELS_DIR`(모델만 다른 디스크에), `MICRINF_SERVER`(다른 곳의 서버), `MICRINF_RESIDENCY=resident|offload`.
+- **다른 모델:** 원본에 더 가까운 5.2비트·6비트 CUDA판은 `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda`(또는 `6bit-Cuda`)로 받고, 처음 실행할 때 고를 수도 있습니다. 고른 모델은 기억해 두고 다음부터 바로 씁니다.
 - **문제 해결:** 서버가 시작할 때 드라이버·GPU·cuBLAS·메모리를 확인하고 해결 방법을 알려 줍니다. RTX에서 고정 메모리 오류는 `ulimit -l unlimited`(Docker는 compose가 설정). 다른 GPU용 빌드는 [docker/Dockerfile.cuda](../docker/Dockerfile.cuda)를 참고하세요.
 
 ## English
@@ -68,4 +69,5 @@ On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (C
 - **Conversations kept on disk:** a conversation pushed out by others moves to the disk, and when the server stops the recent conversations are saved to `~/.micrinf/kvcache` (`~/.micrinf/docker/kvcache` with Docker; up to 4 GB), so a restart does not read them again. `MICRINF_PERSIST_KV_GB=0` turns it off.
 - JSON-schema output (`response_format`) and the SSD context (`--kv-tier ssd`) are not supported on Linux yet.
 - **Environment:** `MICRINF_HOME` (default `~/.micrinf`: binaries, cuBLAS, models, settings), `MICRINF_MODELS_DIR` (the models on another disk), `MICRINF_SERVER` (a server elsewhere), `MICRINF_RESIDENCY=resident|offload`.
+- **Other models:** the 5.2-bit and 6-bit CUDA models, closer to the original: `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda` (or `6bit-Cuda`), or pick one at the first run; the choice is remembered.
 - **Troubleshooting:** the server checks the driver, GPU, cuBLAS and memory at start and says what to do. Pinned-memory errors on an RTX GPU: `ulimit -l unlimited` (compose sets it for Docker). Builds for other GPUs: see [docker/Dockerfile.cuda](../docker/Dockerfile.cuda).
