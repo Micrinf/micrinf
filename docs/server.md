@@ -13,7 +13,7 @@ micrinf start -- --port 9000     # ... with serve options after --
 micrinf stop                     # stop it; returns once its memory is free (a new server can then pin its own)
 micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
 micrinf download                 # the model (about 42 GB, resumable)
-micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac   # the optional 4-bit model (about 44 GB)
+micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac   # the smaller 3-bit model (about 32 GB)
 micrinf context 128K             # change the running server's context size, keeping the conversation
 micrinf context                  # current size and the memory of each size
 micrinf stats                    # usage statistics of a server started with `start -- --stats`
@@ -115,7 +115,7 @@ Memory used by the server (default 3.8-bit model, estimates):
 
 Contexts above 128K are experimental. The server refuses a context that does not fit and names the largest one that
 does. `micrinf context N` (or the app's Settings › Context size) changes it without a restart; the next restart uses
-`--max-context` or the app's setting again. The 4-bit model needs about 1.5 GB more.
+`--max-context` or the app's setting again. The other models shift these by the difference in their size.
 
 ## Contexts beyond memory (experimental)
 

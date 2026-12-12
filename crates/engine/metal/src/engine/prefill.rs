@@ -309,10 +309,6 @@ impl Engine {
         let encode = |e: &Engine, lo: usize, hi: usize, fin: bool| -> Result<crate::gpu::Pending> {
             let pf = e.pf.as_ref().unwrap();
             let host = Host { e, par: e.par };
-            if profiling() {
-                profile_chunk(e, pf, &host, lo, hi, fin, head, s, pos, new_groups)?;
-                return e.gpu.submit_concurrent(|_| Ok(()));
-            }
             e.gpu.submit_concurrent(|enc: &Encoder| {
                 for i in lo..hi {
                     pf.pre.encode_layer(enc, &host, i, s, pos, new_groups, &pf.c)?;
@@ -411,75 +407,6 @@ impl Engine {
         Ok((ga + gb, cpu_s))
     }
 }
-
-// ===== stage profile (opt-in: env MICRINF_PF_PROFILE=1; benchmarks only) =====
-
-/// Whether prefill chunks run in stage-profile mode (every dispatch replayed in a command buffer of its own: isolated
-/// GPU times, no overlap; the state advances exactly as in the normal path).
-fn profiling() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MICRINF_PF_PROFILE").is_some_and(|v| v != "0"))
-}
-
-/// (stage, pipeline name) -> (GPU seconds, dispatches), summed over the profiled chunks.
-type ProfMap = std::collections::BTreeMap<(&'static str, String), (f64, usize)>;
-static PROF: std::sync::Mutex<ProfMap> = std::sync::Mutex::new(ProfMap::new());
-
-/// Takes the stage profile accumulated since the last call: (stage, pipeline, GPU seconds, dispatches).
-pub fn take_prefill_profile() -> Vec<(&'static str, String, f64, usize)> {
-    let m = std::mem::take(&mut *PROF.lock().unwrap());
-    m.into_iter().map(|((st, n), (t, k))| (st, n, t, k)).collect()
-}
-
-/// Profile mode of one command buffer of a chunk: records layers lo..hi (+ final mixer / head), then replays every
-/// dispatch in a command buffer of its own.
-#[allow(clippy::too_many_arguments)]
-fn profile_chunk(
-    e: &Engine,
-    pf: &Pf,
-    host: &Host,
-    lo: usize,
-    hi: usize,
-    fin: bool,
-    head: bool,
-    s: usize,
-    pos: usize,
-    new_groups: (usize, usize),
-) -> Result<()> {
-    let r = crate::prefill::kernels::ProfRecorder::default();
-    for i in lo..hi {
-        pf.pre.encode_layer(&r, host, i, s, pos, new_groups, &pf.c)?;
-    }
-    if fin && head {
-        pf.pre.encode_final(&r, host, s, &pf.c)?;
-        pf.pre.copy_last_row(&r, &pf.c, Arg::from(&e.act.mixed))?;
-    }
-    let names = r.names.take();
-    let cmds: Vec<Cmd> = r.rec.finish().into_iter().filter(|c| matches!(c, Cmd::Dispatch { .. })).collect();
-    let mut rows: Vec<((&'static str, String), f64)> = Vec::with_capacity(cmds.len() + 1);
-    for (c, (stage, name)) in cmds.iter().zip(names) {
-        let t = e.gpu.run(|enc| {
-            enc.replay(std::slice::from_ref(c));
-            Ok(())
-        })?;
-        rows.push(((stage, name), t.seconds));
-    }
-    if fin && head {
-        let t = e.gpu.run(|enc| {
-            enc.replay(&pf.head[&e.slot]);
-            Ok(())
-        })?;
-        rows.push((("head", "two-stage lm_head".into()), t.seconds));
-    }
-    let mut m = PROF.lock().unwrap();
-    for (k, t) in rows {
-        let v = m.entry(k).or_default();
-        v.0 += t;
-        v.1 += 1;
-    }
-    Ok(())
-}
-// ===== end stage profile =====
 
 impl PrefillHost for Host<'_> {
     fn layers(&self) -> usize {

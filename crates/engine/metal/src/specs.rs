@@ -545,13 +545,6 @@ pub static SPECS: &[KernelSpec] = &[
     },
 ];
 
-/// (grid, threadgroup) of kQ8Gemv for `n` rows of `k` inputs.
-pub fn q8_gemv_launch(k: usize, n: usize, rs: usize, nsg: usize) -> ([usize; 3], [usize; 3]) {
-    let lpr = (k / 16).min(32);
-    let rows_tg = nsg * (32 / lpr) * rs;
-    ([n.div_ceil(rows_tg) * nsg * 32, 1, 1], [nsg * 32, 1, 1])
-}
-
 /// Spec by body identifier (`"kExpA"`).
 pub fn spec(source: &str) -> &'static KernelSpec {
     SPECS.iter().find(|s| s.source == source).unwrap_or_else(|| panic!("no kernel spec {source}"))
@@ -633,12 +626,6 @@ pub fn build(gpu: &Gpu, instances: &[Instance]) -> Result<Vec<Pipeline>> {
 /// [`build`] with the trellis expert kernels for the part codecs `codecs` ([`source_for`]).
 pub fn build_for(gpu: &Gpu, instances: &[Instance], codecs: &[Codec]) -> Result<Vec<Pipeline>> {
     let lib = gpu.compile(&source_for(instances, codecs))?;
-    instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
-}
-
-/// Same with explicit compile options.
-pub fn build_with(gpu: &Gpu, instances: &[Instance], o: &crate::gpu::CompileOpts) -> Result<Vec<Pipeline>> {
-    let lib = gpu.compile_with(&source(instances), o)?;
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 

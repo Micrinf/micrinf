@@ -652,7 +652,6 @@ impl Prefill {
         out: Arg,
         normed: bool,
     ) -> Result<()> {
-        enc.tag("hyper");
         if !normed {
             self.rms(enc, s * NS, a(&c.hx), h.norm, a(&c.hn))?;
             enc.barrier();
@@ -676,7 +675,6 @@ impl Prefill {
     /// hx += y * inj (rows 0..s). Ends with a barrier.
     /// hx += y * inj and c.hn = rms(hx) with `norm` (the next hyper-connection's weight) in one pass. Ends with a barrier.
     fn inject_rms(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, norm: Arg) -> Result<()> {
-        enc.tag("inject");
         let p = self.pipe(&PF_INJECT_RMS, &[H as i64, NS as i64]);
         enc.dispatch(p, &[a(&c.y), a(&c.inj), norm, a(&c.hx), a(&c.hn)], [512 * s * NS, 1, 1], [512, 1, 1])?;
         enc.barrier();
@@ -684,7 +682,6 @@ impl Prefill {
     }
 
     pub fn inject(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize) -> Result<()> {
-        enc.tag("inject");
         enc.dispatch(
             self.pipe(&PF_INJECT, &[H as i64, NS as i64]),
             &[a(&c.y), a(&c.inj), a(&c.hx)],
@@ -697,7 +694,6 @@ impl Prefill {
 
     /// PLE (reference `Model::ple`): hx += gv + silu(conv(rms(gv))) from the n-gram embeddings in c.emb. Ends with a barrier.
     pub fn ple(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, p: &PleArgs) -> Result<()> {
-        enc.tag("ple");
         self.linear_f16(enc, c, s, a(&c.emb), p.key, a(&c.knr))?;
         self.linear_f16(enc, c, s, a(&c.emb), p.val, a(&c.val))?;
         self.rms(enc, s * NS, a(&c.hx), p.norm_query, a(&c.qn))?;
@@ -734,7 +730,6 @@ impl Prefill {
         m: &MoeArgs,
         next_norm: Option<Arg>,
     ) -> Result<()> {
-        enc.tag("moe");
         let ix = Arg { buf: &c.idx, offset: layer * c.idx_stride };
         let b = &m.bank;
         self.linear_f16(enc, c, s, a(&c.m), m.router, a(&c.rl))?;
@@ -815,7 +810,6 @@ impl Prefill {
 
     /// DeltaNet mixer of rows 0..s: c.m -> c.y (state and conv state updated).
     pub fn deltanet(&self, enc: &dyn Enc, l: &LinLayer, s: usize, c: &ChunkBuffers) -> Result<()> {
-        enc.tag("gdn");
         let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
         self.linear_q8(enc, c, s, a(&c.m), l.qkvz, a(&c.qkvz))?;
         self.linear_f16(enc, c, s, a(&c.m), l.ba, a(&c.ba))?;
@@ -893,7 +887,6 @@ impl Prefill {
         new_groups: (usize, usize),
         c: &ChunkBuffers,
     ) -> Result<()> {
-        enc.tag("attn");
         let fp = |i: usize| Arg { buf: &c.fprm, offset: i * 4 };
         let t = off + s;
         let qsa = t / 4 > KG;
@@ -1001,24 +994,8 @@ impl Prefill {
         unsafe { lp.write(&c.lp, 0) };
     }
 
-    /// Encodes the layers of one chunk: rows 0..s of c.hx (the embeddings, written by the host) at positions
-    /// off..off + s, then the final mixer into c.m. Parameters must have been written by [`Self::set_params`].
-    pub fn encode_chunk(
-        &self,
-        enc: &dyn Enc,
-        host: &dyn PrefillHost,
-        s: usize,
-        off: usize,
-        new_groups: (usize, usize),
-        c: &ChunkBuffers,
-    ) -> Result<()> {
-        for i in 0..host.layers() {
-            self.encode_layer(enc, host, i, s, off, new_groups, c)?;
-        }
-        self.encode_final(enc, host, s, c)
-    }
-
-    /// Layer `i` of a chunk (see [`Self::encode_chunk`]).
+    /// Encodes layer `i` of a chunk: rows 0..s of c.hx (the embeddings, written by the host) at positions off..off + s.
+    /// Parameters must have been written by [`Self::set_params`]; [`Self::encode_final`] adds the final mixer.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_layer(
         &self,
@@ -1091,7 +1068,6 @@ impl Prefill {
 
     /// Copies row c.prm[ROW] (the chunk's last row) of c.m into `dst` [H].
     pub fn copy_last_row(&self, enc: &dyn Enc, c: &ChunkBuffers, dst: Arg) -> Result<()> {
-        enc.tag("head");
         enc.dispatch(self.pipe(&PF_ROW_COPY, &[H as i64]), &[a(&c.m), prm(c, slot::ROW), dst], [H, 1, 1], [256, 1, 1])
     }
 }

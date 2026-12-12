@@ -225,9 +225,6 @@ impl CancelHandle {
     pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
-    pub fn noop() -> Self {
-        Self::new(|| {})
-    }
     pub fn cancel(&self) {
         (self.0)()
     }

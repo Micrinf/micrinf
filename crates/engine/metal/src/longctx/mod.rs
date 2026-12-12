@@ -29,10 +29,6 @@ pub const NH: usize = 16;
 pub const NKV: usize = 2;
 pub const HD: usize = 256;
 pub const RD: usize = 64;
-/// Groups of a 128K context (the selection itself has no limit: tests/longctx_select.rs checks 1M tokens).
-pub const MAX_GROUPS: usize = 32768;
-/// Query rows per block of `kLcPfSelect`.
-pub const PF_BQ: usize = 16;
 /// Simdgroups per (query, kv head) threadgroup of `kLcPfGatherAttn`.
 pub const GATHER_NSG: usize = 2;
 

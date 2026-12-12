@@ -699,11 +699,6 @@ impl NGram {
     pub fn set_row_cache(&mut self, rows: usize) {
         self.rcache = (rows > 0).then(|| RowCache { map: Default::default(), cap: rows });
     }
-
-    /// Whether the row cache is on.
-    pub fn row_cache_on(&self) -> bool {
-        self.rcache.is_some()
-    }
 }
 
 #[cfg(test)]

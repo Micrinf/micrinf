@@ -25,7 +25,7 @@
 //!   dn_scale f32 [2048]
 //!   dn_sign  i8  [512]
 //! `store.json` is checked against the index ([`check_store_json`]).
-use std::{fs::File, os::unix::fs::FileExt, path::Path};
+use std::{fs::File, path::Path};
 
 use crate::codec::Codec;
 use crate::loader::Plan;
@@ -311,14 +311,6 @@ pub fn check_store_json(text: &[u8], index: &[IndexEntry]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Reads one record straight into a shared GPU buffer (no full-file load).
-pub fn read_record(gpu: &Gpu, experts_bin: &File, e: &IndexEntry) -> Result<Buffer> {
-    let buf = gpu.buffer(e.size as usize)?;
-    // SAFETY: fresh buffer, not in use by the GPU
-    experts_bin.read_exact_at(unsafe { buf.as_mut_slice::<u8>() }, e.offset)?;
-    Ok(buf)
 }
 
 /// The format ids of [`FORMATS`], for messages ("0-6, 64-127").

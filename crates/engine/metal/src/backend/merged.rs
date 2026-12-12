@@ -98,7 +98,7 @@ pub(super) fn merged_prof(streams: usize, rows: usize, emitted: usize, t: [f64; 
 }
 
 /// Default row budget of merged passes: 4 = drafts with 2 streams (2 x 2 rows: +12-17 % over 1 + 1 rows, same-server
-/// A/B), none with 3 (neutral to -2 %) or 4 (8-row passes cost ~2x the 4-row pass) (v0.3 T-throughput.md).
+/// A/B), none with 3 (neutral to -2 %) or 4 (8-row passes cost ~2x the 4-row pass).
 pub(super) const DEFAULT_MERGED_ROWS: usize = 4;
 
 /// One merged decode pass over the generations of `seqs` (see [`MetalBackend::run_merged`]). Without drafts (the

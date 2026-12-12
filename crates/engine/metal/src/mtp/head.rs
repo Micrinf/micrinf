@@ -471,19 +471,6 @@ impl MtpHead {
         Ok(())
     }
 
-    /// Buffer holding the last step's output bus rows (row r at r * 16384 bytes).
-    pub fn out_bus(&self) -> &Buffer {
-        &self.bus[self.out]
-    }
-
-    /// fp16 logits (as f32) of logits row `row` of the last step, when its logits rows (<= 8) fit one pass (the step
-    /// keeps them in one pass then); with more logits rows only the argmax of every row is kept.
-    pub fn logits_f32(&self, row: usize) -> Vec<f32> {
-        let v = self.opts.vocab_a;
-        let l = self.act.logits.to_vec::<u16>();
-        l[row * v..(row + 1) * v].iter().map(|&h| crate::npy::f16_to_f32(h)).collect()
-    }
-
     fn nt(&self, n: usize) -> Arg<'_> {
         at(&self.act.ntab, 4 * n)
     }
@@ -885,7 +872,7 @@ impl MtpHead {
 
     /// One MTP pass over `ids.len()` rows: row r takes bus row r and the token `ids[r]` that entered after it (the
     /// base's next token, or the previous draft), appends its K/V at cache row `cache.offset + r`. Rows >= `full_from`
-    /// run the whole layer (their output bus rows are valid in [`MtpHead::out_bus`]), rows >= `logits_from` also the
+    /// run the whole layer (their output bus rows are valid afterwards), rows >= `logits_from` also the
     /// mixer + lm_head (argmax returned in row order). Advances `cache.offset` by the row count.
     #[allow(clippy::too_many_arguments)]
     pub fn step(

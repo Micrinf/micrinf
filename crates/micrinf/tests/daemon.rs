@@ -228,8 +228,7 @@ fn start_uses_the_app_model_choice() {
     assert!(s.contains(&format!("· {}", model.canonicalize().unwrap().display())), "{s}");
     assert!(e.run(&["stop"]).status.success());
     // a folder that is gone: the default model again (not downloaded here: status says so)
-    std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/Qwen4-35B-A3B-Trellis-4bit-Mac"}"#)
-        .unwrap();
+    std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model"}"#).unwrap();
     let o = e.cmd(&["status"]).env_remove("MICRINF_MODEL").env("MICRINF_HOME", &e.state).output().unwrap();
     assert!(text(&o.stdout).contains(micrinf_server::brand::MODEL_DIR_NAME), "{}", text(&o.stdout));
 }

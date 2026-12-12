@@ -26,7 +26,7 @@ pub mod tiered;
 mod verify;
 pub mod weights;
 
-pub use prefill::{take_prefill_profile, PrefillStats, READ_AHEAD};
+pub use prefill::{PrefillStats, READ_AHEAD};
 pub use verify::{EmbTable, SharedHead, MMAX as MERGED_MAX_ROWS, SMAX as VERIFY_MAX_ROWS};
 
 use std::collections::HashMap;

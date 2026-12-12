@@ -764,13 +764,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Prefill of a beyond-RAM sequence (exact attention, the KV streamed through the window).
-    pub fn long_prefill(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<PrefillStats> {
-        Ok(self.long_prefill_cancellable(tokens, progress, &|| false)?.0)
-    }
-
-    /// As [`Engine::long_prefill`], polling `cancel` before every chunk; returns the tokens consumed. The prefill
-    /// window stays allocated until the next decode step (consecutive prefill calls reuse it).
+    /// Prefill of a beyond-RAM sequence (exact attention, the KV streamed through the window), polling `cancel` before
+    /// every chunk; returns the tokens consumed. The prefill window stays allocated until the next decode step
+    /// (consecutive prefill calls reuse it).
     pub fn long_prefill_cancellable(
         &mut self,
         tokens: &[u32],

@@ -5,12 +5,10 @@
 //! (`kNaxHeader`, kernels/nax.metal) and the prefill helpers (`kPfHeader`).
 use crate::gpu::{Arg, Encoder, Gpu, Pipeline, Recorder, Result};
 
-/// Where prefill dispatches go: a live encoder ([`Encoder`]), a [`Recorder`], or the stage profiler
-/// ([`ProfRecorder`]). `tag` names the model stage of the dispatches that follow (profiling only).
+/// Where prefill dispatches go: a live encoder ([`Encoder`]) or a [`Recorder`].
 pub trait Enc {
     fn dispatch(&self, p: &Pipeline, args: &[Arg], grid: [usize; 3], tg: [usize; 3]) -> Result<()>;
     fn barrier(&self);
-    fn tag(&self, _stage: &'static str) {}
 }
 
 impl Enc for Encoder<'_> {
@@ -31,29 +29,6 @@ impl Enc for Recorder {
     }
 }
 
-/// Records dispatches with their stage tag and pipeline name (stage profiling: each dispatch is then replayed in a
-/// command buffer of its own and timed, see `Engine::prefill_profile`).
-#[derive(Default)]
-pub struct ProfRecorder {
-    pub rec: Recorder,
-    /// (stage, pipeline name) of every dispatch, in order
-    pub names: std::cell::RefCell<Vec<(&'static str, String)>>,
-    stage: std::cell::Cell<&'static str>,
-}
-
-impl Enc for ProfRecorder {
-    fn dispatch(&self, p: &Pipeline, args: &[Arg], grid: [usize; 3], tg: [usize; 3]) -> Result<()> {
-        self.rec.dispatch(p, args, grid, tg)?;
-        self.names.borrow_mut().push((self.stage.get(), p.name.clone()));
-        Ok(())
-    }
-    fn barrier(&self) {
-        self.rec.barrier()
-    }
-    fn tag(&self, stage: &'static str) {
-        self.stage.set(stage)
-    }
-}
 use crate::kernels::{nax, own, trellis};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
 
@@ -491,7 +466,7 @@ pub fn source_for(instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> S
     library_source(&header, &funcs)
 }
 
-/// Compiles `instances` into one library (math settings of [`crate::gpu::CompileOpts::default`]); pipelines in order.
+/// Compiles `instances` into one library (math settings of [`Gpu::compile`]); pipelines in order.
 pub fn build(gpu: &Gpu, instances: &[PfInstance]) -> Result<Vec<Pipeline>> {
     build_for(gpu, instances, crate::store::trellis_codecs())
 }
