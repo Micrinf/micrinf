@@ -599,9 +599,9 @@ mod tests {
         assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
         #[cfg(target_os = "macos")]
         {
-            let four = "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac";
-            assert_eq!(T::parse_from(["t", "--repo", four]).a.repo, four);
-            assert_eq!(default_dir(four).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-4bit-Mac");
+            let three = "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac";
+            assert_eq!(T::parse_from(["t", "--repo", three]).a.repo, three);
+            assert_eq!(default_dir(three).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-3bit-Mac");
         }
     }
 }

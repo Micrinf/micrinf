@@ -839,21 +839,19 @@ mod tests {
         assert!(context_refusal(1 << 20, "int8", &f, None).is_none());
     }
 
-    /// The 4-bit model: its expert store (the other files and the 0.4 GB n-gram tier are the same), also before it is
-    /// downloaded.
+    /// The 3-bit model: its expert store (the other files are the same), also before it is downloaded.
     #[test]
-    fn four_bit_model_estimate() {
-        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
-        let four = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-4bit-Mac")));
-        assert_eq!(three.experts, Files::read(None).experts);
-        assert_eq!(four.experts, 18_274_793_984);
-        assert_eq!((four.dense, four.ngram), (three.dense, three.ngram));
+    fn three_bit_model_estimate() {
+        let base = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
+        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3bit-Mac")));
+        assert_eq!(base.experts, Files::read(None).experts);
+        assert_eq!(three.experts, 12_499_991_040);
+        assert_eq!((three.dense, three.ngram), (base.dense, base.ngram));
         let s = Settings::default();
         let gb = |f: &Files| f.total(s.max_context, &s.kv_cache) as f64 / 1e9;
-        assert!((gb(&four) - gb(&three) - 1.73).abs() < 0.01, "{} {}", gb(&three), gb(&four));
-        // the default (64K) and 128K still fit on a 32 GB M5
-        assert!(four.fits(s.max_context, &s.kv_cache, M5_32.working_set));
-        assert!(four.fits(131072, &s.kv_cache, M5_32.working_set));
+        assert!((gb(&base) - gb(&three) - 4.05).abs() < 0.01, "{} {}", gb(&base), gb(&three));
+        assert!(three.fits(s.max_context, &s.kv_cache, M5_32.working_set));
+        assert!(three.fits(131072, &s.kv_cache, M5_32.working_set));
     }
 
     #[test]

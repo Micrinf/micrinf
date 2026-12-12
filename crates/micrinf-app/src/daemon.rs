@@ -56,14 +56,6 @@ pub const MODELS: &[Model] = &[
         experts: 16_545_430_016,
     },
     Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac",
-        label: "4-bit",
-        memory_gb: 23.5,
-        note: ("slightly closer to the original", "원본에 조금 더 가까움"),
-        bytes: 43_530_000_000,
-        experts: 18_274_793_984,
-    },
-    Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac",
         label: "3-bit",
         memory_gb: 18.0,
@@ -635,16 +627,16 @@ mod tests {
     #[test]
     fn model_choice() {
         use std::path::Path;
-        let four = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-4bit-Mac");
-        assert_eq!(super::known_model(four).map(|m| m.label), Some("4-bit"));
+        let three = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac");
+        assert_eq!(super::known_model(three).map(|m| m.label), Some("3-bit"));
         assert!(super::known_model(Path::new("/x/my-model")).is_none());
         assert_eq!(super::MODELS[0].dir(), super::default_model_dir());
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
         // the chosen folder is shown where it is; the other model where the download would put it
-        let c = super::model_choices(Some(four));
+        let c = super::model_choices(Some(three));
         assert_eq!((c[0]["selected"].as_bool(), c[1]["selected"].as_bool()), (Some(false), Some(true)));
-        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-4bit-Mac"));
+        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac"));
         assert_eq!(c[1]["downloaded"].as_bool(), Some(false));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));

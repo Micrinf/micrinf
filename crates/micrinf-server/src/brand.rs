@@ -30,10 +30,6 @@ pub const MODEL_DIR_NAME: &str = "Qwen4-35B-A3B-Trellis-3.8bit-Cuda";
 #[cfg(target_os = "macos")]
 pub const MODELS: &[(&str, &str)] = &[
     (MODEL_REPO, "3.8-bit experts (default): about 42 GB on disk, about 22 GB of memory at 64K"),
-    (
-        "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac",
-        "4-bit experts: about 44 GB on disk, about 23.5 GB of memory at 64K, slightly closer to the original",
-    ),
     ("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac", "3-bit experts: about 32 GB on disk, about 18 GB of memory at 64K"),
     (
         "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",

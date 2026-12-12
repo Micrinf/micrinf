@@ -8,7 +8,7 @@
 //!   status            whether a server runs: pid, url, model, state, memory
 //!   context [N]       change the running server's context size (KV capacity) to N tokens, keeping the
 //!                     conversation; without N: the sizes this Mac can take
-//!   download          download a model from Hugging Face (resumable; `--repo` picks the 4-bit one)
+//!   download          download a model from Hugging Face (resumable; `--repo` picks another published model)
 //!   stats             usage statistics of a server started with `--stats` (`--reset` drops them)
 //!   connect           Linux: settings for Claude Code (`connect claude-code`; on the Mac the app does this)
 //! `micrinf-server` (crates/micrinf-server) = `micrinf serve`.
@@ -66,8 +66,8 @@ pub enum Cmd {
     },
     #[cfg_attr(
         target_os = "macos",
-        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or the 4-bit one",
-        doc = " (~44 GB) with `--repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac`"
+        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or another",
+        doc = " published model with `--repo` (3-bit, 2.5-bit, 5.2-bit, 6-bit)"
     )]
     #[cfg_attr(
         not(target_os = "macos"),
