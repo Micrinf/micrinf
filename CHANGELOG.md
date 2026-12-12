@@ -2,8 +2,23 @@
 
 ## 0.2.6 - 2026-12-12
 
-Linux (the CUDA engine) only; the Mac app and engine are as in 0.2.5. The published 3.8bit model runs as before: on
-Jetson Thor its outputs are identical to 0.2.4's and 0.2.5's.
+The 2.5-bit Mac model is out (the smallest, and faster than 3.8-bit on the Mac); Linux reads the newer model file
+formats and the RTX 3080 reads long prompts faster. The published 3.8bit model runs as before: on Jetson Thor its
+outputs are identical to 0.2.4's and 0.2.5's.
+
+### Mac
+
+- **2.5-bit Mac model** ([Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)):
+  about 15.5 GB of memory at 64K (3.8-bit: about 22 GB) and about 30 GB on disk. Answers on an M5 MacBook Air: 61 / 58
+  tok/s in English / Korean (3.8-bit: 53 / 51). It can be chosen at the first run, in Settings › Model and with
+  `micrinf download --repo`. Its experts use a record format made for the Mac, which this version reads (expert
+  formats 192..255); 0.2.5 and earlier cannot open it. KL against BF16 is equal or slightly lower than the 2.5-bit
+  CUDA build. Knowledge questions may show a few more factual slips than with 3.8-bit.
+- The routed-expert kernels decode the new formats at 8.8 / 9.2 / 10.1 us per expert at 2 / 2.5 / 3 bits (13.5 /
+  13.6 / 13.8 with the 0.2.5 formats; synthetic banks, M5 Air); all other formats are unchanged and bit-identical.
+- 3-bit Mac model: still coming soon.
+
+### Linux (CUDA engine)
 
 - **New model file formats (Linux):** the CUDA engine reads three formats used by smaller editions of the model. Model
   files that use them need 0.2.6 or later:
@@ -26,6 +41,9 @@ Jetson Thor its outputs are identical to 0.2.4's and 0.2.5's.
 - **Fix: an out-of-memory error on a 10 GB GPU** with a quantized MTP head (CUDA graphs had no memory left after the
   expert slots).
 - Developers: `micrinf-cuda-gen` rejects unknown options instead of ignoring them.
+- **Model choice on Linux:** the published 5.2-bit and 6-bit CUDA models can be chosen at the first run and with
+  `micrinf download --repo` (only 3.8-bit was offered).
+- **Update notice on Linux:** says how to upgrade there (the `install.sh` line) instead of only linking the release.
 
 ## 0.2.5 - 2026-12-12
 

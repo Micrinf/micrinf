@@ -65,10 +65,10 @@ pub const MODELS: &[Model] = &[
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
         memory_gb: 15.5,
-        note: ("the smallest", "가장 작음"),
+        note: ("the smallest, faster than 3.8-bit", "가장 작고 3.8비트보다 빠름"),
         bytes: 29_760_000_000,
         experts: 9_999_989_248,
-        available: false,
+        available: true,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",

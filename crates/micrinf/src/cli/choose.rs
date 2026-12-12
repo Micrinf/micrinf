@@ -174,11 +174,14 @@ mod tests {
         assert!(ask_with("").0.is_err());
         #[cfg(target_os = "macos")]
         {
-            // 2.5-bit and 3-bit: listed, not numbered (5 rows, 3 numbers)
-            assert_eq!((rows.len(), nums.len()), (5, 3));
-            assert_eq!(text.matches("coming soon").count(), 2);
-            assert!(text.contains("  -  2.5-bit") && text.contains("  1  3.8-bit"), "{text}");
-            assert!(pick("4", &rows, models::DEFAULT).is_err());
+            // 3-bit: listed, not numbered (5 rows, 4 numbers)
+            assert_eq!((rows.len(), nums.len()), (5, 4));
+            assert_eq!(text.matches("coming soon").count(), 1);
+            assert!(
+                text.contains("  1  2.5-bit") && text.contains("  -  3-bit") && text.contains("  2  3.8-bit"),
+                "{text}"
+            );
+            assert!(pick("5", &rows, models::DEFAULT).is_err());
         }
     }
 }

@@ -37,7 +37,8 @@ overrides the choice.
 | 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | about 42 GB |
 | 5.2-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | about 47 GB |
 | 6-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac` | about 31 GB | about 51 GB |
-| 3-bit, 2.5-bit | coming soon (0.2.5 runs them) | about 18 / 15.5 GB | about 32 / 30 GB |
+| 2.5-bit (the smallest, faster than 3.8-bit; 0.2.6+) | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15.5 GB | about 30 GB |
+| 3-bit | coming soon | about 18 GB | about 32 GB |
 
 ## Serve options
 

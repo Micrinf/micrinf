@@ -629,8 +629,12 @@ mod tests {
             // coming soon: accepted by --repo, refused with a message instead of a download
             let msg = not_published(three).unwrap();
             assert!(msg.contains("not published yet") && msg.contains(brand::MODEL_REPO), "{msg}");
-            // 5.2-bit and 6-bit: downloadable (#7: 5.2bit could not be chosen)
-            for r in ["Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac", "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac"] {
+            // 2.5-bit, 5.2-bit and 6-bit: downloadable (#7: 5.2bit could not be chosen)
+            for r in [
+                "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
+                "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
+                "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
+            ] {
                 assert_eq!(T::parse_from(["t", "--repo", r]).a.repo, r);
                 assert_eq!(not_published(r), None);
             }
