@@ -518,14 +518,21 @@ template <int SPLIT, int R>
 __device__ __forceinline__ void gemv16(const GemvP& p)
 {
     extern __shared__ float4 smem4[];
-    half* xs = reinterpret_cast<half*>(smem4); // [R][K]
+    // R > 1: the input rows staged in shared memory (each weight load serves R rows). R = 1: each lane reads its 8
+    // inputs from global memory along with its weights (no staging round trip and barrier before the weight loads:
+    // the router / ba / kv / iqk GEMVs are latency-bound, 1-4 MB each)
+    const half* xs = R == 1 ? p.x : reinterpret_cast<half*>(smem4); // [R][K]
     __shared__ float part[8][R][4];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (R > 1)
+    {
 #pragma unroll
-    for (int q = 0; q < R; ++q)
-        for (int i = tid * 8; i < p.K; i += blockDim.x * 8)
-            *reinterpret_cast<uint4*>(xs + q * p.K + i) = *reinterpret_cast<const uint4*>(p.x + (size_t)q * p.xrs + i);
-    __syncthreads();
+        for (int q = 0; q < R; ++q)
+            for (int i = tid * 8; i < p.K; i += blockDim.x * 8)
+                *reinterpret_cast<uint4*>(reinterpret_cast<half*>(smem4) + q * p.K + i)
+                    = *reinterpret_cast<const uint4*>(p.x + (size_t)q * p.xrs + i);
+        __syncthreads();
+    }
     constexpr int RGB = 8 / SPLIT;
     const int rg = blockIdx.x * RGB + warp / SPLIT;
     const int c0 = (warp % SPLIT) * 32 + lane, cs = 32 * SPLIT;

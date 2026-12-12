@@ -14,8 +14,8 @@ use crate::params::{OffJob, OFF_MAX_PAIRS};
 const H: usize = 2048;
 const I: usize = 512;
 const SLOT_WORDS: usize = 128 * 8;
-const GU_UNIT: usize = 64; // gate_up rows per work unit
-const DN_UNIT: usize = 128; // down rows per work unit
+const GU_UNIT: usize = 32; // gate_up rows per work unit (a routed pair: 32 units, balanced over 5 threads)
+const DN_UNIT: usize = 64; // down rows per work unit
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -239,6 +239,25 @@ impl CpuRunner {
                 unsafe { std::ptr::write_volatile(out.add(it.3 * H + r), crate::util::f32_to_f16(y * wt)) };
             }
         }
+    }
+}
+
+impl CpuRunner {
+    /// Seconds one routed pair of `record` (host address, format) takes on the workers (fastest of three, after a
+    /// warm-up): the CPU cost of its record class on this machine. Only while no decode job runs (at the start).
+    pub fn time_pair(&self, record: u64, format: i32) -> f64 {
+        let x: Vec<u16> = (0..H).map(|i| crate::util::f32_to_f16(((i * 37 % 101) as f32 / 50.0 - 1.0) * 0.5)).collect();
+        let mut out = vec![0u16; H];
+        let item = [(record, format, 0usize, 0usize)];
+        let mut best = f64::MAX;
+        for rep in 0..4 {
+            let t = std::time::Instant::now();
+            self.run_batch(&item, &x, &[1.0], out.as_mut_ptr());
+            if rep > 0 {
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+        }
+        best
     }
 }
 

@@ -27,7 +27,8 @@ const CHUNK: usize = 1 << 30;
 /// Options (environment): MICRINF_OFFLOAD_VRAM_GB (slot budget; default: free VRAM minus MICRINF_OFFLOAD_RESERVE_MB,
 /// 640), MICRINF_OFFLOAD_CPU_THREADS (physical cores - 1, 1..12), MICRINF_OFFLOAD_CPU_EXPERTS (CPU experts per pass, 8),
 /// MICRINF_OFFLOAD_CPU_GBPS (22), MICRINF_OFFLOAD_PCIE_GBPS (12.5), MICRINF_OFFLOAD_TRELLIS_RATE (CPU 4-bit trellis
-/// throughput relative to INT8, 0.8), MICRINF_OFFLOAD_STATS=1 (counters at exit).
+/// throughput relative to INT8, 0.8), MICRINF_OFFLOAD_STATS=1 (counters at exit), MICRINF_OFFLOAD_CPU_CALIBRATE=0
+/// (the built-in CPU rates instead of the start-up measurement: run to run identical, for exact-digest tests).
 #[derive(Clone, Debug)]
 pub struct OffloadOpts {
     pub vram_gb: Option<f64>,
@@ -40,6 +41,9 @@ pub struct OffloadOpts {
     pub pcie_gbps: f32,
     pub trellis_rate: f32,
     pub stats: bool,
+    /// time the CPU experts of every record class at the start instead of the built-in rates (cpu_gbps,
+    /// trellis_rate, cpu_time)
+    pub calibrate: bool,
 }
 
 impl OffloadOpts {
@@ -58,6 +62,7 @@ impl OffloadOpts {
             pcie_gbps: env("MICRINF_OFFLOAD_PCIE_GBPS").unwrap_or(12.5),
             trellis_rate: env("MICRINF_OFFLOAD_TRELLIS_RATE").unwrap_or(0.8),
             stats: std::env::var("MICRINF_OFFLOAD_STATS").map(|v| v == "1").unwrap_or(false),
+            calibrate: std::env::var("MICRINF_OFFLOAD_CPU_CALIBRATE").map(|v| v != "0").unwrap_or(true),
         }
     }
 }

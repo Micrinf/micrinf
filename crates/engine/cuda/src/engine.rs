@@ -1295,18 +1295,63 @@ impl Engine {
             off.layers.push(st);
         }
         let sh = &off.shared;
+        let mut cpu_note = String::new();
         if off.opts.cpu_budget > 0 && off.opts.cpu_threads > 0 {
-            off._cpu = Some(crate::cpu_experts::CpuRunner::start(
+            let runner = crate::cpu_experts::CpuRunner::start(
                 sh.job.ptr as *mut OffJob,
                 sh.hidden.ptr as *const u16,
                 sh.cpu_out.ptr as *mut u16,
                 sh.done.ptr as *mut i32,
                 off.opts.cpu_threads,
-            ));
+            );
+            // the CPU cost of each record class measured on this machine (its threads, its AVX2): a pair of one
+            // record of the class; CPU experts are left off when no class beats reading its record over PCIe
+            let mut keep = true;
+            if off.opts.calibrate && cpu_trellis {
+                let t0 = Instant::now();
+                let host = &off._host;
+                let (mut lo, mut hi, mut wins, mut n) = (f64::MAX, 0f64, 0, 0);
+                let mut rate = [0f32; store::NFMT];
+                for f in 1..store::NFMT {
+                    let sb = host.class_bytes[f].div_ceil(256) * 256;
+                    let Some(e) = (0..host.cls.len()).find(|&e| host.cls[e] == f as i32 && host.rec[e].1 != 0) else {
+                        continue;
+                    };
+                    if sb == 0 {
+                        continue;
+                    }
+                    let t = runner.time_pair(host.rec[e].0, host.fmt[e]);
+                    rate[f] = (sb as f64 / (t * off.opts.cpu_gbps as f64 * 1e9)) as f32;
+                    (lo, hi, n) = (lo.min(t), hi.max(t), n + 1);
+                    wins += usize::from(t < sb as f64 / (off.opts.pcie_gbps as f64 * 1e9));
+                }
+                if n > 0 {
+                    for st in off.layers.iter_mut() {
+                        for f in 1..store::NFMT {
+                            if rate[f] > 0.0 {
+                                st.param.cpu_rate[f] = rate[f];
+                            }
+                        }
+                    }
+                    keep = wins > 0;
+                    cpu_note = format!(
+                        "; CPU measured: {:.0}-{:.0} us per routed pair on {} threads, faster than PCIe for {wins} of {n} \
+                         record classes ({:.2} s){}",
+                        lo * 1e6,
+                        hi * 1e6,
+                        off.opts.cpu_threads,
+                        t0.elapsed().as_secs_f64(),
+                        if keep { "" } else { ": CPU experts off" }
+                    );
+                }
+            }
+            if keep {
+                off._cpu = Some(runner);
+            }
         }
         let (free2, _) = self.cuda.mem_info()?;
         eprintln!(
-            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}",
+            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}{cpu_note}",
             budget as f64 / 1e9,
             slots[1],
             slots[4],
@@ -1316,7 +1361,7 @@ impl Engine {
             slots[6],
             slots[7..].iter().sum::<usize>(),
             free2 as f64 / 1e9,
-            off.opts.cpu_budget,
+            if off._cpu.is_some() { off.opts.cpu_budget } else { 0 },
             off.opts.cpu_threads,
             if cpu_trellis { " (trellis on the CPU: AVX2)" } else { " (trellis on the GPU only)" }
         );
@@ -1641,16 +1686,17 @@ impl Engine {
             let c = *prefill::PF_CPU_STATS.lock().unwrap();
             let kv = self.kv_el.as_ref().map(|k| k.peak).unwrap_or((0, 0));
             format!(
-                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied; KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded; slot pools of {} layers rebalanced ({:.2} GB moved between formats)",
+                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied ({} into free slots); KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded; slot pools of {} layers rebalanced ({:.2} GB moved between formats)",
                 c.0,
                 c.1,
                 c.2,
+                prefill::PF_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
                 kv.0,
                 kv.1 as f64 / 1e9,
                 off.yield_peak as f64 / 1e9,
                 off.rebalanced.0,
                 off.rebalanced.1 as f64 / 1e9
-            )
+            ) + if off._cpu.is_none() { "; CPU experts off" } else { "" }
         })
     }
 
