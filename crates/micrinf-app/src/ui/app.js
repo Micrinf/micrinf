@@ -551,6 +551,7 @@ function panel(title, text, log, buttons, progress) {
     $('panel-ptext').textContent = progress.text;
   } else pr.classList.add('hidden');
   p.classList.remove('hidden');
+  $('panel-models').classList.add('hidden'); // the first run's model choice shows it again
   $('panel-title').textContent = title;
   $('panel-text').textContent = text || '';
   const lg = $('panel-log');
@@ -595,7 +596,7 @@ function onConn(c) {
       panel('Connecting…', c.text, null, []);
       break;
     case 'setup':
-      if (c.dest) S.setup = c;
+      if (c.models) S.setup = c;
       if (!S.dl || S.dl.state !== 'running') setupPanel();
       break;
     case 'downloading':
@@ -661,7 +662,7 @@ function showSettings(d) {
   SET.saved = d.settings;
   const s = d.settings;
   $('s-models-label').textContent = tr('Model', '모델');
-  renderModels(d.models);
+  renderModels($('s-models'), d.models, { onPick: chooseModel });
   $('s-model').value = s.model_dir || '';
   $('s-model').placeholder = d.model_dir_effective || '~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac';
   $('s-ctx-label').textContent = tr('Context size', '문맥 크기');
@@ -1055,16 +1056,16 @@ function onSaved(e) {
     ['Restart now', () => { if (S.busy) stopTurn(); post({ cmd: 'restart_server' }); closeSettings(); }, 'primary'],
   ]);
 }
-// Settings > Model: a downloaded model is used at once (the running server restarts with it, after asking); one that
-// is not downloaded is offered for download (progress in the main panel, beside the running server)
-function renderModels(models) {
-  const box = $('s-models');
+// The model table (Settings > Model, and the first run's choice): by bits, name (+ tags), memory at 64K, size on disk,
+// state; the note of the hovered (else the selected, else the recommended) model under it. `opts.sel`: the highlighted
+// repo (else the selected model); `opts.onPick(m)` on a click. A model not published yet (and not on this Mac) is
+// shown as coming soon and cannot be clicked.
+function renderModels(box, models, opts) {
   box.innerHTML = '';
   const loaded = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading') && S.conn.model_label;
-  // a table by bits: name (+ tags), memory at 64K, size on disk, state; the note of the hovered (else the selected,
-  // else the recommended) model under it. The first model of the list is the default and the recommended one.
   const list = models || [];
-  const rec = list[0] && list[0].repo;
+  const rec = (list.find((m) => m.recommended) || list[0] || {}).repo;
+  const isSel = (m) => (opts.sel ? m.repo === opts.sel : m.selected);
   const sorted = [...list].sort((a, b) => parseFloat(a.label) - parseFloat(b.label));
   const table = el('div', 'model-table');
   const head = el('div', 'model-row model-headrow');
@@ -1073,10 +1074,11 @@ function renderModels(models) {
   table.append(head);
   const hint = el('div', 'model-hint');
   const noteOf = (m) => `${m.label} · ${tr(m.note[0], m.note[1])}`;
-  const base = sorted.find((m) => m.selected) || sorted.find((m) => m.repo === rec) || sorted[0];
+  const base = sorted.find(isSel) || sorted.find((m) => m.repo === rec) || sorted[0];
   if (base) hint.textContent = noteOf(base);
   for (const m of sorted) {
-    const b = el('button', 'model-row model' + (m.selected ? ' sel' : ''));
+    const soon = m.available === false && !m.downloaded;
+    const b = el('button', 'model-row model' + (isSel(m) && !soon ? ' sel' : '') + (soon ? ' soon' : ''));
     const inUse = loaded === m.label;
     const state = inUse ? tr('in use', '사용 중')
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
@@ -1085,13 +1087,15 @@ function renderModels(models) {
     name.append(el('b', null, m.label));
     if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
     if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
+    const st = soon ? el('span', 'num state') : el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state);
+    if (soon) st.append(el('span', 'tag', tr('coming soon', '곧 공개')));
     b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
-      el('span', 'num dim', `${Math.round(m.size_bytes / 1e9)} GB`),
-      el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state));
+      el('span', 'num dim', `${Math.round(m.size_bytes / 1e9)} GB`), st);
     b.title = m.dir;
     b.onmouseenter = () => { hint.textContent = noteOf(m); };
     b.onmouseleave = () => { if (base) hint.textContent = noteOf(base); };
-    b.onclick = () => chooseModel(m);
+    if (soon) b.disabled = true;
+    else b.onclick = () => opts.onPick(m);
     table.append(b);
   }
   box.append(table, hint);
@@ -1135,7 +1139,7 @@ function onModelSelected(e) {
   if (S.settings) S.settings.model_dir = e.model_dir;
   if (SET.data) SET.data.models = e.models;
   $('s-model').value = e.model_dir;
-  renderModels(e.models);
+  renderModels($('s-models'), e.models, { onPick: chooseModel });
   settingsChanged();
   requestEstimate();
   const inUse = S.conn && S.conn.model_label === e.label;
@@ -1162,22 +1166,40 @@ $('s-save').onclick = saveSettings;
 function gbs(b) { return (b / 1e9).toFixed(1) + ' GB'; }
 const BTN_QUIT = () => [tr('Quit', '종료'), () => post({ cmd: 'quit_app' })];
 const BTN_CHOOSE = () => [tr('Choose existing folder…', '기존 폴더 선택…'), () => post({ cmd: 'pick_model' })];
+// the first run: the model table with the recommended (or a remembered, half-downloaded) model highlighted; a click
+// highlights another; nothing downloads before the Download button
+function setupModel() {
+  const c = S.setup || {};
+  const list = (c.models || []).filter((m) => m.available !== false);
+  return list.find((m) => m.repo === S.setupRepo) || list.find((m) => m.repo === c.suggest) || list.find((m) => m.recommended) || list[0];
+}
+function setupDownload() {
+  const m = setupModel();
+  if (!m) return;
+  S.dl = { state: 'running', t0: now(), b0: null };
+  post({ cmd: 'download', repo: m.repo });
+}
 function setupPanel(extra) {
   const c = S.setup || {};
-  const partial = c.partial_bytes > 1e8;
-  const free = c.free_bytes != null ? gbs(c.free_bytes) : '?';
-  const need = Math.max(0, (c.size_bytes || 42e9) - (c.partial_bytes || 0));
-  const size = Math.round((c.size_bytes || 42e9) / 1e9);
-  let text = tr(`About ${size} GB, saved to ${c.dest || '~/.micrinf/models'} · ${free} free`,
-    `약 ${size} GB, 위치 ${c.dest || '~/.micrinf/models'} · 남은 공간 ${free}`);
-  if (partial) text += '\n' + tr(`${gbs(c.partial_bytes)} already downloaded: the download continues from there.`,
-    `${gbs(c.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
-  if (c.free_bytes != null && c.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
+  const m = setupModel() || { label: '', size_bytes: 42e9, partial_bytes: 0 };
+  const partial = m.partial_bytes > 1e8;
+  const free = m.free_bytes != null ? gbs(m.free_bytes) : '?';
+  const need = Math.max(0, m.size_bytes - (m.partial_bytes || 0));
+  let text = tr('Choose the model to download. Fewer bits need less memory; more bits stay closer to the original. You can switch later in Settings.',
+    '다운로드할 모델을 고르세요. 비트가 적을수록 메모리를 덜 쓰고, 많을수록 원본에 가깝습니다. 나중에 설정에서 바꿀 수 있습니다.');
+  text += '\n\n' + tr(`${m.label}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
+    `${m.label}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
+  if (partial) text += '\n' + tr(`${gbs(m.partial_bytes)} already downloaded: the download continues from there.`,
+    `${gbs(m.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
+  if (m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
   extra = extra || (S.dl && S.dl.note);
   if (extra) text += '\n\n' + extra;
-  panel(tr('Download the model?', '모델을 다운로드할까요?'), text, S.dl && S.dl.log,
-    [[partial ? tr('Resume download', '이어서 다운로드') : tr('Download', '다운로드'), () => { S.dl = { state: 'running', t0: now(), b0: null }; post({ cmd: 'download' }); }, 'primary'],
+  panel(tr('Choose a model', '모델 선택'), text, S.dl && S.dl.log,
+    [[partial ? tr(`Resume ${m.label} download`, `${m.label} 이어서 다운로드`) : tr(`Download ${m.label}`, `${m.label} 다운로드`), setupDownload, 'primary'],
       BTN_CHOOSE(), BTN_QUIT()]);
+  const box = $('panel-models');
+  renderModels(box, c.models, { sel: m.repo, onPick: (x) => { S.setupRepo = x.repo; if (S.dl) S.dl.note = null; setupPanel(); } });
+  box.classList.remove('hidden');
 }
 // the download panel of a model chosen in Settings is up (the polled ready / loading states leave it)
 function dlPanel() { return !!(S.dl && S.dl.first_run === false); }
@@ -1202,14 +1224,20 @@ function onDownload(e) {
   } else if (e.state === 'done') {
     panel(tr('Download complete', '다운로드 완료'), tr('Starting the server…', '서버를 시작합니다…'), null, [], { frac: 1, text: gbs(e.done) });
   } else if (e.state === 'paused') {
-    if (S.setup) S.setup.partial_bytes = e.done;
+    setupPartial(e);
     S.dl.note = tr('Paused. Resume continues where it stopped.', '일시 정지했습니다. 이어서 다운로드하면 멈춘 곳부터 받습니다.');
     setupPanel();
   } else {
-    if (S.setup && e.done) S.setup.partial_bytes = e.done;
+    setupPartial(e);
     S.dl.note = '⚠ ' + (e.msg || tr('the download failed', '다운로드에 실패했습니다'));
     setupPanel();
   }
+}
+
+// a stopped first-run download: its model's row shows what is there (the app sends the whole table again too)
+function setupPartial(e) {
+  const m = S.setup && (S.setup.models || []).find((x) => x.repo === e.repo);
+  if (m && e.done) m.partial_bytes = e.done;
 }
 
 // the download of a model chosen in Settings (the server, if any, keeps running meanwhile)

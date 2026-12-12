@@ -142,7 +142,7 @@ impl App {
             "loading" => ("loading", "◌ Loading the model…".to_string()),
             "starting" | "checking" => ("loading", "◌ Starting the server…".to_string()),
             "stopping" => ("loading", "◌ Stopping the server…".to_string()),
-            "setup" => ("stopped", "○ No model yet · download it or choose its folder".to_string()),
+            "setup" => ("stopped", "○ No model yet · choose one to download".to_string()),
             "downloading" => ("loading", "◌ Downloading the model…".to_string()),
             "stopped" => ("stopped", "○ Server stopped".to_string()),
             _ => ("error", format!("✕ {}", st.get("error_title").and_then(|t| t.as_str()).unwrap_or("Error"))),
@@ -368,9 +368,9 @@ impl App {
             }
             "stop_server" => self.stop_and_report(),
             "download" => {
-                // the first run's download (no repo) is the default model
-                let repo = v["repo"].as_str().unwrap_or(daemon::MODELS[0].repo);
-                if let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) {
+                // only a model the user clicked, and only one that is published
+                let m = micrinf_models::by_repo(v["repo"].as_str().unwrap_or("")).filter(|m| m.available);
+                if let Some(m) = m {
                     std::thread::spawn(move || me.download(m));
                 }
             }
@@ -950,10 +950,11 @@ impl App {
     }
 }
 
-/// The first-run panel: where the model goes, how big it is, the free space, and what is already there (resume).
+/// The first-run panel: the model choice (sizes, free space, what is already there to resume) and the model offered
+/// first (the recommended one, or a remembered one whose download is to resume). Nothing downloads before a click.
 fn setup_info() -> Value {
-    let dest = micrinf_models::DEFAULT.dir();
-    json!({"dest": dest, "size_bytes": daemon::MODELS[0].bytes, "free_bytes": daemon::free_bytes(&dest), "partial_bytes": daemon::dir_bytes(&dest)})
+    let suggest = micrinf_models::suggested(micrinf_models::remembered().as_deref());
+    json!({"models": daemon::model_choices(None), "suggest": suggest.repo})
 }
 
 /// The context choices of Settings for these settings' KV format and model (and a custom size as typed), from the
