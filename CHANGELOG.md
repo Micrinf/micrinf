@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.6 - 2026-12-12
+
+Linux (the CUDA engine) only; the Mac app and engine are as in 0.2.5. The published 3.8bit model runs as before: on
+Jetson Thor its outputs are identical to 0.2.4's and 0.2.5's.
+
+- **New model file formats (Linux):** the CUDA engine reads three formats used by smaller editions of the model. Model
+  files that use them need 0.2.6 or later:
+  - **fmt2 expert records:** tail-biting trellis records with a bit rate per part (gate/up and down separately),
+    from 1.5 to 6 bits per weight. On an RTX 3080 their slots are grouped into a few size classes, so less VRAM is
+    lost to rounding.
+  - **INT8 embedding:** `model.embed_tokens` as 8-bit values with scales and biases, 0.52 GB instead of 1.02 GB.
+  - **Quantized MTP head:** the speculative-decoding head's experts as a small expert store (`mtp/experts/`) in any
+    record format.
+- **RTX 3080: faster long prompts.** While one chunk of a prompt is computed, the n-gram rows of the next chunk are read
+  from the SSD (the RTX machine keeps only the table's RAM tiers). First token of an 8K prompt with the 3.8bit model:
+  4.79 s in 0.2.5, 4.17 s now (Jetson Thor keeps the whole table in RAM: unchanged).
+- **RTX 3080: the CPU's share measured at start-up.** The server times the CPU experts of every record format on this
+  machine's cores (about 0.01 s) and splits the work between the CPU and the GPU by those times instead of built-in
+  constants; it logs them, and leaves the CPU experts off when the CPU is slower than reading the record over PCIe.
+  Prompt experts that find a free VRAM slot now stay there. Answer speed with the 3.8bit model is unchanged within
+  run-to-run noise; with the smaller editions, 4 requests at once are 3-6 % faster.
+- **Start-up check: the expert store against its own index.** `experts.bin` must reach the end of the last record
+  in `index.npy`, so an incomplete download of a smaller edition is caught (0.2.5 checked only a 4 GiB floor).
+- **Fix: an out-of-memory error on a 10 GB GPU** with a quantized MTP head (CUDA graphs had no memory left after the
+  expert slots).
+- Developers: `micrinf-cuda-gen` rejects unknown options instead of ignoring them.
+
 ## 0.2.5 - 2026-12-12
 
 The Mac gets a choice of models and the first run asks which one to download; the server changes apply to every
