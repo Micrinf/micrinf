@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.7 - 2026-12-12
+
+Linux only; the Mac app and engine are as in 0.2.6.
 
 - **2.5-bit CUDA model in the model choice** ([Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda)):
   the smallest edition can be chosen at the first run and with `micrinf download --repo` (its files need 0.2.6 or
