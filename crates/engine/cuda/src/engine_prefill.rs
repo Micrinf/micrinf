@@ -347,12 +347,24 @@ impl Engine {
                 }
                 progress(done, ids.len());
             }
-            let s = rest.min(pf.rows);
             // leave a tail of > 4 tokens for the next chunk (or let the last chunk take everything)
-            let s = if rest - s > 0 && rest - s <= 4 { s - 5 } else { s };
+            let size = |rest: usize| {
+                let s = rest.min(pf.rows);
+                if rest - s > 0 && rest - s <= 4 {
+                    s - 5
+                } else {
+                    s
+                }
+            };
+            let s = size(rest);
             let is_last = done + s == ids.len();
+            // the next chunk's ids (their n-gram rows are read from the SSD while this chunk computes)
+            let next = match ids.len() - done - s {
+                r if r > 4 => &ids[done + s..done + s + size(r)],
+                _ => &[][..],
+            };
             self.mtp_resolve(ids[done])?;
-            last = self.prefill_chunk(pf, &ids[done..done + s], is_last)?;
+            last = self.prefill_chunk(pf, &ids[done..done + s], next, is_last)?;
             done += s;
         }
         Ok((last, done))
@@ -385,7 +397,7 @@ impl Engine {
     }
 
     /// One chunk of `ids` at positions pos .. pos + S; returns the step of its last token when `last`.
-    fn prefill_chunk(&mut self, pf: &Pf, ids: &[u32], last: bool) -> Result<Option<Step>> {
+    fn prefill_chunk(&mut self, pf: &Pf, ids: &[u32], next: &[u32], last: bool) -> Result<Option<Step>> {
         let tq = Instant::now();
         let s = ids.len();
         let p0 = self.pos;
@@ -408,6 +420,9 @@ impl Engine {
             if self.layers.iter().any(|l| l.ple.is_some()) {
                 let ng = pf.inp_h.slice::<u16>(s * H * 2, s * H);
                 self.ngram.embed_batch_f16(ids, ng)?;
+                if !next.is_empty() {
+                    self.ngram.prefetch(next);
+                }
             }
             let st = &self.cuda.stream;
             st.h2d(b.emb_rows.ptr, pf.inp_h.ptr, s * H * 2)?;
@@ -822,7 +837,7 @@ impl Engine {
                     let rate = |e: usize| {
                         off.opts.cpu_gbps as f64
                             * 1e9
-                            * st.param.cpu_rate[off._host.fmt[li * 256 + e] as usize].max(0.05) as f64
+                            * st.param.cpu_rate[off._host.cls[li * 256 + e] as usize].max(0.05) as f64
                     };
                     // cold records (memory-mapped file, not pinned) are copied through pageable memory: slower, so
                     // the CPU takes them with more tokens
@@ -834,8 +849,7 @@ impl Engine {
                     let mut pairs_cpu = 0;
                     // trellis records only with the CPU trellis kernels (AVX2; not with MICRINF_CPU_NO_AVX2=1)
                     let cpu_trellis = crate::cpu_experts::trellis_supported();
-                    let cpu_ok =
-                        |e: usize| cpu_trellis || crate::store::trellis_bits(off._host.fmt[li * 256 + e]).is_none();
+                    let cpu_ok = |e: usize| cpu_trellis || !crate::store::is_trellis(off._host.fmt[li * 256 + e]);
                     let mut cand: Vec<usize> =
                         miss.iter().copied().filter(|&e| toks(e) <= tmax(e) && cpu_ok(e)).collect();
                     cand.sort_by(|&a, &b| {
@@ -854,13 +868,47 @@ impl Engine {
                     }
                     miss.retain(|e| !cpu_e.contains(e));
                 }
+                // misses that find a free slot of their class (a cold start, or slots freed since) are copied into
+                // it instead of the staging buffer and stay resident: later chunks and the decode passes read them
+                // from VRAM (without this a prompt on fresh slots left them empty, and the first answer's decode
+                // read every expert over PCIe). The most routed first; no slot is evicted.
+                let mut admit: HashMap<usize, u64> = HashMap::new();
+                if !miss.is_empty() && pf_admit() {
+                    let mut free: Vec<Vec<i32>> = vec![Vec::new(); crate::store::NFMT];
+                    for f in 1..crate::store::NFMT {
+                        if st.active[f] > 0 {
+                            let o = crate::cuda::DevBuf::read_at(st.param.owner[f], st.active[f] as usize * 4)?;
+                            free[f] = (0..st.active[f])
+                                .rev()
+                                .filter(|&s| {
+                                    i32::from_le_bytes(o[s as usize * 4..s as usize * 4 + 4].try_into().unwrap()) < 0
+                                })
+                                .collect();
+                        }
+                    }
+                    let mut cand = miss.clone();
+                    cand.sort_by_key(|&e| std::cmp::Reverse(toks(e)));
+                    let clock = crate::cuda::DevBuf::read_at(st.param.clock, 4)?;
+                    for e in cand {
+                        let f = off._host.cls[li * 256 + e] as usize;
+                        let Some(sl) = free[f].pop() else { continue };
+                        let dst = st.param.pool[f] + sl as u64 * st.param.slot_bytes[f] as u64;
+                        crate::cuda::copy_h2d(st.param.owner[f] + sl as u64 * 4, &(e as i32).to_le_bytes())?;
+                        crate::cuda::copy_h2d(st.param.stamp[f] + sl as u64 * 4, &clock)?;
+                        crate::cuda::copy_h2d(st.param.slot + e as u64 * 4, &sl.to_le_bytes())?;
+                        crate::cuda::copy_h2d(st.param.base + e as u64 * 8, &dst.to_le_bytes())?;
+                        admit.insert(e, dst);
+                    }
+                }
                 // routing tables: round 0 (resident), then one per staging chunk
                 // staging in two halves (copy stream): the next round's records cross PCIe while this round computes
                 let dbl = off.pf_copy.is_some() && off.staging_slots >= 2;
                 let half = if dbl { off.staging_slots / 2 } else { off.staging_slots.max(1) };
                 let chunks: Vec<&[usize]> = miss.chunks(half).collect();
-                let slot_of =
-                    |r: usize, j: usize| off.staging.at(((if dbl { r % 2 } else { 0 }) * half + j) * off.staging_rec);
+                let slot_of = |r: usize, j: usize| match admit.get(&chunks[r][j]) {
+                    Some(&d) => d,
+                    None => off.staging.at(((if dbl { r % 2 } else { 0 }) * half + j) * off.staging_rec),
+                };
                 let mut tables = vec![0u64; (1 + chunks.len()) * 256];
                 for &e in &res {
                     tables[e] = base[e];
@@ -980,6 +1028,7 @@ impl Engine {
                     c.0 += cpu_items.len();
                     c.1 += cpu_e.len();
                     c.2 += miss.len();
+                    PF_ADMITTED.fetch_add(admit.len(), std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -1013,6 +1062,14 @@ fn gemm_name(n: usize, k: usize) -> &'static str {
         (2048, 2048) => "gemm_pleval",
         _ => "gemm_other",
     }
+}
+
+/// Prefill misses copied into free slots, since the start (MICRINF_OFFLOAD_STATS=1).
+pub(crate) static PF_ADMITTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Prefill misses go into free slots (MICRINF_OFFLOAD_PF_ADMIT=0: staging only, as v0.2.4, for exact-digest tests).
+fn pf_admit() -> bool {
+    std::env::var("MICRINF_OFFLOAD_PF_ADMIT").map(|v| v != "0").unwrap_or(true)
 }
 
 /// Prefill CPU experts: (pairs, experts) on the CPU and misses copied, since the start (MICRINF_OFFLOAD_STATS=1).

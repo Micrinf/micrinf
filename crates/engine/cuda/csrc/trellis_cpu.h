@@ -47,7 +47,7 @@ int32_t prepareRow(float const* x, int32_t cols, int32_t outRow, int32_t* storag
 
 //! out[slot.row * outStride + r] += dot product of row r of one projection with each slot, for rows [rowBegin,
 //! rowEnd) (multiples of 4). values / scales are the projection's parts of a record (scales FP32, including
-//! 1 / sqrt(cols)); bits is 2, 3, 4 or 6.
+//! 1 / sqrt(cols)); bits is 2, 3, 4 or 6 (step bits), or 192..768 (an fmt2 tail-biting segment of that many bits).
 void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t cols, Prepared const& prepared,
     int32_t rowBegin, int32_t rowEnd, float* out, int32_t outStride);
 

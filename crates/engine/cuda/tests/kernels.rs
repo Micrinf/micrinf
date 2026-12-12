@@ -356,6 +356,32 @@ fn trellis_dense(words: &[u32], rows: usize, segs: usize, kb: usize) -> Vec<f32>
     out
 }
 
+/// fmt2 states of one tail-biting segment of n bits (the format's reference decode): state t = the 16-bit window at bit
+/// p_t = floor((t + 1) n / 128) - floor(n / 128), cyclic, LSB first
+fn tb_states(seg: &[u32], n: usize) -> Vec<u32> {
+    let bit = |i: usize| (seg[(i % n) >> 5] >> (i % n & 31)) & 1;
+    (0..128)
+        .map(|t| {
+            let p = ((t + 1) * n) / 128 - n / 128;
+            (0..16).map(|j| bit(p + j) << j).sum()
+        })
+        .collect()
+}
+/// dense weights of an fmt2 matrix (rows4 layout, n bits per segment): values [rows][segs * 128] (without the scale)
+fn tb_dense(words: &[u32], rows: usize, segs: usize, n: usize) -> Vec<f32> {
+    let nw = n / 32;
+    let mut out = vec![0f32; rows * segs * 128];
+    for r in 0..rows {
+        for s in 0..segs {
+            let seg: Vec<u32> = (0..nw).map(|w| words[(((r >> 2) * nw + w) * 4 + (r & 3)) * segs + s]).collect();
+            for (t, st) in tb_states(&seg, n).into_iter().enumerate() {
+                out[r * segs * 128 + s * 128 + t] = mul1(st);
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn hadamard_input() {
     let Some(c) = cuda() else { return };
@@ -382,9 +408,22 @@ fn trellis_bits(f: i32) -> Option<usize> {
 }
 fn expert_record(r: &mut Rng, f: i32, gsign: &[i8], dsign: &[i8]) -> Rec {
     let mut b: Vec<u8> = Vec::new();
-    if let Some(kb) = trellis_bits(f) {
-        let nw = (127 * kb + 16 + 31) / 32;
+    if trellis_bits(f).is_some() || micrinf_engine_cuda::store::tb_codes(f).is_some() {
+        // words per segment and the dense decode of a part (gate_up: down = false)
+        let part = |down: bool| -> (usize, Box<dyn Fn(&[u32], usize, usize) -> Vec<f32>>) {
+            match micrinf_engine_cuda::store::tb_codes(f) {
+                Some((g, d)) => {
+                    let n = micrinf_engine_cuda::store::TB_BITS[if down { d } else { g }];
+                    (n / 32, Box::new(move |w, rows, segs| tb_dense(w, rows, segs, n)))
+                }
+                None => {
+                    let kb = trellis_bits(f).unwrap();
+                    ((127 * kb + 16 + 31) / 32, Box::new(move |w, rows, segs| trellis_dense(w, rows, segs, kb)))
+                }
+            }
+        };
         let mat = |rows: usize, segs: usize, sign: &[i8], b: &mut Vec<u8>, r: &mut Rng| -> Vec<f32> {
+            let (nw, dense) = part(segs == 4);
             let words: Vec<u32> = (0..rows * nw * segs).map(|_| r.u() as u32).collect();
             let sc: Vec<f32> = (0..rows).map(|_| 0.02 * (0.5 + r.f()) / ((segs * 128) as f32).sqrt()).collect();
             for w in &words {
@@ -396,7 +435,7 @@ fn expert_record(r: &mut Rng, f: i32, gsign: &[i8], dsign: &[i8]) -> Rec {
             for s in sign {
                 b.push(*s as u8);
             }
-            let d = trellis_dense(&words, rows, segs, kb);
+            let d = dense(&words, rows, segs);
             // effective W = diag(scale) D H diag(sign): W[r][j] = scale_r sum_t D[r][t] H[t][j] sign_j
             let cols = segs * 128;
             let mut out = vec![0f32; rows * cols];
@@ -587,12 +626,22 @@ fn pair_errors(gu_mat: &[f32], dn_mat: &[f32], x: &[f32], gu: &[f32], y: &[f32],
 
 #[test]
 fn experts_all_formats() {
+    // every format: 2 (trellis 4), 3 (trellis 6), 5 (trellis 3), 6 (trellis 2), 1 (int8), 4 (int4), 0 (fp16)
+    experts_decode(6, [2, 3, 5, 6, 1, 4, 0, 5]);
+}
+
+#[test]
+fn experts_fmt2_decode() {
+    // fmt2: every rate code in both parts (equal rates), then mixed ones next to today's formats
+    experts_decode(26, [64, 73, 82, 91, 100, 109, 118, 127]);
+    experts_decode(27, [67, 84, 101, 126, 120, 2, 6, 71]);
+}
+
+fn experts_decode(seed: u64, fmts: [i32; 8]) {
     let Some(c) = cuda() else { return };
-    let mut r = Rng(6);
+    let mut r = Rng(seed);
     let gsign: Vec<i8> = (0..2048).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
     let dsign: Vec<i8> = (0..512).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
-    // every format: 2 (trellis 4), 3 (trellis 6), 5 (trellis 3), 6 (trellis 2), 1 (int8), 4 (int4), 0 (fp16)
-    let fmts = [2, 3, 5, 6, 1, 4, 0, 5];
     let recs: Vec<Rec> = fmts.iter().map(|&f| expert_record(&mut r, f, &gsign, &dsign)).collect();
     for (f, rec) in fmts.iter().zip(&recs) {
         assert_eq!(rec.bytes.len(), micrinf_engine_cuda::store::record_bytes(*f).unwrap(), "format {f} record size");
@@ -622,11 +671,20 @@ fn experts_all_formats() {
 
 #[test]
 fn experts_prefill_grouped() {
+    experts_prefill(16, [2, 3, 5, 6, 1, 4, 0, 6]);
+}
+
+#[test]
+fn experts_fmt2_prefill() {
+    experts_prefill(36, [64, 73, 82, 91, 100, 109, 118, 127]);
+    experts_prefill(37, [67, 84, 101, 126, 120, 2, 6, 71]);
+}
+
+fn experts_prefill(seed: u64, fmts: [i32; 8]) {
     let Some(c) = cuda() else { return };
-    let mut r = Rng(16);
+    let mut r = Rng(seed);
     let gsign: Vec<i8> = (0..2048).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
     let dsign: Vec<i8> = (0..512).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
-    let fmts = [2, 3, 5, 6, 1, 4, 0, 6];
     let recs: Vec<Rec> = fmts.iter().map(|&f| expert_record(&mut r, f, &gsign, &dsign)).collect();
     let t = table(&recs.iter().map(|x| &x.bytes[..]).collect::<Vec<_>>(), &fmts);
     // 20 tokens, each routed to all 8 records in a token-dependent order: 20 pairs per expert (two 16-pair tiles)
@@ -2012,4 +2070,79 @@ fn indexer_key_ring() {
         keys.len(),
         keys.len() / IK_RING
     );
+}
+
+/// fmt2 test vectors (MICRINF_TEST_FMT2_DIR: raw files from the format's reference implementation): the segment states of every rate (this file's reference
+/// decode), and exact weights from the decode kernels: one-hot rotated inputs at the wrapping and middle columns of
+/// the first and last segments give each row's CB_RAW[state] x scale x sqrt(cols) (gate_up, f32) and its fp16 (down).
+#[test]
+fn fmt2_test_vectors() {
+    let Ok(dir) = std::env::var("MICRINF_TEST_FMT2_DIR") else {
+        eprintln!("MICRINF_TEST_FMT2_DIR not set: skipped");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let rd = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let u32s =
+        |b: Vec<u8>| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let f32s =
+        |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    for (c, &n) in micrinf_engine_cuda::store::TB_BITS.iter().enumerate() {
+        let words = u32s(rd(&format!("seg_c{c}.u32")));
+        let want: Vec<u32> =
+            rd(&format!("seg_c{c}.u16")).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect();
+        for (s, seg) in words.chunks_exact(n / 32).enumerate() {
+            assert_eq!(tb_states(seg, n), want[s * 128..(s + 1) * 128], "rate {c} segment {s}");
+        }
+    }
+    let Some(c) = cuda() else { return };
+    let ids: Vec<i32> =
+        std::fs::read_to_string(dir.join("list.txt")).unwrap().lines().filter_map(|l| l.trim().parse().ok()).collect();
+    for f in ids {
+        let bytes = rd(&format!("rec_{f}.bin"));
+        assert_eq!(bytes.len(), micrinf_engine_cuda::store::record_bytes(f).unwrap(), "record {f} size");
+        let (gu_rows, dn_rows) = (f32s(rd(&format!("rec_{f}.gu.f32"))), f32s(rd(&format!("rec_{f}.dn.f32"))));
+        let t = table(&[&bytes[..]], &[f]);
+        let id = DevBuf::from_slice(&[0i32]).unwrap();
+        // gate_up: xr one-hot at column j (fp16 1.0)
+        let (rows_gu, rows_dn) = ([0usize, 1, 2, 3, 511, 512, 1023], [0usize, 1, 2, 3, 2047]);
+        for j in [0usize, 1, 2, 64, 125, 126, 127, 1920, 1921, 2045, 2046, 2047] {
+            let mut x = vec![0f32; 2048];
+            x[j] = 1.0;
+            let (xd, gu) = (dev16(&x), DevBuf::zeroed(1024 * 4).unwrap());
+            let p = ExpAP {
+                rec: t.rec.ptr,
+                fmt: t.fmt.ptr,
+                idx: id.ptr,
+                x: xd.ptr,
+                xr: xd.ptr,
+                gu: gu.ptr,
+                ..Default::default()
+            };
+            run(&c, "exp_gate_up", [32, 1, 1], [256, 1, 1], 0, &p);
+            let g = getf(&gu, 1024);
+            for (i, &r) in rows_gu.iter().enumerate() {
+                assert_eq!(g[r], gu_rows[i * 2048 + j] * (2048f32).sqrt(), "format {f} gate_up row {r} column {j}");
+            }
+        }
+        // down: act one-hot at column j
+        for j in [0usize, 1, 2, 63, 64, 126, 127, 384, 509, 510, 511] {
+            let mut a = vec![0f32; 512];
+            a[j] = 1.0;
+            let (ad, y) = (DevBuf::from_slice(&a).unwrap(), DevBuf::zeroed(2048 * 2).unwrap());
+            run(
+                &c,
+                "exp_down",
+                [64, 1, 1],
+                [256, 1, 1],
+                0,
+                &ExpBP { rec: t.rec.ptr, fmt: t.fmt.ptr, idx: id.ptr, act: ad.ptr, y: y.ptr, ..Default::default() },
+            );
+            let yv = get16(&y, 2048);
+            for (i, &r) in rows_dn.iter().enumerate() {
+                assert_eq!(yv[r], r16(dn_rows[i * 512 + j] * (512f32).sqrt()), "format {f} down row {r} column {j}");
+            }
+        }
+        eprintln!("fmt2 record {f}: exact");
+    }
 }

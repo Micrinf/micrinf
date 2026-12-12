@@ -83,6 +83,7 @@
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
 - 자세한 내용: [docs/cuda.md](docs/cuda.md)
+- 새 형식으로 만든 모델 파일(fmt2 전문가 레코드, INT8 임베딩, 양자화한 MTP 헤드)은 0.2.6 이상이 필요합니다. 지금 배포 중인 3.8bit 모델은 이전 버전에서도 그대로 동작합니다.
 
 ### 플랫폼별
 
@@ -232,6 +233,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
 - Details: [docs/cuda.md](docs/cuda.md)
+- Model files in the newer formats (fmt2 expert records, an INT8 embedding, a quantized MTP head) need 0.2.6 or later. The published 3.8bit model works with earlier versions as before.
 
 ### By platform
 

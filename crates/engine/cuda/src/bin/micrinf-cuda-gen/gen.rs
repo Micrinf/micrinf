@@ -38,6 +38,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let has = |k: &str| args.iter().any(|a| a == k);
+    // an unknown flag is an error: a silently ignored one (say an option of another build) changes what is measured
+    const KNOWN: &[&str] = &[
+        "--batch",
+        "--batch-files",
+        "--batch-profile",
+        "--batch-ref",
+        "--batch-sweep",
+        "--capacity",
+        "--compare-prefill",
+        "--digest",
+        "--dump",
+        "--force",
+        "--from",
+        "--gather",
+        "--gather-list",
+        "--hidden",
+        "--ids",
+        "--ids-file",
+        "--ids-files",
+        "--kv",
+        "--merged-modes",
+        "--merged-sweep",
+        "--model",
+        "--mtp",
+        "--n",
+        "--no-graph",
+        "--out",
+        "--prefill",
+        "--presence",
+        "--profile",
+        "--profile-mtp",
+        "--profile-prefill",
+        "--repeat",
+        "--resize",
+        "--script-penalty",
+        "--slot-cap",
+        "--tokenizer",
+        "--write-lm4",
+    ];
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !KNOWN.contains(&a.as_str())) {
+        return Err(format!("unknown option {a} (known: {})", KNOWN.join(" ")).into());
+    }
     let model = get("--model").or_else(|| std::env::var("MICRINF_MODEL").ok()).ok_or("--model <dir> required")?;
     if let Some(p) = get("--write-lm4") {
         let mut o = EngineOpts::new(&model);

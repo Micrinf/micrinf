@@ -312,6 +312,10 @@ pub struct NGram {
     rd: std::sync::Arc<Readers>,
     /// reader threads for the cold rows (started at the first batch with more than one)
     pool: Option<ReadPool>,
+    /// cold rows of the next prefill chunk read in the background ([`NGram::prefetch`]): their own reader threads
+    /// and the reads in flight, consumed by the next [`NGram::embed_batch_f16`]
+    prefetch_pool: Option<std::sync::Arc<ReadPool>>,
+    prefetched: Option<Prefetched>,
     /// (file index, data offset, rows) per shard, in row order
     shards: Vec<(usize, u64)>,
     starts: Vec<i64>,
@@ -425,6 +429,8 @@ impl NGram {
         Ok(NGram {
             rd: std::sync::Arc::new(Readers { files, direct, cold, rb }),
             pool: None,
+            prefetch_pool: None,
+            prefetched: None,
             shards,
             starts,
             offsets,
@@ -695,18 +701,32 @@ impl NGram {
         }
         self.ssd_reads += miss.len() as u64;
         let mut cold: Vec<(usize, Vec<u8>)> = Vec::new();
+        // rows read in the background for this chunk (the same rows of the same files: same bytes)
+        let mut early: std::collections::HashMap<(usize, u64), Vec<u8>> = std::collections::HashMap::new();
+        if let Some(p) = self.prefetched.take() {
+            if let Ok(rows) = p.handle.join() {
+                for (k, r) in p.keys.into_iter().zip(rows) {
+                    if let Ok(b) = r {
+                        early.insert(k, b);
+                    }
+                }
+            }
+        }
         if !miss.is_empty() {
             let t0 = std::time::Instant::now();
-            let reads: Vec<(usize, usize, u64)> = miss
-                .iter()
-                .map(|&(dst, r)| {
-                    let (fi, off) = self.locate(r);
-                    (dst, fi, off)
-                })
-                .collect();
-            let rows = self.read_many(&reads.iter().map(|&(_, fi, off)| (fi, off)).collect::<Vec<_>>());
-            for (&(dst, _, _), row) in reads.iter().zip(rows) {
-                cold.push((dst, row?));
+            let mut reads: Vec<(usize, usize, u64)> = Vec::new();
+            for &(dst, r) in &miss {
+                let (fi, off) = self.locate(r);
+                match early.get(&(fi, off)) {
+                    Some(b) => cold.push((dst, b.clone())),
+                    None => reads.push((dst, fi, off)),
+                }
+            }
+            if !reads.is_empty() {
+                let rows = self.read_many(&reads.iter().map(|&(_, fi, off)| (fi, off)).collect::<Vec<_>>());
+                for (&(dst, _, _), row) in reads.iter().zip(rows) {
+                    cold.push((dst, row?));
+                }
             }
             cold.sort_unstable_by_key(|c| c.0);
             self.ssd_ns += t0.elapsed().as_nanos() as u64;
@@ -746,6 +766,33 @@ impl NGram {
             });
         }
         Ok(())
+    }
+
+    /// Starts reading, in the background, the cold rows of `ids` following the tokens given so far (the next
+    /// prefill chunk, while this one computes); [`NGram::embed_batch_f16`] of those ids then takes them from memory.
+    /// The context and counters are left as they were. A no-op when every row is in RAM.
+    pub fn prefetch(&mut self, ids: &[u32]) {
+        let (ctx, hits) = (self.ctx.clone(), self.resident_hits);
+        let w = self.width();
+        let mut h: Vec<(usize, usize)> = Vec::new();
+        let mut miss: Vec<(usize, i64)> = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            self.rows(id as i64, i * w, &mut h, &mut miss);
+        }
+        (self.ctx, self.resident_hits) = (ctx, hits);
+        self.prefetched = None;
+        if miss.is_empty() {
+            return;
+        }
+        let mut keys: Vec<(usize, u64)> = miss.iter().map(|&(_, r)| self.locate(r)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let rd = self.rd.clone();
+        let pool =
+            self.prefetch_pool.get_or_insert_with(|| std::sync::Arc::new(ReadPool::start(rd, READ_THREADS))).clone();
+        let k = keys.clone();
+        let handle = std::thread::spawn(move || pool.read(&k));
+        self.prefetched = Some(Prefetched { keys, handle });
     }
 
     /// The rows at (file, offset) `reads`, in order: one inline, more by the reader threads.
@@ -801,6 +848,12 @@ impl Readers {
         }
         Ok(b)
     }
+}
+
+/// Cold rows read in the background: the keys (file, offset) and the reads in flight, in key order.
+struct Prefetched {
+    keys: Vec<(usize, u64)>,
+    handle: std::thread::JoinHandle<Vec<Result<Vec<u8>>>>,
 }
 
 struct PoolState {

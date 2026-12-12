@@ -678,7 +678,7 @@ impl Engine {
         };
         let eidx = if offload { 0 } else { plan.open(&efile_path)? };
         let mut layers = Vec::with_capacity(cfg.layers);
-        let mut fmt_counts = [0usize; store::NFMT];
+        let mut fmt_counts = [0usize; store::NCODES];
         for li in 0..cfg.layers {
             let p = format!("model.layers.{li}.");
             let ple = if cfg.ple_layers.contains(&li) {
@@ -725,7 +725,7 @@ impl Engine {
                     buf: DevBuf::new(256)?,
                     table: DevBuf::zeroed(256 * 12)?,
                     sign: DevBuf::zeroed(2048)?,
-                    counts: [0; store::NFMT],
+                    counts: [0; store::NCODES],
                 },
                 false => store::plan_layer(&index, efile.as_ref().unwrap(), &mut plan, eidx, li as i32, cfg.n_experts)?,
             };
@@ -799,7 +799,7 @@ impl Engine {
             let (budget, why) = crate::policy::pinned_budget(store_bytes, avail, kv_full);
             if budget < store_bytes
                 && !crate::cpu_experts::trellis_supported()
-                && index.iter().any(|e| store::trellis_bits(e.format).is_some())
+                && index.iter().any(|e| store::is_trellis(e.format))
             {
                 return Err(Error(format!(
                     "not enough RAM: the expert store ({:.1} GB) must be pinned whole on a CPU without AVX2 (trellis records \
@@ -1237,9 +1237,9 @@ impl Engine {
         let off = self.off.as_mut().unwrap();
         // prefill staging (MICRINF_OFFLOAD_STAGING_MB, default 256): slots of the largest record format
         if self.pf.is_some() {
-            let rec = (0..store::NFMT)
-                .filter(|&f| off._host.fmt.contains(&(f as i32)))
-                .filter_map(|f| store::record_bytes(f as i32))
+            let rec = (0..store::NCODES as i32)
+                .filter(|f| off._host.fmt.contains(f))
+                .filter_map(store::record_bytes)
                 .max()
                 .unwrap_or(1 << 21)
                 .div_ceil(256)
@@ -1295,18 +1295,63 @@ impl Engine {
             off.layers.push(st);
         }
         let sh = &off.shared;
+        let mut cpu_note = String::new();
         if off.opts.cpu_budget > 0 && off.opts.cpu_threads > 0 {
-            off._cpu = Some(crate::cpu_experts::CpuRunner::start(
+            let runner = crate::cpu_experts::CpuRunner::start(
                 sh.job.ptr as *mut OffJob,
                 sh.hidden.ptr as *const u16,
                 sh.cpu_out.ptr as *mut u16,
                 sh.done.ptr as *mut i32,
                 off.opts.cpu_threads,
-            ));
+            );
+            // the CPU cost of each record class measured on this machine (its threads, its AVX2): a pair of one
+            // record of the class; CPU experts are left off when no class beats reading its record over PCIe
+            let mut keep = true;
+            if off.opts.calibrate && cpu_trellis {
+                let t0 = Instant::now();
+                let host = &off._host;
+                let (mut lo, mut hi, mut wins, mut n) = (f64::MAX, 0f64, 0, 0);
+                let mut rate = [0f32; store::NFMT];
+                for f in 1..store::NFMT {
+                    let sb = host.class_bytes[f].div_ceil(256) * 256;
+                    let Some(e) = (0..host.cls.len()).find(|&e| host.cls[e] == f as i32 && host.rec[e].1 != 0) else {
+                        continue;
+                    };
+                    if sb == 0 {
+                        continue;
+                    }
+                    let t = runner.time_pair(host.rec[e].0, host.fmt[e]);
+                    rate[f] = (sb as f64 / (t * off.opts.cpu_gbps as f64 * 1e9)) as f32;
+                    (lo, hi, n) = (lo.min(t), hi.max(t), n + 1);
+                    wins += usize::from(t < sb as f64 / (off.opts.pcie_gbps as f64 * 1e9));
+                }
+                if n > 0 {
+                    for st in off.layers.iter_mut() {
+                        for f in 1..store::NFMT {
+                            if rate[f] > 0.0 {
+                                st.param.cpu_rate[f] = rate[f];
+                            }
+                        }
+                    }
+                    keep = wins > 0;
+                    cpu_note = format!(
+                        "; CPU measured: {:.0}-{:.0} us per routed pair on {} threads, faster than PCIe for {wins} of {n} \
+                         record classes ({:.2} s){}",
+                        lo * 1e6,
+                        hi * 1e6,
+                        off.opts.cpu_threads,
+                        t0.elapsed().as_secs_f64(),
+                        if keep { "" } else { ": CPU experts off" }
+                    );
+                }
+            }
+            if keep {
+                off._cpu = Some(runner);
+            }
         }
         let (free2, _) = self.cuda.mem_info()?;
         eprintln!(
-            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}",
+            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}{cpu_note}",
             budget as f64 / 1e9,
             slots[1],
             slots[4],
@@ -1314,8 +1359,9 @@ impl Engine {
             slots[3],
             slots[5],
             slots[6],
+            slots[7..].iter().sum::<usize>(),
             free2 as f64 / 1e9,
-            off.opts.cpu_budget,
+            if off._cpu.is_some() { off.opts.cpu_budget } else { 0 },
             off.opts.cpu_threads,
             if cpu_trellis { " (trellis on the CPU: AVX2)" } else { " (trellis on the GPU only)" }
         );
@@ -1392,7 +1438,7 @@ impl Engine {
             let half: Vec<u32> = dev.iter().map(|&d| d / 2).collect();
             crate::cuda::copy_h2d(st.param.freq, crate::util::as_bytes(&half))?;
             pl.iter_mut().for_each(|p| *p /= 2);
-            let fmt = &off._host.fmt[li * 256..(li + 1) * 256];
+            let fmt = &off._host.cls[li * 256..(li + 1) * 256];
             let sb = st.param.slot_bytes;
             let act = crate::offload::fill_slots(fmt, &count, &sb, &st.cap, st.chunks_active(gran), gran);
             let moved: usize =
@@ -1640,16 +1686,17 @@ impl Engine {
             let c = *prefill::PF_CPU_STATS.lock().unwrap();
             let kv = self.kv_el.as_ref().map(|k| k.peak).unwrap_or((0, 0));
             format!(
-                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied; KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded; slot pools of {} layers rebalanced ({:.2} GB moved between formats)",
+                "; prefill: {} pairs ({} experts) on the CPU, {} misses copied ({} into free slots); KV backed up to {} positions ({:.2} GB), up to {:.2} GB of slots yielded; slot pools of {} layers rebalanced ({:.2} GB moved between formats)",
                 c.0,
                 c.1,
                 c.2,
+                prefill::PF_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
                 kv.0,
                 kv.1 as f64 / 1e9,
                 off.yield_peak as f64 / 1e9,
                 off.rebalanced.0,
                 off.rebalanced.1 as f64 / 1e9
-            )
+            ) + if off._cpu.is_none() { "; CPU experts off" } else { "" }
         })
     }
 
@@ -3259,7 +3306,7 @@ pub(crate) fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Vec<String>> 
     let mut rest: Vec<&String> = st.tensors.keys().collect();
     rest.sort();
     for name in rest {
-        if used.contains(name) || name == "model.embed_tokens.weight" || name == "vocab_map" {
+        if used.contains(name) || name.starts_with("model.embed_tokens.") || name == "vocab_map" {
             continue;
         }
         groups.push(vec![name.clone()]);
@@ -3272,16 +3319,49 @@ pub(crate) fn prefill_buffer_bytes(rows: usize, cap: usize) -> usize {
     prefill::pf_bufs(rows, cap, Some(0)).map(|(_, n)| n).unwrap_or(0)
 }
 
-/// The fp16 embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live
-/// on a transient file system).
-static EMBED_RAM: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+/// The embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live on a
+/// transient file system): the fp16 rows, or the INT8 rows with their scales and biases.
+static EMBED_RAM: std::sync::OnceLock<EmbedRam> = std::sync::OnceLock::new();
+
+enum EmbedRam {
+    F16(Vec<u16>),
+    Int8 { q: Vec<u8>, s: Vec<u16>, b: Vec<u16> },
+}
+
+fn read_tensor(st: &SafeTensors, name: &str) -> Result<Vec<u8>> {
+    let t = st.info(name)?;
+    let mut v = vec![0u8; (t.end - t.begin) as usize];
+    st.file.read_exact_at(&mut v, t.begin)?;
+    Ok(v)
+}
 
 fn load_embedding_ram(st: &SafeTensors) -> Result<()> {
-    let t = st.info("model.embed_tokens.weight")?;
-    let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
-    st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
-    let _ = EMBED_RAM.set(v);
+    let e = if st.tensors.contains_key("model.embed_tokens.scales") {
+        let h = |v: Vec<u8>| v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        EmbedRam::Int8 {
+            q: read_tensor(st, "model.embed_tokens.weight")?,
+            s: h(read_tensor(st, "model.embed_tokens.scales")?),
+            b: h(read_tensor(st, "model.embed_tokens.biases")?),
+        }
+    } else {
+        let t = st.info("model.embed_tokens.weight")?;
+        let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
+        EmbedRam::F16(v)
+    };
+    let _ = EMBED_RAM.set(e);
     Ok(())
+}
+
+/// One INT8 embedding row (MLX affine 8-bit, group 128: w = scale q + bias) as fp16: each
+/// value computed in f32 and rounded once.
+fn dequant_embed_row(q: &[u8], s: &[u16], b: &[u16], out: &mut [u16]) {
+    for (g, (qs, os)) in q.chunks_exact(128).zip(out.chunks_exact_mut(128)).enumerate() {
+        let (sc, bi) = (f16_to_f32(s[g]), f16_to_f32(b[g]));
+        for (o, &x) in os.iter_mut().zip(qs) {
+            *o = f32_to_f16(x as f32 * sc + bi);
+        }
+    }
 }
 
 /// Content hash and size of the INT8 lm_head (weight, scales, biases) that a 4-bit copy must derive from.
@@ -3299,18 +3379,40 @@ fn lm4_source(st: &SafeTensors) -> Result<(u64, u64)> {
 
 /// One row of the fp16 embedding table, read from the file (or the RAM copy).
 fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()> {
-    if let Some(v) = EMBED_RAM.get() {
-        let n = out.len();
-        if (token + 1) * n > v.len() {
-            return Err(Error(format!("token {token} out of the embedding table")));
+    let n = out.len();
+    let oob = || Error(format!("token {token} out of the embedding table"));
+    match EMBED_RAM.get() {
+        Some(EmbedRam::F16(v)) => {
+            out.copy_from_slice(v.get(token * n..(token + 1) * n).ok_or_else(oob)?);
+            return Ok(());
         }
-        out.copy_from_slice(&v[token * n..(token + 1) * n]);
-        return Ok(());
+        Some(EmbedRam::Int8 { q, s, b }) => {
+            let g = n / 128;
+            let qr = q.get(token * n..(token + 1) * n).ok_or_else(oob)?;
+            dequant_embed_row(qr, &s[token * g..(token + 1) * g], &b[token * g..(token + 1) * g], out);
+            return Ok(());
+        }
+        None => {}
     }
     let t = st.info("model.embed_tokens.weight")?;
-    let row = 2 * out.len();
+    if let Ok(ts) = st.info("model.embed_tokens.scales") {
+        // INT8 rows: n bytes, n / 128 fp16 scales and biases
+        let tb = st.info("model.embed_tokens.biases")?;
+        let g = n / 128;
+        if t.begin + ((token + 1) * n) as u64 > t.end {
+            return Err(oob());
+        }
+        let mut q = vec![0u8; n];
+        st.file.read_exact_at(&mut q, t.begin + (token * n) as u64)?;
+        let (mut sc, mut bi) = (vec![0u16; g], vec![0u16; g]);
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut sc), ts.begin + (token * g * 2) as u64)?;
+        st.file.read_exact_at(crate::util::as_bytes_mut(&mut bi), tb.begin + (token * g * 2) as u64)?;
+        dequant_embed_row(&q, &sc, &bi, out);
+        return Ok(());
+    }
+    let row = 2 * n;
     if t.begin + ((token + 1) * row) as u64 > t.end {
-        return Err(Error(format!("token {token} out of the embedding table")));
+        return Err(oob());
     }
     st.file.read_exact_at(crate::util::as_bytes_mut(out), t.begin + (token * row) as u64)?;
     Ok(())
@@ -3319,4 +3421,36 @@ fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()>
 /// The text bytes of token `id` (empty without token texts or out of range).
 fn token_text(text: &Option<TokenBytes>, id: u32) -> &[u8] {
     text.as_ref().and_then(|t| t.0.get(id as usize)).map(|b| &b[..]).unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod embed_tests {
+    /// INT8 embedding rows against the reference decode (test vectors in MICRINF_TEST_FMT2_DIR): each value the fp16
+    /// rounding of the reference's f32.
+    #[test]
+    fn int8_embedding_rows() {
+        let Ok(dir) = std::env::var("MICRINF_TEST_FMT2_DIR") else {
+            eprintln!("MICRINF_TEST_FMT2_DIR not set: skipped");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let rd = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        let u16s = |b: Vec<u8>| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        let (q, sc, bi) = (rd("embed_q.u8"), u16s(rd("embed_s.f16")), u16s(rd("embed_b.f16")));
+        let want: Vec<f32> =
+            rd("embed_deq.f32").chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let rows = q.len() / 2048;
+        for r in 0..rows {
+            let mut out = vec![0u16; 2048];
+            super::dequant_embed_row(
+                &q[r * 2048..(r + 1) * 2048],
+                &sc[r * 16..(r + 1) * 16],
+                &bi[r * 16..(r + 1) * 16],
+                &mut out,
+            );
+            for j in 0..2048 {
+                assert_eq!(out[j], super::f32_to_f16(want[r * 2048 + j]), "row {r} column {j}");
+            }
+        }
+    }
 }
