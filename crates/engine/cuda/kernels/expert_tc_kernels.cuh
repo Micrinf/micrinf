@@ -109,7 +109,8 @@ struct Tile
             stage_load<RG, NT, 3 % kNS>(sw, src, tid);
     }
 
-    //! The tile: rows g, g + 8 of row groups rg0.. (in the block), segments 4 q + c, part u.
+    //! The tile: rows g, g + 8 of row groups rg0.. (in the block), segments 4 q + c, part u; B of the lane's column
+    //! (its pair's quantized vector, global memory).
     __device__ static __forceinline__ void run(int (&acc)[2][4], const uint32_t* sw, const uint32_t* sb, int rg0, int q, int u, int lane)
     {
         const int g = lane >> 2, c = lane & 3;
@@ -122,8 +123,8 @@ struct Tile
             row[i] = sw + (rg * kW + u * kSpan) * kRun + 4 * ((r * SEGS + seg) / 4 ^ chunk_swz(rg, r)) + (seg & 3);
         }
         const uint32_t* b = sb + (4 * q + c) * kDN_ROW + u * kStates;
-        uint32_t selA, selB;
-        selectors(g, selA, selB);
+        // column g: pair g / 2, hi (even) / lo (odd)
+        const uint32_t selA = g & 1 ? 0x0000u : 0x1111u, selB = g & 1 ? 0x2222u : 0x3333u;
 #pragma unroll 1
         for (int s = 0; s < kNS; ++s)
         {
@@ -150,15 +151,6 @@ struct Tile
 #pragma unroll 1
         for (int p = p0; p < p1; ++p)
         {
-            uint32_t wa[2][kNW], wb[2][kNW];
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int w = 0; w < kNW; ++w)
-                {
-                    wa[i][w] = row[i][(p * (kNW - 1) + w) * kRun];
-                    wb[i][w] = row[i][(2 * K + p * (kNW - 1) + w) * kRun];
-                }
             uint32_t bw[kP];
 #pragma unroll
             for (int j = 0; j < kP; j += 4)
@@ -169,116 +161,188 @@ struct Tile
                 bw[j + 2] = v.z;
                 bw[j + 3] = v.w;
             }
+            uint32_t wa[2][kNW], wb[2][kNW];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int w = 0; w < kNW; ++w)
+                {
+                    wa[i][w] = row[i][(p * (kNW - 1) + w) * kRun];
+                    wb[i][w] = row[i][(2 * K + p * (kNW - 1) + w) * kRun];
+                }
             period_steps<K>(acc, wa, wb, bw, selA, selB, std::make_integer_sequence<int, kP>{});
         }
     }
 };
 
-//! hi / lo columns of rows g and g + 8 (lanes c = 0) as floats.
+//! Pairs of a multi-row pass that chose the same expert share one decode: the block of the 1st, 5th, .. occurrence
+//! of an expert handles it and the next 3 (columns 2n, 2n + 1 of the mma: pair n's hi / lo). Returns the pair count
+//! (0: not a leader); list: the pairs. Warp 0 scans idx (ballots), the block reads the result.
+__device__ __forceinline__ int pair_group(const int* idx, int k, int np, int e, int (&list)[4], int* sh)
+{
+    if (np <= 8) // one row: its 8 experts are distinct
+    {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            list[i] = k;
+        return 1;
+    }
+    if (threadIdx.x < 32)
+    {
+        const int lane = threadIdx.x;
+        constexpr int kMaxChunks = 8; // np <= 8 BM = 256
+        int v[kMaxChunks];
+#pragma unroll
+        for (int i = 0; i < kMaxChunks; ++i)
+            v[i] = 32 * i + lane < np ? __ldg(idx + 32 * i + lane) : -1;
+        int before = 0, n = 0;
+#pragma unroll
+        for (int i = 0; i < kMaxChunks; ++i)
+        {
+            const int q0 = 32 * i;
+            const unsigned m = __ballot_sync(0xffffffffu, v[i] == e);
+            const int kk = k - q0; // pairs before k in this chunk: bits < kk
+            if (kk > 0)
+                before += __popc(kk >= 32 ? m : m & ((1u << kk) - 1u));
+            unsigned rest = kk >= 32 ? 0u : (kk <= 0 ? m : m & ~((1u << kk) - 1u));
+            while (rest != 0u && n < 4)
+            {
+                const int b = __ffs(rest) - 1;
+                rest &= rest - 1u;
+                if (lane == 0)
+                    sh[1 + n] = q0 + b;
+                ++n;
+            }
+        }
+        if (lane == 0)
+            sh[0] = before % 4 == 0 ? n : 0;
+    }
+    __syncthreads();
+    const int cnt = sh[0];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        list[i] = sh[1 + (i < cnt ? i : 0)];
+    return cnt;
+}
+
+//! hi / lo columns of rows g and g + 8 for the lane's pair c.
 __device__ __forceinline__ float2 tile_rows(const int (&acc)[2][4])
 {
     return make_float2(float(acc[0][0] + acc[1][0]) * 256.0f + float(acc[0][1] + acc[1][1]),
         float(acc[0][2] + acc[1][2]) * 256.0f + float(acc[0][3] + acc[1][3]));
 }
+//! Sum of q of a quantized vector: the per-warp partials in its pads.
+__device__ __forceinline__ int qsum(const uint32_t* bq, bool gate_up)
+{
+    int sq = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        sq += static_cast<int>(__ldg(bq + (gate_up ? 2 * i * kDN_ROW + 64 : (i & 3) * kDN_ROW + 64 + (i >> 2))));
+    return sq;
+}
 
 //! gate_up: block = 16 rows (4 row groups), 4 warps = the quarters q of the row (segments 4q..4q+3), U = 1.
 template <int K>
-__device__ __forceinline__ void gu_body(const ExpATcP& p, const uint8_t* base, const RecLayout& L, int k, int tok, uint32_t* sw, uint32_t* sb)
+__device__ __forceinline__ void gu_body(const ExpATcP& p, const uint8_t* base, const RecLayout& L, const int (&list)[4], int cnt, uint32_t* sw, uint32_t* sb)
 {
     using T = Tile<K, 16, 1>;
-    const int tid = threadIdx.x, lane = tid & 31, q = tid >> 5;
+    const int tid = threadIdx.x, lane = tid & 31, q = tid >> 5, g = lane >> 2, c = lane & 3;
     const int r0 = blockIdx.x * 16;
     const uint4* src = reinterpret_cast<const uint4*>(base + L.guv) + (r0 >> 2) * T::kW * T::kCh;
+    for (int n = 0; n < cnt; ++n)
     {
-        const uint4* bsrc = reinterpret_cast<const uint4*>(p.xq + tok * kGU_BWORDS);
+        const uint4* bsrc = reinterpret_cast<const uint4*>(p.xq + (list[n] >> 3) * kGU_BWORDS);
         for (int i = tid; i < kGU_BWORDS / 4; i += 128)
-            cp16(sb + 4 * i, bsrc + i);
+            cp16(sb + n * kGU_BWORDS + 4 * i, bsrc + i);
     }
     T::template load_all<4, 128>(sw, src, tid);
     int acc[2][4] = {};
-    T::run(acc, sw, sb, 0, q, 0, lane);
-    __shared__ float red[3][16];
+    T::run(acc, sw, sb + ((g >> 1) < cnt ? g >> 1 : 0) * kGU_BWORDS, 0, q, 0, lane);
+    __shared__ float red[3][4][16];
     const float2 d = tile_rows(acc);
-    const int g = lane >> 2;
-    if (q > 0 && (lane & 3) == 0)
+    if (q > 0)
     {
-        red[q - 1][g] = d.x;
-        red[q - 1][g + 8] = d.y;
+        red[q - 1][c][g] = d.x;
+        red[q - 1][c][g + 8] = d.y;
     }
     __syncthreads();
-    if (q == 0 && (lane & 3) == 0)
+    if (q == 0 && c < cnt)
     {
-        int sq = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            sq += static_cast<int>(sb[2 * i * kDN_ROW + 64]);
+        const int k = list[c], tok = k >> 3;
+        const float sq = float(qsum(p.xq + tok * kGU_BWORDS, true));
         const float invS = p.xs[tok].x;
         const float* sc = reinterpret_cast<const float*>(base + L.gus);
         const float norm = sqrtf(2048.0f);
-        p.gu[k * 1024 + r0 + g] = finish(d.x + red[0][g] + red[1][g] + red[2][g], invS, float(sq), sc[r0 + g], norm);
+        p.gu[k * 1024 + r0 + g] = finish(d.x + red[0][c][g] + red[1][c][g] + red[2][c][g], invS, sq, sc[r0 + g], norm);
         p.gu[k * 1024 + r0 + g + 8]
-            = finish(d.y + red[0][g + 8] + red[1][g + 8] + red[2][g + 8], invS, float(sq), sc[r0 + g + 8], norm);
+            = finish(d.y + red[0][c][g + 8] + red[1][c][g + 8] + red[2][c][g + 8], invS, sq, sc[r0 + g + 8], norm);
     }
 }
 
 //! down: block = 32 rows (8 row groups), 4 warps = 2 tiles x the 2 parts u of the states, U = 2.
 template <int K>
-__device__ __forceinline__ void dn_body(const ExpBTcP& p, const uint8_t* base, const RecLayout& L, int k, uint32_t* sw, uint32_t* sb)
+__device__ __forceinline__ void dn_body(const ExpBTcP& p, const uint8_t* base, const RecLayout& L, const int (&list)[4], int cnt, uint32_t* sw, uint32_t* sb)
 {
     using T = Tile<K, 4, 2>;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, m = warp >> 1, u = warp & 1;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, m = warp >> 1, u = warp & 1, g = lane >> 2, c = lane & 3;
     const int r0 = blockIdx.x * 32;
     const uint4* src = reinterpret_cast<const uint4*>(base + L.dnv) + (r0 >> 2) * T::kW * T::kCh;
+    for (int n = 0; n < cnt; ++n)
     {
-        const uint4* bsrc = reinterpret_cast<const uint4*>(p.aq + k * kDN_BWORDS);
+        const uint4* bsrc = reinterpret_cast<const uint4*>(p.aq + list[n] * kDN_BWORDS);
         for (int i = tid; i < kDN_BWORDS / 4; i += 128)
-            cp16(sb + 4 * i, bsrc + i);
+            cp16(sb + n * kDN_BWORDS + 4 * i, bsrc + i);
     }
     T::template load_all<8, 128>(sw, src, tid);
     int acc[2][4] = {};
-    T::run(acc, sw, sb, 4 * m, 0, u, lane);
-    __shared__ float red[2][16];
+    T::run(acc, sw, sb + ((g >> 1) < cnt ? g >> 1 : 0) * kDN_BWORDS, 4 * m, 0, u, lane);
+    __shared__ float red[2][4][16];
     const float2 d = tile_rows(acc);
-    const int g = lane >> 2;
-    if (u == 1 && (lane & 3) == 0)
+    if (u == 1)
     {
-        red[m][g] = d.x;
-        red[m][g + 8] = d.y;
+        red[m][c][g] = d.x;
+        red[m][c][g + 8] = d.y;
     }
     __syncthreads();
-    if (u == 0 && (lane & 3) == 0)
+    if (u == 0 && c < cnt)
     {
-        int sq = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            sq += static_cast<int>(sb[(i & 3) * kDN_ROW + 64 + (i >> 2)]);
+        const int k = list[c];
+        const float sq = float(qsum(p.aq + k * kDN_BWORDS, false));
         const int row0 = r0 + 16 * m + g;
         const float invS = p.as[k].x;
         const float* sc = reinterpret_cast<const float*>(base + L.dns);
         const float norm = sqrtf(512.0f);
-        p.y[k * 2048 + row0] = __float2half(finish(d.x + red[m][g], invS, float(sq), sc[row0], norm));
-        p.y[k * 2048 + row0 + 8] = __float2half(finish(d.y + red[m][g + 8], invS, float(sq), sc[row0 + 8], norm));
+        p.y[k * 2048 + row0] = __float2half(finish(d.x + red[m][c][g], invS, sq, sc[row0], norm));
+        p.y[k * 2048 + row0 + 8] = __float2half(finish(d.y + red[m][c][g + 8], invS, sq, sc[row0 + 8], norm));
     }
 }
 } // namespace etc
 
 // gate_up on the tensor cores: grid (64, 8 rows), 128 threads (4 warps: the quarters of 16 rows).
-KERNEL void __launch_bounds__(128) exp_gate_up_tc(ExpATcP p)
+#ifndef ETC_MINB
+#define ETC_MINB 5
+#endif
+KERNEL void __launch_bounds__(128, ETC_MINB) exp_gate_up_tc(ExpATcP p)
 {
     PDL_START();
     __shared__ __align__(16) uint32_t sw[4 * 25 * 64]; // 16 rows of the widest format (6-bit: 25 words)
-    __shared__ __align__(16) uint32_t sb[etc::kGU_BWORDS];
+    __shared__ __align__(16) uint32_t sb[4 * etc::kGU_BWORDS];
+    __shared__ int grp[5];
     const int k = blockIdx.y, e = p.idx[k], f = p.fmt[e], tok = k >> 3;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(p.rec[e]);
     const RecLayout L = rec_layout(f);
+    int list[4];
+    const int cnt = tr::isTrellis(f) ? etc::pair_group(p.idx, k, gridDim.y, e, list, grp) : 1;
+    if (cnt == 0)
+        return;
     if (f == tr::kTRELLIS)
-        etc::gu_body<4>(p, base, L, k, tok, sw, sb);
+        etc::gu_body<4>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS2)
-        etc::gu_body<2>(p, base, L, k, tok, sw, sb);
+        etc::gu_body<2>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS6)
-        etc::gu_body<6>(p, base, L, k, tok, sw, sb);
+        etc::gu_body<6>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS3)
-        etc::gu_body<3>(p, base, L, k, tok, sw, sb);
+        etc::gu_body<3>(p, base, L, list, cnt, sw, sb);
     else
     {
         float* act = reinterpret_cast<float*>(sw);
@@ -291,22 +355,27 @@ KERNEL void __launch_bounds__(128) exp_gate_up_tc(ExpATcP p)
 }
 
 // down on the tensor cores: grid (64, 8 rows), 128 threads (4 warps: 2 tiles of 16 rows x 2 state parts).
-KERNEL void __launch_bounds__(128) exp_down_tc(ExpBTcP p)
+KERNEL void __launch_bounds__(128, ETC_MINB) exp_down_tc(ExpBTcP p)
 {
     PDL_START();
     __shared__ __align__(16) uint32_t sw[8 * 25 * 16]; // 32 rows of the widest format
-    __shared__ __align__(16) uint32_t sb[etc::kDN_BWORDS];
+    __shared__ __align__(16) uint32_t sb[4 * etc::kDN_BWORDS];
+    __shared__ int grp[5];
     const int k = blockIdx.y, e = p.idx[k], f = p.fmt[e];
     const uint8_t* base = reinterpret_cast<const uint8_t*>(p.rec[e]);
     const RecLayout L = rec_layout(f);
+    int list[4];
+    const int cnt = tr::isTrellis(f) ? etc::pair_group(p.idx, k, gridDim.y, e, list, grp) : 1;
+    if (cnt == 0)
+        return;
     if (f == tr::kTRELLIS)
-        etc::dn_body<4>(p, base, L, k, sw, sb);
+        etc::dn_body<4>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS2)
-        etc::dn_body<2>(p, base, L, k, sw, sb);
+        etc::dn_body<2>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS6)
-        etc::dn_body<6>(p, base, L, k, sw, sb);
+        etc::dn_body<6>(p, base, L, list, cnt, sw, sb);
     else if (f == tr::kTRELLIS3)
-        etc::dn_body<3>(p, base, L, k, sw, sb);
+        etc::dn_body<3>(p, base, L, list, cnt, sw, sb);
     else
     {
         float* a = reinterpret_cast<float*>(sw);

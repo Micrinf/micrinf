@@ -437,8 +437,9 @@ pub struct Engine {
     pf: Option<prefill::Pf>,
     /// Offload strategy state (None: every record resident)
     off: Option<Off>,
-    /// Routed experts on the INT8 tensor cores (exp_gate_up_tc / exp_down_tc): many-SM GPUs (Resident) unless
-    /// MICRINF_EXPERT_TC=0; MICRINF_EXPERT_TC=1 forces it on any SM 8.0+ GPU.
+    /// Routed experts on the INT8 tensor cores (exp_gate_up_tc / exp_down_tc), experimental: off unless
+    /// MICRINF_EXPERT_TC=1 (SM 8.0+). Faster than the CUDA-core kernels only for multi-row passes whose rows share
+    /// experts (one decode for up to 4 pairs); slower for one row.
     expert_tc: bool,
     /// elastic KV cache (VMM-backed up to `tokens`)
     kv_el: Option<KvElastic>,
@@ -1126,9 +1127,8 @@ impl Engine {
         };
         e.expert_tc = e.cuda.sm.0 >= 8
             && match std::env::var("MICRINF_EXPERT_TC").ok().as_deref() {
-                Some("0") => false,
                 Some("1") => true,
-                _ => e.many_sm(),
+                _ => false,
             };
         e.init_lm4(o)?;
         // offload (10 GB class GPUs): smaller prefill chunks and no FP16 weight copies (prefill dequantizes per GEMM)
