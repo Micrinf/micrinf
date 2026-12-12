@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backend::{End, EndReason, Sampling, TokenMask};
-use crate::engine::{CancelHandle, Engine, Job, Priority, WorkerEvent};
+use crate::engine::{CancelHandle, Engine, Job, Priority, ThinkBudget, WorkerEvent};
 use crate::mapping::{map_request, Mapped};
 use crate::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
 use crate::reasoning::ReasoningCache;
@@ -49,6 +49,8 @@ pub struct Config {
     pub script_penalty: f32,
     /// repetition guard of chat requests (`--dry-multiplier` etc.; no request field)
     pub repeat: crate::backend::Repeat,
+    /// thinking budget per effort (`--think-budget`; a request's `thinking.budget_tokens` / `thinking_budget` wins)
+    pub think_budgets: crate::sampling::ThinkBudgets,
     /// add [`crate::template::SYSTEM_HINTS`] as system messages to chat requests (`--no-system-hint` turns it off)
     pub system_hint: bool,
     /// KV capacity of the runner at start (`--max-context`); the current one is `AppState::max_context` (it changes
@@ -443,6 +445,31 @@ pub fn effort_label(m: &Mapped) -> String {
     }
 }
 
+/// The thinking budget of a chat request ([`ThinkBudget`]): the request's (`thinking.budget_tokens`,
+/// `thinking_budget`), else its effort's (`--think-budget`), within max_new (`crate::sampling::think_budget`). An
+/// effort the server pinned in place of the request's (`pin_effort`) brings its own budget: the request's thinking
+/// settings are replaced as a whole. None: unlimited, no reasoning, or structured outputs (`masked`).
+pub fn think_of(
+    st: &AppState,
+    v: &Value,
+    p: &Prepared,
+    max_new: u32,
+    masked: bool,
+) -> Result<Option<ThinkBudget>, String> {
+    let requested = crate::sampling::requested_think_budget(v)?.filter(|_| p.mapped.requested_effort.is_none());
+    if !p.in_thinking || masked {
+        return Ok(None);
+    }
+    let effort = &p.mapped.effort;
+    let b = crate::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
+    Ok(b.and_then(|b| ThinkBudget::new(&st.tok, b, effort)))
+}
+
+/// ` think_budget=N` for a request log line (empty: unlimited).
+pub fn think_label(t: &Option<ThinkBudget>) -> String {
+    t.as_ref().map(|t| format!(" think_budget={}", t.budget)).unwrap_or_default()
+}
+
 /// Template inputs (reasoning re-inserted, `crate::reasoning`) -> rendered prompt -> token ids.
 pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
     if st.cfg.system_hint {
@@ -678,6 +705,10 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         Ok(m) => m,
         Err(e) => return bad_request(e),
     };
+    let think = match think_of(&st, &v, &prepared, max_new, mask.is_some()) {
+        Ok(t) => t,
+        Err(e) => return bad_request(e),
+    };
     let stop_sequences: Vec<String> = v
         .get("stop_sequences")
         .and_then(|s| s.as_array())
@@ -692,12 +723,13 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         (None, None) => "-".into(),
     };
     tracing::info!(
-        "req#{req_id} [{label}] model={} stream={stream} msgs={} tools={} effort={} prompt={n_prompt} max_new={max_new} temp={}",
+        "req#{req_id} [{label}] model={} stream={stream} msgs={} tools={} effort={} prompt={n_prompt} max_new={max_new} temp={}{}",
         v.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
         prepared.mapped.messages.len(),
         prepared.mapped.tools.len(),
         effort_label(&prepared.mapped),
         sampling.temperature,
+        think_label(&think),
     );
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -717,6 +749,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         max_new,
         sampling,
         mask,
+        think,
         events: tx,
         enqueued: Instant::now(),
     };

@@ -67,7 +67,7 @@
 
    </details>
 
-2. **모델 받기** — 앱을 열면 안내에 따라 모델을 내려받습니다 (약 42 GB, 한 번만).
+2. **모델 받기** — 앱을 처음 열면 모델 표가 나옵니다. 추천 모델(3.8비트, 약 42 GB)이 골라져 있으니 **다운로드**를 누르거나, 다른 모델을 고른 뒤 누릅니다 (한 번만). 터미널의 `micrinf`도 처음 실행할 때 같은 목록을 보여 주고 묻습니다.
 3. **사용 시작** — 바로 채팅하거나, 앱의 **설정 › 다른 앱 연결**에서 Claude Code·Zed를 연결합니다.
 
 #### Linux · NVIDIA (Jetson Thor, RTX 30xx 이상)
@@ -119,7 +119,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 - KL은 원본(BF16)과의 다음 토큰 분포 차이로, 낮을수록 원본에 가깝습니다(한국어·영어·코드 문서 12개, 같은 문서와 같은 기준).
 
 <details>
-<summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 4비트 모델 · 터미널 명령)</b></summary>
+<summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 다른 모델 · 터미널 명령)</b></summary>
 
 - **앱이 열리지 않을 때:** Apple 서명이 없는 앱이라 경고가 뜨면 **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**를 누릅니다. 빌드된 앱이라 Rust 설치는 필요 없습니다.
 - **Claude Code:** 앱이 만들어 두는 설정 파일로 실행합니다. 문맥은 128K 이상이 필요합니다(앱이 이 Mac의 최대치를 추천합니다).
@@ -128,7 +128,8 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
   ```
   첫 질문은 Claude Code의 시스템 프롬프트(약 20K 토큰)를 읽느라 20초 안팎이 걸리고, 이후에는 2–8초 안에 답합니다.
   셸 명령은 macOS 샌드박스 안에서 묻지 않고 실행됩니다(쓰기는 프로젝트 폴더 안, 네트워크는 패키지 저장소만). 프로젝트 편집은 자동 승인되고, 샌드박스 밖이 필요한 명령은 물어봅니다. auto mode와 웹 검색은 Claude 모델이 필요해서 쓰지 않습니다.
-- **4비트 모델:** 앱의 **설정 › 모델**에서 원본에 조금 더 가까운 [4비트 모델](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac)(약 44 GB, 메모리 약 25.5 GB, 32 GB Mac에서 문맥 최대 약 160K)로 바꿀 수 있습니다.
+- **다른 모델:** 처음 실행할 때나 앱의 **설정 › 모델**에서 고릅니다. 고른 모델은 기억해 두고 다음부터 바로 씁니다(앱과 `micrinf`가 같은 설정을 씀). 64K 문맥의 메모리: 3.8비트(기본) 약 22 GB, 48 GB 이상 Mac용으로 원본에 더 가까운 5.2비트·6비트 약 27.5 / 31 GB. 메모리가 적게 드는 3비트·2.5비트(약 18 / 15.5 GB)는 곧 공개합니다(0.2.5가 이미 실행할 수 있음). 터미널에서는 `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac`처럼 받습니다(`3.8bit`, `5.2bit`, `6bit`).
+- **업데이트 알림:** 앱과 `micrinf`가 하루 한 번 api.github.com에 새 버전이 있는지 묻고(버전 정보만 보냄), 있으면 업그레이드 방법(`brew upgrade --cask micrinf`)을 알려 줍니다. 자동으로 받거나 설치하지 않습니다. 끄기: **설정 › 업데이트** 또는 `MICRINF_NO_UPDATE_CHECK=1`.
 - **터미널 명령 `micrinf`:** 채팅 `micrinf`, 한 번 묻기 `micrinf -p "질문"`, 서버 `micrinf start | stop`, 모델 받기 `micrinf download`. brew로 설치하면 바로 쓸 수 있고, dmg로 설치했다면 한 번 연결합니다: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
 </details>
@@ -215,7 +216,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
    </details>
 
-2. **Get the model** — open the app and follow the prompt to download it (about 42 GB, once).
+2. **Get the model** — the first time the app opens, it shows the model table with the recommended model (3.8-bit, about 42 GB) selected: click **Download**, or pick another first (once). In the terminal, the first `micrinf` shows the same list and asks.
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 #### Linux · NVIDIA (Jetson Thor, RTX 30xx or later)
@@ -267,7 +268,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 - KL is the difference from the original (BF16) next-token distribution, lower is closer (12 Korean, English and code documents, the same for all).
 
 <details>
-<summary><b>Tips (first-launch warning · Claude Code · 4-bit model · terminal command)</b></summary>
+<summary><b>Tips (first-launch warning · Claude Code · other models · terminal command)</b></summary>
 
 - **If the app won't open:** it is not signed by Apple; open **System Settings › Privacy & Security › Open Anyway**. It is prebuilt, so no Rust is needed.
 - **Claude Code:** run it with the settings file the app keeps. It needs a context of 128K or more (the app recommends this Mac's maximum).
@@ -276,7 +277,8 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
   ```
   The first question takes about 20 s while Claude Code's system prompt (about 20K tokens) is read; later ones start in 2–8 s.
   Shell commands run in the macOS sandbox without a prompt (writes inside the project, network only to package registries); project edits are accepted, and a command that has to leave the sandbox asks. Auto mode and web search need a Claude model, so they are off.
-- **4-bit model:** in the app's **Settings › Model**, switch to the [4-bit model](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac) (about 44 GB, about 25.5 GB of memory, up to about 160K context on a 32 GB Mac), slightly closer to the original.
+- **Other models:** pick one at the first run or in the app's **Settings › Model**; the choice is remembered and used from then on (the app and `micrinf` share it). Memory at a 64K context: 3.8-bit (default) about 22 GB; 5.2-bit and 6-bit, closer to the original, about 27.5 / 31 GB (Macs with 48 GB or more). The smaller 3-bit and 2.5-bit models (about 18 / 15.5 GB) are coming soon (0.2.5 already runs them). In the terminal: `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac` (or `3.8bit`, `5.2bit`).
+- **Update notice:** once a day the app and `micrinf` ask api.github.com whether a newer release exists (sending only the version) and, if so, show how to upgrade (`brew upgrade --cask micrinf`). Nothing is downloaded or installed. Turn it off in **Settings › Updates** or with `MICRINF_NO_UPDATE_CHECK=1`.
 - **The `micrinf` terminal command:** chat `micrinf`, ask once `micrinf -p "question"`, server `micrinf start | stop`, get the model `micrinf download`. Ready after a brew install; after a dmg install, link it once: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
 </details>

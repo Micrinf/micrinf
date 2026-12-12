@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.5 - 2026-12-12
+
+The Mac gets a choice of models and the first run asks which one to download; the server changes apply to every
+platform.
+
+- **Model choice:** Settings › Model lists the published Mac models as a table by bits (memory at 64K, size on disk,
+  state). The 5.2-bit and 6-bit models (about 27.5 / 31 GB of memory, for Macs with 48 GB or more) can now be chosen
+  and downloaded; the 4-bit model is no longer offered (a folder already downloaded still runs). Fixes #7: the
+  5.2-bit Mac model could not be chosen with `micrinf download --repo`.
+- **3-bit and 2.5-bit Mac models: coming soon.** This version runs them (about 18 / 15.5 GB of memory at 64K, the
+  same speed as 3.8-bit): the engine reads their expert stores (fmt2 records: tail-biting trellis formats with a
+  rate per part), the INT8 `embed_tokens` and the MTP head's routed experts from `mtp/experts/`. They are listed as
+  coming soon and cannot be downloaded until their repositories are public.
+- **First run: you choose the model.** Nothing is downloaded until you pick one. The app shows the model table with
+  the recommended 3.8-bit selected and a Download button; the first `micrinf` / `micrinf start` / `micrinf serve` in
+  a terminal lists the models and asks (Enter: the recommended one); without a terminal (scripts, CI) it downloads
+  nothing and names the `micrinf download --repo` commands. The choice is remembered (`model_dir` in
+  `~/.micrinf/app.json`, shared by the app and the CLI) and starts directly from then on; if its folder is gone, a
+  model already downloaded in `~/.micrinf/models` is used. A 3.8-bit model already downloaded starts as before.
+  The app's settings file follows `$MICRINF_HOME`.
+- **App:** ↑ / ↓ in the message box bring back earlier requests, like a shell history.
+- **Update notice:** once a day the app and the interactive `micrinf` / `micrinf start` look for a newer release
+  (one request to api.github.com, in the background) and say how to upgrade (`brew upgrade --cask micrinf`, or the
+  release page); the app's notice can be dismissed per version. Nothing is downloaded or installed. Off with
+  Settings › Updates or `MICRINF_NO_UPDATE_CHECK=1`.
+- **Thinking budget:** thinking that runs too long (at effort low the model could circle in its thinking for
+  paragraphs) is ended with Qwen's early-stop sentence after 2048 / 16384 / 32768 tokens at effort low / high /
+  xhigh, and the model then answers. `--think-budget` changes the budgets; requests can set their own
+  (`thinking.budget_tokens`, `thinking_budget`). See [docs/api.md](docs/api.md#thinking-budget).
+- **mlock respects the system's wired total:** a lock that would leave less than 3 GB below the wiring limit is
+  shortened or skipped, with a warning. Two servers that each locked about 22 GB could wire all memory and panic the
+  kernel.
+- **Two routed-expert kernel speed-ups (bit-identical):** the down projection's input Hadamard runs in one
+  simdgroup (2-row verify 16.1 -> 15.2 us per expert on synthetic banks, M5 Air), and the gate/up inputs are read
+  from device memory without staging (gate/up decode 9.0 -> 8.8 us per expert).
+- **Fix:** `micrinf-gen --mtp` panicked since the paged KV cache.
+- **Removed:** the option aliases `--fake-runner` and `--capacity` (use `--fake` and `--max-context`), and the
+  fallbacks for files of builds before 0.1.0 (state in `~/.cache/micrinf`, app settings in
+  `~/Library/Application Support/Micrinf`, a model in `~/models`, the old 8080 default port).
+
 ## 0.2.4 - 2026-12-12
 
 Linux (the CUDA engine) gets the RTX 3080 speed-ups; the server fix applies to every platform, the Mac included. The

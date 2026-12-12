@@ -1,9 +1,6 @@
 //! Live context resizing on the real model (`MetalBackend::resize`, engine/resize.rs): greedy output after resizing
-//! equals greedy output of an engine loaded with that capacity, and the bounds are enforced. Loads the model twice
-//! (~23 GB each, one after the other), so it runs only when `MICRINF_TEST_MODEL=<model dir>` is set:
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test resize -- --nocapture
-mod common;
+//! equals greedy output of an engine loaded with that capacity, and the bounds are enforced (two engines, one after
+//! the other).
 
 use micrinf_engine_metal::backend::{From, MetalBackend, Sampling};
 use micrinf_engine_metal::engine::EngineOpts;
@@ -77,18 +74,12 @@ fn run(model: &std::path::Path, capacity: usize, resize: bool) -> Run {
 
 #[test]
 fn resize_keeps_greedy_output() {
-    if common::gpu().is_none() {
+    if crate::common::gpu().is_none() {
         return;
     }
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL is not set (the test loads the real model)");
-        return;
-    };
-    // the mlock registry is process-wide: two engines one after the other would leave stale regions
-    micrinf_engine_metal::mlock::configure(micrinf_engine_metal::mlock::Mode::Off);
-    let model = std::path::PathBuf::from(model);
-    let reference = run(&model, LARGE, false);
-    let resized = run(&model, SMALL, true);
+    let Some(model) = crate::model() else { return };
+    let reference = run(&model.dir, LARGE, false);
+    let resized = run(&model.dir, SMALL, true);
     println!("reference {:?}\nresized   {:?}", reference.second, resized.second);
     assert_eq!(reference.second, reference.from_slot);
     assert_eq!(reference, resized);

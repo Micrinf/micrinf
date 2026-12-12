@@ -11,16 +11,13 @@ use micrinf_engine_metal::{
     specs::{self, b, i, spec, t, Instance, SPECS},
 };
 
-/// The decode instantiations of the kernels in kernels/*.metal (D4+: no INT8 experts, so the INT8 bank inputs of the
-/// fused expert kernels are 1-element dummies in `constant`).
+/// The decode instantiations of the kernels in kernels/*.metal.
 fn used() -> Vec<Instance> {
-    let q8a = &["qw", "qsc", "qb"][..];
-    let q8b = &["qdw", "qds", "qdb"][..];
     vec![
-        spec("kExpA").instance(&[("RP", i(4)), ("HAS_Q8", b(false)), ("XDIV", i(8))], q8a),
-        spec("kExpB").instance(&[("RB", i(4)), ("HAS_Q8", b(false))], q8b),
-        spec("kVExpA").instance(&[("RP", i(1))], q8a),
-        spec("kVExpB").instance(&[("RB", i(1))], q8b),
+        spec("kExpA").instance(&[("RP", i(4)), ("XDIV", i(8))], &[]),
+        spec("kExpB").instance(&[("RB", i(4))], &[]),
+        spec("kVExpA").instance(&[("RP", i(1))], &[]),
+        spec("kVExpB").instance(&[("RB", i(1))], &[]),
         spec("kRouterTopK").instance(&[("E", i(256)), ("K", i(8)), ("OutT", t(F16))], &[]),
         spec("kDeltaStep").instance(&[("NK", i(16)), ("NV", i(32)), ("DK", i(128)), ("DV", i(128))], &["prm"]),
     ]
@@ -119,8 +116,8 @@ fn others() -> Vec<Instance> {
         ),
         spec("kHadamardSin").instance(&[], &[]),
         // merged passes of 3-4 rows (not built at load; tests/trellis_experts.rs)
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &["qw", "qsc", "qb"]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &["qdw", "qds", "qdb"]),
+        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
+        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
         spec("kIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64)), ("LP", i(4))], &[]),
         spec("kIdxQ").instance(&[("ID", i(128)), ("RD", i(64))], &[]),
         spec("kIdxScore").instance(&[("ID", i(128)), ("IH", i(4)), ("LP", i(6))], &[]),

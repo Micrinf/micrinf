@@ -8,11 +8,12 @@
 //!   status            whether a server runs: pid, url, model, state, memory
 //!   context [N]       change the running server's context size (KV capacity) to N tokens, keeping the
 //!                     conversation; without N: the sizes this Mac can take
-//!   download          download a model from Hugging Face (resumable; `--repo` picks the 4-bit one)
+//!   download          download a model from Hugging Face (resumable; `--repo` picks another published model)
 //!   stats             usage statistics of a server started with `--stats` (`--reset` drops them)
 //!   connect           Linux: settings for Claude Code (`connect claude-code`; on the Mac the app does this)
 //! `micrinf-server` (crates/micrinf-server) = `micrinf serve`.
 pub mod chat;
+pub mod choose;
 #[cfg(not(target_os = "macos"))]
 pub mod connect;
 
@@ -42,7 +43,7 @@ pub enum Cmd {
     /// Run the API server in the foreground (loads the model once; Ctrl+C or `stop` ends it)
     Serve(ServeArgs),
     /// Start the server in the background; the arguments are `serve` options (without `--model` or $MICRINF_MODEL:
-    /// the model chosen in the app, else the default)
+    /// the default model, chosen at the first run or in the app)
     Start {
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -66,8 +67,8 @@ pub enum Cmd {
     },
     #[cfg_attr(
         target_os = "macos",
-        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or the 4-bit one",
-        doc = " (~44 GB) with `--repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac`"
+        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or another",
+        doc = " published model with `--repo` (5.2-bit, 6-bit; 3-bit and 2.5-bit coming soon)"
     )]
     #[cfg_attr(
         not(target_os = "macos"),
@@ -105,24 +106,33 @@ pub enum Cmd {
     /// ~/.micrinf/claude-code.json for `claude --settings ~/.micrinf/claude-code.json` (`--print-env`: shell exports)
     #[cfg(not(target_os = "macos"))]
     Connect(connect::ConnectArgs),
+    /// Check for a newer release if a check is due (once a day) and print the result as JSON (for the Mac app)
+    #[command(hide = true)]
+    UpdateCheck,
 }
 
 /// `micrinf`
 pub fn main() -> Result<()> {
     let cli = Cli::parse();
-    // the model chosen in the app is the default of the chat, `start` and `serve` (after `--model` and
-    // $MICRINF_MODEL); set before any thread starts, and inherited by a server started in the background
-    if std::env::var_os(micrinf_server::model::MODEL_ENV).is_none_or(|v| v.is_empty()) {
-        if let Some(dir) = crate::menubar::app_model() {
-            std::env::set_var(micrinf_server::model::MODEL_ENV, dir);
-        }
-    }
+    // without `--model` / $MICRINF_MODEL the chat, `start` and `serve` use the default model (`choose`: the
+    // remembered or an installed one; at the first run, in a terminal, the user picks one to download)
     match cli.command {
         None => chat::run(cli.chat),
-        Some(Cmd::Serve(a)) => serve::run(a),
+        Some(Cmd::Serve(mut a)) => {
+            if a.model.is_none() {
+                a.model = Some(choose::model(None)?.model_dir);
+            }
+            serve::run(a)
+        }
         Some(Cmd::Start { state_dir, timeout, no_menubar, serve_args }) => {
+            crate::update::spawn_check();
             let dir = daemon::state_dir(state_dir.as_deref());
             let mut args = vec!["--state-dir".to_string(), dir.to_string_lossy().into_owned()];
+            let has_model = serve_args.iter().any(|s| s == "--model" || s.starts_with("--model="));
+            if !has_model && daemon::mode() == daemon::Mode::Native && daemon::find_running(&dir).is_none() {
+                let paths = choose::model(None)?;
+                args.extend(["--model".to_string(), paths.model_dir.to_string_lossy().into_owned()]);
+            }
             args.extend(serve_args);
             let (r, started) = daemon::ensure_running(&dir, &args, Duration::from_secs_f64(timeout))?;
             println!(
@@ -135,6 +145,7 @@ pub fn main() -> Result<()> {
             if let Some(app) = crate::menubar::ensure(&dir, no_menubar) {
                 println!("menu bar status: {} (--no-menubar skips it)", app.display());
             }
+            crate::update::print_notice();
             Ok(())
         }
         Some(Cmd::Stop { state_dir, timeout }) => {
@@ -143,6 +154,10 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Download(a)) => crate::download::run(a),
+        Some(Cmd::UpdateCheck) => {
+            crate::update::run_json();
+            Ok(())
+        }
         #[cfg(not(target_os = "macos"))]
         Some(Cmd::Connect(a)) => connect::run(a),
         Some(Cmd::Stats { state_dir, reset, json }) => {

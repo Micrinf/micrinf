@@ -127,6 +127,11 @@ impl App {
         SPINNER[(self.started.elapsed().as_millis() / 100) as usize % SPINNER.len()]
     }
 
+    /// A note in the status line for a few seconds (e.g. that a newer release exists).
+    pub fn note(&mut self, msg: impl Into<String>) {
+        self.flash(msg, false);
+    }
+
     fn flash(&mut self, msg: impl Into<String>, error: bool) {
         self.flash = Some((msg.into(), Instant::now(), error));
     }

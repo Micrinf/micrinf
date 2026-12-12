@@ -1,9 +1,6 @@
 //! The raw indexer keys live in a per-sequence ring of `kv::IK_RING` (8192) rows: a light checkpoint taken in the
 //! middle of an indexer group, restored after the ring has wrapped over that group's rows (the live KV reused, as the
-//! server's prefix cache does), continues exactly like a fresh run of the same prefix. Loads the model, so it runs only
-//! when `MICRINF_TEST_MODEL=<model dir>` is set (under the GPU lock):
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test ik_ring -- --nocapture
+//! server's prefix cache does), continues exactly like a fresh run of the same prefix.
 use micrinf_engine_metal::engine::{Engine, EngineOpts};
 use micrinf_engine_metal::kv::IK_RING;
 
@@ -30,11 +27,8 @@ fn diff(a: &[Vec<u32>], b: &[Vec<u32>]) -> Vec<usize> {
 
 #[test]
 fn checkpoint_restored_after_the_ring_wrapped() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 20480;
     o.mtp = 0;
     let mut e = Engine::new(&o).unwrap();

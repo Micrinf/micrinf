@@ -15,109 +15,29 @@ use crate::http;
 pub const CLI: &str = "micrinf";
 const SERVER_ID: &str = "micrinf";
 const STATE_DIR_ENV: &str = "MICRINF_STATE_DIR";
-const MODEL_ENV: &str = "MICRINF_MODEL";
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-/// Micrinf's home, as the CLI defines it: `$MICRINF_HOME`, else `~/.micrinf` (server.json, server.log, cache/,
-/// models/, and the app's settings).
-pub fn micrinf_home() -> PathBuf {
-    match std::env::var_os("MICRINF_HOME").filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => home().join(".micrinf"),
-    }
-}
+pub use micrinf_models::{
+    dir_bytes, home as micrinf_home, is_complete as has_model, known as known_model, Model, MODELS,
+};
 
-/// A published model (micrinf-server `brand::MODELS`), for the model choice in Settings.
-pub struct Model {
-    pub repo: &'static str,
-    /// in the Settings page, the menu bar item and the status line
-    pub label: &'static str,
-    /// the line under the label (English, Korean)
-    pub note: (&'static str, &'static str),
-    /// about the download size (`micrinf download` reports the exact total when it starts)
-    pub bytes: u64,
-    /// `d4p-rows4/experts.bin` (for the memory estimate while the model is not downloaded)
-    pub experts: u64,
-}
-
-/// The first is the default (the first-run download).
-pub const MODELS: &[Model] = &[
-    Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac",
-        label: "3.8-bit",
-        note: ("default · about 22 GB of memory", "기본 · 메모리 약 22 GB"),
-        bytes: 41_800_000_000,
-        experts: 16_545_430_016,
-    },
-    Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac",
-        label: "4-bit",
-        note: (
-            "about 23.5 GB of memory · slightly closer to the original",
-            "메모리 약 23.5 GB · 원본에 조금 더 가까움",
-        ),
-        bytes: 43_530_000_000,
-        experts: 18_274_793_984,
-    },
-];
-
-impl Model {
-    /// The folder name (the repository's name).
-    pub fn name(&self) -> &'static str {
-        self.repo.rsplit('/').next().unwrap_or(self.repo)
-    }
-    /// Where the download puts it: `~/.micrinf/models/<name>`.
-    pub fn dir(&self) -> PathBuf {
-        micrinf_home().join("models").join(self.name())
-    }
-}
-
-/// The published model a folder holds, by its name.
-pub fn known_model(dir: &Path) -> Option<&'static Model> {
-    MODELS.iter().find(|m| dir.file_name().is_some_and(|n| n == m.name()))
-}
-
-/// Where the first-run download puts the model.
-pub fn default_model_dir() -> PathBuf {
-    MODELS[0].dir()
-}
-
-/// A complete model folder: the main files are there and no download is half done (`.part` files).
-pub fn has_model(dir: &Path) -> bool {
-    let files = ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"];
-    files.iter().all(|f| dir.join(f).is_file()) && !has_part_files(dir)
-}
-
-fn has_part_files(dir: &Path) -> bool {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
-                _ if e.path().extension().is_some_and(|x| x == "part") => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-/// The model choice in Settings: each published model, its folder, whether it is downloaded (else how much of it is,
-/// and the free space), and which one `selected` (the folder the server starts with) is.
+/// The model choice (Settings, the first run): each published model, its folder, whether it can be downloaded now
+/// (`available`, else coming soon), whether it is downloaded (else how much of it is, and the free space), and which
+/// one `selected` (the folder the server starts with) is.
 pub fn model_choices(selected: Option<&Path>) -> Value {
     let chosen = selected.and_then(known_model);
     MODELS
         .iter()
         .map(|m| {
             let is = chosen.is_some_and(|c| c.repo == m.repo);
-            // the chosen folder may be elsewhere (the older ~/models/<name>, or a folder picked by hand)
+            // the chosen folder may be elsewhere (a folder picked by hand)
             let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| m.dir());
             let complete = has_model(&dir);
-            json!({"repo": m.repo, "label": m.label, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
+            json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
+                   "available": m.available, "recommended": m.is_default(),
                    "downloaded": complete, "partial_bytes": if complete { 0 } else { dir_bytes(&dir) },
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
@@ -133,34 +53,22 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
     })
 }
 
-/// The CLI's state directory (server.json, server.log): `$MICRINF_STATE_DIR`, else Micrinf's home; a server
-/// started by an older CLI (state in `~/.cache/micrinf`) is still found when its files there are newer.
+/// The CLI's state directory (server.json, server.log): `$MICRINF_STATE_DIR`, else Micrinf's home.
 pub fn state_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os(STATE_DIR_ENV).filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
+    match std::env::var_os(STATE_DIR_ENV).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => micrinf_home(),
     }
-    let candidates = [micrinf_home(), home().join(".cache").join("micrinf")];
-    let newest = |d: &PathBuf| {
-        ["server.json", "server.log"]
-            .iter()
-            .filter_map(|f| std::fs::metadata(d.join(f)).and_then(|m| m.modified()).ok())
-            .max()
-    };
-    candidates
-        .iter()
-        .filter_map(|d| newest(d).map(|t| (t, d)))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, d)| d.clone())
-        .unwrap_or_else(|| candidates[0].clone())
 }
 
-/// The model directory: the app setting, else `$MICRINF_MODEL`, else `~/.micrinf/models/<model>` or the older
-/// `~/models/<model>` if they hold a complete model ([`has_model`]; a half-done download is offered to resume instead).
+/// The model directory the server starts with: `$MICRINF_MODEL`, else the remembered default (the app setting
+/// `model_dir`) while it exists, else an installed published model (then remembered); `None`: the first-run choice.
+/// The same order as the CLI's (micrinf-models).
 pub fn model_dir() -> Option<PathBuf> {
-    let set = crate::settings::load().model_dir.filter(|d| !d.is_empty()).map(PathBuf::from);
-    let env = std::env::var_os(MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let guess = [default_model_dir(), home().join("models").join(MODELS[0].name())].into_iter().find(|p| has_model(p));
-    set.filter(|p| p.is_dir()).or(env).or(guess)
+    std::env::var_os(micrinf_models::MODEL_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(micrinf_models::start_dir)
 }
 
 /// Free bytes on the volume that holds `p` (or its nearest existing parent), from `df -k`.
@@ -173,25 +81,6 @@ pub fn free_bytes(p: &Path) -> Option<u64> {
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().nth(1)?;
     line.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
-}
-
-/// Bytes already in `dir` (a partial download to resume). A `.part` downloaded in ranges has its full length from
-/// the start (sparse), so a file counts the blocks written, if fewer than its length.
-pub fn dir_bytes(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let mut n = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
-                Ok(t) if t.is_file() => n += e.metadata().map(|m| m.len().min(m.blocks() * 512)).unwrap_or(0),
-                _ => {}
-            }
-        }
-    }
-    n
 }
 
 /// The `micrinf` CLI: `$MICRINF_CLI`, next to this binary (the .app's Contents/MacOS, or target/release), or on
@@ -602,17 +491,19 @@ mod tests {
     #[test]
     fn model_choice() {
         use std::path::Path;
-        let four = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-4bit-Mac");
-        assert_eq!(super::known_model(four).map(|m| m.label), Some("4-bit"));
+        let three = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac");
+        assert_eq!(super::known_model(three).map(|m| m.label), Some("3-bit"));
         assert!(super::known_model(Path::new("/x/my-model")).is_none());
-        assert_eq!(super::MODELS[0].dir(), super::default_model_dir());
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
         // the chosen folder is shown where it is; the other model where the download would put it
-        let c = super::model_choices(Some(four));
+        let c = super::model_choices(Some(three));
         assert_eq!((c[0]["selected"].as_bool(), c[1]["selected"].as_bool()), (Some(false), Some(true)));
-        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-4bit-Mac"));
+        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac"));
         assert_eq!(c[1]["downloaded"].as_bool(), Some(false));
+        // 3.8-bit: recommended and offered; 3-bit: coming soon
+        assert_eq!((c[0]["recommended"].as_bool(), c[0]["available"].as_bool()), (Some(true), Some(true)));
+        assert_eq!((c[1]["recommended"].as_bool(), c[1]["available"].as_bool()), (Some(false), Some(false)));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));
         for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"] {

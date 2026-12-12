@@ -30,10 +30,12 @@
 </div>
 
 <main id="scroll">
+  <div id="update" class="update hidden"></div>
   <div id="log"></div>
   <div id="panel" class="panel hidden">
     <div id="panel-title" class="panel-title"></div>
     <div id="panel-text" class="panel-text"></div>
+    <div id="panel-models" class="models hidden"></div>
     <div id="panel-progress" class="progress hidden"><div class="bar"><div id="panel-bar"></div></div><div id="panel-ptext" class="ptext"></div></div>
     <pre id="panel-log" class="panel-log hidden"></pre>
     <div id="panel-buttons" class="panel-buttons"></div>
@@ -45,7 +47,7 @@
   <div id="notice" class="notice hidden"></div>
   <div id="ctxline" class="ctxline hidden"></div>
   <div class="inputrow">
-    <textarea id="input" rows="1" placeholder="Message Micrinf — Enter to send, Shift+Enter for a new line" autofocus></textarea>
+    <textarea id="input" rows="1" placeholder="Message Micrinf — Enter to send, Shift+Enter for a new line, ↑ for earlier messages" autofocus></textarea>
     <button id="send" class="primary" title="Send (Enter)">Send</button>
     <button id="stop" class="danger hidden" title="Stop the reply (⌘.)">Stop</button>
   </div>
@@ -112,6 +114,12 @@
       <label>Menu bar</label>
       <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> show the status item when the server is started in a terminal (<code>micrinf start</code>)</label></div>
       <div class="hint">The app then runs as a menu bar item only (no window, no Dock icon) and quits a few seconds after the server stops. <code>micrinf start --no-menubar</code> skips it once.</div>
+    </div>
+
+    <div class="row" data-field="check_updates">
+      <label>Updates</label>
+      <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> check for a newer Micrinf once a day</label></div>
+      <div class="hint">One request to api.github.com (the Micrinf version, nothing else); a notice shows how to upgrade. Nothing is downloaded or installed. <code>MICRINF_NO_UPDATE_CHECK=1</code> also turns it off.</div>
     </div>
 
     <h3>Replies</h3>

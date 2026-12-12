@@ -34,8 +34,14 @@
 //! [`Mode::Cpu`] locks only the CPU-side data (n-gram tiers, snapshots).
 //!
 //! On a 32 GB Mac about 24 GB fit below the limit, less than the engine's ~27 GB at the default context: the rest
-//! (in priority order: part of the expert banks, the KV caches, snapshots) stays pageable. Each lock leaves [`MARGIN`]
-//! below the limit, and the total is capped at the physical memory minus 6 GiB.
+//! (in priority order: part of the expert banks, the KV caches, snapshots) stays pageable. Each lock leaves
+//! [`HEADROOM`] (3 GiB) below the limit, and the total is capped at the physical memory minus 6 GiB.
+//!
+//! The system's wired total is checked before every lock: when the wired pages plus the lock would pass the limit minus
+//! the headroom (another model loaded, e.g. a second server), the lock is shortened to what fits or skipped, with a
+//! warning (two servers that each locked ~22 GB wired all memory and the kernel watchdog panicked). The wired count
+//! lags behind fresh locks (measured: 7.2 GB just after locking 22 GB, 27.0 GB 25 s later), so within one
+//! [`lock_pending`] the bytes this process just locked are added to the count sampled before it started.
 //! The soft `RLIMIT_MEMLOCK` is raised to the hard limit. A lock that does not fit is shortened to what fits (whole
 //! pages) or left for the next attempt; never fatal.
 //!
@@ -68,8 +74,9 @@ struct RLimit {
 }
 const RLIMIT_MEMLOCK: i32 = 6;
 
-/// Kept free below the system's user wiring limit (for other processes' mlock and the kernel's growth).
-pub const MARGIN: u64 = 512 << 20;
+/// Kept free below the system's user wiring limit (for other processes' wiring, Metal's residency wiring of another
+/// GPU process, and the kernel's growth).
+pub const HEADROOM: u64 = 3 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -275,6 +282,23 @@ fn total_locked() -> u64 {
     LOCKED.iter().map(|x| x.load(Ordering::Relaxed)).sum()
 }
 
+/// Warning (once per kind) for a lock cut by the system's wired total.
+fn warn_wired(kind: Kind, wired: u64, want: u64, fit: u64, limit: u64) {
+    let gb = |b: u64| b as f64 / 1e9;
+    warn_once(
+        kind,
+        format!(
+            "system wired {:.1} GB + this lock {:.1} GB would pass the wiring limit {:.1} GB minus {:.0} GB headroom \
+             (another model loaded?): locking {:.1} GB",
+            gb(wired),
+            gb(want),
+            gb(limit),
+            gb(HEADROOM),
+            gb(fit)
+        ),
+    );
+}
+
 fn warn_once(kind: Kind, msg: String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
         eprintln!("note: mlock ({kind:?}): {msg}; the rest stays pageable (not reported again)");
@@ -288,18 +312,32 @@ fn warn_once(kind: Kind, msg: String) {
 unsafe fn lock_span(addr: usize, len: usize, kind: Kind) -> usize {
     let (a, n) = span(addr, len);
     // SAFETY: [a, a + n) is the page span of the caller's mapped range
-    unsafe { lock_at(a, n, kind, MIN_BYTES) }
+    unsafe { lock_at(a, n, kind, MIN_BYTES, 0) }
+}
+
+/// Bytes a lock of `want` bytes may take with `wired` bytes wired system-wide and the user wiring limit `limit`:
+/// everything up to `limit - HEADROOM`, nothing past it.
+fn wire_room(limit: u64, wired: u64, want: u64) -> u64 {
+    want.min(limit.saturating_sub(HEADROOM).saturating_sub(wired))
 }
 
 /// Locks as much of the page-aligned [a, a + n) as the budget allows, from its start, at least `min` bytes.
+/// `wired_floor`: a lower bound of the system's wired bytes (the count sampled before a [`lock_pending`] plus what it
+/// locked since; the live count lags behind fresh locks).
 ///
 /// # Safety
 /// The range must be mapped memory of this process.
-unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize) -> usize {
+unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize, wired_floor: u64) -> usize {
     let p = page() as u64;
     let mut room = cap().saturating_sub(total_locked());
+    let limit = GLOBAL_LIMIT.load(Ordering::Relaxed);
     if let Some(w) = wired_now() {
-        room = room.min(GLOBAL_LIMIT.load(Ordering::Relaxed).saturating_sub(MARGIN).saturating_sub(w));
+        let w = w.max(wired_floor);
+        let fit = wire_room(limit, w, n as u64);
+        if fit < (n as u64).min(room) && fit < n as u64 {
+            warn_wired(kind, w, n as u64, fit, limit);
+        }
+        room = room.min(fit);
     }
     if kind == Kind::Snapshot {
         room = room.min(snapshot_cap().saturating_sub(LOCKED[Kind::Snapshot as usize].load(Ordering::Relaxed)));
@@ -368,7 +406,8 @@ pub(crate) fn registered(addr: usize) -> bool {
 /// Locks the registered regions that are not locked yet, in priority order, as far as the limits allow (call while
 /// the GPU is idle: see the module docs). Returns the bytes newly locked.
 pub fn lock_pending() -> u64 {
-    WIRED_BEFORE.store(wired_now().unwrap_or(0), Ordering::Relaxed);
+    let w0 = wired_now().unwrap_or(0);
+    WIRED_BEFORE.store(w0, Ordering::Relaxed);
     let mut regs = REGIONS.lock().unwrap();
     let mut order: Vec<usize> = (0..regs.len()).filter(|&i| regs[i].locked < regs[i].target().1).collect();
     order.sort_by_key(|&i| (regs[i].prio, regs[i].seq));
@@ -380,7 +419,7 @@ pub fn lock_pending() -> u64 {
         let min = if r.locked == 0 { MIN_BYTES } else { page() };
         // SAFETY: registered regions are mapped until forgotten (register's contract; GPU buffers forget theirs before
         // they are released, gpu::Pin), and we hold the registry lock, so none is forgotten meanwhile
-        let l = unsafe { lock_at(a + r.locked, t - r.locked, r.kind, min) };
+        let l = unsafe { lock_at(a + r.locked, t - r.locked, r.kind, min, w0 + new) };
         regs[i].locked += l;
         new += l as u64;
     }
@@ -399,10 +438,10 @@ pub fn pending() -> u64 {
     REGIONS.lock().unwrap().iter().map(|r| (r.target().1 - r.locked.min(r.target().1)) as u64).sum()
 }
 
-/// Bytes the system's user-wiring limit leaves now (minus [`MARGIN`]); low while Metal holds the GPU buffers wired.
+/// Bytes the system's user-wiring limit leaves now (minus [`HEADROOM`]); low while Metal holds the GPU buffers wired.
 pub fn room() -> u64 {
     init();
-    GLOBAL_LIMIT.load(Ordering::Relaxed).saturating_sub(MARGIN).saturating_sub(wired_now().unwrap_or(u64::MAX))
+    wire_room(GLOBAL_LIMIT.load(Ordering::Relaxed), wired_now().unwrap_or(u64::MAX), u64::MAX)
 }
 
 /// Locks [ptr, ptr + len) now (as much as fits). Returns the locked byte count (0: not locked); pass it to [`unlock`]
@@ -527,11 +566,11 @@ impl Drop for LockedBytes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// the tests that count locked GPU bytes run one at a time
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// the tests that count locked GPU bytes or allocate GPU buffers that a lock may catch run one at a time
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn mode_parse() {
@@ -539,6 +578,19 @@ mod tests {
         assert_eq!("cpu".parse::<Mode>(), Ok(Mode::Cpu));
         assert_eq!("0".parse::<Mode>(), Ok(Mode::Off));
         assert!("bogus".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn wired_total_limits_locks() {
+        let gb = 1u64 << 30;
+        // a 32 GB Mac: limit ~25.3 GB
+        let limit = 25 * gb;
+        // alone: 3 GB wired, a 19 GB lock fits (3 + 19 <= 25 - 3)
+        assert_eq!(wire_room(limit, 3 * gb, 19 * gb), 19 * gb);
+        // a second model holds 20 GB wired: only 2 GB of a 19 GB lock fit, nothing once past the limit - headroom
+        assert_eq!(wire_room(limit, 20 * gb, 19 * gb), 2 * gb);
+        assert_eq!(wire_room(limit, 23 * gb, 19 * gb), 0);
+        assert_eq!(wire_room(limit, 30 * gb, gb), 0);
     }
 
     #[test]

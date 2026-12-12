@@ -4,7 +4,8 @@
 //! * `GET  /engine/v1/status`   -> server / model / engine state, memory, thermal state and the figures of the
 //!   last generation (JSON, see `status`)
 //! * `POST /engine/v1/generate` {ids, max_new, sampling: {temperature, top_p, top_k, presence_penalty, script_penalty,
-//!   ban, ban_once, dry_multiplier, dry_base, dry_allowed_length, loop_stop, seed}, label}
+//!   ban, ban_once, dry_multiplier, dry_base, dry_allowed_length, loop_stop, seed}, label, think: {budget, effort}}
+//!   (`think`: the thinking budget of a response that starts in the reasoning, `crate::engine::ThinkBudget`)
 //!   -> `application/x-ndjson`, one JSON object per line:
 //!   `{"event":"queued","job":7}` first, then `started` {reused, base}, `progress` {done, total}, `token` {id},
 //!   and finally `end` {reason: eos|length|cancelled|loop, n_prompt, n_gen, prefill_s, decode_s, context} or
@@ -104,6 +105,19 @@ pub struct GenerateRequest {
     pub sampling: WireSampling,
     #[serde(default)]
     pub label: Option<String>,
+    /// thinking budget (absent: unlimited)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<WireThink>,
+}
+
+/// The thinking budget of a generation (`crate::engine::ThinkBudget`; the server tokenizes the early-stop text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireThink {
+    /// reasoning tokens (0: unlimited)
+    pub budget: u32,
+    /// for the log line
+    #[serde(default)]
+    pub effort: String,
 }
 
 /// One NDJSON line of /engine/v1/generate.
@@ -283,6 +297,10 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         max_new,
         sampling,
         mask: None,
+        think: req.think.and_then(|t| {
+            let b = crate::sampling::think_budget(t.budget, None, max_new)?;
+            crate::engine::ThinkBudget::new(&st.tok, b, &t.effort)
+        }),
         events: tx,
         enqueued: Instant::now(),
     };

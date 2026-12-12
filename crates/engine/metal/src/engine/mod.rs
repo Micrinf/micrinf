@@ -26,7 +26,7 @@ pub mod tiered;
 mod verify;
 pub mod weights;
 
-pub use prefill::{take_prefill_profile, PrefillStats, READ_AHEAD};
+pub use prefill::{PrefillStats, READ_AHEAD};
 pub use verify::{EmbTable, SharedHead, MMAX as MERGED_MAX_ROWS, SMAX as VERIFY_MAX_ROWS};
 
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ use crate::mtp::MtpWeights;
 use crate::npy::f32_to_f16;
 use crate::safetensors::SafeTensors;
 use crate::specs::{self, b, i, spec, t, Instance};
-use crate::store::{plan_layer_bank, read_index, IndexEntry, LayerBank};
+use crate::store::{plan_layer_bank, read_index, Format, IndexEntry, Kind, LayerBank};
 use config::Config;
 use ngram::NGram;
 use weights::Arena;
@@ -56,7 +56,7 @@ pub use state::Snapshot;
 #[derive(Clone, Debug)]
 pub struct EngineOpts {
     /// model directory laid out like the Hugging Face upload (cpp-meta.txt, dense-remote.safetensors, d4p-rows4/,
-    /// ngram-fp8/, ngram-tiers/, mtp/, tokenizer/)
+    /// ngram-fp8/ + ngram-tiers/ or ngram-trellis/, mtp/, tokenizer/)
     pub model_dir: PathBuf,
     /// directory for derived files (the 4-bit lm_head copy, built at the first start); None: rebuilt every start
     pub cache_dir: Option<PathBuf>,
@@ -150,6 +150,8 @@ pub struct Engine {
     lm4: [Buffer; 3],
     mixer: HyperW,
     layers: Vec<LayerW>,
+    /// the part codecs of the expert store's trellis records: the expert kernels decode these (store::codecs_of)
+    codecs: Vec<crate::codec::Codec>,
     state: Vec<LayerState>,
     act: Act,
     pipes: Vec<Pipeline>,

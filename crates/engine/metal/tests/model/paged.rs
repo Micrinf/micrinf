@@ -1,10 +1,7 @@
 //! Paged KV (engine/seq.rs): a prefix shared between sequences through refcounted pages, with copy-on-write of the
 //! partial last page, gives every sequence exactly the tokens it gets alone. The source sequence writes into the
 //! shared page after the share (its copy is taken then), the borrower writes its own suffix; greedy (MTP cycles, then
-//! merged passes) and sampled (MTP cycles); the source's conversation continues correctly afterwards. Loads the model:
-//! runs only with `MICRINF_TEST_MODEL=<model dir>` (under the GPU lock):
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test paged -- --nocapture --test-threads=1
+//! merged passes) and sampled (MTP cycles); the source's conversation continues correctly afterwards.
 use micrinf_engine_metal::backend::{From, GenEvent, KvSource, MetalBackend, Quota, RunOut, Sampling};
 use micrinf_engine_metal::engine::EngineOpts;
 
@@ -48,11 +45,8 @@ fn run(b: &mut MetalBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>, unti
 
 #[test]
 fn shared_prefix_pages_copy_on_write() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL") else {
-        eprintln!("MICRINF_TEST_MODEL not set: skipped");
-        return;
-    };
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 8192;
     o.mtp = 1;
     o.seqs = 3;

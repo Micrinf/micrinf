@@ -1,10 +1,7 @@
 //! Several sequences on one engine (engine/seq.rs, `MetalBackend::start` / `run`): greedy replies of sequences whose
 //! work units are interleaved (small prefill chunks, one decode cycle at a time, KV regions that grow, move and get
 //! compacted in a small pool) equal the replies of the same prompts run one after the other on sequence 0, and a
-//! sequence's conversation continues correctly after the others ran. Loads the model, so it runs only when
-//! `MICRINF_TEST_MODEL=<model dir>` is set (under the GPU lock):
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test sequences -- --nocapture
+//! sequence's conversation continues correctly after the others ran.
 use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut, Sampling};
 use micrinf_engine_metal::engine::EngineOpts;
 
@@ -43,11 +40,8 @@ fn finish(b: &mut MetalBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>) -
 
 #[test]
 fn interleaved_sequences_match_sequential() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL") else {
-        eprintln!("MICRINF_TEST_MODEL not set: skipped");
-        return;
-    };
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 10240;
     o.mtp = 1;
     o.seqs = 3;

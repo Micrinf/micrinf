@@ -4,10 +4,6 @@
 //! - with a pool smaller than the context the decode runs (relaxed) and the file is deleted at the end;
 //! - a live conversation moved to the SSD (`long_begin_from_live`) continues exactly (pool large enough);
 //! - save / resume continues exactly.
-//!
-//! Loads the model, so it runs only when `MICRINF_TEST_MODEL=<model dir>` is set (under the GPU lock):
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test longseq -- --nocapture
 use micrinf_engine_metal::engine::longseq::LongOpts;
 use micrinf_engine_metal::engine::{Engine, EngineOpts};
 
@@ -41,12 +37,9 @@ fn same(a: &(Vec<u32>, Vec<Vec<u32>>), b: &(Vec<u32>, Vec<Vec<u32>>), what: &str
 
 #[test]
 fn long_sequence_matches_the_normal_path() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
+    let Some(model) = crate::model() else { return };
     let dir = std::env::temp_dir().join(format!("micrinf-longseq-test-{}", std::process::id()));
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 16384;
     o.mtp = 0;
     let mut e = Engine::new(&o).unwrap();
@@ -141,15 +134,12 @@ fn long_sequence_matches_the_normal_path() {
 
 /// Several sequences (v0.2.1): a conversation of sequence 0 whose KV pages are not in order (sequence 1 took the
 /// first ones) moves to the SSD once sequence 1 has released its pages, and continues exactly; while it is long no
-/// other sequence can be selected; afterwards the pool is free again. Loads the model (`MICRINF_TEST_MODEL`).
+/// other sequence can be selected; afterwards the pool is free again.
 #[test]
 fn long_sequence_beside_other_sequences() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
+    let Some(model) = crate::model() else { return };
     let dir = std::env::temp_dir().join(format!("micrinf-longseq2-test-{}", std::process::id()));
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 16384;
     o.mtp = 0;
     o.seqs = 2;

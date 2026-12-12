@@ -162,6 +162,7 @@ impl RemoteEngine {
             max_new: job.max_new,
             sampling: WireSampling::from(&job.sampling),
             label: Some(job.label),
+            think: job.think.map(|t| crate::engine_api::WireThink { budget: t.budget, effort: t.effort }),
         };
         let events = job.events;
         rt().spawn(async move {

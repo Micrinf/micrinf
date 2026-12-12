@@ -343,10 +343,37 @@ fn exact_seq_probs(s: &Sampling, prompt: u32, n: usize) -> HashMap<Vec<u32>, f64
     cur.into_iter().collect()
 }
 
+/// Samples 200 000 sequences of `n` tokens with MTP k = 0, 1, 2 (RNG seeds `seed + k`, prompt [3, 0]): every
+/// sampled sequence passes `allowed`, and every sequence's frequency is within 5 standard deviations (+ 2e-4) of its
+/// exact probability under plain decoding (`exact`).
+fn assert_mtp_matches_exact(
+    s: &Sampling,
+    n: usize,
+    seed: u64,
+    exact: &HashMap<Vec<u32>, f64>,
+    allowed: &dyn Fn(&[u32]) -> bool,
+) {
+    let trials = 200_000;
+    for k in [0usize, 1, 2] {
+        let mut rng = Rng::new(seed + k as u64);
+        let mut hist: HashMap<Vec<u32>, usize> = HashMap::new();
+        for _ in 0..trials {
+            *hist.entry(toy_generate(s, k, &[3, 0], n, &mut rng)).or_default() += 1;
+        }
+        if let Some(q) = hist.keys().find(|q| !allowed(q)) {
+            panic!("{s:?} k={k}: sequence {q:?} not allowed");
+        }
+        for (seq, &p) in exact {
+            let emp = hist.get(seq).copied().unwrap_or(0) as f64 / trials as f64;
+            let sd = (p * (1.0 - p) / trials as f64).sqrt();
+            assert!((emp - p).abs() <= 5.0 * sd + 2e-4, "{s:?} k={k} {seq:?}: {emp} vs {p}");
+        }
+    }
+}
+
 #[test]
 fn mtp_sampling_with_presence_penalty_matches_plain() {
     let n = 4;
-    let trials = 200_000;
     for s in [
         Sampling {
             temperature: 0.7,
@@ -370,33 +397,13 @@ fn mtp_sampling_with_presence_penalty_matches_plain() {
         },
     ] {
         let exact = exact_seq_probs(&s, 0, n);
-        for k in [0usize, 1, 2] {
-            let mut rng = Rng::new(42 + k as u64);
-            let mut hist: HashMap<Vec<u32>, usize> = HashMap::new();
-            for _ in 0..trials {
-                *hist.entry(toy_generate(&s, k, &[3, 0], n, &mut rng)).or_default() += 1;
-            }
-            for (seq, c) in &hist {
-                assert!(exact.contains_key(seq), "k={k}: impossible sequence {seq:?}");
-                let _ = c;
-            }
-            let mut worst = 0f64;
-            for (seq, &p) in &exact {
-                let emp = hist.get(seq).copied().unwrap_or(0) as f64 / trials as f64;
-                let sd = (p * (1.0 - p) / trials as f64).sqrt();
-                let z = (emp - p).abs() / sd.max(1e-9);
-                worst = worst.max(z);
-                assert!((emp - p).abs() <= 5.0 * sd + 2e-4, "{s:?} k={k} {seq:?}: {emp} vs {p}");
-            }
-            eprintln!("presence {} k={k}: {} sequences, worst |z| {worst:.2}", s.presence_penalty, exact.len());
-        }
+        assert_mtp_matches_exact(&s, n, 42, &exact, &|q| exact.contains_key(q));
     }
 }
 
 #[test]
 fn mtp_sampling_with_script_penalty_matches_plain() {
     let n = 4;
-    let trials = 200_000;
     for s in [
         Sampling {
             temperature: 0.7,
@@ -420,19 +427,7 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
         },
     ] {
         let exact = exact_seq_probs(&s, 0, n);
-        for k in [0usize, 1, 2] {
-            let mut rng = Rng::new(7 + k as u64);
-            let mut hist: HashMap<Vec<u32>, usize> = HashMap::new();
-            for _ in 0..trials {
-                *hist.entry(toy_generate(&s, k, &[3, 0], n, &mut rng)).or_default() += 1;
-            }
-            assert!(hist.keys().all(|q| exact.contains_key(q)), "k={k}: impossible sequence");
-            for (seq, &p) in &exact {
-                let emp = hist.get(seq).copied().unwrap_or(0) as f64 / trials as f64;
-                let sd = (p * (1.0 - p) / trials as f64).sqrt();
-                assert!((emp - p).abs() <= 5.0 * sd + 2e-4, "{s:?} k={k} {seq:?}: {emp} vs {p}");
-            }
-        }
+        assert_mtp_matches_exact(&s, n, 7, &exact, &|q| exact.contains_key(q));
         // and the penalty matters: Latin tokens where the flag is set are rarer than without it (the drafts
         // after "가" are " go": the flag changes inside verify passes)
         let s0 = Sampling { script_penalty: 0.0, ..s.clone() };
@@ -454,7 +449,7 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
 #[test]
 fn mtp_greedy_with_script_penalty_matches_plain() {
     for b in [0.0f32, 0.5, 2.0, 3.0] {
-        for p in [0.0f32, 1.5] {
+        for p in [0.0f32, 0.5, 1.5, 2.0] {
             let s = Sampling {
                 temperature: 0.0,
                 top_p: 1.0,
@@ -475,26 +470,6 @@ fn mtp_greedy_with_script_penalty_matches_plain() {
     }
 }
 
-#[test]
-fn mtp_greedy_with_presence_penalty_matches_plain() {
-    for p in [0.0f32, 0.5, 1.5, 2.0] {
-        let s = Sampling {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            presence_penalty: p,
-            script_penalty: 0.0,
-            ban: Ban::default(),
-            repeat: Repeat::default(),
-            seed: None,
-        };
-        let want = toy_generate(&s, 0, &[1, 2], 12, &mut Rng::new(1));
-        for k in [1, 2, 3] {
-            assert_eq!(toy_generate(&s, k, &[1, 2], 12, &mut Rng::new(1)), want, "penalty {p} k={k}");
-        }
-    }
-}
-
 /// Banned tokens (token 3 always, token 1 once: banned after it was emitted, also after a draft of it in a verify
 /// pass): MTP sequence distributions equal plain decoding's, no sampled sequence contains a banned token (also in
 /// the rounding fallbacks of `sample` / `spec_pick`), and greedy output is identical with and without MTP.
@@ -503,7 +478,6 @@ fn mtp_with_banned_tokens_matches_plain() {
     let ban = Ban { ids: vec![3], once: Some(1) };
     let ok = |q: &[u32]| !q.contains(&3) && q.iter().filter(|&&t| t == 1).count() <= 1;
     let n = 4;
-    let trials = 200_000;
     for s in [
         Sampling {
             temperature: 0.7,
@@ -528,19 +502,7 @@ fn mtp_with_banned_tokens_matches_plain() {
     ] {
         let exact = exact_seq_probs(&s, 0, n);
         assert!(exact.iter().all(|(q, &p)| p == 0.0 || ok(q)), "a banned token with probability > 0");
-        for k in [0usize, 1, 2] {
-            let mut rng = Rng::new(17 + k as u64);
-            let mut hist: HashMap<Vec<u32>, usize> = HashMap::new();
-            for _ in 0..trials {
-                *hist.entry(toy_generate(&s, k, &[3, 0], n, &mut rng)).or_default() += 1;
-            }
-            assert!(hist.keys().all(|q| ok(q)), "k={k}: a banned token");
-            for (seq, &p) in &exact {
-                let emp = hist.get(seq).copied().unwrap_or(0) as f64 / trials as f64;
-                let sd = (p * (1.0 - p) / trials as f64).sqrt();
-                assert!((emp - p).abs() <= 5.0 * sd + 2e-4, "{s:?} k={k} {seq:?}: {emp} vs {p}");
-            }
-        }
+        assert_mtp_matches_exact(&s, n, 17, &exact, &ok);
         // without the ban the toy does produce these tokens (drafts of them too: 0 -> 1 -> 3)
         let free = exact_seq_probs(&Sampling { ban: Ban::default(), ..s.clone() }, 0, n);
         let bad: f64 = free.iter().filter(|(q, _)| !ok(q)).map(|x| x.1).sum();
@@ -574,7 +536,6 @@ fn mtp_with_banned_tokens_matches_plain() {
 fn mtp_with_dry_penalty_matches_plain() {
     // the DRY penalty only acts on loops ("X X X"): make them likely
     SELF_BONUS.with(|b| b.set(3.0));
-    let trials = 200_000;
     let strong = Repeat { multiplier: 1.5, base: 2.0, allowed_len: 1, loop_stop: 0 };
     let dflt = Repeat { multiplier: 0.8, base: 1.75, allowed_len: 2, loop_stop: 8 };
     let two = Repeat { multiplier: 3.0, base: 2.0, allowed_len: 2, loop_stop: 0 };
@@ -621,19 +582,7 @@ fn mtp_with_dry_penalty_matches_plain() {
         (mk(1.0, 0.0, 0.0, two), 6, true),
     ] {
         let exact = exact_seq_probs(&s, 0, n);
-        for k in [0usize, 1, 2] {
-            let mut rng = Rng::new(27 + k as u64);
-            let mut hist: HashMap<Vec<u32>, usize> = HashMap::new();
-            for _ in 0..trials {
-                *hist.entry(toy_generate(&s, k, &[3, 0], n, &mut rng)).or_default() += 1;
-            }
-            assert!(hist.keys().all(|q| exact.contains_key(q)), "k={k}: impossible sequence");
-            for (seq, &p) in &exact {
-                let emp = hist.get(seq).copied().unwrap_or(0) as f64 / trials as f64;
-                let sd = (p * (1.0 - p) / trials as f64).sqrt();
-                assert!((emp - p).abs() <= 5.0 * sd + 2e-4, "{s:?} k={k} {seq:?}: {emp} vs {p}");
-            }
-        }
+        assert_mtp_matches_exact(&s, n, 27, &exact, &|q| exact.contains_key(q));
         // the penalty matters: sequences with a penalized continuation are rarer than without it
         let off = exact_seq_probs(&Sampling { repeat: Repeat::default(), ..s.clone() }, 0, n);
         let hit = |e: &HashMap<Vec<u32>, f64>| -> f64 {

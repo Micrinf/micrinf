@@ -28,7 +28,7 @@ pub struct ChatArgs {
     #[arg(long, default_value = "auto")]
     pub engine: String,
     /// Same as --engine fake
-    #[arg(long, alias = "fake-runner")]
+    #[arg(long)]
     pub fake: bool,
     /// Attach to the server at this URL (e.g. http://127.0.0.1:8484) instead of the one in the state file
     #[cfg_attr(not(target_os = "macos"), doc = " (Linux: default $MICRINF_SERVER)")]
@@ -90,7 +90,7 @@ pub struct ChatArgs {
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
     )]
-    #[arg(long, alias = "capacity", default_value_t = model::MAX_CONTEXT_ARG)]
+    #[arg(long, default_value_t = model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format of an in-process engine or of a server started here: int8 (half the memory per token) or f16
     /// (bit-identical to the reference)
@@ -186,6 +186,7 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
         },
         script_penalty: a.script_penalty,
         repeat: a.repeat.get(),
+        think_budgets: a.repeat.think_budget,
         max_new: a.max_tokens,
         max_context,
         compact_at: a.compact_at,
@@ -292,7 +293,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             bail!("no server is running (start one with `{} start` or `{} serve`)", brand::CLI, brand::CLI);
         }
         if !one_shot {
-            let paths = model::resolve(a.model.as_deref())?;
+            let paths = super::choose::model(a.model.as_deref())?;
             let fake = a.serve_args.iter().any(|s| s == "--fake" || s == "--engine=fake");
             if !a.skip_checks && !fake {
                 // fail here, with the friendly message, rather than in the background
@@ -311,7 +312,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
         }
         // one-shot without a server: in-process
     }
-    let paths = model::resolve(a.model.as_deref())?;
+    let paths = super::choose::model(a.model.as_deref())?;
     let (tok, tpl) = load_assets(&paths)?;
     let max_context = model::resolve_context(
         a.max_context,
@@ -365,14 +366,19 @@ pub fn run(a: ChatArgs) -> Result<()> {
         bail!("the chat needs a terminal; in scripts use micrinf -p \"question\" (or -p - to read it from stdin)");
     }
     let logs = init_logging(&a, true)?;
+    crate::update::spawn_check();
     let mut session = build_session(&a, false)?;
     let mut app = App::new(session, a.show_thinking, logs);
+    if let Some(line) = crate::update::notice_line() {
+        app.note(line);
+    }
     let result = tui::run(&mut app, &TuiOptions { mouse: a.mouse });
     session = app.session;
     if session.is_busy() && session.attached.is_none() {
         eprintln!("stopping the model…");
     }
     session.shutdown(Duration::from_secs(5));
+    crate::update::print_notice();
     result
 }
 

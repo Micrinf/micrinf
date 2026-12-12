@@ -182,6 +182,10 @@ impl Session {
     ) -> Result<(), String> {
         let max_new = (self.cfg.max_new as usize).min(self.cfg.max_context - ids.len()) as u32;
         let (tx, rx) = mpsc::unbounded_channel();
+        let effort = &self.cfg.effort;
+        let think = micrinf_server::sampling::think_budget(self.cfg.think_budgets.of(effort), None, max_new)
+            .filter(|_| in_thinking)
+            .and_then(|b| micrinf_server::engine::ThinkBudget::new(&self.tok, b, effort));
         let job = Job {
             req_id: self.req_counter.fetch_add(1, Ordering::Relaxed) + 1,
             priority: micrinf_server::engine::Priority::Interactive,
@@ -191,6 +195,7 @@ impl Session {
             // no tools in the chat
             sampling: Sampling { ban: self.tok.chat_ban(false, in_thinking), ..self.sampling() },
             mask: None,
+            think,
             events: tx,
             enqueued: Instant::now(),
         };

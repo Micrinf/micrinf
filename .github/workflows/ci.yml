@@ -31,7 +31,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
-      - name: Build
-        run: cargo build --release --workspace --all-targets
+      # cargo test builds every target (lib, bins, examples, tests; no benches); the CUDA engine is Linux-only
       - name: Test
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --exclude micrinf-engine-cuda

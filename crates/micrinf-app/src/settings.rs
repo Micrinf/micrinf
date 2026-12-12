@@ -1,6 +1,5 @@
-//! App settings (`~/.micrinf/app.json`, or `$MICRINF_APP_SETTINGS`; read from the older
-//! `~/Library/Application Support/Micrinf/settings.json` until the first save): validation,
-//! the `serve` options they turn into, and the memory estimate shown next to the context size.
+//! App settings (`~/.micrinf/app.json`, or `$MICRINF_APP_SETTINGS`): validation, the `serve` options they turn into,
+//! and the memory estimate shown next to the context size.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,9 +8,8 @@ use serde_json::{json, Map, Value};
 /// The server's defaults (micrinf-server `brand.rs` / `cli/serve.rs`).
 pub const DEFAULT_CONTEXT: usize = 65536;
 pub const MAX_CONTEXT_LIMIT: usize = 1 << 20;
-/// Not 8080 (Zed takes a server on :8080 for llama.cpp); settings saved before carry 8080 and move to this.
+/// Not 8080 (Zed takes a server on :8080 for llama.cpp).
 pub const DEFAULT_PORT: u16 = 8484;
-const OLD_DEFAULT_PORT: u16 = 8080;
 /// Bumped when a saved default changes meaning: 2 = the port default moved from 8080 to 8484.
 pub const SETTINGS_VERSION: u32 = 2;
 /// Requests the server the app starts serves at once (`serve --max-concurrency`, 1..=4): the app's chat, Claude Code
@@ -61,6 +59,10 @@ pub struct Settings {
     pub auto_compact: bool,
     /// contexts beyond memory with the KV on the SSD (`serve --kv-tier ssd`; experimental, off by default)
     pub kv_tier: bool,
+    /// look for a newer release once a day (one request to api.github.com; the CLI reads it too)
+    pub check_updates: bool,
+    /// the release the user asked not to be reminded of
+    pub update_dismissed: String,
     /// see SETTINGS_VERSION (files without it are older)
     pub settings_version: u32,
 }
@@ -82,69 +84,49 @@ impl Default for Settings {
             menubar_with_cli: true,
             auto_compact: true,
             kv_tier: false,
+            check_updates: true,
+            update_dismissed: String::new(),
             settings_version: SETTINGS_VERSION,
         }
     }
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-/// `~/.micrinf/app.json` (or `$MICRINF_APP_SETTINGS`).
+/// `~/.micrinf/app.json` (`$MICRINF_HOME/app.json`, or `$MICRINF_APP_SETTINGS`); the CLI reads it too (the default
+/// model, `menubar_with_cli`).
 pub fn path() -> PathBuf {
-    match std::env::var_os("MICRINF_APP_SETTINGS").filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => home().join(".micrinf/app.json"),
-    }
-}
-
-/// Where earlier versions kept the settings (read once if the new file does not exist yet).
-fn old_path() -> Option<PathBuf> {
-    std::env::var_os("MICRINF_APP_SETTINGS")
-        .is_none()
-        .then(|| home().join("Library/Application Support/Micrinf/settings.json"))
+    micrinf_models::settings_path()
 }
 
 /// Unreadable or partly invalid files fall back to the defaults field by field.
 pub fn load() -> Settings {
     let mut s = load_raw();
     if !EFFORTS.contains(&s.effort.as_str()) {
-        s.effort = if s.effort == "medium" { "high".into() } else { "off".into() };
-        // older files had medium (= high)
+        s.effort = "off".into();
     }
     s
 }
 
 fn saved_json() -> Option<Value> {
-    let text =
-        std::fs::read_to_string(path()).ok().or_else(|| old_path().and_then(|p| std::fs::read_to_string(p).ok()));
-    text.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
 }
 
 fn load_raw() -> Settings {
     saved_json().map(|v| from_json(&v)).unwrap_or_default()
 }
 
-/// The port the settings file holds as a choice: `None` when there is no file, the file has no port, or it holds
-/// the old default 8080 from before `settings_version` 2. The Settings page then shows the attached server's port.
+/// The port the settings file holds as a choice: `None` when there is no file or the file has no port. The Settings
+/// page then shows the attached server's port.
 pub fn explicit_port() -> Option<u16> {
     explicit_port_in(&saved_json()?)
 }
 
 fn explicit_port_in(v: &Value) -> Option<u16> {
-    let port = v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())?;
-    let old = v.get("settings_version").and_then(|n| n.as_u64()).unwrap_or(0) < 2 && port == OLD_DEFAULT_PORT;
-    (!old).then_some(port)
+    v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
 }
 
 /// The settings in a saved file, brought up to date.
 fn from_json(v: &Value) -> Settings {
     let mut s = parse_lenient(v);
-    // the old default port, saved before it changed: take the new default
-    if v.get("settings_version").and_then(|n| n.as_u64()).unwrap_or(0) < 2 && s.port == OLD_DEFAULT_PORT {
-        s.port = DEFAULT_PORT;
-    }
     s.settings_version = SETTINGS_VERSION;
     // a server would refuse to start with a value out of range
     s.max_concurrency = s.max_concurrency.clamp(1, MAX_CONCURRENCY);
@@ -383,7 +365,8 @@ impl Files {
             experts: size("d4p-rows4/experts.bin", published.experts),
             dense: size("dense-remote.safetensors", 3_277_197_792),
             lm4: size("lm_head-q4.bin", 161_141_248),
-            mtp: size("mtp/mtp-int8.safetensors", 887_341_795),
+            // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
+            mtp: size("mtp/mtp-int8.safetensors", 887_341_795) + size("mtp/experts/experts.bin", 0),
             ngram: {
                 // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
                 let t = match model {
@@ -734,22 +717,17 @@ mod tests {
     }
 
     #[test]
-    fn old_default_port_moves() {
+    fn port_setting() {
         let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
-        // a file without a port (the older settings.json had only the model and effort)
-        assert_eq!(read(r#"{"model_dir": "/x", "effort": "off"}"#).port, 8484);
-        // an older file: 8080 was the default then
-        assert_eq!(read(r#"{"port": 8080, "max_context": 65536}"#).port, 8484);
-        assert_eq!(read(r#"{"port": 9000}"#).port, 9000);
-        // a current file keeps an explicit 8080
-        assert_eq!(read(r#"{"port": 8080, "settings_version": 2}"#).port, 8080);
+        // a file without a port gets the default
+        assert_eq!(read(r#"{"model_dir": "/x", "effort": "off"}"#).port, DEFAULT_PORT);
+        assert_eq!(read(r#"{"port": 8080}"#).port, 8080);
         assert!(!read(r#"{"menubar_with_cli": false}"#).menubar_with_cli);
-        assert_eq!(read(r#"{"port": 8080, "settings_version": 2}"#).settings_version, SETTINGS_VERSION);
+        assert_eq!(read(r#"{"port": 9000}"#).settings_version, SETTINGS_VERSION);
         // which ports were chosen (else the Settings page shows the attached server's)
         let explicit = |text: &str| explicit_port_in(&serde_json::from_str(text).unwrap());
         assert_eq!(explicit(r#"{"effort": "off"}"#), None);
-        assert_eq!(explicit(r#"{"port": 8080}"#), None);
-        assert_eq!(explicit(r#"{"port": 8080, "settings_version": 2}"#), Some(8080));
+        assert_eq!(explicit(r#"{"port": 8080}"#), Some(8080));
         assert_eq!(explicit(r#"{"port": 9000}"#), Some(9000));
     }
 
@@ -838,21 +816,19 @@ mod tests {
         assert!(context_refusal(1 << 20, "int8", &f, None).is_none());
     }
 
-    /// The 4-bit model: its expert store (the other files and the 0.4 GB n-gram tier are the same), also before it is
-    /// downloaded.
+    /// The 3-bit model: its expert store (the other files are the same), also before it is downloaded.
     #[test]
-    fn four_bit_model_estimate() {
-        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
-        let four = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-4bit-Mac")));
-        assert_eq!(three.experts, Files::read(None).experts);
-        assert_eq!(four.experts, 18_274_793_984);
-        assert_eq!((four.dense, four.ngram), (three.dense, three.ngram));
+    fn three_bit_model_estimate() {
+        let base = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
+        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3bit-Mac")));
+        assert_eq!(base.experts, Files::read(None).experts);
+        assert_eq!(three.experts, 12_499_991_040);
+        assert_eq!((three.dense, three.ngram), (base.dense, base.ngram));
         let s = Settings::default();
         let gb = |f: &Files| f.total(s.max_context, &s.kv_cache) as f64 / 1e9;
-        assert!((gb(&four) - gb(&three) - 1.73).abs() < 0.01, "{} {}", gb(&three), gb(&four));
-        // the default (64K) and 128K still fit on a 32 GB M5
-        assert!(four.fits(s.max_context, &s.kv_cache, M5_32.working_set));
-        assert!(four.fits(131072, &s.kv_cache, M5_32.working_set));
+        assert!((gb(&base) - gb(&three) - 4.05).abs() < 0.01, "{} {}", gb(&base), gb(&three));
+        assert!(three.fits(s.max_context, &s.kv_cache, M5_32.working_set));
+        assert!(three.fits(131072, &s.kv_cache, M5_32.working_set));
     }
 
     #[test]

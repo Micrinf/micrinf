@@ -1,8 +1,8 @@
 //! Paged KV addressing in the attention kernels (template `LP`, kernels/engine_header.metal `kv_row` / `kv_grp`): with
 //! the pages of a cache scattered by a random page table, every reader gives the bits of the contiguous kernel
 //! (`LP = 0`) on the contiguous cache: kSdpa dense and sparse, kIdxScore, kPfAttn (causal NAX, INT8 and fp16 caches),
-//! kLcPfGatherAttn, kMtpSdpa. Also times each pair (the cost of the indirection) at pages of 16, 64 and 256 tokens.
-//! Random data; needs neither the model nor reference files. GPU: under the bench lock.
+//! kLcPfGatherAttn, kMtpSdpa, at pages of 16, 64 and 256 tokens. Random data; needs neither the model nor reference
+//! files. GPU: under the bench lock.
 //!   MICRINF_GPU_TESTS=1 cargo test --release -p micrinf-engine-metal --test paged_kernels -- --nocapture
 mod common;
 
@@ -76,51 +76,12 @@ fn perm(r: &mut Rng, n: usize) -> Vec<i32> {
     p
 }
 
-/// GPU time (ms) per dispatch of `f`: median over `n` command buffers of 8 dispatches each.
-fn time(
-    gpu: &Gpu,
-    n: usize,
-    f: &dyn Fn(&micrinf_engine_metal::gpu::Encoder) -> micrinf_engine_metal::gpu::Result<()>,
-) -> f64 {
-    let mut t: Vec<f64> = (0..n)
-        .map(|_| {
-            gpu.run(|e| {
-                for _ in 0..8 {
-                    f(e)?;
-                }
-                Ok(())
-            })
-            .unwrap()
-            .seconds
-                * 1e3
-                / 8.0
-        })
-        .collect();
-    t.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    t[n / 2]
-}
+type Run<'a> = &'a dyn Fn(&micrinf_engine_metal::gpu::Encoder) -> micrinf_engine_metal::gpu::Result<()>;
 
-/// Contiguous and paged timings, alternated `rounds` times (thermal drift hits both); medians.
-fn pair(
-    gpu: &Gpu,
-    n: usize,
-    f0: &dyn Fn(&micrinf_engine_metal::gpu::Encoder) -> micrinf_engine_metal::gpu::Result<()>,
-    f1: &dyn Fn(&micrinf_engine_metal::gpu::Encoder) -> micrinf_engine_metal::gpu::Result<()>,
-) -> (f64, f64) {
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    for _ in 0..5 {
-        a.push(time(gpu, n, f0));
-        b.push(time(gpu, n, f1));
-    }
-    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    b.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    (a[2], b[2])
-}
-
-struct Case {
-    name: &'static str,
-    /// contiguous ms, paged ms per page size
-    res: Vec<(usize, f64, f64)>,
+/// Runs the contiguous kernel `f0`, then the paged one `f1` (each in a command buffer of its own).
+fn both(gpu: &Gpu, f0: Run, f1: Run) {
+    gpu.run(f0).unwrap();
+    gpu.run(f1).unwrap();
 }
 
 #[test]
@@ -128,7 +89,6 @@ fn paged_kernels_match_contiguous() {
     let Some(gpu) = common::gpu() else { return };
     let cap = 32768usize;
     let t = cap; // context: every row valid
-    let reps = 5;
     let mut r = Rng(0x5eed_1234_9876_abcd);
     let kc = int8_rows(&mut r, NKV * cap);
     let vc = int8_rows(&mut r, NKV * cap);
@@ -142,7 +102,6 @@ fn paged_kernels_match_contiguous() {
     let sc = gpu.buffer_from(&[1.0f32 / 16.0]).unwrap();
     let isq = gpu.buffer_from(&[(128f32).sqrt()]).unwrap();
     let dummy_pt = bufi(&[0; 4]);
-    let mut cases: Vec<Case> = Vec::new();
     let mut bad = Vec::new();
     for lp in [4usize, 6, 8] {
         let p = 1usize << lp;
@@ -155,13 +114,9 @@ fn paged_kernels_match_contiguous() {
         let kc16p = buf8(&scatter(bytemuck_u16(&kc16), NKV, cap, 2 * D, p, &pm));
         let vc16p = buf8(&scatter(bytemuck_u16(&vc16), NKV, cap, 2 * D, p, &pm));
         let kgp = buf8(&scatter(bytemuck_u16(&kg), 1, cap / 4, 256, p / 4, &pm));
-        let mut check = |name: &'static str, x: Vec<u16>, y: Vec<u16>, tc: f64, tp: f64| {
+        let mut check = |name: &'static str, x: Vec<u16>, y: Vec<u16>| {
             if x != y || x.iter().all(|&v| v == 0) {
                 bad.push(format!("{name} P {p}"));
-            }
-            match cases.iter_mut().find(|c| c.name == name) {
-                Some(c) => c.res.push((p, tc, tp)),
-                None => cases.push(Case { name, res: vec![(p, tc, tp)] }),
             }
         };
 
@@ -204,28 +159,12 @@ fn paged_kernels_match_contiguous() {
                     }
                 };
             }
-            let (tc, tp) = pair(
-                &gpu,
-                reps,
-                run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0),
-                run!(&pp[1], &kcp, &vcp, &ptok, &ptb, &o1),
-            );
+            both(&gpu, run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(&pp[1], &kcp, &vcp, &ptok, &ptb, &o1));
             if !sparse {
-                let (ta, tb) = pair(
-                    &gpu,
-                    reps,
-                    run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0),
-                    run!(&pp[1], &kcb, &vcb, &tok, &idb, &o1),
-                );
-                check("kSdpa dense 32K, identity table", o0.to_vec(), o1.to_vec(), ta, tb);
+                both(&gpu, run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(&pp[1], &kcb, &vcb, &tok, &idb, &o1));
+                check("kSdpa dense 32K, identity table", o0.to_vec(), o1.to_vec());
             }
-            check(
-                if sparse { "kSdpa sparse 2051 of 32K" } else { "kSdpa dense 32K" },
-                o0.to_vec(),
-                o1.to_vec(),
-                tc,
-                tp,
-            );
+            check(if sparse { "kSdpa sparse 2051 of 32K" } else { "kSdpa dense 32K" }, o0.to_vec(), o1.to_vec());
         }
 
         // ---- kIdxScore over all groups
@@ -252,10 +191,10 @@ fn paged_kernels_match_contiguous() {
                     }
                 };
             }
-            let (tc, tp) = pair(&gpu, reps, run!(&pp[0], &kgb, &dummy_pt, &o0), run!(&pp[1], &kgp, &ptb, &o1));
+            both(&gpu, run!(&pp[0], &kgb, &dummy_pt, &o0), run!(&pp[1], &kgp, &ptb, &o1));
             let (x, y): (Vec<u32>, Vec<u32>) = (o0.to_vec(), o1.to_vec());
             let halves = |w: Vec<u32>| w.iter().flat_map(|&v| [v as u16, (v >> 16) as u16]).collect::<Vec<u16>>();
-            check("kIdxScore 8K groups", halves(x), halves(y), tc, tp);
+            check("kIdxScore 8K groups", halves(x), halves(y));
         }
 
         // ---- kPfAttn causal (the dense prefill attention: chunks up to 2048 tokens of context), a 2048-row chunk
@@ -281,13 +220,13 @@ fn paged_kernels_match_contiguous() {
                 };
             }
             let (kk, vv, kp, vp) = if kq == 0 { (&kc16b, &vc16b, &kc16p, &vc16p) } else { (&kcb, &vcb, &kcp, &vcp) };
-            let (tc, tpg) = pair(&gpu, 5, run!(&pp[0], kk, vv, &dummy_pt, &o0), run!(&pp[1], kp, vp, &ptb, &o1));
+            both(&gpu, run!(&pp[0], kk, vv, &dummy_pt, &o0), run!(&pp[1], kp, vp, &ptb, &o1));
             let name = match (kq, off) {
                 (0, _) => "kPfAttn 2048 rows at 0 (fp16)",
                 (_, 0) => "kPfAttn 2048 rows at 0 (INT8)",
                 _ => "kPfAttn 1024 rows at 1024 (INT8)",
             };
-            check(name, o0.to_vec(), o1.to_vec(), tc, tpg);
+            check(name, o0.to_vec(), o1.to_vec());
         }
 
         // ---- kLcPfGatherAttn: 256 rows at the end, each with its own 512 groups
@@ -335,9 +274,8 @@ fn paged_kernels_match_contiguous() {
                     }
                 };
             }
-            let (tc, tpg) =
-                pair(&gpu, 9, run!(&pp[0], &kcb, &vcb, &dummy_pt, &o0), run!(&pp[1], &kcp, &vcp, &ptb, &o1));
-            check("kLcPfGatherAttn 256 rows x 2048 tokens", o0.to_vec(), o1.to_vec(), tc, tpg);
+            both(&gpu, run!(&pp[0], &kcb, &vcb, &dummy_pt, &o0), run!(&pp[1], &kcp, &vcp, &ptb, &o1));
+            check("kLcPfGatherAttn 256 rows x 2048 tokens", o0.to_vec(), o1.to_vec());
         }
 
         // ---- kMtpSdpa: 2 query rows over the whole MTP cache
@@ -372,21 +310,11 @@ fn paged_kernels_match_contiguous() {
                     }
                 };
             }
-            let (tc, tpg) =
-                pair(&gpu, reps, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcp, &vcp, &ptb, &o1));
-            let (ta, tb) =
-                pair(&gpu, reps, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcb, &vcb, &idb, &o1));
-            check("kMtpSdpa 2 rows over 32K, identity table", o0.to_vec(), o1.to_vec(), ta, tb);
-            check("kMtpSdpa 2 rows over 32K", o0.to_vec(), o1.to_vec(), tc, tpg);
+            both(&gpu, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcp, &vcp, &ptb, &o1));
+            both(&gpu, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcb, &vcb, &idb, &o1));
+            check("kMtpSdpa 2 rows over 32K, identity table", o0.to_vec(), o1.to_vec());
+            check("kMtpSdpa 2 rows over 32K", o0.to_vec(), o1.to_vec());
         }
-    }
-    eprintln!("kernel | P = 16 | P = 64 | P = 256 (contiguous ms -> paged ms per dispatch, change)");
-    for c in &cases {
-        let mut line = c.name.to_string();
-        for (_, tc, tp) in &c.res {
-            line += &format!(" | {tc:.3} -> {tp:.3} ({:+.1} %)", (tp / tc - 1.0) * 100.0);
-        }
-        eprintln!("{line}");
     }
     assert!(bad.is_empty(), "paged != contiguous: {bad:?}");
 }

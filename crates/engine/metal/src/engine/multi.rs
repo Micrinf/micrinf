@@ -485,7 +485,6 @@ impl Engine {
             return Err(Error("merged pass during a pending verify".into()));
         }
         self.settle()?;
-        let th = Instant::now();
         let has_ple = self.layers.iter().any(|l| l.ple.is_some());
         {
             let nseq = self.seqs();
@@ -555,7 +554,6 @@ impl Engine {
                 })
             }
         };
-        let host_in_s = th.elapsed().as_secs_f64();
         let mut key = MKey { groups: [None; MMAX] };
         let (mut r0, mut sb) = (0, 0);
         for (gi, ((&q, &x), inp)) in slots.iter().zip(ids).zip(inputs).enumerate() {
@@ -628,18 +626,13 @@ impl Engine {
             drop(gs);
             self.vf.as_mut().unwrap().mlists.insert(key, icb);
         }
-        let host_s = th.elapsed().as_secs_f64();
         let v = self.vf.as_ref().unwrap();
         let icb = &v.mlists[&key];
-        let tm = self.gpu.run_concurrent(|enc| {
+        self.gpu.run_concurrent(|enc| {
             enc.execute_icb(icb);
             Ok(())
         })?;
         let out = v.out.to_vec::<i32>();
-        let vm = self.vf.as_mut().unwrap();
-        vm.mgpu_s = tm.seconds;
-        vm.mhost_s = host_s;
-        vm.mhost_in_s = host_in_s;
         self.bus_src = BusSrc::Verify(s);
         let mut r = 0;
         Ok(ids
@@ -850,20 +843,5 @@ impl Engine {
         v.k.extend(&self.gpu, &insts)?;
         v.mq_built = true;
         Ok(())
-    }
-
-    /// GPU time of the last merged pass (seconds).
-    pub fn multi_gpu_s(&self) -> f64 {
-        self.vf.as_ref().map_or(0.0, |v| v.mgpu_s)
-    }
-
-    /// Host time of the last merged pass before its command buffer (inputs, parameters, list lookup / recording).
-    pub fn multi_host_s(&self) -> f64 {
-        self.vf.as_ref().map_or(0.0, |v| v.mhost_s)
-    }
-
-    /// Part of [`Engine::multi_host_s`] spent on the embedding and n-gram rows.
-    pub fn multi_host_in_s(&self) -> f64 {
-        self.vf.as_ref().map_or(0.0, |v| v.mhost_in_s)
     }
 }

@@ -71,13 +71,9 @@ impl Engine {
 
         // experts
         let store = wd.join("d4p-rows4");
-        {
-            let js = std::fs::read_to_string(store.join("store.json"))?;
-            if !js.contains("\"trellis_layout\": \"rows4\"") {
-                return Err(Error("expert store is not in rows4 order".into()));
-            }
-        }
         let index: Vec<IndexEntry> = read_index(&store.join("index.npy"))?;
+        crate::store::check_store_json(&std::fs::read(store.join("store.json"))?, &index)?;
+        let codecs = crate::store::codecs_of(&index);
         let ebin = plan.open(&store.join("experts.bin"))?;
         let mut bank_signs = Vec::with_capacity(cfg.layers);
 
@@ -128,7 +124,7 @@ impl Engine {
                 [] => None,
                 [e] => {
                     let rec = index.iter().find(|r| r.layer == li as i32 && r.expert == *e).unwrap();
-                    if rec.format != 0 {
+                    if Format::of(rec.format).map(|f| f.kind) != Some(Kind::F16) {
                         return Err(Error(format!("L{li} E{e}: expert format {} not supported", rec.format)));
                     }
                     let gu = gpu.buffer(2 * 512 * H * 2)?;
@@ -160,7 +156,7 @@ impl Engine {
         }
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
         let lm8 = ql("lm_head", 8)?;
-        let ngram = NGram::new(&cfg, &wd.join("ngram-fp8"), &wd.join("ngram-tiers"), &mut plan)?;
+        let ngram = NGram::new(&cfg, ngram::Store::locate(&cfg, &wd)?, &mut plan)?;
         let mtp_path = wd.join("mtp/mtp-int8.safetensors");
         let mtp_w = match with_mtp && mtp_path.exists() {
             true => Some(MtpWeights::plan(&gpu, &mtp_path, &mut plan)?),
@@ -177,8 +173,6 @@ impl Engine {
 
         // ---------------------------------------------------------------- pipelines
         let mut reg = Reg::default();
-        let q8a: &[&'static str] = &["qw", "qsc", "qb"];
-        let q8b: &[&'static str] = &["qdw", "qds", "qdb"];
         let mut add_ql = |reg: &mut Reg, l: &QLin| reg.add("kQmv", t_qmv(l.k, l.n, l.bits), &[]);
         let add_hl = |reg: &mut Reg, l: &HLin, gate: bool| reg.add("kGemvF16", t_gemv(l.n, l.k, gate), &[]);
         let hyper_regs = |reg: &mut Reg, h: &HyperW, _add_ql: &mut dyn FnMut(&mut Reg, &QLin)| {
@@ -224,10 +218,10 @@ impl Engine {
         reg.add("kDot", vec![("K", i(H as i64)), ("OUT_SIG", b(true))], &[]);
         reg.add("kHadamardSin", vec![], &[]);
         reg.add("kRouterTopK", t_router(), &[]);
-        reg.add("kExpA", t_exp_a(), q8a);
-        reg.add("kExpB", t_exp_b(), q8b);
-        reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], q8a);
-        reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], q8b);
+        reg.add("kExpA", t_exp_a(), &[]);
+        reg.add("kExpB", t_exp_b(), &[]);
+        reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], &[]);
+        reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], &[]);
         reg.add("kSwiglu", vec![("I", i(512))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(false))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]);
@@ -255,7 +249,7 @@ impl Engine {
         reg.add("kQuant4", vec![], &[]);
         let t2 = Instant::now();
         gpu.icb_pipelines.set(true);
-        let pipes = specs::build(&gpu, &reg.insts)?;
+        let pipes = specs::build_for(&gpu, &reg.insts, &codecs)?;
         eprintln!("{} pipelines in {:.1} s", pipes.len(), t2.elapsed().as_secs_f64());
 
         // ---------------------------------------------------------------- state + activations
@@ -341,9 +335,7 @@ impl Engine {
             fc: gpu.buffer_from(&fc)?,
             dprm: gpu.buffer_from(&dprm)?,
             spprm: gpu.buffer_from(&spprm)?,
-            du: gpu.buffer(16)?,
             dh: gpu.buffer(16)?,
-            qslot: gpu.buffer_from(&[-1i32; 256])?,
             vmap: gpu.buffer_from(&vocab_map)?,
         };
         let pidx = reg.index.clone();
@@ -359,6 +351,7 @@ impl Engine {
             lm4,
             mixer,
             layers,
+            codecs,
             state,
             act,
             pipes,
@@ -414,6 +407,9 @@ impl Engine {
         );
         for (l, sg) in e.layers.iter().zip(bank_signs) {
             sg.finish(&l.moe.bank)?;
+        }
+        if let Some(w) = e.mtp_w.as_mut() {
+            w.finish()?;
         }
         let t3 = Instant::now();
         let lm4_cache = lm4_cache_path(o, &wd)?;

@@ -183,8 +183,8 @@ pub fn read(text: &str) -> Result<Value, String> {
     Ok(to_value(text, &parse(text)?))
 }
 
-/// The node at `path` (object keys; the last of duplicate keys, as JSON readers take it).
-#[cfg_attr(not(test), allow(dead_code))]
+/// The node at `path` (object keys; the last of duplicate keys, as JSON readers take it). Tests only.
+#[cfg(test)]
 pub fn find<'a>(n: &'a Node, path: &[&str]) -> Option<&'a Node> {
     path.iter().try_fold(n, |n, k| match &n.kind {
         Kind::Object(ms) => ms.iter().rev().find(|m| m.key == *k).map(|m| &m.value),

@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! gpu(cap)   = gpu_fixed + per_token x cap          (every engine buffer is GPU memory, mlocked: micrinf_engine::mlock)
-//! gpu_fixed  = experts.bin + dense-remote.safetensors + lm_head-q4.bin (+ mtp-int8.safetensors with MTP)
+//! gpu_fixed  = experts.bin + dense-remote.safetensors + lm_head-q4.bin (+ mtp-int8.safetensors and the MTP expert
+//!              store mtp/experts/experts.bin, when the model has one, with MTP)
 //!              + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
 //! per_token  = K + V of the 10 attention layers + pooled indexer group keys (+ MTP layer K + V)
 //!              (micrinf_engine::kv::kv_bytes_per_token) + the prefill chunk's long-context score matrix
@@ -79,7 +80,8 @@ impl Files {
             experts: size("d4p-rows4/experts.bin", d.experts),
             dense: size("dense-remote.safetensors", d.dense),
             lm4: size("lm_head-q4.bin", d.lm4),
-            mtp: size("mtp/mtp-int8.safetensors", d.mtp),
+            // (an MTP expert store mtp/experts/ replaces the file's INT8 experts: both counted)
+            mtp: size("mtp/mtp-int8.safetensors", d.mtp) + size("mtp/experts/experts.bin", 0),
             ngram_resident: {
                 // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
                 let t =

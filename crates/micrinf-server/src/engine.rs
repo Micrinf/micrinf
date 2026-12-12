@@ -140,8 +140,68 @@ pub struct Job {
     pub sampling: Sampling,
     /// constrained decoding (structured outputs)
     pub mask: Option<Box<dyn TokenMask>>,
+    /// thinking budget (None: unlimited)
+    pub think: Option<ThinkBudget>,
     pub events: mpsc::UnboundedSender<WorkerEvent>,
     pub enqueued: Instant,
+}
+
+/// Qwen's early-stop text: what the model is made to write when its reasoning reaches the budget.
+pub const EARLY_STOP: &str =
+    "\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>\n\n";
+
+/// The thinking budget of a job whose response starts in the reasoning: once `budget` tokens are generated without
+/// `</think>`, the scheduler ends the generation at the next work-unit boundary (as a cancel does: live = prompt +
+/// generated[..-1], rejected MTP drafts dropped) and continues it from live with the last token and [`EARLY_STOP`],
+/// prefilled as a prompt: the model then answers, with `</think>` banned (it was the response's one). The forced
+/// tokens are reported as generated tokens (streamed as reasoning); the client sees one generation and its normal
+/// end. Only `start` / `run` / `Quota::cancel` are used, so it works with every stepwise backend (Metal, CUDA, the
+/// fake), with MTP (the continuation drafts afresh) and in merged passes. Not with a token mask (structured outputs:
+/// the mask belongs to the first generation) nor with the plain worker of a non-stepwise backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThinkBudget {
+    /// reasoning tokens
+    pub budget: u32,
+    /// `</think>`
+    pub close: u32,
+    /// [`EARLY_STOP`] tokenized (it ends in `</think>`)
+    pub forced: Vec<u32>,
+    /// for the log line
+    pub effort: String,
+}
+
+impl ThinkBudget {
+    /// None: `budget` 0 (unlimited) or a tokenizer without `</think>`.
+    pub fn new(tok: &crate::tokenizer::Tok, budget: u32, effort: &str) -> Option<ThinkBudget> {
+        if budget == 0 {
+            return None;
+        }
+        let close = tok.token_id("</think>")?;
+        let forced = tok.encode(EARLY_STOP).ok().filter(|f| f.contains(&close))?;
+        Some(ThinkBudget { budget, close, forced, effort: effort.to_string() })
+    }
+}
+
+/// A job's thinking budget while it runs.
+struct ThinkRun {
+    b: ThinkBudget,
+    /// tokens of the response checked for `</think>`
+    seen: usize,
+    /// the reasoning ended (`</think>` generated or forced)
+    closed: bool,
+    /// once the budget ended the first generation: its end and the checkpoints it saved (merged at the end)
+    first: Option<(End, Vec<(String, u64)>)>,
+}
+
+impl ThinkRun {
+    /// The reasoning of `generated` (the response so far) reached the budget.
+    fn due(&mut self, generated: &[u32]) -> bool {
+        if !self.closed {
+            self.closed = generated[self.seen.min(generated.len())..].contains(&self.b.close);
+            self.seen = generated.len();
+        }
+        !self.closed && generated.len() >= self.b.budget as usize
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -164,9 +224,6 @@ pub struct CancelHandle(Arc<dyn Fn() + Send + Sync>);
 impl CancelHandle {
     pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
-    }
-    pub fn noop() -> Self {
-        Self::new(|| {})
     }
     pub fn cancel(&self) {
         (self.0)()
@@ -275,6 +332,9 @@ pub struct LastJob {
     pub end: &'static str,
     /// the Mac's thermal state when it ended (`crate::model::thermal_state`)
     pub thermal_state: &'static str,
+    /// the thinking budget that ended the reasoning ([`ThinkBudget`]; absent: it ended on its own)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub think_budget: Option<u32>,
 }
 
 struct Shared {
@@ -605,11 +665,21 @@ struct Prepared {
     queue_s: f64,
     t0: Instant,
     generated: Vec<u32>,
+    /// thinking budget (scheduler only)
+    think: Option<ThinkRun>,
+    /// `generated[..resumed]` came before the backend's current generation (the reasoning the budget ended and the
+    /// early-stop text); 0: one generation
+    resumed: usize,
 }
 
 impl Prepared {
     fn remainder(&self) -> &[u32] {
         &self.job.ids[self.plan.reused..]
+    }
+
+    /// The backend's current generation has produced no token yet (it is prefilling).
+    fn prefilling(&self) -> bool {
+        self.generated.len() == self.resumed
     }
 }
 
@@ -675,7 +745,46 @@ fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) 
     let remainder = job.ids.len() - plan.reused;
     // cached = the client's prompt tokens minus those prefilled (with a text match the prompt's tokens differ)
     let _ = job.events.send(WorkerEvent::Started { reused: n_prompt.saturating_sub(remainder), base: source.clone() });
-    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new() }
+    let think = job.think.take().map(|b| ThinkRun { b, seen: 0, closed: false, first: None });
+    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new(), think, resumed: 0 }
+}
+
+/// Ends the reasoning of `p` at its budget ([`ThinkBudget`]): the generation that stopped at a unit boundary
+/// (`first`, cancelled) is continued from live with its last token and the early-stop text, which go to the client as
+/// generated tokens. Returns the continuation's ids, max_new and sampling (`</think>` banned from now on).
+fn resume_after_think(
+    backend: &mut dyn Backend,
+    p: &mut Prepared,
+    first: End,
+    seq: usize,
+) -> (Vec<u32>, u32, Sampling) {
+    let k = p.think.as_mut().expect("a thinking budget");
+    k.closed = true;
+    k.first = Some((first, backend.take_checkpoints()));
+    let reasoning = p.generated.len();
+    // (not empty: the budget is at least one token)
+    let mut ids = vec![*p.generated.last().expect("generated tokens")];
+    ids.extend_from_slice(&k.b.forced);
+    for &t in &k.b.forced {
+        p.generated.push(t);
+        let _ = p.job.events.send(WorkerEvent::Token(t));
+    }
+    p.resumed = p.generated.len();
+    let max_new = (p.job.max_new as usize).saturating_sub(p.generated.len()).max(1) as u32;
+    let mut s = p.job.sampling.clone();
+    if let Some(once) = s.ban.once.take() {
+        s.ban.ids.push(once);
+        s.ban.ids.sort_unstable();
+    }
+    tracing::info!(
+        "req#{} [{}] seq={seq}: thinking budget reached ({reasoning} reasoning tokens, budget {}, effort {}): \
+         reasoning ended with the early-stop text",
+        p.job.req_id,
+        p.job.label,
+        k.b.budget,
+        k.b.effort
+    );
+    (ids, max_new, s)
 }
 
 /// The end of a job's generation: prefix-cache bookkeeping, checkpoints, the log line, `End` / `Error`. Returns its
@@ -687,20 +796,36 @@ fn finish_job(
     result: anyhow::Result<End>,
     extra: &str,
 ) -> Option<LastJob> {
-    let Prepared { job, plan, source, queue_s, t0, generated, .. } = p;
+    let Prepared { job, plan, source, queue_s, t0, generated, think, resumed } = p;
     let send = |ev: WorkerEvent| {
         let _ = job.events.send(ev);
     };
     let remainder = &job.ids[plan.reused..];
+    // the thinking budget ended the first generation: its end and checkpoints
+    let (first, mut saved, budget) = match think {
+        Some(ThinkRun { first: Some((e, cps)), b, .. }) => (Some(e), cps, Some(b.budget)),
+        _ => (None, Vec::new(), None),
+    };
     match result {
         Ok(end) => {
-            if end.reason == EndReason::Cancelled && generated.is_empty() {
+            if end.reason == EndReason::Cancelled && generated.len() == resumed {
                 // stopped inside the prefill: live / snap are not what the cache would assume
                 cache.invalidate();
             } else {
-                cache.after_gen(&job.ids, &generated, Some(end.context));
+                cache.after_gen_resumed(&job.ids, &generated, Some(end.context), resumed);
             }
-            let saved = backend.take_checkpoints();
+            // one generation for the client and the figures
+            let end = match first {
+                Some(f) => End {
+                    n_prompt: f.n_prompt,
+                    n_gen: generated.len(),
+                    prefill_s: f.prefill_s,
+                    decode_s: f.decode_s + end.prefill_s + end.decode_s,
+                    ..end
+                },
+                None => end,
+            };
+            saved.extend(backend.take_checkpoints());
             let drops = cache.checkpoints_saved(&job.ids, &saved);
             for n in &drops {
                 if let Err(e) = backend.drop_slot(n) {
@@ -729,9 +854,11 @@ fn finish_job(
                 decode_tok_s: generated.len() as f64 / end.decode_s.max(1e-9),
                 end: end.reason.as_str(),
                 thermal_state: crate::model::thermal_state(),
+                think_budget: budget,
             };
+            let think = budget.map(|b| format!(" think_budget={b}")).unwrap_or_default();
             tracing::info!(
-                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue={:.2}s total={:.2}s ctx={} thermal={}{}",
+                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue={:.2}s total={:.2}s ctx={} thermal={}{}{}",
                 job.req_id,
                 job.label,
                 last.prompt_tokens,
@@ -748,6 +875,7 @@ fn finish_job(
                 total,
                 end.context,
                 last.thermal_state,
+                think,
                 extra,
             );
             send(WorkerEvent::End(end));
@@ -756,8 +884,9 @@ fn finish_job(
         Err(e) => {
             tracing::error!("req#{} [{}] generation failed: {e:#}", job.req_id, job.label);
             recover(backend, cache);
+            // (the checkpoints of a first generation the thinking budget ended are the prompt's: kept)
             let lost = backend.take_checkpoints().into_iter().map(|c| c.0);
-            for n in lost.chain(cache.checkpoints_saved(&job.ids, &[])) {
+            for n in lost.chain(cache.checkpoints_saved(&job.ids, &saved)) {
                 let _ = backend.drop_slot(&n);
             }
             send(WorkerEvent::Error(format!("model backend error: {e:#}")));
@@ -1264,6 +1393,10 @@ impl Sched {
         let priority = job.priority;
         let mask = job.mask.take();
         let masked = mask.is_some();
+        if masked {
+            // the mask belongs to the first generation: no continuation after a thinking budget
+            job.think = None;
+        }
         let backend = self.backend.as_mut();
         let cache = &mut self.caches[slot];
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1372,8 +1505,7 @@ impl Sched {
     /// to `Backend::merged_rows` decoding jobs (one row each, smallest weighted time first; track C2), else its own
     /// unit(s).
     fn step(&mut self, slot: usize) {
-        let merging =
-            |a: &Active| !a.blocked && !a.masked && !a.p.generated.is_empty() && !a.cancelled.load(Ordering::Relaxed);
+        let merging = |a: &Active| !a.blocked && !a.masked && !a.p.prefilling() && !a.cancelled.load(Ordering::Relaxed);
         if self.backend.merged() && self.acts[slot].as_ref().is_some_and(merging) {
             let mut group: Vec<usize> = (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(merging)).collect();
             if group.len() >= 2 {
@@ -1439,7 +1571,7 @@ impl Sched {
             a.merged += 1;
             self.used[q] = self.tick;
             match o {
-                Ok(RunOut::Yield) => self.acts[q] = Some(a),
+                Ok(RunOut::Yield) => self.after_yield(q, a),
                 Ok(RunOut::Blocked { need }) => {
                     if !self.evict_idle(q) {
                         tracing::info!("req#{} sequence {q}: waiting for KV room ({need} rows)", a.p.job.req_id);
@@ -1476,7 +1608,10 @@ impl Sched {
         };
         let t = Instant::now();
         let ev = a.p.job.events.clone();
-        let (gen, pre) = (&mut a.p.generated, &mut a.prefilled);
+        // (a continuation after the thinking budget prefills a few tokens: no progress for the client)
+        let resumed = a.p.resumed > 0;
+        let (gen, pre, think) = (&mut a.p.generated, &mut a.prefilled, &mut a.p.think);
+        let wake = self.shared.wake.clone();
         let backend = self.backend.as_mut();
         let mut cps: Vec<(String, u64)> = Vec::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1484,11 +1619,16 @@ impl Sched {
                 GenEvent::Token(t) => {
                     gen.push(t);
                     let _ = ev.send(WorkerEvent::Token(t));
+                    if think.as_mut().is_some_and(|k| k.due(gen)) {
+                        // back at the next unit boundary, where the reasoning is ended (`after_yield`)
+                        wake.store(true, Ordering::Relaxed);
+                    }
                 }
-                GenEvent::Progress(d, n) => {
+                GenEvent::Progress(d, n) if !resumed => {
                     *pre = d;
                     let _ = ev.send(WorkerEvent::Progress(d, n));
                 }
+                GenEvent::Progress(..) => {}
                 GenEvent::Checkpoint(n, b) => cps.push((n, b)),
             })
         }))
@@ -1508,7 +1648,7 @@ impl Sched {
         self.tick += 1;
         self.used[slot] = self.tick;
         match r {
-            Ok(RunOut::Yield) => self.acts[slot] = Some(a),
+            Ok(RunOut::Yield) => self.after_yield(slot, a),
             Ok(RunOut::Blocked { need }) => {
                 if self.evict_idle(slot) {
                     // retried at the next turn
@@ -1520,6 +1660,42 @@ impl Sched {
                 self.resolve_deadlock();
             }
             Ok(RunOut::Done(end)) => self.finish(slot, a, Ok(end)),
+            Err(e) => self.finish(slot, a, Err(e)),
+        }
+    }
+
+    /// A job whose run yielded: active again, unless its reasoning reached the thinking budget: then its generation
+    /// ends at this unit boundary and continues with the early-stop text ([`ThinkBudget`]).
+    fn after_yield(&mut self, slot: usize, mut a: Active) {
+        let room = |a: &Active, k: &ThinkRun| a.p.generated.len() + k.b.forced.len() < a.p.job.max_new as usize;
+        let due = !a.cancelled.load(Ordering::Relaxed)
+            && a.p.think.as_ref().is_some_and(|k| room(&a, k))
+            && a.p.think.as_mut().is_some_and(|k| k.due(&a.p.generated));
+        if !due {
+            self.acts[slot] = Some(a);
+            return;
+        }
+        let (gen, ev) = (&mut a.p.generated, a.p.job.events.clone());
+        let backend = self.backend.as_mut();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.run(slot, Quota { cancel: true, ..Quota::default() }, &mut |e| {
+                if let GenEvent::Token(t) = e {
+                    gen.push(t);
+                    let _ = ev.send(WorkerEvent::Token(t));
+                }
+            })
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("model worker panicked")));
+        match r {
+            Ok(RunOut::Done(end)) if end.reason == EndReason::Cancelled && !a.p.generated.is_empty() => {
+                let (ids, max_new, s) = resume_after_think(self.backend.as_mut(), &mut a.p, end, slot);
+                match self.select(slot).and_then(|_| self.backend.start(From::Live, &ids, max_new, &s)) {
+                    Ok(()) => self.acts[slot] = Some(a),
+                    Err(e) => self.finish(slot, a, Err(e)),
+                }
+            }
+            Ok(RunOut::Done(end)) => self.finish(slot, a, Ok(end)),
+            Ok(o) => self.finish(slot, a, Err(anyhow::anyhow!("unexpected run result {o:?}"))),
             Err(e) => self.finish(slot, a, Err(e)),
         }
     }
@@ -1571,7 +1747,7 @@ impl Sched {
         let r = self.backend.run(victim, q, &mut |_| {});
         let r = match r {
             Ok(RunOut::Done(mut end)) => {
-                if end.reason == EndReason::Cancelled && !a.p.generated.is_empty() {
+                if end.reason == EndReason::Cancelled && !a.p.prefilling() {
                     end.reason = EndReason::Length;
                 }
                 Ok(end)

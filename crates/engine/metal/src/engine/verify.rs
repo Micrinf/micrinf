@@ -119,10 +119,6 @@ pub(crate) struct Verify {
     mlast: Vec<Option<(usize, usize)>>,
     /// embedding rows read for merged passes and their MTP head pass (token -> fp16 row)
     memb: std::sync::RwLock<HashMap<u32, Box<[u16]>>>,
-    /// GPU time of the last merged pass
-    mgpu_s: f64,
-    mhost_s: f64,
-    mhost_in_s: f64,
     /// a merged pass is being recorded (engine/multi.rs): the multi-row kernels for up to MMAX rows (kMQmv with half
     /// inputs for the INT8 linears and the 4-bit lm_head, kMGemvM, the split-K kernels with the weights converted
     /// once, in 4-row chunks, routed experts per sequence)
@@ -369,9 +365,6 @@ impl Engine {
             mpend: Vec::new(),
             mlast: Vec::new(),
             memb: Default::default(),
-            mgpu_s: 0.0,
-            mhost_s: 0.0,
-            mhost_in_s: 0.0,
             merged: std::cell::Cell::new(false),
             mgrp: Default::default(),
             mq_built: false,
@@ -787,27 +780,12 @@ impl Engine {
         self.vqmv(enc, sd, self.qw(sd), 1, 0, Arg::from(&v.sgu), None, None, Arg::from(&v.sh), s)?;
         enc.barrier();
         // decode kernel over the 8 S (row, expert) pairs (XDIV 8: pair k reads input row k / 8)
-        let a = &self.act;
         let args = [
-            Arg::from(&v.mixed),
             Arg::from(&v.xh),
             at(&v.idx, io),
-            Arg::from(&bk.tslot),
-            Arg::from(&bk.t3slot),
-            Arg::from(&bk.t5slot),
-            Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
+            Arg::from(&bk.emap),
             Arg::from(&bk.gv),
             Arg::from(&bk.gs),
-            Arg::from(&bk.gv3),
-            Arg::from(&bk.gs3),
-            Arg::from(&bk.gv5),
-            Arg::from(&bk.gs5),
-            Arg::from(&bk.gv6),
-            Arg::from(&bk.gs6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&v.h),
         ];
         // S = 2: one weight decode per distinct expert for both rows when both picked it (kVExpA / kVExpB, per row =
@@ -827,8 +805,8 @@ impl Engine {
             o
         }
         if !grp.is_empty() {
-            // args: mixed (0), xh (1), idx (2), h (19): offsets of the group's first row
-            let xi = [(0, H * 2), (1, H * 2), (2, 8 * 4), (19, 8 * 512 * 2)];
+            // args: xh (0), idx (1), h (last): offsets of the group's first row
+            let xi = [(0, H * 2), (1, 8 * 4), (args.len() - 1, 8 * 512 * 2)];
             for &(r0, n) in &grp {
                 let a = goff(&args, r0, &xi);
                 if n == 2 {
@@ -861,32 +839,18 @@ impl Engine {
             }
         }
         enc.barrier();
-        let a = &self.act;
         let args = [
             Arg::from(&v.h),
             Arg::from(&bk.sdn),
             at(&v.idx, io),
-            Arg::from(&bk.tslot),
-            Arg::from(&bk.t3slot),
-            Arg::from(&bk.t5slot),
-            Arg::from(&bk.t6slot),
-            Arg::from(&a.qslot),
+            Arg::from(&bk.dmap),
             Arg::from(&bk.dv),
             Arg::from(&bk.ds),
-            Arg::from(&bk.dv3),
-            Arg::from(&bk.ds3),
-            Arg::from(&bk.dv5),
-            Arg::from(&bk.ds5),
-            Arg::from(&bk.dv6),
-            Arg::from(&bk.ds6),
-            Arg::from(&a.du),
-            Arg::from(&a.dh),
-            Arg::from(&a.dh),
             Arg::from(&v.y),
         ];
         if !grp.is_empty() {
-            // args: h (0), idx (2), y (19)
-            let xi = [(0, 8 * 512 * 2), (2, 8 * 4), (19, 8 * H * 2)];
+            // args: h (0), idx (2), y (last)
+            let xi = [(0, 8 * 512 * 2), (2, 8 * 4), (args.len() - 1, 8 * H * 2)];
             for &(r0, n) in &grp {
                 let a = goff(&args, r0, &xi);
                 if n == 2 {
@@ -1427,27 +1391,20 @@ impl SharedHead {
     }
 }
 
-/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle).
+/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle; F16 or INT8 rows,
+/// [`weights::EmbedTable`]).
 pub struct EmbTable {
     file: std::fs::File,
-    begin: u64,
-    end: u64,
+    table: weights::EmbedTable,
 }
 
 impl crate::mtp::Embeddings for EmbTable {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
-        let row = 2 * H;
         if out.len() < ids.len() * H {
             return Err(Error("embed_rows: output too small".into()));
         }
         for (j, &id) in ids.iter().enumerate() {
-            let o = self.begin + (id as usize * row) as u64;
-            if o + row as u64 > self.end {
-                return Err(Error(format!("token {id} out of the embedding table")));
-            }
-            let dst = crate::gpu::bytes_of_mut(&mut out[j * H..(j + 1) * H]);
-            self.file.read_exact_at(dst, o)?;
+            self.table.read_row(&self.file, id as usize, &mut out[j * H..(j + 1) * H])?;
         }
         Ok(())
     }
@@ -1467,10 +1424,7 @@ impl Engine {
 
     /// The embedding table behind its own file handle.
     pub fn embedding_table(&self) -> Result<EmbTable> {
-        let t = self.st.info("model.embed_tokens.weight")?;
-        if t.shape.get(1) != Some(&H) {
-            return Err(Error("embedding table width".into()));
-        }
-        Ok(EmbTable { file: self.st.file.try_clone()?, begin: t.begin, end: t.end })
+        let table = weights::EmbedTable::locate(&self.st, H)?;
+        Ok(EmbTable { file: self.st.file.try_clone()?, table })
     }
 }

@@ -181,24 +181,11 @@ pub struct BankArgs<'a> {
     pub gs: &'a Buffer,
     pub dv: &'a Buffer,
     pub ds: &'a Buffer,
-    pub gv3: &'a Buffer,
-    pub gs3: &'a Buffer,
-    pub dv3: &'a Buffer,
-    pub ds3: &'a Buffer,
-    pub gv5: &'a Buffer,
-    pub gs5: &'a Buffer,
-    pub dv5: &'a Buffer,
-    pub ds5: &'a Buffer,
-    pub gv6: &'a Buffer,
-    pub gs6: &'a Buffer,
-    pub dv6: &'a Buffer,
-    pub ds6: &'a Buffer,
     pub sin: &'a Buffer,
     pub sdn: &'a Buffer,
-    pub tslot: &'a Buffer,
-    pub t3slot: &'a Buffer,
-    pub t5slot: &'a Buffer,
-    pub t6slot: &'a Buffer,
+    /// per-expert maps of the gate_up and the down bank
+    pub emap: &'a Buffer,
+    pub dmap: &'a Buffer,
 }
 
 /// MoE of one layer (reference `Model::moe`).
@@ -465,8 +452,9 @@ fn host_name(spec: &'static PfSpec, targs: &[i64]) -> String {
 }
 
 impl Prefill {
-    /// Compiles every prefill kernel for KV capacity `cap` and format `kv`, chunks of up to `rows` rows (one library).
-    pub fn new(gpu: &Gpu, cap: usize, rows: usize, kv: KvCache) -> Result<Self> {
+    /// Compiles every prefill kernel for KV capacity `cap` and format `kv`, chunks of up to `rows` rows, the routed
+    /// experts' part codecs `codecs` (store::codecs_of; one library).
+    pub fn new(gpu: &Gpu, cap: usize, rows: usize, kv: KvCache, codecs: &[crate::codec::Codec]) -> Result<Self> {
         let kq = kv.kq() as i64;
         let gemm = GemmCfg::pick(H, H);
         let mut insts: Vec<PfInstance> = Q8_SHAPES.iter().map(|&(k, n)| gemm.instance(k, n)).collect();
@@ -517,7 +505,7 @@ impl Prefill {
         let mut seen = std::collections::HashSet::new();
         insts.retain(|i| seen.insert(i.host_name.clone()));
         let names: Vec<String> = insts.iter().map(|i| i.host_name.clone()).collect();
-        let pipes = build(gpu, &insts)?;
+        let pipes = build_for(gpu, &insts, codecs)?;
         Ok(Prefill { cap, kv, rows, pipes: names.into_iter().zip(pipes).collect(), gemm })
     }
 
@@ -567,8 +555,8 @@ impl Prefill {
         vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64]
     }
 
-    /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2); `banks`: the
-    /// values and row scales of the 4-, 6-, 3- and 2-bit banks.
+    /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2), with the gate_up
+    /// (`gate`) or down projection of the layer's bank.
     #[allow(clippy::too_many_arguments)]
     fn grouped(
         &self,
@@ -576,14 +564,15 @@ impl Prefill {
         c: usize,
         r: usize,
         x: Arg,
-        banks: [&Buffer; 8],
+        b: &BankArgs,
+        gate: bool,
         tiles: Arg,
         xi: Arg,
         s: usize,
         y: Arg,
     ) -> Result<()> {
-        let [v4, s4, v6, s6, v3, s3, v2, s2] = banks.map(a);
-        let args = [x, v4, s4, v6, s6, v3, s3, v2, s2, tiles, xi, y];
+        let (m, v, sc) = if gate { (b.emap, b.gv, b.gs) } else { (b.dmap, b.dv, b.ds) };
+        let args = [x, a(m), a(v), a(sc), tiles, xi, y];
         let (ts, nt) = self.tile_cfg(s);
         let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts));
         enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])
@@ -663,7 +652,6 @@ impl Prefill {
         out: Arg,
         normed: bool,
     ) -> Result<()> {
-        enc.tag("hyper");
         if !normed {
             self.rms(enc, s * NS, a(&c.hx), h.norm, a(&c.hn))?;
             enc.barrier();
@@ -687,7 +675,6 @@ impl Prefill {
     /// hx += y * inj (rows 0..s). Ends with a barrier.
     /// hx += y * inj and c.hn = rms(hx) with `norm` (the next hyper-connection's weight) in one pass. Ends with a barrier.
     fn inject_rms(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, norm: Arg) -> Result<()> {
-        enc.tag("inject");
         let p = self.pipe(&PF_INJECT_RMS, &[H as i64, NS as i64]);
         enc.dispatch(p, &[a(&c.y), a(&c.inj), norm, a(&c.hx), a(&c.hn)], [512 * s * NS, 1, 1], [512, 1, 1])?;
         enc.barrier();
@@ -695,7 +682,6 @@ impl Prefill {
     }
 
     pub fn inject(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize) -> Result<()> {
-        enc.tag("inject");
         enc.dispatch(
             self.pipe(&PF_INJECT, &[H as i64, NS as i64]),
             &[a(&c.y), a(&c.inj), a(&c.hx)],
@@ -708,7 +694,6 @@ impl Prefill {
 
     /// PLE (reference `Model::ple`): hx += gv + silu(conv(rms(gv))) from the n-gram embeddings in c.emb. Ends with a barrier.
     pub fn ple(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, p: &PleArgs) -> Result<()> {
-        enc.tag("ple");
         self.linear_f16(enc, c, s, a(&c.emb), p.key, a(&c.knr))?;
         self.linear_f16(enc, c, s, a(&c.emb), p.val, a(&c.val))?;
         self.rms(enc, s * NS, a(&c.hx), p.norm_query, a(&c.qn))?;
@@ -745,7 +730,6 @@ impl Prefill {
         m: &MoeArgs,
         next_norm: Option<Arg>,
     ) -> Result<()> {
-        enc.tag("moe");
         let ix = Arg { buf: &c.idx, offset: layer * c.idx_stride };
         let b = &m.bank;
         self.linear_f16(enc, c, s, a(&c.m), m.router, a(&c.rl))?;
@@ -776,24 +760,11 @@ impl Prefill {
         enc.barrier();
         let (ts, _) = self.tile_cfg(s);
         let pt = self.pipe(&PF_MOE_TILES, &[TOPK as i64, max_tiles(self.rows) as i64, ts as i64]);
-        let args = [
-            ix,
-            a(b.tslot),
-            a(b.t3slot),
-            a(b.t5slot),
-            a(b.t6slot),
-            prm(c, slot::S),
-            a(&c.tiles),
-            a(&c.tok),
-            a(&c.pw),
-            a(&c.src),
-            a(&c.cnt),
-        ];
+        let args = [ix, a(b.emap), prm(c, slot::S), a(&c.tiles), a(&c.tok), a(&c.pw), a(&c.src), a(&c.cnt)];
         enc.dispatch(pt, &args, [1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
         let nr = s * TOPK;
-        let gu = [b.gv, b.gs, b.gv3, b.gs3, b.gv5, b.gs5, b.gv6, b.gs6];
-        self.grouped(enc, H, 2 * I, a(&c.xs), gu, a(&c.tiles), a(&c.tok), s, a(&c.gu))?;
+        self.grouped(enc, H, 2 * I, a(&c.xs), b, true, a(&c.tiles), a(&c.tok), s, a(&c.gu))?;
         // shared expert (and FP16 expert) down projection alongside the gate_up GEMM (fills its tail; measured
         // -2.7 ms per 2048-row chunk vs alongside kPfMoeTiles, -9 ms vs alongside kPfMoeAct)
         self.linear_q8(enc, c, s, a(&c.sa), m.sdown, a(&c.sh))?;
@@ -808,8 +779,7 @@ impl Prefill {
             [128, 1, 1],
         )?;
         enc.barrier();
-        let dn = [b.dv, b.ds, b.dv3, b.ds3, b.dv5, b.ds5, b.dv6, b.ds6];
-        self.grouped(enc, I, H, a(&c.hh), dn, a(&c.tiles), a(&c.tok), s, a(&c.ye))?;
+        self.grouped(enc, I, H, a(&c.hh), b, false, a(&c.tiles), a(&c.tok), s, a(&c.ye))?;
         enc.barrier();
         let sp = m.special.is_some() as i64;
         if let Some(nw) = next_norm {
@@ -840,7 +810,6 @@ impl Prefill {
 
     /// DeltaNet mixer of rows 0..s: c.m -> c.y (state and conv state updated).
     pub fn deltanet(&self, enc: &dyn Enc, l: &LinLayer, s: usize, c: &ChunkBuffers) -> Result<()> {
-        enc.tag("gdn");
         let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
         self.linear_q8(enc, c, s, a(&c.m), l.qkvz, a(&c.qkvz))?;
         self.linear_f16(enc, c, s, a(&c.m), l.ba, a(&c.ba))?;
@@ -918,7 +887,6 @@ impl Prefill {
         new_groups: (usize, usize),
         c: &ChunkBuffers,
     ) -> Result<()> {
-        enc.tag("attn");
         let fp = |i: usize| Arg { buf: &c.fprm, offset: i * 4 };
         let t = off + s;
         let qsa = t / 4 > KG;
@@ -1026,24 +994,8 @@ impl Prefill {
         unsafe { lp.write(&c.lp, 0) };
     }
 
-    /// Encodes the layers of one chunk: rows 0..s of c.hx (the embeddings, written by the host) at positions
-    /// off..off + s, then the final mixer into c.m. Parameters must have been written by [`Self::set_params`].
-    pub fn encode_chunk(
-        &self,
-        enc: &dyn Enc,
-        host: &dyn PrefillHost,
-        s: usize,
-        off: usize,
-        new_groups: (usize, usize),
-        c: &ChunkBuffers,
-    ) -> Result<()> {
-        for i in 0..host.layers() {
-            self.encode_layer(enc, host, i, s, off, new_groups, c)?;
-        }
-        self.encode_final(enc, host, s, c)
-    }
-
-    /// Layer `i` of a chunk (see [`Self::encode_chunk`]).
+    /// Encodes layer `i` of a chunk: rows 0..s of c.hx (the embeddings, written by the host) at positions off..off + s.
+    /// Parameters must have been written by [`Self::set_params`]; [`Self::encode_final`] adds the final mixer.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_layer(
         &self,
@@ -1116,7 +1068,6 @@ impl Prefill {
 
     /// Copies row c.prm[ROW] (the chunk's last row) of c.m into `dst` [H].
     pub fn copy_last_row(&self, enc: &dyn Enc, c: &ChunkBuffers, dst: Arg) -> Result<()> {
-        enc.tag("head");
         enc.dispatch(self.pipe(&PF_ROW_COPY, &[H as i64]), &[a(&c.m), prm(c, slot::ROW), dst], [H, 1, 1], [256, 1, 1])
     }
 }

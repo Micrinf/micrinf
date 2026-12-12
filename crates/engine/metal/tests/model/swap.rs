@@ -1,10 +1,7 @@
 //! Swap of an idle sequence's KV to the SSD (engine/swap.rs): a conversation swapped out while another sequence uses
 //! the pool, then swapped back in (into a different region), continues with exactly the greedy tokens of an
 //! uninterrupted run; a copy of its prefix while it is swapped out comes from the file; a conversation persisted
-//! (prefix cache across restarts) and loaded into another sequence continues exactly too. Loads the model, so it runs
-//! only when `MICRINF_TEST_MODEL=<model dir>` is set (under the GPU lock):
-//!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-//!     cargo test --release -p micrinf-engine-metal --test swap -- --nocapture
+//! (prefix cache across restarts) and loaded into another sequence continues exactly too.
 use micrinf_engine_metal::engine::{Engine, EngineOpts};
 
 fn prompt(n: usize, salt: u32) -> Vec<u32> {
@@ -24,11 +21,8 @@ fn decode(e: &mut Engine, first: u32, n: usize) -> (Vec<u32>, Vec<Vec<u32>>) {
 
 #[test]
 fn swapped_out_sequence_continues_exactly() {
-    let Some(model) = std::env::var_os("MICRINF_TEST_MODEL").filter(|v| !v.is_empty()) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
-    let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
     o.capacity = 16384;
     o.mtp = 0;
     o.seqs = 2;

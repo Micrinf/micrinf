@@ -1,5 +1,6 @@
 //! `micrinf download`: a model's Hugging Face repository into `<home>/models/<name>` over plain HTTPS. `--repo`
-//! takes one of the published models (`brand::MODELS`), the default model if not given.
+//! takes one of the published models (`micrinf_models::MODELS`), the default model if not given; one that is not
+//! public yet (coming soon) is refused with a message.
 //!
 //! The file list comes from the Hugging Face API (`<endpoint>/api/models/<repo>/tree/main?recursive=1`, following
 //! `Link: rel="next"` pages); each file from `<endpoint>/<repo>/resolve/main/<path>`. Files are written to
@@ -50,10 +51,28 @@ pub struct DownloadArgs {
     pub json: bool,
 }
 
+impl DownloadArgs {
+    /// The defaults of the command line, for `repo`.
+    pub fn new(repo: &str) -> Self {
+        Self { repo: repo.into(), dir: None, jobs: 8, range_size: 64 << 20, include: vec![], json: false }
+    }
+}
+
 fn known_repos() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(
-        brand::MODELS.iter().map(|(repo, about)| clap::builder::PossibleValue::new(*repo).help(*about)),
+        micrinf_models::by_bits().into_iter().map(|m| clap::builder::PossibleValue::new(m.repo).help(m.about())),
     )
+}
+
+/// A published model that is not public yet: the message instead of a download.
+fn not_published(repo: &str) -> Option<String> {
+    let m = micrinf_models::by_repo(repo).filter(|m| !m.available)?;
+    let now: Vec<&str> = micrinf_models::by_bits().into_iter().filter(|m| m.available).map(|m| m.repo).collect();
+    Some(format!(
+        "the {} model ({repo}) is not published yet (coming soon; this version can run it). Available now: {}",
+        m.label,
+        now.join(", ")
+    ))
 }
 
 /// `<home>/models/<repo name>`
@@ -144,7 +163,8 @@ fn next_link(h: &str) -> Option<String> {
 }
 
 /// Free bytes on the file system of `dir` (or of its nearest existing ancestor).
-fn free_bytes(dir: &Path) -> Option<u64> {
+/// Free bytes on the volume of `dir` (or its nearest existing parent).
+pub fn free_bytes(dir: &Path) -> Option<u64> {
     let p = dir.ancestors().find(|p| p.exists())?;
     let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: statvfs is a plain C struct of integers: all-zero is a valid value
@@ -444,7 +464,10 @@ async fn download(a: DownloadArgs) -> Result<()> {
         repo: a.repo.clone(),
     };
     let prog = Arc::new(Progress { done: AtomicU64::new(0), files_done: AtomicUsize::new(0), json: a.json });
-    let r = download_into(&hf, &dir, &a, &prog).await;
+    let r = match not_published(&a.repo) {
+        Some(msg) => Err(anyhow!(msg)),
+        None => download_into(&hf, &dir, &a, &prog).await,
+    };
     if let Err(e) = &r {
         prog.event(json!({"event": "error", "message": format!("{e:#}")}));
     }
@@ -596,12 +619,21 @@ mod tests {
         }
         assert_eq!(T::parse_from(["t"]).a.repo, brand::MODEL_REPO);
         assert!(T::try_parse_from(["t", "--repo", "someone/other-model"]).is_err());
+        assert_eq!(not_published(brand::MODEL_REPO), None);
         assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
         #[cfg(target_os = "macos")]
         {
-            let four = "Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac";
-            assert_eq!(T::parse_from(["t", "--repo", four]).a.repo, four);
-            assert_eq!(default_dir(four).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-4bit-Mac");
+            let three = "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac";
+            assert_eq!(T::parse_from(["t", "--repo", three]).a.repo, three);
+            assert_eq!(default_dir(three).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-3bit-Mac");
+            // coming soon: accepted by --repo, refused with a message instead of a download
+            let msg = not_published(three).unwrap();
+            assert!(msg.contains("not published yet") && msg.contains(brand::MODEL_REPO), "{msg}");
+            // 5.2-bit and 6-bit: downloadable (#7: 5.2bit could not be chosen)
+            for r in ["Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac", "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac"] {
+                assert_eq!(T::parse_from(["t", "--repo", r]).a.repo, r);
+                assert_eq!(not_published(r), None);
+            }
         }
     }
 }

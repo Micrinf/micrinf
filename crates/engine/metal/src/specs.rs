@@ -4,6 +4,7 @@
 //!
 //! Dtypes that follow the activation dtype (`OutT`) are fixed to fp16 inputs: the decode activations are fp16
 //! everywhere these kernels run. Outputs whose dtype MLX takes from a `typename` template argument are [`Out::Param`].
+use crate::codec::Codec;
 use crate::gpu::{Gpu, Pipeline, Result};
 use crate::kernels::{deltanet, own as ek, trellis};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
@@ -29,18 +30,20 @@ pub enum TKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
     None,
-    /// kernels/trellis.metal `kLib` (mul1_pair, seg_dot)
+    /// the trellis format table, codecs and bank layout (`store::metal_header` for the library's codec set), then
+    /// kernels/trellis.metal `kLib` (seg_dot)
     Lib,
     /// the engine's own helpers (kernels/engine_header.metal)
     Engine,
 }
 
 impl Header {
-    pub fn parts(self) -> &'static [&'static str] {
+    /// The header texts, the trellis ones for the part codecs `codecs` (`store::metal_header`).
+    pub fn parts(self, codecs: &[Codec]) -> Vec<&'static str> {
         match self {
-            Header::None => &[],
-            Header::Lib => &[trellis::kLib],
-            Header::Engine => &[crate::kernels::own::HEADER],
+            Header::None => vec![],
+            Header::Lib => vec![crate::store::metal_header(codecs), trellis::kLib],
+            Header::Engine => vec![crate::kernels::own::HEADER],
         }
     }
 }
@@ -64,72 +67,10 @@ pub struct KernelSpec {
 
 use TKind::{Bool as B, Int as N, Type as T};
 
-const EXP_A_IN: &[(&str, Dtype)] = &[
-    ("x", F16),
-    ("xh", F16),
-    ("idx", I32),
-    ("tslot", I32),
-    ("t3slot", I32),
-    ("t5slot", I32),
-    ("t6slot", I32),
-    ("qslot", I32),
-    ("gv", U32),
-    ("gs", F32),
-    ("gv3", U32),
-    ("gs3", F32),
-    ("gv5", U32),
-    ("gs5", F32),
-    ("gv6", U32),
-    ("gs6", F32),
-    ("qw", U32),
-    ("qsc", F16),
-    ("qb", F16),
-];
-const EXP_B_BANK: &[(&str, Dtype)] = &[
-    ("dv", U32),
-    ("ds", F32),
-    ("dv3", U32),
-    ("ds3", F32),
-    ("dv5", U32),
-    ("ds5", F32),
-    ("dv6", U32),
-    ("ds6", F32),
-    ("qdw", U32),
-    ("qds", F16),
-    ("qdb", F16),
-];
-const EXP_B_IN: &[(&str, Dtype)] = &[
-    ("h", F16),
-    ("sdn", F16),
-    ("idx", I32),
-    ("tslot", I32),
-    ("t3slot", I32),
-    ("t5slot", I32),
-    ("t6slot", I32),
-    ("qslot", I32),
-];
-
-macro_rules! concat_inputs {
-    ($a:expr, $b:expr) => {{
-        const A: &[(&str, Dtype)] = $a;
-        const B: &[(&str, Dtype)] = $b;
-        const N: usize = A.len() + B.len();
-        const C: [(&str, Dtype); N] = {
-            let mut c = [("", Dtype::U8); N];
-            let mut i = 0;
-            while i < A.len() {
-                c[i] = A[i];
-                i += 1;
-            }
-            while i < N {
-                c[i] = B[i - A.len()];
-                i += 1;
-            }
-            c
-        };
-        &C
-    }};
-}
+/// Inputs of the fused expert kernels (gate/up, down): the activations, the router's expert ids, then the layer's bank
+/// (`store::LayerBank`: per-expert map, one projection's values and row scales; any mix of trellis formats).
+const EXP_A_IN: &[(&str, Dtype)] = &[("xh", F16), ("idx", I32), ("emap", I32), ("gv", U32), ("gs", F32)];
+const EXP_B_IN: &[(&str, Dtype)] = &[("h", F16), ("sdn", F16), ("idx", I32), ("emap", I32), ("dv", U32), ("ds", F32)];
 
 pub static SPECS: &[KernelSpec] = &[
     // ------------------------------------------------------------------ kernels/trellis.metal
@@ -140,7 +81,7 @@ pub static SPECS: &[KernelSpec] = &[
         inputs: EXP_A_IN,
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
-        tparams: &[("RP", N), ("HAS_Q8", B), ("XDIV", N)],
+        tparams: &[("RP", N), ("XDIV", N)],
         body: trellis::kExpA,
         launch:
             "grid ((512/(8*RP))*256, K, 1) tg (256,1,1), RP 4, XDIV K (decode: pair k reads input row k / XDIV = 0)",
@@ -149,10 +90,10 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kExpB",
         name: "experts_b",
         call_site: "routed experts, decode (down)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
-        tparams: &[("RB", N), ("HAS_Q8", B)],
+        tparams: &[("RB", N)],
         body: trellis::kExpB,
         launch: "grid ((2048*4/(256*RB))*256, K, 1) tg (256,1,1), RB 4",
     },
@@ -171,7 +112,7 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kVExpB",
         name: "v_experts_b",
         call_site: "routed experts, verify (down, one decode per distinct expert)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
@@ -193,7 +134,7 @@ pub static SPECS: &[KernelSpec] = &[
         source: "kVExpBN",
         name: "v_experts_bn",
         call_site: "routed experts, merged pass of R rows (down, one decode per distinct expert)",
-        inputs: concat_inputs!(EXP_B_IN, EXP_B_BANK),
+        inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N), ("R", N)],
@@ -604,13 +545,6 @@ pub static SPECS: &[KernelSpec] = &[
     },
 ];
 
-/// (grid, threadgroup) of kQ8Gemv for `n` rows of `k` inputs.
-pub fn q8_gemv_launch(k: usize, n: usize, rs: usize, nsg: usize) -> ([usize; 3], [usize; 3]) {
-    let lpr = (k / 16).min(32);
-    let rows_tg = nsg * (32 / lpr) * rs;
-    ([n.div_ceil(rows_tg) * nsg * 32, 1, 1], [nsg * 32, 1, 1])
-}
-
 /// Spec by body identifier (`"kExpA"`).
 pub fn spec(source: &str) -> &'static KernelSpec {
     SPECS.iter().find(|s| s.source == source).unwrap_or_else(|| panic!("no kernel spec {source}"))
@@ -661,12 +595,19 @@ impl KernelSpec {
     }
 }
 
-/// Full library source for `instances`: prelude, each needed header part once (first-use order), the functions.
+/// Full library source for `instances`: prelude, each needed header part once (first-use order), the functions; the
+/// trellis expert kernels decode every part codec of the format table (`store::trellis_codecs`).
 pub fn source(instances: &[Instance]) -> String {
+    source_for(instances, crate::store::trellis_codecs())
+}
+
+/// [`source`] with the trellis expert kernels decoding the part codecs `codecs` only (an engine: its store's,
+/// `store::codecs_of`; much shorter compiles).
+pub fn source_for(instances: &[Instance], codecs: &[Codec]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for i in instances {
-        for p in i.spec.header.parts() {
-            if !parts.iter().any(|q| std::ptr::eq(*q, *p)) {
+        for p in i.spec.header.parts(codecs) {
+            if !parts.iter().any(|q| std::ptr::eq(*q, p)) {
                 parts.push(p);
             }
         }
@@ -682,9 +623,9 @@ pub fn build(gpu: &Gpu, instances: &[Instance]) -> Result<Vec<Pipeline>> {
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 
-/// Same with explicit compile options.
-pub fn build_with(gpu: &Gpu, instances: &[Instance], o: &crate::gpu::CompileOpts) -> Result<Vec<Pipeline>> {
-    let lib = gpu.compile_with(&source(instances), o)?;
+/// [`build`] with the trellis expert kernels for the part codecs `codecs` ([`source_for`]).
+pub fn build_for(gpu: &Gpu, instances: &[Instance], codecs: &[Codec]) -> Result<Vec<Pipeline>> {
+    let lib = gpu.compile(&source_for(instances, codecs))?;
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 

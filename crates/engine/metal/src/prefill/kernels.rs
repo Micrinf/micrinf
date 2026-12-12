@@ -5,12 +5,10 @@
 //! (`kNaxHeader`, kernels/nax.metal) and the prefill helpers (`kPfHeader`).
 use crate::gpu::{Arg, Encoder, Gpu, Pipeline, Recorder, Result};
 
-/// Where prefill dispatches go: a live encoder ([`Encoder`]), a [`Recorder`], or the stage profiler
-/// ([`ProfRecorder`]). `tag` names the model stage of the dispatches that follow (profiling only).
+/// Where prefill dispatches go: a live encoder ([`Encoder`]) or a [`Recorder`].
 pub trait Enc {
     fn dispatch(&self, p: &Pipeline, args: &[Arg], grid: [usize; 3], tg: [usize; 3]) -> Result<()>;
     fn barrier(&self);
-    fn tag(&self, _stage: &'static str) {}
 }
 
 impl Enc for Encoder<'_> {
@@ -31,29 +29,6 @@ impl Enc for Recorder {
     }
 }
 
-/// Records dispatches with their stage tag and pipeline name (stage profiling: each dispatch is then replayed in a
-/// command buffer of its own and timed, see `Engine::prefill_profile`).
-#[derive(Default)]
-pub struct ProfRecorder {
-    pub rec: Recorder,
-    /// (stage, pipeline name) of every dispatch, in order
-    pub names: std::cell::RefCell<Vec<(&'static str, String)>>,
-    stage: std::cell::Cell<&'static str>,
-}
-
-impl Enc for ProfRecorder {
-    fn dispatch(&self, p: &Pipeline, args: &[Arg], grid: [usize; 3], tg: [usize; 3]) -> Result<()> {
-        self.rec.dispatch(p, args, grid, tg)?;
-        self.names.borrow_mut().push((self.stage.get(), p.name.clone()));
-        Ok(())
-    }
-    fn barrier(&self) {
-        self.rec.barrier()
-    }
-    fn tag(&self, stage: &'static str) {
-        self.stage.set(stage)
-    }
-}
 use crate::kernels::{nax, own, trellis};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
 
@@ -255,7 +230,7 @@ pub static PF_ROUTER: PfSpec = PfSpec {
 
 pub static PF_MOE_TILES: PfSpec = PfSpec {
     name: "pf_moe_tiles",
-    inputs: &[("idx", I32), ("tslot", I32), ("t3slot", I32), ("t5slot", I32), ("t6slot", I32), ("prm", I32)],
+    inputs: &[("idx", I32), ("emap", I32), ("prm", I32)],
     outputs: &[("tiles", I32), ("tok", I32), ("pw", I32), ("src", I32), ("cnt", I32)],
     tparams: &["TOPK", "NT", "TS"],
     body: own::kPfMoeTiles,
@@ -393,22 +368,10 @@ pub static PF_GEMV: PfSpec = PfSpec {
 pub static PF_GROUPED_NAX2: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
     PfSpec {
     name: "pf_grouped_nax2",
-    inputs: &[
-        ("x", F16),
-        ("v4", U32),
-        ("s4", F32),
-        ("v6", U32),
-        ("s6", F32),
-        ("v3", U32),
-        ("s3", F32),
-        ("v2", U32),
-        ("s2", F32),
-        ("tiles", I32),
-        ("xi", I32),
-    ],
+    inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
     tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND"],
-    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 3] <= 0) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
+    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
     constant: &[],
     launch: "grid ((R / BN) * 32 NSW NSTK, NT, 1) tg (32 NSW NSTK, 1, 1), BM 64 BN 128 XK 64 NSW 8 NSTK 1; XIND: X row of tile row t = xi[t]",
 }
@@ -480,11 +443,18 @@ impl PfSpec {
     }
 }
 
-/// Full library source: MLX prelude, NAX header, prefill helpers (kPfHeader, kPfGdnOps), the functions.
+/// Full library source: MLX prelude, NAX header, trellis formats, codecs and bank layout (`store::metal_header` for
+/// every part codec of the format table), prefill helpers (kPfHeader, kPfGdnOps), the functions.
 pub fn source(instances: &[PfInstance]) -> String {
+    source_for(instances, crate::store::trellis_codecs())
+}
+
+/// [`source`] with the trellis expert kernels for the part codecs `codecs` only (`store::codecs_of`).
+pub fn source_for(instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> String {
     let header = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         nax::kNaxHeader,
+        crate::store::metal_header(codecs),
         trellis::kHeader,
         own::HEADER,
         crate::longctx::HEADER,
@@ -496,9 +466,14 @@ pub fn source(instances: &[PfInstance]) -> String {
     library_source(&header, &funcs)
 }
 
-/// Compiles `instances` into one library (math settings of [`crate::gpu::CompileOpts::default`]); pipelines in order.
+/// Compiles `instances` into one library (math settings of [`Gpu::compile`]); pipelines in order.
 pub fn build(gpu: &Gpu, instances: &[PfInstance]) -> Result<Vec<Pipeline>> {
-    let lib = gpu.compile(&source(instances))?;
+    build_for(gpu, instances, crate::store::trellis_codecs())
+}
+
+/// [`build`] with the trellis expert kernels for the part codecs `codecs` ([`source_for`]).
+pub fn build_for(gpu: &Gpu, instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> Result<Vec<Pipeline>> {
+    let lib = gpu.compile(&source_for(instances, codecs))?;
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 
@@ -514,7 +489,7 @@ impl GemmCfg {
         GemmCfg { bm, wm }
     }
     /// MLX's tile for M > 16 (affine_qmm_t_nax bm 64 bn 64 wm 4 wn 1), the fastest measured on the M5 for every
-    /// prefill shape (tests/prefill_gemm.rs).
+    /// prefill shape.
     pub fn pick(_k: usize, _n: usize) -> Self {
         GemmCfg::new(64, 4)
     }

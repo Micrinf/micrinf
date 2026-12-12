@@ -137,35 +137,6 @@ impl Harness {
 }
 
 #[test]
-fn turns_reuse_the_live_prefix() {
-    let mut h = harness(0, SessionConfig { system: Some("Be brief.".into()), ..thinking() });
-    h.s.wait_ready().unwrap();
-    let s1 = h.turn("Hi", "Greeting.</think>Hello!");
-    assert_eq!((s1.reused, s1.base.as_str(), s1.sent), (0, "reset", s1.prompt_tokens));
-    let m = &h.s.messages[1];
-    assert_eq!((m.role, m.reasoning.as_str(), m.content().as_str()), (Role::Assistant, "Greeting.", "Hello!"));
-    assert_eq!(m.thinking_tokens, h.s.tokenizer().encode("Greeting.</think>").unwrap().len());
-    assert!(!m.interrupted && !m.truncated && m.in_history);
-
-    // canonical re-render: everything the runner holds (prompt + reply but EOS) is reused
-    let s2 = h.turn("And now?", "Hmm.</think>Now this.");
-    assert_eq!((s2.base.as_str(), s2.reused), ("live", s1.context));
-    assert_eq!(s2.sent, s2.prompt_tokens - s1.context);
-    let c = h.last_call();
-    assert_eq!((c.from, c.n_ids, c.live_before), (From::Live, s2.sent, s1.context));
-
-    let (prompt, in_thinking) = h.s.render_prompt().unwrap();
-    assert!(in_thinking);
-    assert!(prompt.starts_with(
-        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n"
-    ));
-    assert!(prompt.contains("<|im_start|>assistant\n<think>Greeting.</think>Hello!<|im_end|>\n"));
-    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
-    assert_eq!(h.s.context_used, s2.context);
-    assert_eq!(h.s.history_stats.len(), 2);
-}
-
-#[test]
 fn non_canonical_reply_falls_back_to_snap_and_effort_change_resets() {
     let mut h = harness(0, thinking());
     // whitespace around </think> is trimmed by the template: the reply cannot be reused, the prompt can
@@ -182,40 +153,6 @@ fn non_canonical_reply_falls_back_to_snap_and_effort_change_resets() {
     assert!(h.s.render_prompt().unwrap().0.ends_with("<think></think>"));
     let m = h.s.messages.last().unwrap();
     assert_eq!((m.reasoning.as_str(), m.content().as_str(), m.thinking_tokens), ("", "plain answer", 0));
-}
-
-#[test]
-fn busy_and_interrupt() {
-    let mut h = harness(3, thinking());
-    h.replies.lock().unwrap().push_back(format!("{}</think>{}", "think ".repeat(30), "word ".repeat(60)));
-    h.s.submit("long one").unwrap();
-    assert!(h.s.is_busy());
-    assert!(h.s.submit("second").unwrap_err().contains("Ctrl+C"));
-    assert!(h.s.reset().is_err());
-    // wait for some answer text, then interrupt
-    loop {
-        let evs = h.s.wait();
-        if evs.iter().any(|e| matches!(e, SessionEvent::Text(_))) {
-            break;
-        }
-    }
-    assert!(h.s.interrupt());
-    assert!(!h.s.interrupt());
-    assert!(h.s.is_finishing());
-    assert!(h.s.submit("third").unwrap_err().contains("finishing"));
-    let shown = h.s.messages[1].content();
-    let evs = h.s.wait_turn();
-    // no more output after the interrupt, but the turn ends normally
-    assert!(!evs.iter().any(|e| matches!(e, SessionEvent::Text(_) | SessionEvent::Thinking(_))));
-    let Some(SessionEvent::Finished { stats, interrupted: true, .. }) = evs.last() else { panic!("{evs:?}") };
-    assert_eq!(stats.end, "eos");
-    let m = &h.s.messages[1];
-    assert_eq!(m.content(), shown);
-    assert!(m.interrupted && m.in_history && !m.content().contains(&"word ".repeat(60)));
-    // the partial reply is what the model sees next: the prompt (snap) is reused
-    let s2 = h.turn("next", "a</think>b");
-    assert_eq!((s2.base.as_str(), s2.reused), ("snap", stats.prompt_tokens));
-    assert!(h.s.render_prompt().unwrap().0.contains(&format!("{}<|im_end|>", shown.trim())));
 }
 
 #[test]

@@ -30,7 +30,7 @@ impl SafeTensors {
         let text = std::str::from_utf8(&hdr).map_err(|_| Error("safetensors header utf8".into()))?;
         let data_start = 8 + n;
         let mut tensors = BTreeMap::new();
-        let Json::Obj(top) = Parser { s: text.as_bytes(), i: 0 }.value()? else {
+        let Json::Obj(top) = parse_json(text.as_bytes(), "safetensors header")? else {
             return Err(Error("safetensors header is not an object".into()));
         };
         for (name, v) in top {
@@ -71,17 +71,35 @@ impl SafeTensors {
     }
 }
 
-enum Json {
+/// A JSON value (minimal: non-negative integers as numbers; other numbers and null as `Other`).
+pub(crate) enum Json {
     Obj(Vec<(String, Json)>),
     Arr(Vec<Json>),
     Str(String),
     Num(u64),
+    Bool(bool),
     Other,
+}
+
+impl Json {
+    /// The value of key `k` of an object.
+    pub(crate) fn get(&self, k: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(v) => v.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+/// Parses the JSON text `s` (`what` names it in errors).
+pub(crate) fn parse_json(s: &[u8], what: &'static str) -> Result<Json> {
+    Parser { s, i: 0, what }.value()
 }
 
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    what: &'static str,
 }
 
 impl Parser<'_> {
@@ -91,7 +109,7 @@ impl Parser<'_> {
         }
     }
     fn err(&self, m: &str) -> Error {
-        Error(format!("safetensors header: {m} at byte {}", self.i))
+        Error(format!("{}: {m} at byte {}", self.what, self.i))
     }
     fn eat(&mut self, c: u8) -> Result<()> {
         self.ws();
@@ -183,15 +201,29 @@ impl Parser<'_> {
                 while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
                     self.i += 1;
                 }
+                if matches!(self.s.get(self.i), Some(b'.' | b'e' | b'E')) {
+                    // fraction / exponent (format.json statistics): not needed as a number
+                    while self.i < self.s.len()
+                        && matches!(self.s[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                    {
+                        self.i += 1;
+                    }
+                    return Ok(Json::Other);
+                }
                 let t = std::str::from_utf8(&self.s[st..self.i]).unwrap();
                 Ok(Json::Num(t.parse().map_err(|_| self.err("number"))?))
             }
             Some(_) => {
-                // true / false / null / negative or float numbers: only appear in __metadata__ values, if at all
+                // true / false / null / negative or float numbers
+                let st = self.i;
                 while self.i < self.s.len() && !matches!(self.s[self.i], b',' | b'}' | b']') {
                     self.i += 1;
                 }
-                Ok(Json::Other)
+                Ok(match self.s[st..self.i].trim_ascii_end() {
+                    b"true" => Json::Bool(true),
+                    b"false" => Json::Bool(false),
+                    _ => Json::Other,
+                })
             }
             None => Err(self.err("unexpected end")),
         }

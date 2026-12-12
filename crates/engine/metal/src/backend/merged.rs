@@ -58,47 +58,8 @@ pub(super) fn merged_budget() -> usize {
     })
 }
 
-/// Profile of merged passes per (streams, rows) (`MICRINF_MERGED_PROF=1`): every 64 passes a log line with the mean times (ms): select +
-/// reserve, pass host prep, pass GPU, pass wall, token choice, commit, MTP head updates; and tokens per pass.
-pub(super) fn merged_prof(streams: usize, rows: usize, emitted: usize, t: [f64; 9]) {
-    use std::sync::Mutex;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("MICRINF_MERGED_PROF").is_ok_and(|v| v != "0")) {
-        return;
-    }
-    static P: Mutex<Option<HashMap<(usize, usize), (usize, usize, [f64; 9])>>> = Mutex::new(None);
-    let mut g = P.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    let x = m.entry((streams, rows)).or_insert((0, 0, [0.0; 9]));
-    x.0 += 1;
-    x.1 += emitted;
-    for (a, b) in x.2.iter_mut().zip(t) {
-        *a += b;
-    }
-    if x.0 == 64 {
-        let n = x.0 as f64;
-        let ms: Vec<String> = x.2.iter().map(|v| format!("{:.2}", 1e3 * v / n)).collect();
-        eprintln!(
-            "merged passes: {streams} streams {rows} rows x{}: {:.2} tokens/pass; ms select {} prep {} gpu {} pass {} \
-             pick {} commit {} mtp {} (head gpu {}) inputs {}",
-            x.0,
-            x.1 as f64 / n,
-            ms[0],
-            ms[1],
-            ms[2],
-            ms[3],
-            ms[4],
-            ms[5],
-            ms[6],
-            ms[7],
-            ms[8]
-        );
-        *x = (0, 0, [0.0; 9]);
-    }
-}
-
 /// Default row budget of merged passes: 4 = drafts with 2 streams (2 x 2 rows: +12-17 % over 1 + 1 rows, same-server
-/// A/B), none with 3 (neutral to -2 %) or 4 (8-row passes cost ~2x the 4-row pass) (v0.3 T-throughput.md).
+/// A/B), none with 3 (neutral to -2 %) or 4 (8-row passes cost ~2x the 4-row pass).
 pub(super) const DEFAULT_MERGED_ROWS: usize = 4;
 
 /// One merged decode pass over the generations of `seqs` (see [`MetalBackend::run_merged`]). Without drafts (the
@@ -113,7 +74,6 @@ pub(super) fn merged_unit(
     seqs: &[usize],
     ev: &Sender<Ev>,
 ) -> Result<Vec<RunOut>> {
-    let t_unit = Instant::now();
     let n = seqs.len();
     let mut out: Vec<Option<RunOut>> = vec![None; n];
     let mut slots = Vec::new();
@@ -139,7 +99,6 @@ pub(super) fn merged_unit(
     if slots.is_empty() {
         return Ok(out.into_iter().map(|o| o.unwrap_or(RunOut::Yield)).collect());
     }
-    let t_sel = t_unit.elapsed().as_secs_f64();
     // drafts when every stream of the pass fits 2 rows
     let drafts = m.is_some() && 2 * slots.len() <= merged_budget();
     let mut ids: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
@@ -156,7 +115,6 @@ pub(super) fn merged_unit(
     let tm = Instant::now();
     let refs: Vec<&[u32]> = ids.iter().map(|x| &x[..]).collect();
     let greedy = e.multi_verify(&slots, &refs)?;
-    let t_pass = tm.elapsed().as_secs_f64();
     let eos = [e.cfg.eos as u32, 248046];
     // the sampling distributions of the sampled streams' rows, computed in parallel (pure functions of the row's
     // logits: the same as the sequential path)
@@ -238,14 +196,11 @@ pub(super) fn merged_unit(
         }
         ems.push(em);
     }
-    let t_pick = tm.elapsed().as_secs_f64();
     let keeps: Vec<usize> = ems.iter().map(|x| x.len()).collect();
     e.multi_commit(&slots, &keeps)?;
-    let t_commit = tm.elapsed().as_secs_f64();
     // MTP rows of the consumed positions (K/V; with drafts the head also yields each stream's next draft): one head
     // pass for all streams (rows of every stream, as its own step), else one step per stream
     let mut next: Vec<Option<u32>> = vec![None; slots.len()];
-    let mut head_gpu = 0.0;
     let mtp_rows: usize =
         slots.iter().zip(&ems).filter(|(q, _)| sq.tasks[**q].as_ref().unwrap().mtp).map(|(_, x)| x.len()).sum();
     let batched = mtp_rows > 0 && mtp_rows <= mtp::head::MAXR;
@@ -278,8 +233,7 @@ pub(super) fn merged_unit(
         }
         let Mtp { gpu, head, cache, shared, emb, .. } = mt;
         let memb = e.multi_embeddings(emb);
-        let (d, hg) = head.step_multi(gpu, &shared.lm_head(), &memb, cache, &groups)?;
-        head_gpu = hg;
+        let (d, _) = head.step_multi(gpu, &shared.lm_head(), &memb, cache, &groups)?;
         for (i, &j) in gq.iter().enumerate() {
             let q = slots[j];
             next[j] = d[i];
@@ -312,24 +266,6 @@ pub(super) fn merged_unit(
         sq.last_mtp = None;
     }
     let dt = tm.elapsed().as_secs_f64();
-    let rows: usize = ids.iter().map(|x| x.len()).sum();
-    let emitted: usize = ems.iter().map(|x| x.len()).sum();
-    merged_prof(
-        slots.len(),
-        rows,
-        emitted,
-        [
-            t_sel,
-            e.multi_host_s(),
-            e.multi_gpu_s(),
-            t_pass,
-            t_pick - t_pass,
-            t_commit - t_pick,
-            dt - t_commit,
-            head_gpu,
-            e.multi_host_in_s(),
-        ],
-    );
     for (j, &q) in slots.iter().enumerate() {
         let mut looped = false;
         for &tok in &ems[j] {

@@ -101,10 +101,10 @@ pub(super) fn t_rms(axis: usize, xs: usize, ys: usize, wr: usize) -> TArgs {
 pub(super) const EXP_RP: usize = 1;
 pub(super) const EXP_RB: usize = 1;
 pub(super) fn t_exp_a() -> TArgs {
-    vec![("RP", i(EXP_RP as i64)), ("HAS_Q8", b(false)), ("XDIV", i(8))]
+    vec![("RP", i(EXP_RP as i64)), ("XDIV", i(8))]
 }
 pub(super) fn t_exp_b() -> TArgs {
-    vec![("RB", i(EXP_RB as i64)), ("HAS_Q8", b(false))]
+    vec![("RB", i(EXP_RB as i64))]
 }
 /// grid of kExpA / kExpB (and the verify pass's kVExpA / kVExpB) for `pairs` (row, expert) pairs
 pub(super) fn exp_a_grid(pairs: usize) -> [usize; 3] {

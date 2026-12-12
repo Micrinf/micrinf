@@ -218,27 +218,16 @@ impl Gpu {
         })
     }
 
-    /// Compiles MSL source with [`CompileOpts::default`] (the settings that reproduce MLX's results bit-exactly).
+    /// Compiles MSL source with the settings that reproduce MLX 0.32 (macOS 26, M5) bit for bit (measured against MLX
+    /// during development): math mode `Safe` (no reassociation / fma contraction) with the framework-default `Fast`
+    /// single-precision math functions, Metal 4.0 (needed by the NAX / MetalPerformancePrimitives header; 3.2 gives
+    /// the same bits). `setFastMathEnabled(false)` is NOT equivalent: it also selects the precise exp/log, which
+    /// changes kDeltaStep's state (max 4.8e-7 off).
     pub fn compile(&self, source: &str) -> Result<Library> {
-        self.compile_with(source, &CompileOpts::default())
-    }
-
-    pub fn compile_with(&self, source: &str, o: &CompileOpts) -> Result<Library> {
         let opts = MTLCompileOptions::new();
-        match o.math {
-            Math::LegacyFastMath(on) =>
-            {
-                #[allow(deprecated)]
-                opts.setFastMathEnabled(on)
-            }
-            Math::Mode(m, f) => {
-                opts.setMathMode(m);
-                if let Some(f) = f {
-                    opts.setMathFloatingPointFunctions(f);
-                }
-            }
-        }
-        opts.setLanguageVersion(o.version);
+        opts.setMathMode(MTLMathMode::Safe);
+        opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
         self.device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&opts))
             .map_err(|e| ns_err("Metal compile", &e))
@@ -402,34 +391,6 @@ impl Pending {
         }
         let seconds = cb.GPUEndTime() - cb.GPUStartTime();
         Ok(GpuTime { seconds })
-    }
-}
-
-/// Math settings of a runtime compile.
-#[derive(Clone, Copy, Debug)]
-pub enum Math {
-    /// `setFastMathEnabled(bool)` (deprecated API; what MLX's `Device::build_library_` calls with `false`)
-    LegacyFastMath(bool),
-    /// `setMathMode` + optionally `setMathFloatingPointFunctions` (None: leave the framework default)
-    Mode(MTLMathMode, Option<MTLMathFloatingPointFunctions>),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct CompileOpts {
-    pub math: Math,
-    pub version: MTLLanguageVersion,
-}
-
-impl Default for CompileOpts {
-    /// What reproduces MLX 0.32 (macOS 26, M5) bit for bit (measured against MLX during development): math mode `Safe` (no
-    /// reassociation / fma contraction) with the framework-default `Fast` single-precision math functions, Metal 4.0
-    /// (needed by the NAX / MetalPerformancePrimitives header; 3.2 gives the same bits). `setFastMathEnabled(false)` is
-    /// NOT equivalent: it also selects the precise exp/log, which changes kDeltaStep's state (max 4.8e-7 off).
-    fn default() -> Self {
-        CompileOpts {
-            math: Math::Mode(MTLMathMode::Safe, Some(MTLMathFloatingPointFunctions::Fast)),
-            version: MTLLanguageVersion::Version4_0,
-        }
     }
 }
 
@@ -756,6 +717,8 @@ mod tests {
     /// buffers of every long conversation, engine/tiered.rs). Needs a Metal device (8 MB, no kernels).
     #[test]
     fn last_handle_drop_releases_the_buffer() {
+        // not while mlock's tests count locked GPU bytes (their lock_pending would lock this buffer too)
+        let _g = crate::mlock::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = Gpu::new() else { return };
         if gpu.residency.is_none() {
             return;

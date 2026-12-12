@@ -5,7 +5,7 @@
 //!
 //! The app holds an exclusive `flock` on `<state dir>/app.lock` while it runs (a normal launch too), so a held lock
 //! means "already running". Turned off by `--no-menubar`, `$MICRINF_NO_MENUBAR=1`, or the app setting
-//! `menubar_with_cli: false` (`~/.micrinf/app.json`, or `$MICRINF_APP_SETTINGS`).
+//! `menubar_with_cli: false` (`~/.micrinf/app.json`: `micrinf_models::settings_path`).
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -52,25 +52,9 @@ pub fn find_app() -> Option<PathBuf> {
     candidates.into_iter().find(|p| is_bundle(p))
 }
 
-/// The app's settings file (`~/.micrinf/app.json`, or `$MICRINF_APP_SETTINGS`), if it reads.
-fn app_settings() -> Option<serde_json::Value> {
-    let path = std::env::var_os("MICRINF_APP_SETTINGS")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home().join(".micrinf/app.json"));
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok())
-}
-
 /// The app setting (`menubar_with_cli`, default on), read from the app's settings file.
 fn setting_on() -> bool {
-    app_settings().and_then(|v| v.get("menubar_with_cli")?.as_bool()).unwrap_or(true)
-}
-
-/// The model folder chosen in the app (`model_dir` in its settings file), if it is a folder: the CLI's default model
-/// after `--model` and `$MICRINF_MODEL`.
-pub fn app_model() -> Option<PathBuf> {
-    let dir = PathBuf::from(app_settings()?.get("model_dir")?.as_str()?);
-    dir.is_dir().then_some(dir)
+    micrinf_models::settings().and_then(|v| v.get("menubar_with_cli")?.as_bool()).unwrap_or(true)
 }
 
 /// Whether the menu bar item should be opened (`--no-menubar` gives `no_flag`).

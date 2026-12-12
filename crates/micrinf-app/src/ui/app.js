@@ -393,6 +393,9 @@ function onEvent(e) {
       else if (e.section) $('s-connect-h').scrollIntoView({ block: 'start' });
       return;
     case 'download': return onDownload(e);
+    case 'update':
+      if (e.show) S.updateHidden = null;
+      return renderUpdate(e.update);
     case 'connect': return renderConnect(e.snippets);
     case 'connect_status': return renderConnectStatus(e);
     case 'confirm_quit':
@@ -551,6 +554,7 @@ function panel(title, text, log, buttons, progress) {
     $('panel-ptext').textContent = progress.text;
   } else pr.classList.add('hidden');
   p.classList.remove('hidden');
+  $('panel-models').classList.add('hidden'); // the first run's model choice shows it again
   $('panel-title').textContent = title;
   $('panel-text').textContent = text || '';
   const lg = $('panel-log');
@@ -595,7 +599,7 @@ function onConn(c) {
       panel('Connecting…', c.text, null, []);
       break;
     case 'setup':
-      if (c.dest) S.setup = c;
+      if (c.models) S.setup = c;
       if (!S.dl || S.dl.state !== 'running') setupPanel();
       break;
     case 'downloading':
@@ -661,7 +665,7 @@ function showSettings(d) {
   SET.saved = d.settings;
   const s = d.settings;
   $('s-models-label').textContent = tr('Model', '모델');
-  renderModels(d.models);
+  renderModels($('s-models'), d.models, { onPick: chooseModel });
   $('s-model').value = s.model_dir || '';
   $('s-model').placeholder = d.model_dir_effective || '~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac';
   $('s-ctx-label').textContent = tr('Context size', '문맥 크기');
@@ -691,6 +695,7 @@ function showSettings(d) {
   $('s-pp').value = s.sampling.presence_penalty;
   $('s-maxtok').value = s.max_tokens;
   $('s-auto').checked = s.auto_compact !== false;
+  $('s-updates').checked = s.check_updates !== false;
   $('s-auto-label').textContent = tr('Auto-summarize (90%)', '자동 요약 (90%)');
   $('s-auto-text').textContent = tr('when a message would take the chat over 90% of the context, summarize it first and continue from the summary (the original stays in History)',
     '메시지를 보내면 문맥이 90%를 넘을 때, 먼저 대화를 요약하고 요약에서 이어갑니다 (원래 대화는 기록에 남음)');
@@ -794,6 +799,7 @@ function buildSettings() {
   }
   s.max_tokens = n('s-maxtok', 'max_tokens', true);
   s.auto_compact = $('s-auto').checked;
+  s.check_updates = $('s-updates').checked;
   if (s.port > 65535) bad.push(['port', 'between 1024 and 65535']);
   return { s, bad };
 }
@@ -1055,27 +1061,49 @@ function onSaved(e) {
     ['Restart now', () => { if (S.busy) stopTurn(); post({ cmd: 'restart_server' }); closeSettings(); }, 'primary'],
   ]);
 }
-// Settings > Model: a downloaded model is used at once (the running server restarts with it, after asking); one that
-// is not downloaded is offered for download (progress in the main panel, beside the running server)
-function renderModels(models) {
-  const box = $('s-models');
+// The model table (Settings > Model, and the first run's choice): by bits, name (+ tags), memory at 64K, size on disk,
+// state; the note of the hovered (else the selected, else the recommended) model under it. `opts.sel`: the highlighted
+// repo (else the selected model); `opts.onPick(m)` on a click. A model not published yet (and not on this Mac) is
+// shown as coming soon and cannot be clicked.
+function renderModels(box, models, opts) {
   box.innerHTML = '';
   const loaded = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading') && S.conn.model_label;
-  for (const [i, m] of (models || []).entries()) {
-    const b = el('button', 'model' + (m.selected ? ' sel' : ''));
-    const state = loaded === m.label ? tr('in use', '사용 중')
+  const list = models || [];
+  const rec = (list.find((m) => m.recommended) || list[0] || {}).repo;
+  const isSel = (m) => (opts.sel ? m.repo === opts.sel : m.selected);
+  const sorted = [...list].sort((a, b) => parseFloat(a.label) - parseFloat(b.label));
+  const table = el('div', 'model-table');
+  const head = el('div', 'model-row model-headrow');
+  head.append(el('span'), el('span', null, tr('Model', '모델')), el('span', 'num', tr('Memory (64K)', '메모리 (64K)')),
+    el('span', 'num', tr('On disk', '용량')), el('span', 'num', tr('State', '상태')));
+  table.append(head);
+  const hint = el('div', 'model-hint');
+  const noteOf = (m) => `${m.label} · ${tr(m.note[0], m.note[1])}`;
+  const base = sorted.find(isSel) || sorted.find((m) => m.repo === rec) || sorted[0];
+  if (base) hint.textContent = noteOf(base);
+  for (const m of sorted) {
+    const soon = m.available === false && !m.downloaded;
+    const b = el('button', 'model-row model' + (isSel(m) && !soon ? ' sel' : '') + (soon ? ' soon' : ''));
+    const inUse = loaded === m.label;
+    const state = inUse ? tr('in use', '사용 중')
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
         : m.partial_bytes > 1e8 ? tr(`${gbs(m.partial_bytes)} downloaded`, `${gbs(m.partial_bytes)} 받음`) : tr('not downloaded', '받지 않음');
-    const head = el('div', 'model-head');
-    head.append(el('b', null, m.label), el('span', 'dim', `${Math.round(m.size_bytes / 1e9)} GB`));
-    // the first model is the default and the recommended one
-    if (i === 0) head.append(el('span', 'model-rec', tr('recommended', '추천')));
-    head.append(el('span', 'model-state', state));
-    b.append(head, el('div', 'model-note', tr(m.note[0], m.note[1])));
+    const name = el('span', 'model-name');
+    name.append(el('b', null, m.label));
+    if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
+    if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
+    const st = soon ? el('span', 'num state') : el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state);
+    if (soon) st.append(el('span', 'tag', tr('coming soon', '곧 공개')));
+    b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
+      el('span', 'num dim', `${Math.round(m.size_bytes / 1e9)} GB`), st);
     b.title = m.dir;
-    b.onclick = () => chooseModel(m);
-    box.append(b);
+    b.onmouseenter = () => { hint.textContent = noteOf(m); };
+    b.onmouseleave = () => { if (base) hint.textContent = noteOf(base); };
+    if (soon) b.disabled = true;
+    else b.onclick = () => opts.onPick(m);
+    table.append(b);
   }
+  box.append(table, hint);
 }
 function chooseModel(m) {
   if (S.dl && S.dl.state === 'running') { setMsg(tr('A download is running.', '다운로드 중입니다.'), true); return; }
@@ -1116,7 +1144,7 @@ function onModelSelected(e) {
   if (S.settings) S.settings.model_dir = e.model_dir;
   if (SET.data) SET.data.models = e.models;
   $('s-model').value = e.model_dir;
-  renderModels(e.models);
+  renderModels($('s-models'), e.models, { onPick: chooseModel });
   settingsChanged();
   requestEstimate();
   const inUse = S.conn && S.conn.model_label === e.label;
@@ -1143,22 +1171,40 @@ $('s-save').onclick = saveSettings;
 function gbs(b) { return (b / 1e9).toFixed(1) + ' GB'; }
 const BTN_QUIT = () => [tr('Quit', '종료'), () => post({ cmd: 'quit_app' })];
 const BTN_CHOOSE = () => [tr('Choose existing folder…', '기존 폴더 선택…'), () => post({ cmd: 'pick_model' })];
+// the first run: the model table with the recommended (or a remembered, half-downloaded) model highlighted; a click
+// highlights another; nothing downloads before the Download button
+function setupModel() {
+  const c = S.setup || {};
+  const list = (c.models || []).filter((m) => m.available !== false);
+  return list.find((m) => m.repo === S.setupRepo) || list.find((m) => m.repo === c.suggest) || list.find((m) => m.recommended) || list[0];
+}
+function setupDownload() {
+  const m = setupModel();
+  if (!m) return;
+  S.dl = { state: 'running', t0: now(), b0: null };
+  post({ cmd: 'download', repo: m.repo });
+}
 function setupPanel(extra) {
   const c = S.setup || {};
-  const partial = c.partial_bytes > 1e8;
-  const free = c.free_bytes != null ? gbs(c.free_bytes) : '?';
-  const need = Math.max(0, (c.size_bytes || 42e9) - (c.partial_bytes || 0));
-  const size = Math.round((c.size_bytes || 42e9) / 1e9);
-  let text = tr(`About ${size} GB, saved to ${c.dest || '~/.micrinf/models'} · ${free} free`,
-    `약 ${size} GB, 위치 ${c.dest || '~/.micrinf/models'} · 남은 공간 ${free}`);
-  if (partial) text += '\n' + tr(`${gbs(c.partial_bytes)} already downloaded: the download continues from there.`,
-    `${gbs(c.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
-  if (c.free_bytes != null && c.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
+  const m = setupModel() || { label: '', size_bytes: 42e9, partial_bytes: 0 };
+  const partial = m.partial_bytes > 1e8;
+  const free = m.free_bytes != null ? gbs(m.free_bytes) : '?';
+  const need = Math.max(0, m.size_bytes - (m.partial_bytes || 0));
+  let text = tr('Choose the model to download. Fewer bits need less memory; more bits stay closer to the original. You can switch later in Settings.',
+    '다운로드할 모델을 고르세요. 비트가 적을수록 메모리를 덜 쓰고, 많을수록 원본에 가깝습니다. 나중에 설정에서 바꿀 수 있습니다.');
+  text += '\n\n' + tr(`${m.label}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
+    `${m.label}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
+  if (partial) text += '\n' + tr(`${gbs(m.partial_bytes)} already downloaded: the download continues from there.`,
+    `${gbs(m.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
+  if (m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
   extra = extra || (S.dl && S.dl.note);
   if (extra) text += '\n\n' + extra;
-  panel(tr('Download the model?', '모델을 다운로드할까요?'), text, S.dl && S.dl.log,
-    [[partial ? tr('Resume download', '이어서 다운로드') : tr('Download', '다운로드'), () => { S.dl = { state: 'running', t0: now(), b0: null }; post({ cmd: 'download' }); }, 'primary'],
+  panel(tr('Choose a model', '모델 선택'), text, S.dl && S.dl.log,
+    [[partial ? tr(`Resume ${m.label} download`, `${m.label} 이어서 다운로드`) : tr(`Download ${m.label}`, `${m.label} 다운로드`), setupDownload, 'primary'],
       BTN_CHOOSE(), BTN_QUIT()]);
+  const box = $('panel-models');
+  renderModels(box, c.models, { sel: m.repo, onPick: (x) => { S.setupRepo = x.repo; if (S.dl) S.dl.note = null; setupPanel(); } });
+  box.classList.remove('hidden');
 }
 // the download panel of a model chosen in Settings is up (the polled ready / loading states leave it)
 function dlPanel() { return !!(S.dl && S.dl.first_run === false); }
@@ -1183,14 +1229,20 @@ function onDownload(e) {
   } else if (e.state === 'done') {
     panel(tr('Download complete', '다운로드 완료'), tr('Starting the server…', '서버를 시작합니다…'), null, [], { frac: 1, text: gbs(e.done) });
   } else if (e.state === 'paused') {
-    if (S.setup) S.setup.partial_bytes = e.done;
+    setupPartial(e);
     S.dl.note = tr('Paused. Resume continues where it stopped.', '일시 정지했습니다. 이어서 다운로드하면 멈춘 곳부터 받습니다.');
     setupPanel();
   } else {
-    if (S.setup && e.done) S.setup.partial_bytes = e.done;
+    setupPartial(e);
     S.dl.note = '⚠ ' + (e.msg || tr('the download failed', '다운로드에 실패했습니다'));
     setupPanel();
   }
+}
+
+// a stopped first-run download: its model's row shows what is there (the app sends the whole table again too)
+function setupPartial(e) {
+  const m = S.setup && (S.setup.models || []).find((x) => x.repo === e.repo);
+  if (m && e.done) m.partial_bytes = e.done;
 }
 
 // the download of a model chosen in Settings (the server, if any, keeps running meanwhile)
@@ -1222,6 +1274,32 @@ function onChoiceDownload(e, dl) {
       paused ? tr('Resume continues where it stopped.', '이어서 다운로드하면 멈춘 곳부터 받습니다.') : '⚠ ' + (e.msg || tr('the download failed', '다운로드에 실패했습니다')),
       e.log, [[tr('Close', '닫기'), closeDl], [tr('Resume download', '이어서 다운로드'), resume, 'primary']]);
   }
+}
+
+// ---------------------------------------------------------------- a newer release (the update check)
+
+// a line above the chat: the version, how to upgrade (brew, else the release page), and "don't remind me" for this
+// version; × hides it until the app starts again
+function renderUpdate(u) {
+  const box = $('update');
+  box.innerHTML = '';
+  if (!u || !u.latest || S.updateHidden === u.latest) { box.classList.add('hidden'); return; }
+  box.append(el('b', null, tr(`Micrinf v${u.latest} is available.`, `Micrinf v${u.latest}이(가) 나왔습니다.`)));
+  if (u.brew) {
+    box.append(el('code', null, u.upgrade));
+    const copy = el('button', null, tr('Copy', '복사'));
+    copy.onclick = () => post({ cmd: 'copy', text: u.upgrade });
+    box.append(copy);
+  }
+  const notes = el('button', null, u.brew ? tr('Release notes', '릴리스 노트') : tr('Download page', '다운로드 페이지'));
+  notes.onclick = () => post({ cmd: 'open_url', url: u.url });
+  const later = el('button', null, tr("Don't remind me for this version", '이 버전은 다시 알리지 않기'));
+  later.onclick = () => post({ cmd: 'dismiss_update', version: u.latest });
+  const x = el('button', 'x', '×');
+  x.title = tr('Hide', '숨기기');
+  x.onclick = () => { S.updateHidden = u.latest; box.classList.add('hidden'); };
+  box.append(notes, later, x);
+  box.classList.remove('hidden');
 }
 
 // ---------------------------------------------------------------- server start / stop (header)
@@ -1378,11 +1456,47 @@ function autosize() {
   input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.4) + 'px';
 }
 
+// Up / Down in the input walk back through the requests sent before (this chat's, then the ones sent from this
+// window in other chats), like a shell history; Down past the newest brings back what was being typed.
+const sentLog = [];
+let recall = null; // {list, i, draft} while walking
+function recallList() {
+  const list = [];
+  const add = (t) => { if (t && t.trim()) { const k = list.indexOf(t); if (k >= 0) list.splice(k, 1); list.push(t); } };
+  sentLog.forEach(add);
+  (S.history || []).forEach((m) => { if (m.role === 'user' && !m.summary && typeof m.content === 'string') add(m.content); });
+  S.queue.forEach(add);
+  return list;
+}
+function recallStep(dir) {
+  if (!recall) {
+    if (dir > 0) return false;
+    const list = recallList();
+    if (!list.length) return false;
+    recall = { list, i: list.length, draft: input.value };
+  }
+  const i = recall.i + dir;
+  if (i < 0) return true;
+  if (i >= recall.list.length) {
+    input.value = recall.draft;
+    recall = null;
+  } else {
+    recall.i = i;
+    input.value = recall.list[i];
+  }
+  const end = input.value.length;
+  input.setSelectionRange(end, end);
+  autosize();
+  return true;
+}
+
 function submit() {
   S.lastSubmit = performance.now();
   const text = input.value.replace(/\s+$/, '');
   input.value = '';
+  recall = null;
   autosize();
+  if (text.trim()) { const k = sentLog.indexOf(text); if (k >= 0) sentLog.splice(k, 1); sentLog.push(text); }
   if (!text.trim()) {
     if (S.paused) { S.paused = false; pump(); } // Enter on an empty input resumes a paused queue
     return;
@@ -1418,6 +1532,12 @@ input.addEventListener('keydown', (e) => {
   } else if (e.key === 'Backspace' && !input.value && S.queue.length && (e.metaKey || e.ctrlKey)) {
     S.queue.pop();
     renderQueue();
+  } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
+    !e.isComposing && !composing && input.selectionStart === input.selectionEnd) {
+    // only from the first line (Up) / the last line (Down), so moving the caret in a long text still works
+    const up = e.key === 'ArrowUp', v = input.value, at = input.selectionStart;
+    const edge = up ? !v.slice(0, at).includes('\n') : !v.slice(at).includes('\n');
+    if (edge && recallStep(up ? -1 : 1)) e.preventDefault();
   }
 });
 input.addEventListener('beforeinput', (e) => {
@@ -1429,7 +1549,7 @@ input.addEventListener('beforeinput', (e) => {
   }
 });
 input.addEventListener('keyup', (e) => { if (e.key === 'Enter') enterShift = false; });
-input.addEventListener('input', autosize);
+input.addEventListener('input', () => { recall = null; autosize(); });
 
 // ---------------------------------------------------------------- saved chats (History)
 

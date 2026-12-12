@@ -370,11 +370,6 @@ impl Engine {
         }
     }
 
-    /// Pages copied on write so far.
-    pub fn kv_cow_pages(&self) -> usize {
-        self.kvp.cow
-    }
-
     /// Sequence `i`'s page table (int32 GPU buffer, logical page -> physical page): what the MTP cache binds.
     pub fn page_table(&self, i: usize) -> &Buffer {
         &self.kvp.bufs[i]

@@ -20,6 +20,7 @@ pub enum Action {
     StartStop,
     Settings,
     Connect,
+    Update,
     Quit,
 }
 
@@ -59,6 +60,11 @@ define_class!(
         #[unsafe(method(openConnect:))]
         fn open_connect(&self, _sender: Option<&AnyObject>) {
             fire(Action::Connect);
+        }
+
+        #[unsafe(method(openUpdate:))]
+        fn open_update(&self, _sender: Option<&AnyObject>) {
+            fire(Action::Update);
         }
 
         #[unsafe(method(quitApp:))]
@@ -138,6 +144,8 @@ pub struct Status {
     pub line2: String,
     /// the app is attached to a server (the menu offers Stop instead of Start)
     pub connected: bool,
+    /// "Micrinf v0.2.6 is available…" (empty: no newer release, the item is hidden)
+    pub update: String,
 }
 
 /// The menus; keep it alive on the main thread.
@@ -147,6 +155,7 @@ pub struct Menus {
     line1: Retained<NSMenuItem>,
     line2: Retained<NSMenuItem>,
     start_stop: Retained<NSMenuItem>,
+    update: Retained<NSMenuItem>,
     images: [Option<Retained<NSImage>>; 3],
     shown: Status,
 }
@@ -212,11 +221,14 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
     // the state line stays enabled (it has no action) so its colour is not dimmed; the detail line is plain grey
     line2.setEnabled(false);
     let start_stop = targeted(mtm, &target, "Start Server", sel!(startStop:), "", none);
+    let update = targeted(mtm, &target, "", sel!(openUpdate:), "", none);
+    update.setHidden(true);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     for i in [
         line1.clone(),
         line2.clone(),
+        update.clone(),
         NSMenuItem::separatorItem(mtm),
         targeted(mtm, &target, "Open Chat Window", sel!(openChat:), "", none),
         start_stop.clone(),
@@ -239,6 +251,7 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
         line1,
         line2,
         start_stop,
+        update,
         images,
         shown: Status { kind: "-".into(), ..Default::default() },
     };
@@ -271,6 +284,8 @@ impl Menus {
         self.line2.setTitle(&NSString::from_str(&s.line2));
         self.line2.setHidden(s.line2.is_empty());
         self.start_stop.setTitle(&NSString::from_str(if s.connected { "Stop Server" } else { "Start Server" }));
+        self.update.setTitle(&NSString::from_str(&s.update));
+        self.update.setHidden(s.update.is_empty());
         self.shown = s.clone();
     }
 }

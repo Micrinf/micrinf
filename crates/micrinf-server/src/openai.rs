@@ -228,6 +228,10 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         Ok(m) => m,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
+    let think = match crate::server::think_of(&st, &v, &prepared, max_new, mask.is_some()) {
+        Ok(t) => t,
+        Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
     let stop: Vec<String> = match v.get("stop") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
@@ -237,12 +241,13 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     let include_usage =
         v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|u| u.as_bool()).unwrap_or(false);
     tracing::info!(
-        "req#{req_id} [openai] model={} stream={stream} msgs={} tools={} effort={} prompt={n_prompt} max_new={max_new} temp={}",
+        "req#{req_id} [openai] model={} stream={stream} msgs={} tools={} effort={} prompt={n_prompt} max_new={max_new} temp={}{}",
         v.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
         prepared.mapped.messages.len(),
         prepared.mapped.tools.len(),
         crate::server::effort_label(&prepared.mapped),
         sampling.temperature,
+        crate::server::think_label(&think),
     );
     let (tx, rx) = mpsc::unbounded_channel();
     // the app's chat (and other chat clients) are interactive; agents send tools
@@ -255,6 +260,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         max_new,
         sampling,
         mask,
+        think,
         events: tx,
         enqueued: Instant::now(),
     };

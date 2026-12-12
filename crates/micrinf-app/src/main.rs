@@ -86,6 +86,8 @@ struct App {
     menubar_only: AtomicBool,
     /// Connect > Apply: the last apply per app (for Undo)
     applied_files: Mutex<HashMap<String, apply::Applied>>,
+    /// a newer release found by the update check and not dismissed (`micrinf update-check`'s answer)
+    update: Mutex<Option<Value>>,
 }
 
 impl App {
@@ -142,7 +144,7 @@ impl App {
             "loading" => ("loading", "◌ Loading the model…".to_string()),
             "starting" | "checking" => ("loading", "◌ Starting the server…".to_string()),
             "stopping" => ("loading", "◌ Stopping the server…".to_string()),
-            "setup" => ("stopped", "○ No model yet · download it or choose its folder".to_string()),
+            "setup" => ("stopped", "○ No model yet · choose one to download".to_string()),
             "downloading" => ("loading", "◌ Downloading the model…".to_string()),
             "stopped" => ("stopped", "○ Server stopped".to_string()),
             _ => ("error", format!("✕ {}", st.get("error_title").and_then(|t| t.as_str()).unwrap_or("Error"))),
@@ -162,13 +164,34 @@ impl App {
                 bits.push(format!("last reply {rate}"));
             }
         }
+        let update = self.update.lock().unwrap().as_ref().and_then(|u| u["latest"].as_str().map(String::from));
         let s = menu::Status {
             kind: kind.into(),
             line1,
             line2: bits.join(" · "),
             connected: connected && state != "stopped",
+            update: update.map(|v| format!("Micrinf v{v} is available…")).unwrap_or_default(),
         };
         let _ = self.proxy.send_event(UserEvent::Tray(s));
+    }
+
+    /// The update check (`micrinf update-check`: a request at most once a day, see micrinf-models `update`): a newer
+    /// release that was not dismissed goes to the page (a notice with the upgrade steps) and the status item.
+    fn check_update(&self) {
+        let found = self.cli.as_deref().filter(|_| micrinf_models::update::enabled()).and_then(|cli| {
+            let out = std::process::Command::new(cli)
+                .arg("update-check")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+            let dismissed = settings::load().update_dismissed;
+            (v["newer"] == true && v["latest"].as_str() != Some(dismissed.as_str())).then_some(v)
+        });
+        *self.update.lock().unwrap() = found.clone();
+        self.emit(json!({"ev": "update", "update": found}));
+        self.update_tray();
     }
 
     fn stop_and_report(self: &Arc<Self>) {
@@ -320,6 +343,8 @@ impl App {
                 let levels = json!({"notice": chat::NOTICE_AT, "compact": chat::COMPACT_AT});
                 self.emit(json!({"ev": "settings", "effort": s.effort, "settings": s, "levels": levels}));
                 let may_start = !self.menubar_only.load(Ordering::SeqCst);
+                let update = self.update.lock().unwrap().clone();
+                self.emit(json!({"ev": "update", "update": update}));
                 std::thread::spawn(move || me.connect(may_start));
             }
             "get_settings" => self.send_settings(),
@@ -368,9 +393,9 @@ impl App {
             }
             "stop_server" => self.stop_and_report(),
             "download" => {
-                // the first run's download (no repo) is the default model
-                let repo = v["repo"].as_str().unwrap_or(daemon::MODELS[0].repo);
-                if let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) {
+                // only a model the user clicked, and only one that is published
+                let m = micrinf_models::by_repo(v["repo"].as_str().unwrap_or("")).filter(|m| m.available);
+                if let Some(m) = m {
                     std::thread::spawn(move || me.download(m));
                 }
             }
@@ -544,6 +569,13 @@ impl App {
                 if url.starts_with("https://") || url.starts_with("http://") {
                     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
                 }
+            }
+            "dismiss_update" => {
+                let version = v["version"].as_str().unwrap_or("").to_string();
+                settings::update(|s| s.update_dismissed = version);
+                *self.update.lock().unwrap() = None;
+                self.emit(json!({"ev": "update", "update": null}));
+                self.update_tray();
             }
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
             _ => {}
@@ -756,7 +788,7 @@ impl App {
     /// after the page asked).
     fn select_model(self: &Arc<Self>, repo: &str, restart: bool) {
         let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
-        // where it is: the folder in use when it is this model (e.g. the older ~/models/<name>), else ~/.micrinf/models
+        // where it is: the folder in use when it is this model (e.g. one picked by hand), else ~/.micrinf/models
         let current =
             settings::load().model_dir.filter(|d| !d.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
         let dir =
@@ -947,13 +979,17 @@ impl App {
         let ours = st.started_by_app;
         drop(st);
         self.emit(json!({"ev": "settings_saved", "ok": true, "settings": s, "restart": restart, "can_restart": can, "started_by_app": ours}));
+        // "Check for updates" turned on or off
+        let me = self.clone();
+        std::thread::spawn(move || me.check_update());
     }
 }
 
-/// The first-run panel: where the model goes, how big it is, the free space, and what is already there (resume).
+/// The first-run panel: the model choice (sizes, free space, what is already there to resume) and the model offered
+/// first (the recommended one, or a remembered one whose download is to resume). Nothing downloads before a click.
 fn setup_info() -> Value {
-    let dest = daemon::default_model_dir();
-    json!({"dest": dest, "size_bytes": daemon::MODELS[0].bytes, "free_bytes": daemon::free_bytes(&dest), "partial_bytes": daemon::dir_bytes(&dest)})
+    let suggest = micrinf_models::suggested(micrinf_models::remembered().as_deref());
+    json!({"models": daemon::model_choices(None), "suggest": suggest.repo})
 }
 
 /// The context choices of Settings for these settings' KV format and model (and a custom size as typed), from the
@@ -1034,6 +1070,7 @@ fn main() {
         download: Mutex::new(None),
         menubar_only: AtomicBool::new(menubar_only),
         applied_files: Mutex::new(HashMap::new()),
+        update: Mutex::new(None),
     });
     let window = WindowBuilder::new()
         .with_title("Micrinf")
@@ -1066,6 +1103,13 @@ fn main() {
                 }
             }
         }
+    });
+
+    // a newer release: checked now and every few hours (the CLI asks GitHub at most once a day)
+    let checker = app.clone();
+    std::thread::spawn(move || loop {
+        checker.check_update();
+        std::thread::sleep(Duration::from_secs(6 * 3600));
     });
 
     // menu bar only: quit a few seconds after the server is gone (unless the user opened the window meanwhile)
@@ -1137,6 +1181,11 @@ fn main() {
                 menu::Action::Connect => {
                     show(&window, target);
                     app.emit(json!({"ev": "open_settings", "section": "connect"}));
+                }
+                menu::Action::Update => {
+                    show(&window, target);
+                    let update = app.update.lock().unwrap().clone();
+                    app.emit(json!({"ev": "update", "update": update, "show": true}));
                 }
                 menu::Action::StartStop => {
                     if app.state.lock().unwrap().server.is_some() {

@@ -12,8 +12,8 @@ micrinf start                    # start the server in the background (loads the
 micrinf start -- --port 9000     # ... with serve options after --
 micrinf stop                     # stop it; returns once its memory is free (a new server can then pin its own)
 micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
-micrinf download                 # the model (about 42 GB, resumable)
-micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-4bit-Mac   # the optional 4-bit model (about 44 GB)
+micrinf download                 # the default model (3.8-bit, about 42 GB, resumable)
+micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac   # another model (see Models below)
 micrinf context 128K             # change the running server's context size, keeping the conversation
 micrinf context                  # current size and the memory of each size
 micrinf stats                    # usage statistics of a server started with `start -- --stats`
@@ -22,6 +22,22 @@ micrinf serve                    # the server in the foreground (Ctrl+C stops it
 
 In the chat, `/help` lists the commands: `/effort high` turns thinking on, `/compact` summarizes a long
 conversation, `/reset` starts a new one, `/save file.md` exports it. Ctrl+C stops a reply; press it twice to quit.
+
+## Models
+
+The first `micrinf`, `micrinf start` or `micrinf serve` without a model lists the published models and asks which one
+to download (Enter: the recommended 3.8-bit). The choice is remembered as `model_dir` in `~/.micrinf/app.json`, the
+same setting as the app's Settings › Model, and starts directly from then on; if that folder is gone, a fully
+downloaded model in `~/.micrinf/models` is used (and remembered) instead. Without a terminal (scripts, CI, a pipe)
+nothing is downloaded: the error lists the `micrinf download --repo` commands. `--model <dir>` or `$MICRINF_MODEL`
+overrides the choice.
+
+| Model | `micrinf download --repo` | Memory at 64K | On disk |
+|---|---|---|---|
+| 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | about 42 GB |
+| 5.2-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | about 47 GB |
+| 6-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac` | about 31 GB | about 51 GB |
+| 3-bit, 2.5-bit | coming soon (0.2.5 runs them) | about 18 / 15.5 GB | about 32 / 30 GB |
 
 ## Serve options
 
@@ -33,8 +49,9 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--max-context` | `65536` | Context size in tokens (see the table below). |
 | `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`. |
 | `--force-effort` | | One effort for every request. |
+| `--think-budget` | `low=2048,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
 | `--api-key` | | Require this key (`x-api-key` or `Authorization: Bearer`). |
-| `--model <dir>` | the downloaded model | Model directory (or `$MICRINF_MODEL`). |
+| `--model <dir>` | the chosen model | Model directory (or `$MICRINF_MODEL`; see [Models](#models)). |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | by mode | Server defaults when a request sets none. |
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). |
@@ -92,11 +109,12 @@ Everything lives in `~/.micrinf` (`$MICRINF_HOME` moves it):
 ~/.micrinf/models/       downloaded models
 ~/.micrinf/server.json   the running server (pid, url); removed when it stops
 ~/.micrinf/server.log    log of the background server
-~/.micrinf/app.json      the app's settings (model, context size, ...)
+~/.micrinf/app.json      the app's settings (the default model, context size, ...); the CLI reads the model too
 ~/.micrinf/claude-code.json   Claude Code settings written by the app
 ~/.micrinf/kvcache/      saved conversations (above)
 ~/.micrinf/longctx/      the attention cache of a conversation beyond memory, while it runs
 ~/.micrinf/cache/, stats/     derived files and usage statistics
+~/.micrinf/update-check.json  the last update check (time, latest version)
 ```
 
 ## Memory and context size
@@ -114,7 +132,7 @@ Memory used by the server (default 3.8-bit model, estimates):
 
 Contexts above 128K are experimental. The server refuses a context that does not fit and names the largest one that
 does. `micrinf context N` (or the app's Settings › Context size) changes it without a restart; the next restart uses
-`--max-context` or the app's setting again. The 4-bit model needs about 1.5 GB more.
+`--max-context` or the app's setting again. The other models shift these by the difference in their size.
 
 ## Contexts beyond memory (experimental)
 
@@ -136,9 +154,21 @@ does. `micrinf context N` (or the app's Settings › Context size) changes it wi
 - Approximate: each answer token attends to the best parts of the document that are in memory, not always to all of
   them (see the measured quality in the release notes); results can differ slightly from a Mac with enough memory.
 
+## Update check
+
+The app, the interactive chat and `micrinf start` look for a newer release at most once a day, in the background:
+one unauthenticated `GET https://api.github.com/repos/Micrinf/micrinf/releases/latest` with the headers
+`User-Agent: micrinf/<version>` and `Accept: application/vnd.github+json`, nothing else. The answer's version and
+release page are kept in `~/.micrinf/update-check.json`; a failure (offline, rate limit) waits for the next day. When
+a newer version exists the chat and `micrinf start` print one line, and the app shows a notice (dismissable per
+version) with `brew upgrade --cask micrinf` or the release page. Nothing is downloaded or installed. `micrinf serve`
+and `micrinf -p` never check. Off: the app's Settings › Updates (`check_updates: false` in app.json, read by the CLI
+too) or `MICRINF_NO_UPDATE_CHECK=1`.
+
 ## Troubleshooting
 
-- **"the model is not downloaded" or "incomplete":** run `micrinf download` (it resumes and completes the download).
+- **"no model is downloaded yet" or "incomplete":** run `micrinf` in a terminal and pick a model, or
+  `micrinf download --repo <repo>` (it resumes and completes a download).
 - **The server does not start:** read `~/.micrinf/server.log`. It needs an Apple M5 or later, 32 GB of memory and
   macOS 26; `--skip-checks` starts anyway.
 - **Out of memory:** use a smaller context (`micrinf context 64K`) or close other apps.

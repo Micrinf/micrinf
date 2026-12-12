@@ -38,7 +38,7 @@ pub struct ServeArgs {
     #[arg(long, default_value = "metal")]
     pub engine: String,
     /// Same as --engine fake
-    #[arg(long, alias = "fake-runner")]
+    #[arg(long)]
     pub fake: bool,
     /// MTP speculative decoding: draft tokens per cycle (0 = off; greedy output is identical either way)
     #[arg(long, default_value_t = micrinf_engine::engine::DEFAULT_MTP)]
@@ -95,7 +95,7 @@ pub struct ServeArgs {
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
     )]
-    #[arg(long, alias = "capacity", default_value_t = crate::model::MAX_CONTEXT_ARG)]
+    #[arg(long, default_value_t = crate::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
@@ -467,6 +467,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         force_sampling: a.force_sampling,
         script_penalty: a.script_penalty,
         repeat: a.repeat.get(),
+        think_budgets: a.repeat.think_budget,
         system_hint: !a.no_system_hint,
         max_context,
         default_max_tokens: a.default_max_tokens,
@@ -579,7 +580,7 @@ pub fn parse_script(s: &str) -> std::result::Result<f32, String> {
     crate::sampling::check_script_penalty(b)
 }
 
-/// The repetition guard's options (`serve`, `chat`).
+/// The repetition guard's options and the thinking budget (`serve`, `chat`).
 #[derive(Args, Debug, Clone)]
 pub struct RepeatArgs {
     /// DRY repetition penalty multiplier, 0..5 (0 = off): a token that would extend a repeat of more than
@@ -597,6 +598,12 @@ pub struct RepeatArgs {
     /// in a row, 2..100 (0 = off)
     #[arg(long, default_value_t = crate::sampling::REPEAT.loop_stop, value_parser = parse_loop_stop)]
     pub loop_stop: u32,
+    /// Reasoning tokens per effort before the reasoning is ended with Qwen's early-stop text ("Considering the limited
+    /// time, I have to give the solution based on the thinking directly now.") and the model answers; 0 = unlimited,
+    /// e.g. low=4096 or 0 (every effort). A request's thinking.budget_tokens (Anthropic) or thinking_budget (OpenAI)
+    /// takes precedence unless the server pins the effort; the budget leaves 256 tokens of max_tokens for the answer
+    #[arg(long, default_value_t = crate::sampling::THINK_BUDGETS, value_parser = parse_think_budget)]
+    pub think_budget: crate::sampling::ThinkBudgets,
 }
 
 impl RepeatArgs {
@@ -608,6 +615,11 @@ impl RepeatArgs {
             loop_stop: self.loop_stop,
         }
     }
+}
+
+/// `--think-budget`: `low=N,high=N,xhigh=N` (any of them; the others keep their defaults) or one N for every effort
+pub fn parse_think_budget(s: &str) -> std::result::Result<crate::sampling::ThinkBudgets, String> {
+    crate::sampling::THINK_BUDGETS.parse_over(s)
 }
 
 /// `--dry-multiplier`: a number in 0..=5

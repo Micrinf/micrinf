@@ -1,7 +1,6 @@
 //! The resident server as a background daemon: state file, start (detached), stop, status.
 //!
-//! State directory (`--state-dir`, `$MICRINF_STATE_DIR`, default the home directory `$MICRINF_HOME` or `~/.micrinf`;
-//! a server started in the former default `~/.cache/micrinf` is still found):
+//! State directory (`--state-dir`, `$MICRINF_STATE_DIR`, default the home directory `$MICRINF_HOME` or `~/.micrinf`):
 //!   * `server.json` - written by `serve` once it listens: pid, url, model, engine (0600: may hold the API key);
 //!     removed when it exits;
 //!   * `server.log`  - stdout / stderr of a daemon started in the background;
@@ -28,23 +27,15 @@ fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
-fn user_home() -> PathBuf {
-    env_dir("HOME").unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
 /// `$MICRINF_HOME`, else `~/.micrinf`.
 pub fn home_dir() -> PathBuf {
-    env_dir(brand::HOME_ENV).unwrap_or_else(|| user_home().join(brand::HOME_DIR_NAME))
+    micrinf_models::home()
 }
 
 /// The models directory (`micrinf download`, the default model): `<home>/models`. Linux: `$MICRINF_MODELS_DIR`
 /// overrides it (e.g. the model on a fast local disk, the binaries and settings in a home on a network drive).
 pub fn models_dir() -> PathBuf {
-    #[cfg(not(target_os = "macos"))]
-    if let Some(d) = env_dir(brand::MODELS_DIR_ENV) {
-        return d;
-    }
-    home_dir().join("models")
+    micrinf_models::models_dir()
 }
 
 /// `--state-dir`, else `$MICRINF_STATE_DIR`, else the home directory.
@@ -259,12 +250,7 @@ pub fn find_running(dir: &Path) -> Option<Running> {
     if let Some(url) = mode().url() {
         return find_env(url);
     }
-    find_in(dir).or_else(|| {
-        // the former default state directory, when the default is used
-        (dir == home_dir())
-            .then(|| user_home().join(".cache").join(brand::LEGACY_STATE_DIR_NAME))
-            .and_then(|d| find_in(&d))
-    })
+    find_in(dir)
 }
 
 fn find_in(dir: &Path) -> Option<Running> {
