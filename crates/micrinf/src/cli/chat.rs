@@ -293,7 +293,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             bail!("no server is running (start one with `{} start` or `{} serve`)", brand::CLI, brand::CLI);
         }
         if !one_shot {
-            let paths = model::resolve(a.model.as_deref())?;
+            let paths = super::choose::model(a.model.as_deref())?;
             let fake = a.serve_args.iter().any(|s| s == "--fake" || s == "--engine=fake");
             if !a.skip_checks && !fake {
                 // fail here, with the friendly message, rather than in the background
@@ -312,7 +312,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
         }
         // one-shot without a server: in-process
     }
-    let paths = model::resolve(a.model.as_deref())?;
+    let paths = super::choose::model(a.model.as_deref())?;
     let (tok, tpl) = load_assets(&paths)?;
     let max_context = model::resolve_context(
         a.max_context,

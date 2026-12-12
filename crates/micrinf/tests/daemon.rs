@@ -36,6 +36,10 @@ impl Env {
             // never open the real Micrinf.app from a test (see menubar_item_opens_with_start)
             .env("MICRINF_NO_MENUBAR", "1")
             .env("MICRINF_APP_SETTINGS", self.state.join("app.json"))
+            // models/ in the test's folder (never the user's), and no download can reach Hugging Face
+            .env("MICRINF_HOME", &self.state)
+            .env("HF_ENDPOINT", "http://127.0.0.1:9")
+            .env_remove("MICRINF_MODEL")
             // the memory checks see a 64 GB Mac whatever runs the test (CI runners have a few GB)
             .env("MICRINF_WORKING_SET", (48u64 << 30).to_string())
             .env_remove("MICRINF_APP")
@@ -215,22 +219,75 @@ fn one_shot_in_process_and_startup_checks() {
     assert!(!Path::new(&e.state.join("server.log")).exists(), "no daemon was started");
 }
 
-/// Without `--model` (and `$MICRINF_MODEL`), `start` uses the model chosen in the app (`model_dir` in its settings
-/// file); `--model` still wins.
+/// Without `--model` (and `$MICRINF_MODEL`), `start` uses the remembered model (`model_dir` in the app's settings
+/// file: the app's choice or the first run's); `--model` still wins.
 #[test]
 fn start_uses_the_app_model_choice() {
     let e = Env::new("appmodel");
     let model = common::model_dir();
     std::fs::write(e.state.join("app.json"), serde_json::json!({"model_dir": model}).to_string()).unwrap();
-    let o = e.cmd(&["start", "--", "--fake", "--port", "0"]).env_remove("MICRINF_MODEL").output().unwrap();
+    let o = e.run(&["start", "--", "--fake", "--port", "0"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let s = text(&e.run(&["status"]).stdout);
     assert!(s.contains(&format!("· {}", model.canonicalize().unwrap().display())), "{s}");
     assert!(e.run(&["stop"]).status.success());
-    // a folder that is gone: the default model again (not downloaded here: status says so)
+    // a folder that is gone and no model installed: status says how to download one
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model"}"#).unwrap();
-    let o = e.cmd(&["status"]).env_remove("MICRINF_MODEL").env("MICRINF_HOME", &e.state).output().unwrap();
-    assert!(text(&o.stdout).contains(micrinf_models::DEFAULT.name()), "{}", text(&o.stdout));
+    let s = text(&e.run(&["status"]).stdout);
+    assert!(s.contains("no model is downloaded yet") && s.contains(micrinf_server::brand::MODEL_REPO), "{s}");
+}
+
+/// The remembered folder is gone: a published model fully downloaded in `<home>/models` starts instead, with no
+/// question, and is remembered from then on.
+#[test]
+fn start_falls_back_to_an_installed_model() {
+    let e = Env::new("installed");
+    // an "installed" 6-bit model: the fixture's tokenizer and placeholders for the weights (the fake engine)
+    let m = micrinf_models::MODELS.iter().find(|m| m.label == "6-bit").unwrap_or(micrinf_models::DEFAULT);
+    let dir = e.state.join("models").join(m.name());
+    std::fs::create_dir_all(dir.join("d4p-rows4")).unwrap();
+    for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin"] {
+        std::fs::write(dir.join(f), b"x").unwrap();
+    }
+    copy_dir(&common::model_dir().join("tokenizer"), &dir.join("tokenizer"));
+    std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model", "port": 9999}"#).unwrap();
+    let o = e.run(&["start", "--", "--fake", "--port", "0"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let s = text(&e.run(&["status"]).stdout);
+    assert!(s.contains(&format!("· {}", dir.canonicalize().unwrap().display())), "{s}");
+    assert!(e.run(&["stop"]).status.success());
+    // remembered, the other settings kept
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.state.join("app.json")).unwrap()).unwrap();
+    assert_eq!(saved["model_dir"].as_str(), Some(dir.to_str().unwrap()));
+    assert_eq!(saved["port"], 9999);
+}
+
+/// No model at all and no terminal (a script, CI, a pipe): nothing is downloaded; the error lists the
+/// `micrinf download --repo` commands of the published models.
+#[test]
+fn no_model_without_a_terminal_downloads_nothing() {
+    let e = Env::new("nomodel");
+    for args in [&["-p", "hello"][..], &["start"], &["serve", "--port", "0"]] {
+        let o = e.run_stdin(args, "\n");
+        assert!(!o.status.success(), "{args:?}");
+        let err = text(&o.stderr);
+        assert!(err.contains("no model is downloaded yet"), "{args:?}: {err}");
+        assert!(err.contains(&format!("download --repo {}", micrinf_server::brand::MODEL_REPO)), "{err}");
+        assert!(!err.contains("Which one"), "no question without a terminal: {err}");
+    }
+    assert!(!e.state.join("models").exists(), "nothing was downloaded");
+    assert!(e.server_file().is_none());
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap().flatten() {
+        if f.file_type().unwrap().is_dir() {
+            copy_dir(&f.path(), &to.join(f.file_name()));
+        } else {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    }
 }
 
 /// `micrinf start` opens the app as a menu bar item (`--menubar-only --state-dir <dir>`) unless it runs already
