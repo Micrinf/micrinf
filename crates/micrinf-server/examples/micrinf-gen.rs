@@ -165,6 +165,8 @@ fn run_mtp(
     let hopts = HeadOpts { cap: e.capacity, max_rows: e.spec_chunk(), vocab_a: e.vocab_a, kv: e.kv };
     let mut head = MtpHead::new(&gpu, &o.weights_dir().join("mtp/mtp-int8.safetensors"), hopts, e.cfg.rope_theta)?;
     let mut cache = MtpCache::new(&gpu, e.capacity, e.kv)?;
+    // the head's attention reads the MTP K / V through the selected sequence's page table (as the backend sets it)
+    cache.pt = Some(e.page_table(0).clone());
     let eos = [e.cfg.eos as u32, 248046];
     let mut reference: Option<Vec<u32>> = None;
     for &k in ks {
