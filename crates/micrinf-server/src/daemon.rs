@@ -27,23 +27,15 @@ fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
-fn user_home() -> PathBuf {
-    env_dir("HOME").unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
 /// `$MICRINF_HOME`, else `~/.micrinf`.
 pub fn home_dir() -> PathBuf {
-    env_dir(brand::HOME_ENV).unwrap_or_else(|| user_home().join(brand::HOME_DIR_NAME))
+    micrinf_models::home()
 }
 
 /// The models directory (`micrinf download`, the default model): `<home>/models`. Linux: `$MICRINF_MODELS_DIR`
 /// overrides it (e.g. the model on a fast local disk, the binaries and settings in a home on a network drive).
 pub fn models_dir() -> PathBuf {
-    #[cfg(not(target_os = "macos"))]
-    if let Some(d) = env_dir(brand::MODELS_DIR_ENV) {
-        return d;
-    }
-    home_dir().join("models")
+    micrinf_models::models_dir()
 }
 
 /// `--state-dir`, else `$MICRINF_STATE_DIR`, else the home directory.

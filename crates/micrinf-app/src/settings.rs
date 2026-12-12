@@ -85,16 +85,10 @@ impl Default for Settings {
     }
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-/// `~/.micrinf/app.json` (or `$MICRINF_APP_SETTINGS`).
+/// `~/.micrinf/app.json` (`$MICRINF_HOME/app.json`, or `$MICRINF_APP_SETTINGS`); the CLI reads it too (the default
+/// model, `menubar_with_cli`).
 pub fn path() -> PathBuf {
-    match std::env::var_os("MICRINF_APP_SETTINGS").filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => home().join(".micrinf/app.json"),
-    }
+    micrinf_models::settings_path()
 }
 
 /// Unreadable or partly invalid files fall back to the defaults field by field.

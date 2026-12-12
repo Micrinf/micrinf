@@ -5,45 +5,17 @@
 pub const CLI: &str = "micrinf";
 /// Identifies this server in /engine/v1/status (clients check it before attaching to a port).
 pub const SERVER_ID: &str = "micrinf";
-/// Home directory under ~ (server.json, server.log, start.lock, `cache/`, `models/`); `$MICRINF_HOME` overrides it.
-pub const HOME_DIR_NAME: &str = ".micrinf";
-pub const HOME_ENV: &str = "MICRINF_HOME";
+/// The home directory (`~/.micrinf`: server.json, server.log, start.lock, `cache/`, `models/`, app.json) is overridden
+/// by this variable.
+pub const HOME_ENV: &str = micrinf_models::HOME_ENV;
 /// Linux: environment variable for the models directory (default `<home>/models`)
 #[cfg(not(target_os = "macos"))]
-pub const MODELS_DIR_ENV: &str = "MICRINF_MODELS_DIR";
+pub const MODELS_DIR_ENV: &str = micrinf_models::MODELS_DIR_ENV;
 /// Environment variable that overrides the state directory.
 pub const STATE_DIR_ENV: &str = "MICRINF_STATE_DIR";
-/// The model: its Hugging Face repository (`micrinf download`) and its directory under `<home>/models/`.
-#[cfg(target_os = "macos")]
-pub const MODEL_REPO: &str = "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac";
-#[cfg(target_os = "macos")]
-pub const MODEL_DIR_NAME: &str = "Qwen4-35B-A3B-Trellis-3.8bit-Mac";
-/// Linux (CUDA engine): the same 3.8-bit model, packaged for the CUDA engine
-#[cfg(not(target_os = "macos"))]
-pub const MODEL_REPO: &str = "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda";
-#[cfg(not(target_os = "macos"))]
-pub const MODEL_DIR_NAME: &str = "Qwen4-35B-A3B-Trellis-3.8bit-Cuda";
-/// The published models (`micrinf download --repo`, the app's model choice): repository and a short description.
-/// Same architecture and engine; the first is [`MODEL_REPO`].
-#[cfg(target_os = "macos")]
-pub const MODELS: &[(&str, &str)] = &[
-    (MODEL_REPO, "3.8-bit experts (default): about 42 GB on disk, about 22 GB of memory at 64K"),
-    ("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac", "3-bit experts: about 32 GB on disk, about 18 GB of memory at 64K"),
-    (
-        "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
-        "2.5-bit experts: about 30 GB on disk, about 15.5 GB of memory at 64K, the smallest",
-    ),
-    (
-        "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
-        "5.2-bit experts: about 47 GB on disk, about 27.5 GB of memory at 64K (48 GB Macs and up)",
-    ),
-    (
-        "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
-        "6-bit experts: about 51 GB on disk, about 31 GB of memory at 64K (48 GB Macs and up)",
-    ),
-];
-#[cfg(not(target_os = "macos"))]
-pub const MODELS: &[(&str, &str)] = &[(MODEL_REPO, "3.8-bit experts (default): about 43 GB on disk")];
+/// The default model's Hugging Face repository (its directory: `<home>/models/<name>`). The published models
+/// (`micrinf download --repo`, the model choices) are `micrinf_models::MODELS`.
+pub const MODEL_REPO: &str = micrinf_models::DEFAULT.repo;
 /// Words for the machine, its OS and its GPU API in memory messages ("this Mac", "macOS", "Metal" on the Mac)
 #[cfg(target_os = "macos")]
 pub const THIS_MACHINE: &str = "this Mac";

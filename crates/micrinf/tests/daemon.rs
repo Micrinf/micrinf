@@ -230,7 +230,7 @@ fn start_uses_the_app_model_choice() {
     // a folder that is gone: the default model again (not downloaded here: status says so)
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model"}"#).unwrap();
     let o = e.cmd(&["status"]).env_remove("MICRINF_MODEL").env("MICRINF_HOME", &e.state).output().unwrap();
-    assert!(text(&o.stdout).contains(micrinf_server::brand::MODEL_DIR_NAME), "{}", text(&o.stdout));
+    assert!(text(&o.stdout).contains(micrinf_models::DEFAULT.name()), "{}", text(&o.stdout));
 }
 
 /// `micrinf start` opens the app as a menu bar item (`--menubar-only --state-dir <dir>`) unless it runs already

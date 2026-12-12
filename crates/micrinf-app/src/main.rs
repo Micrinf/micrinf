@@ -952,7 +952,7 @@ impl App {
 
 /// The first-run panel: where the model goes, how big it is, the free space, and what is already there (resume).
 fn setup_info() -> Value {
-    let dest = daemon::default_model_dir();
+    let dest = micrinf_models::DEFAULT.dir();
     json!({"dest": dest, "size_bytes": daemon::MODELS[0].bytes, "free_bytes": daemon::free_bytes(&dest), "partial_bytes": daemon::dir_bytes(&dest)})
 }
 

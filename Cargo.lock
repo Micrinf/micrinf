@@ -2077,6 +2077,7 @@ dependencies = [
  "libc",
  "micrinf-engine-cuda",
  "micrinf-engine-metal",
+ "micrinf-models",
  "micrinf-server",
  "rand 0.10.4",
  "ratatui",
@@ -2092,6 +2093,7 @@ dependencies = [
 name = "micrinf-app"
 version = "0.2.4"
 dependencies = [
+ "micrinf-models",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -2122,6 +2124,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "micrinf-models"
+version = "0.2.4"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "micrinf-server"
 version = "0.2.4"
 dependencies = [
@@ -2134,6 +2143,7 @@ dependencies = [
  "llguidance",
  "micrinf-engine-cuda",
  "micrinf-engine-metal",
+ "micrinf-models",
  "minijinja",
  "minijinja-contrib",
  "objc2-foundation",

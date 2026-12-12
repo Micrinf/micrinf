@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 # No async runtime and no HTTP crate: the app only talks to 127.0.0.1 over plain HTTP/1.1 (src/http.rs).
 [dependencies]
+micrinf-models = { path = "../micrinf-models" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tao = { version = "0.34", default-features = false, features = ["rwh_06"] }

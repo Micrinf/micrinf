@@ -2,14 +2,15 @@
 //!
 //! A model directory is laid out like the Hugging Face upload (`hf download Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac
 //! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, `ngram-fp8/` + `ngram-tiers/` (or the
-//! trellis n-gram store `ngram-trellis/`, CUDA engine), `tokenizer/`, optional `mtp/`. By default it is `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac` (`micrinf
-//! download` puts it there); `--model <dir>` or the `MICRINF_MODEL` environment variable override it.
+//! trellis n-gram store `ngram-trellis/`, CUDA engine), `tokenizer/`, optional `mtp/`. `micrinf download` puts it in
+//! `<home>/models/<repository name>`. Which one starts: `--model <dir>`, else the `MICRINF_MODEL` environment
+//! variable, else the remembered default or an installed published model (`micrinf_models::start_dir`).
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
 /// Environment variable naming the model directory when `--model` is not given.
-pub const MODEL_ENV: &str = "MICRINF_MODEL";
+pub const MODEL_ENV: &str = micrinf_models::MODEL_ENV;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPaths {
@@ -26,35 +27,55 @@ impl ModelPaths {
     }
 }
 
-/// The default model directory: `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac`.
+/// The default model's directory: `<home>/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac`.
 pub fn default_dir() -> PathBuf {
-    crate::daemon::models_dir().join(crate::brand::MODEL_DIR_NAME)
+    micrinf_models::DEFAULT.dir()
 }
 
-/// Resolve `--model <dir>`, else `$MICRINF_MODEL`, else [`default_dir`].
-pub fn resolve(model: Option<&Path>) -> Result<ModelPaths> {
+/// `--model <dir>`, else `$MICRINF_MODEL`, else the remembered or an installed model; `None` when there is no model
+/// at all (the CLI then asks which one to download).
+pub fn find(model: Option<&Path>) -> Result<Option<ModelPaths>> {
     let env = std::env::var_os(MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
-    resolve_with(model, env.as_deref(), &default_dir())
+    find_with(model, env.as_deref(), micrinf_models::start_dir)
 }
 
-/// [`resolve`] with the environment value and the default passed in.
-pub fn resolve_with(model: Option<&Path>, env: Option<&Path>, default: &Path) -> Result<ModelPaths> {
-    let Some(model_dir) = model.or(env) else {
-        if !default.join("cpp-meta.txt").is_file() {
-            bail!(
-                "the model is not downloaded ({}): run `{} download` (or pass --model <dir> / set {MODEL_ENV}=<dir>)",
-                default.display(),
-                crate::brand::CLI
-            )
-        }
-        return Ok(ModelPaths { model_dir: default.canonicalize()? });
-    };
+/// [`find`] with the environment value and the default (`start`, asked only without the other two) passed in.
+pub fn find_with(
+    model: Option<&Path>,
+    env: Option<&Path>,
+    start: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<ModelPaths>> {
+    let Some(model_dir) = model.or(env).map(Path::to_path_buf).or_else(start) else { return Ok(None) };
     let model_dir =
         model_dir.canonicalize().with_context(|| format!("model directory {} does not exist", model_dir.display()))?;
     if !model_dir.is_dir() {
         bail!("{} is not a directory (--model expects the model directory)", model_dir.display());
     }
-    Ok(ModelPaths { model_dir })
+    Ok(Some(ModelPaths { model_dir }))
+}
+
+/// [`find`], or an error that says how to download a model.
+pub fn resolve(model: Option<&Path>) -> Result<ModelPaths> {
+    find(model)?.ok_or_else(|| anyhow::anyhow!(no_model()))
+}
+
+/// No model downloaded: the commands that download one.
+pub fn no_model() -> String {
+    let cli = crate::brand::CLI;
+    let mut s = format!(
+        "no model is downloaded yet ({}). Download one, then run this again:",
+        micrinf_models::models_dir().display()
+    );
+    let offered: Vec<_> = micrinf_models::by_bits().into_iter().filter(|m| m.available).collect();
+    let w = offered.iter().map(|m| m.repo.len()).max().unwrap_or(0);
+    for m in offered {
+        let rec = if m.is_default() { " (recommended)" } else { "" };
+        s += &format!("\n  {cli} download --repo {:w$}  # {}{rec}", m.repo, m.about());
+    }
+    s += &format!(
+        "\n(`{cli}` in a terminal asks which model to download; or pass --model <dir> / set {MODEL_ENV}=<dir>)"
+    );
+    s
 }
 
 /// Engine options for the model in `paths`: KV capacity, MTP drafts per cycle, derived files cached in
@@ -536,18 +557,21 @@ mod tests {
         assert!(r.errors.iter().any(|e| e.contains("ngram-trellis/resident.bin")), "{r:?}");
         std::fs::remove_dir_all(m.join("ngram-trellis")).unwrap();
 
-        // --model wins over the environment; the environment is used without --model
+        // --model wins over the environment; the environment is used without --model; the default without both
         let other = tmp.join("Other");
         std::fs::create_dir_all(&other).unwrap();
         let nope = tmp.join("nope");
-        let p = resolve_with(Some(&m), Some(&other), &nope).unwrap();
+        let never = || -> Option<PathBuf> { panic!("not asked when --model or the environment names one") };
+        let p = find_with(Some(&m), Some(&other), never).unwrap().unwrap();
         assert_eq!(p.model_dir, m.canonicalize().unwrap());
-        assert_eq!(resolve_with(None, Some(&other), &nope).unwrap().model_dir, other.canonicalize().unwrap());
-        // neither: the default directory, if the model is there
-        let e = resolve_with(None, None, &nope).unwrap_err().to_string();
-        assert!(e.contains("download") && e.contains("--model") && e.contains(MODEL_ENV), "{e}");
-        assert_eq!(resolve_with(None, None, &m).unwrap().model_dir, m.canonicalize().unwrap());
-        assert!(resolve_with(Some(&nope), None, &m).is_err());
+        assert_eq!(find_with(None, Some(&other), never).unwrap().unwrap().model_dir, other.canonicalize().unwrap());
+        assert_eq!(find_with(None, None, || Some(m.clone())).unwrap().unwrap().model_dir, m.canonicalize().unwrap());
+        assert_eq!(find_with(None, None, || None).unwrap(), None);
+        assert!(find_with(Some(&nope), None, || Some(m.clone())).is_err());
+        let e = no_model();
+        assert!(e.contains("download --repo") && e.contains("--model") && e.contains(MODEL_ENV), "{e}");
+        assert!(e.contains(&format!("{} ", micrinf_models::DEFAULT.repo)) && e.contains("(recommended)"), "{e}");
+        assert!(!e.contains("3bit-Mac ") && !e.contains("2.5bit-Mac "), "not offered yet: {e}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

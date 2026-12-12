@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/engine/metal", "crates/engine/cuda", "crates/micrinf-server", "crates/micrinf", "crates/micrinf-app"]
+members = ["crates/engine/metal", "crates/engine/cuda", "crates/micrinf-models", "crates/micrinf-server", "crates/micrinf", "crates/micrinf-app"]
 
 [workspace.package]
 edition = "2021"

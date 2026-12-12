@@ -16,6 +16,7 @@ micrinf-engine = { package = "micrinf-engine-metal", path = "../engine/metal" }
 micrinf-engine-cuda = { path = "../engine/cuda" }
 
 [dependencies]
+micrinf-models = { path = "../micrinf-models" }
 micrinf-server = { path = "../micrinf-server" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }

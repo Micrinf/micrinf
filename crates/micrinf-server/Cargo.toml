@@ -17,6 +17,7 @@ objc2-foundation = { workspace = true }
 micrinf-engine-cuda = { path = "../engine/cuda" }
 
 [dependencies]
+micrinf-models = { path = "../micrinf-models" }
 anyhow = "1.0.105"
 async-stream = "0.3.6"
 axum = "0.8.9"

@@ -1,0 +1,15 @@
+[package]
+name = "micrinf-models"
+description = "Micrinf: the published models and the choice of the model to start, shared by the CLI, the server and the Mac app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[lints]
+workspace = true
