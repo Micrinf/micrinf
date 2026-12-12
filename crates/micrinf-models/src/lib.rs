@@ -102,6 +102,15 @@ pub const MODELS: &[Model] = &[
         available: true,
     },
     Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda",
+        label: "2.5-bit",
+        memory_gb: 0.0,
+        note: ("the smallest", "가장 작음"),
+        bytes: 31_080_000_000,
+        experts: 9_999_989_248,
+        available: true,
+    },
+    Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda",
         label: "5.2-bit",
         memory_gb: 0.0,
@@ -340,7 +349,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(labels, ["2.5-bit", "3-bit", "3.8-bit", "5.2-bit", "6-bit"]);
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(labels, ["3.8-bit", "5.2-bit", "6-bit"]);
+        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit", "6-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
