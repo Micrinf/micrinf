@@ -26,11 +26,20 @@ done
 target=${CARGO_TARGET_DIR:-target}
 rel="$target/release"
 if [ "$build" = 1 ]; then
-  # no local paths in the shipped binaries: the cargo registry and this checkout are remapped in panic locations
+  # no local paths in the shipped binaries: the cargo registry, the toolchain (its standard library sources) and
+  # this checkout are remapped in panic locations and debug info
   cargo_home=${CARGO_HOME:-$HOME/.cargo}
-  RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$PWD=." \
+  sysroot=$(rustc --print sysroot)
+  RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rustc --remap-path-prefix=$PWD=." \
     cargo build --release -p micrinf-app -p micrinf
 fi
+# refuse to bundle binaries that still name this machine's home folder
+for b in micrinf-app micrinf; do
+  if [ -x "$rel/$b" ] && strings "$rel/$b" | grep -qF "$HOME/"; then
+    echo "$rel/$b contains paths under $HOME (built without the remapping? drop --no-build)" >&2
+    exit 1
+  fi
+done
 for b in micrinf-app micrinf; do
   [ -x "$rel/$b" ] || { echo "missing $rel/$b (build it, or drop --no-build)" >&2; exit 1; }
 done
