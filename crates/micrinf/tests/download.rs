@@ -174,13 +174,25 @@ fn download_resumes_verifies_and_skips() {
     assert_eq!((start["files"].as_u64(), start["have"].as_u64()), (Some(2), Some(100_000)));
     assert_eq!(events.last().unwrap()["event"], "done");
 
-    // everything: complete files are skipped (no request), the rest is fetched; the model checks then fail (a
-    // fixture, not the model), which is reported
+    // everything: complete LFS files (same SHA-256) are skipped (no request), small non-LFS files and the rest are
+    // fetched; the model checks then fail (a fixture, not the model), which is reported
     fx.log.lock().unwrap().clear();
     let (ok, events, _) = download(&base, &dir, &[], "secret");
-    assert_eq!(fx.log.lock().unwrap().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["tokenizer/tokenizer.json"]);
+    let mut got: Vec<String> = fx.log.lock().unwrap().iter().map(|l| l.0.clone()).collect();
+    got.sort();
+    assert_eq!(got, ["README.md", "tokenizer/tokenizer.json"]);
     assert_eq!(std::fs::read(dir.join("tokenizer/tokenizer.json")).unwrap(), b"{\"model\": {}}");
     assert!(!ok && events.last().unwrap()["message"].as_str().unwrap().contains("checks"), "{events:?}");
+
+    // a file of the same size from another version (an older index.npy, say) is replaced
+    let mut old = big.clone();
+    old[123] ^= 0xff;
+    std::fs::write(dir.join("d4p-rows4/experts.bin"), &old).unwrap();
+    fx.log.lock().unwrap().clear();
+    let (ok, _, err) = download(&base, &dir, &["--include", "d4p-rows4/"], "secret");
+    assert!(ok, "{err}");
+    assert_eq!(fx.log.lock().unwrap().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["d4p-rows4/experts.bin"]);
+    assert_eq!(std::fs::read(dir.join("d4p-rows4/experts.bin")).unwrap(), big);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

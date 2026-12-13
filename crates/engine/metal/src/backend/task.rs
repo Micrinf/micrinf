@@ -25,6 +25,7 @@ pub(super) fn start_task(
     let slot = e.selected();
     sq.tasks[slot] = None;
     if from == From::Snap {
+        sq.draft_clear(slot);
         match sq.snaps[slot].take() {
             Some(sn) => {
                 let r = if reserve(e, m, sn.e.pos + 1)? {
@@ -66,6 +67,8 @@ pub(super) fn start_task(
     stops.dedup_by_key(|c| c.0);
     // (no MTP on a long sequence: its verify pass reads the whole KV)
     let mtp = m.is_some() && mask.is_none() && e.long().is_none();
+    // (the same for the DFlash2 draft: constrained generations and long sequences decode plainly)
+    let dflash = sq.dflash.is_some() && mask.is_none() && e.long().is_none();
     if let Some(mt) = m.as_mut().filter(|_| mtp) {
         if mt.cache.offset != e.pos {
             // MTP rows out of step with live (e.g. a snapshot without MTP rows): restart the draft cache
@@ -86,6 +89,7 @@ pub(super) fn start_task(
         stops,
         rng: trng,
         mtp,
+        dflash,
         phase: Phase::Prefill,
         end: End {
             reason: EndReason::Length,
@@ -103,6 +107,12 @@ pub(super) fn start_task(
         t1: None,
         st: SpecStats::default(),
         last_row: None,
+        dfl_prof: Default::default(),
+        dfl_len: crate::dflash::DraftLen::new(sq.dflash.as_ref().map_or(1, |d| d.max)),
+        tree_acc: Default::default(),
+        lookup: None,
+        tree_depth: TREE_DEPTH0,
+        tree_stats: Default::default(),
         prof: (0, 0, 0.0, 0.0),
     });
     Ok(())
@@ -203,17 +213,18 @@ pub(super) fn finish(e: &mut Engine, t: &mut Task) -> End {
             end.decode_s = t.t1.map_or(0.0, |t1| t1.elapsed().as_secs_f64());
         }
     }
-    if t.mtp {
+    if t.mtp || t.dflash {
         end.mtp_cycles = t.st.cycles;
         end.mtp_drafted = t.st.drafted;
         end.mtp_accepted = t.st.accepted;
     }
     end.context = e.pos;
-    if t.mtp && end.mtp_cycles > 0 {
+    if (t.mtp || t.dflash) && end.mtp_cycles > 0 {
         eprintln!(
-            "sequence {}: {} MTP cycles, {} of {} drafts accepted ({:.2} tokens per cycle); {} run calls, {} units \
+            "sequence {}: {} {} cycles, {} of {} drafts accepted ({:.2} tokens per cycle); {} run calls, {} units \
              in {:.2} s ({:.1} ms each), select {:.1} ms",
             e.selected(),
+            if t.dflash { "DFlash2" } else { "MTP" },
             end.mtp_cycles,
             end.mtp_accepted,
             end.mtp_drafted,
@@ -223,6 +234,38 @@ pub(super) fn finish(e: &mut Engine, t: &mut Task) -> End {
             t.prof.3,
             1e3 * t.prof.3 / t.prof.1.max(1) as f64,
             1e3 * t.prof.2
+        );
+        // accepted drafts per cycle: count of cycles with 0, 1, 2, .. accepted
+        eprintln!("sequence {}: accepted drafts per cycle (0, 1, ..): {:?}", e.selected(), t.st.accept_hist);
+    }
+    if t.dflash && end.mtp_cycles > 0 {
+        let (c, p) = t.dfl_prof;
+        let ms = |x: f64| 1e3 * x / end.mtp_cycles as f64;
+        eprintln!(
+            "DFlash2 ms per cycle: {:.1} (verify + commit {:.1}, draft append {:.1}, forward {:.1}, candidates {:.1}, \
+             selector {:.1})",
+            ms(c),
+            ms(c - p.append - p.forward - p.cands - p.walk),
+            ms(p.append),
+            ms(p.forward),
+            ms(p.cands),
+            ms(p.walk)
+        );
+    }
+    if t.dflash && t.tree_stats.cycles > 0 {
+        let ts = &t.tree_stats;
+        let n = ts.cycles as f64;
+        eprintln!(
+            "DFlash2 trees: {} cycles, {:.2} rows, depth {:.2}, expected {:.2} / emitted {:.2} tokens per cycle, {:.1} % of \
+             the walks left the main chain; first position (trees with drafts): any child {:.3}, the selector's {:.3}",
+            ts.cycles,
+            ts.rows as f64 / n,
+            ts.depth as f64 / n,
+            ts.expected / n,
+            ts.emitted as f64 / n,
+            100.0 * ts.off as f64 / n,
+            ts.first as f64 / ts.with_kids.max(1) as f64,
+            ts.first_top as f64 / ts.with_kids.max(1) as f64
         );
     }
     end

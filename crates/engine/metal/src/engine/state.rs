@@ -35,7 +35,7 @@ impl Engine {
     /// Forgets a pending verify pass and the bus rows (after reset / restore).
     pub(super) fn clear_spec(&mut self) {
         if let Some(v) = self.vf.as_mut() {
-            v.clear();
+            v.clear(self.slot);
         }
         self.bus_src = verify::BusSrc::None;
     }

@@ -71,7 +71,10 @@ pub(super) struct Host<'a> {
 impl Engine {
     pub(crate) fn new_prefill(&self, rows: usize) -> Result<Pf> {
         let t = Instant::now();
-        let pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv, &self.codecs)?;
+        let mut pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv, &self.codecs)?;
+        if self.has_trellis_dense() || self.mtp_c8 {
+            pre.enable_c8(&self.gpu)?;
+        }
         let mut c = ChunkBuffers::new(&self.gpu, rows, self.capacity)?;
         if self.idx_stride > 0 {
             c = c.with_layer_idx(&self.gpu, self.layers.len())?;
@@ -84,7 +87,12 @@ impl Engine {
     }
 
     fn q<'a>(&'a self, l: &QLin) -> QW<'a> {
-        QW { w: [self.wa(l.w), self.wa(l.s), self.wa(l.b)], k: l.k, n: l.n }
+        match l.c8 {
+            Some(c) => {
+                QW { w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)], k: l.k, n: l.n, c8: Some(c.n0), one_x: c.one_x }
+            }
+            None => QW { w: [self.wa(l.w), self.wa(l.s), self.wa(l.b)], k: l.k, n: l.n, c8: None, one_x: false },
+        }
     }
     fn f<'a>(&'a self, l: &HLin) -> FW<'a> {
         FW { w: self.wa(l.w), k: l.k, n: l.n }
@@ -101,28 +109,7 @@ impl Engine {
     /// Embedding rows of `tokens` (fp16 bits [n, H]), read with parallel preads.
     fn read_embeddings(&self, tokens: &[u32]) -> Result<Vec<u16>> {
         let mut out = vec![0u16; tokens.len() * H];
-        // uncached 4 KB preads (~75 us each, latency-bound): up to 32 in flight
-        let nt = tokens.len().div_ceil(4).clamp(1, 32);
-        let per = tokens.len().div_ceil(nt);
-        let st = &self.st;
-        let errs: Vec<Result<()>> = std::thread::scope(|s| {
-            let hs: Vec<_> = out
-                .chunks_mut(per * H)
-                .zip(tokens.chunks(per))
-                .map(|(o, t)| {
-                    s.spawn(move || -> Result<()> {
-                        for (row, &tok) in o.chunks_mut(H).zip(t) {
-                            weights::read_embedding(st, tok as usize, H, row)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("embedding thread".into())))).collect()
-        });
-        for r in errs {
-            r?;
-        }
+        weights::read_embeddings(&self.st, tokens, H, &mut out)?;
         Ok(out)
     }
 
@@ -311,7 +298,18 @@ impl Engine {
             let host = Host { e, par: e.par };
             e.gpu.submit_concurrent(|enc: &Encoder| {
                 for i in lo..hi {
-                    pf.pre.encode_layer(enc, &host, i, s, pos, new_groups, &pf.c)?;
+                    match e.capture_slot(i) {
+                        None => pf.pre.encode_layer(enc, &host, i, s, pos, new_groups, &pf.c)?,
+                        Some(j) => {
+                            // DFlash2 target features: the layer's attention input rows (c.m after part 0)
+                            pf.pre.encode_layer_part(enc, &host, i, 0, s, pos, new_groups, &pf.c)?;
+                            enc.barrier();
+                            e.capture_rows(enc, Arg::from(&pf.c.m), j, s)?;
+                            for part in 1..4 {
+                                pf.pre.encode_layer_part(enc, &host, i, part, s, pos, new_groups, &pf.c)?;
+                            }
+                        }
+                    }
                 }
                 // the final mixer only feeds the lm_head of the last row: skipped unless this chunk ends the prompt
                 if fin && head {

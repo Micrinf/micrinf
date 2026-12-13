@@ -9,15 +9,8 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
+  <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><span id="spec" class="spec hidden"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
   <div class="tools">
-    <label class="dim" for="effort">effort</label>
-    <select id="effort" title="Thinking effort for this chat (New chat starts with the default from Settings)">
-      <option value="off">off</option>
-      <option value="low">low</option>
-      <option value="high">high</option>
-      <option value="xhigh">xhigh</option>
-    </select>
     <button id="histbtn" title="Saved chats">History</button>
     <button id="newchat" title="New chat (⌘N)">New chat</button>
     <button id="gear" class="icon" title="Settings (⌘,)" aria-label="Settings">⚙</button>
@@ -46,10 +39,24 @@
   <div id="queue" class="queue hidden"></div>
   <div id="notice" class="notice hidden"></div>
   <div id="ctxline" class="ctxline hidden"></div>
-  <div class="inputrow">
+  <div class="composer">
     <textarea id="input" rows="1" placeholder="Message Micrinf — Enter to send, Shift+Enter for a new line, ↑ for earlier messages" autofocus></textarea>
-    <button id="send" class="primary" title="Send (Enter)">Send</button>
-    <button id="stop" class="danger hidden" title="Stop the reply (⌘.)">Stop</button>
+    <div class="composer-bar">
+      <div class="composer-tools">
+        <label class="dim" for="effort" id="effort-label">effort</label>
+        <select id="effort" title="Thinking effort for this chat and the next ones (max thinking tokens in brackets)">
+          <option value="off">off</option>
+          <option value="low">low (2K)</option>
+          <option value="high">high (16K)</option>
+          <option value="xhigh">xhigh (32K)</option>
+          <option value="max">max (∞)</option>
+        </select>
+      </div>
+      <div class="composer-send">
+        <button id="send" class="primary" title="Send (Enter)">Send</button>
+        <button id="stop" class="danger hidden" title="Stop the reply (⌘.)">Stop</button>
+      </div>
+    </div>
   </div>
   <div class="statusbar">
     <span id="live"></span>
@@ -58,114 +65,165 @@
 </footer>
 
 <section id="settings" class="settings hidden" aria-label="Settings">
-  <div class="set-inner">
-    <h2>Settings</h2>
-    <div class="about dim" id="s-about"></div>
-
-    <h3>Server <span class="dim small">fields marked <span class="rtag">restart</span> apply when the server starts</span></h3>
-    <div class="row">
-      <label id="s-models-label">Model</label>
-      <div id="s-models" class="models"></div>
-    </div>
-    <div class="row" data-field="model_dir">
-      <label>Model folder <span class="rtag">restart</span></label>
-      <div class="ctl"><input id="s-model" type="text" spellcheck="false" placeholder="~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac">
-        <button data-pick="model_dir">Choose…</button></div>
-    </div>
-    <div class="row" data-field="max_context" id="s-ctx-row">
-      <label id="s-ctx-label">Context size</label>
-      <div id="s-ctx-opts" class="ctxopts"></div>
-      <div class="hint ctxstatus" id="s-ctx-status"></div>
-      <div class="hint" id="s-mem"></div>
-    </div>
-    <div class="row" data-field="kv_cache">
-      <label>KV cache <span class="rtag">restart</span></label>
-      <div class="ctl"><select id="s-kv"><option value="int8">int8 (half the context memory)</option><option value="f16">f16 (bit-exact reference)</option></select></div>
-    </div>
-    <div class="row" data-field="max_concurrency">
-      <label><span id="s-conc-label">Requests at once</span> <span class="rtag">restart</span></label>
-      <div class="ctl"><select id="s-conc"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>
-      <div class="hint" id="s-conc-hint"></div>
-    </div>
-    <div class="row" data-field="kv_tier">
-      <label><span id="s-tier-label">Beyond memory (SSD)</span> <span class="rtag">restart</span></label>
-      <div class="ctl"><label class="chk"><input id="s-tier" type="checkbox"> <span id="s-tier-text">Contexts larger than memory, with the KV on the SSD (experimental)</span></label></div>
-      <div class="hint" id="s-tier-hint"></div>
-    </div>
-    <div class="row" data-field="port">
-      <label>Port <span class="rtag">restart</span></label>
-      <div class="ctl"><input id="s-port" type="number" min="1024" max="65535" class="num"></div>
-      <div class="hint" id="s-port-hint"></div>
-    </div>
-    <div class="row" data-field="api_key">
-      <label>API key <span class="rtag">restart</span></label>
-      <div class="ctl"><input id="s-key" type="password" spellcheck="false" autocomplete="off" placeholder="none (no authentication)"></div>
-    </div>
-    <div class="row" data-field="on_quit">
-      <label>When quitting</label>
-      <div class="ctl"><select id="s-quit">
-        <option value="ask">Ask whether to stop the server</option>
-        <option value="keep">Keep the server running</option>
-        <option value="stop">Stop the server</option>
-      </select></div>
-      <div class="hint">Only for a server the app started; a server started elsewhere is always left running.</div>
-    </div>
-    <div class="row" data-field="menubar_with_cli">
-      <label>Menu bar</label>
-      <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> show the status item when the server is started in a terminal (<code>micrinf start</code>)</label></div>
-      <div class="hint">The app then runs as a menu bar item only (no window, no Dock icon) and quits a few seconds after the server stops. <code>micrinf start --no-menubar</code> skips it once.</div>
-    </div>
-
-    <div class="row" data-field="check_updates">
-      <label>Updates</label>
-      <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> check for a newer Micrinf once a day</label></div>
-      <div class="hint">One request to api.github.com (the Micrinf version, nothing else); a notice shows how to upgrade. Nothing is downloaded or installed. <code>MICRINF_NO_UPDATE_CHECK=1</code> also turns it off.</div>
-    </div>
-
-    <h3>Replies</h3>
-    <div class="row" data-field="effort">
-      <label>Default effort</label>
-      <div class="ctl"><select id="s-effort"><option value="off">off (recommended)</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></div>
-      <div class="hint">off: fastest; high/xhigh: more accurate for hard questions. Each chat starts with this and can switch in the top bar.</div>
-    </div>
-    <div class="row" data-field="sampling.mode">
-      <label>Sampling</label>
-      <div class="ctl">
-        <label class="check"><input type="radio" name="s-samp" value="auto"> auto (the model's defaults for the effort)</label>
-        <label class="check"><input type="radio" name="s-samp" value="manual"> manual</label>
+  <div class="set-inner" id="s-inner">
+    <div class="set-head">
+      <h2 id="s-title">Settings</h2>
+      <div class="seg" id="s-uilang" role="group" aria-labelledby="s-uilang-label">
+        <span id="s-uilang-label" class="seg-label">Language</span><span class="atag">applies now</span>
+        <button type="button" data-lang="ko" aria-pressed="false" lang="ko">한국어</button>
+        <button type="button" data-lang="en" aria-pressed="false" lang="en">English</button>
       </div>
     </div>
-    <div class="row sub" id="s-manual">
-      <div class="grid4">
-        <div data-field="sampling.temperature"><label>temperature</label><input id="s-temp" type="number" step="0.05" min="0" max="2" class="num"></div>
-        <div data-field="sampling.top_p"><label>top_p</label><input id="s-topp" type="number" step="0.01" min="0" max="1" class="num"></div>
-        <div data-field="sampling.top_k"><label>top_k</label><input id="s-topk" type="number" step="1" min="1" max="1000" class="num"></div>
-        <div data-field="sampling.presence_penalty"><label>presence_penalty</label><input id="s-pp" type="number" step="0.1" min="0" max="2" class="num"></div>
+
+    <div class="set-nav" id="s-nav">
+      <div class="tabs" id="s-tabs" role="tablist">
+        <button type="button" data-sec="sec-models" id="s-tab-models">Models</button>
+        <button type="button" data-sec="sec-server" id="s-tab-server">Server</button>
+        <button type="button" data-sec="sec-replies" id="s-tab-replies">Replies</button>
+        <button type="button" data-sec="sec-adv" id="s-tab-adv">Advanced</button>
+        <button type="button" data-sec="sec-connect" id="s-tab-connect">Connect other apps</button>
+        <button type="button" data-sec="sec-about" id="s-tab-about">About</button>
       </div>
+      <input id="s-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search settings…" aria-label="Search settings">
     </div>
-    <div class="row" data-field="max_tokens">
-      <label>Max reply tokens</label>
-      <div class="ctl"><input id="s-maxtok" type="number" min="1" step="1024" class="num"></div>
-    </div>
-    <div class="row" data-field="auto_compact">
-      <label id="s-auto-label">Auto-summarize (90%)</label>
-      <div class="ctl"><label class="check"><input id="s-auto" type="checkbox"> <span id="s-auto-text"></span></label></div>
-    </div>
+    <div class="legend dim" id="s-legend"><span class="rtag">restart</span> applies when the server restarts · <span class="atag">applies now</span> takes effect at once · the others: Save</div>
+    <div id="s-nomatch" class="nomatch dim hidden">No setting matches.</div>
 
-    <h3 id="s-connect-h">Connect other apps</h3>
-    <div class="hint dim" id="s-connect-hint"></div>
-    <div id="s-connect" class="connect"></div>
+    <section class="sec" id="sec-models">
+      <h3 id="s-sec-models">Models</h3>
+      <div class="row" data-field="models_dir" data-kw="models folder directory path 모델 폴더 경로 download 다운로드">
+        <label for="s-modelsdir"><span id="s-modelsdir-label">Models folder</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><input id="s-modelsdir" type="text" spellcheck="false" placeholder="~/.micrinf/models">
+          <button data-pick="models_dir" id="s-modelsdir-pick">Choose…</button></div>
+        <div class="hint" id="s-modelsdir-hint"></div>
+      </div>
+      <div class="row" data-field="model_dir" data-kw="model bits 3.8 3bit 모델 비트 download 다운로드">
+        <label><span id="s-models-label">Model</span> <span class="atag">applies now</span></label>
+        <div id="s-models" class="models"></div>
+      </div>
+      <div class="row" data-field="lang_mode" id="s-mode-row" data-kw="language mode korean global 언어 모드 한국어 어휘 vocabulary">
+        <label for="s-mode"><span id="s-mode-label">Language mode</span> <span class="atag">applies now</span></label>
+        <div class="ctl"><select id="s-mode"><option value="korean">korean</option><option value="global">global</option></select></div>
+        <div class="hint" id="s-mode-hint"></div>
+      </div>
+      <div class="row" data-field="max_context" id="s-ctx-row" data-kw="context size memory 64K 128K 256K 문맥 크기 메모리 토큰 tokens">
+        <label><span id="s-ctx-label">Context size</span> <span class="atag">applies now</span></label>
+        <div id="s-ctx-opts" class="ctxopts"></div>
+        <div class="hint ctxstatus" id="s-ctx-status"></div>
+        <div class="hint" id="s-mem"></div>
+      </div>
+    </section>
 
+    <section class="sec" id="sec-server">
+      <h3 id="s-sec-server">Server</h3>
+      <div id="s-stats" class="card status-card"></div>
+      <div class="row" data-field="speculate" data-kw="speculative decoding dflash2 mtp draft 추측 디코딩 드래프트 속도 speed">
+        <label for="s-spec"><span id="s-spec-label">Speculative decoding</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><select id="s-spec"><option value="auto">auto</option><option value="mtp">mtp</option><option value="off">off</option></select>
+          <span id="s-spec-now" class="spec-now"></span></div>
+        <div class="hint" id="s-spec-hint"></div>
+      </div>
+      <div class="row" data-field="on_quit" data-kw="quit exit stop server 종료 서버 정지">
+        <label for="s-quit" id="s-quit-label">When quitting</label>
+        <div class="ctl"><select id="s-quit">
+          <option value="ask">Ask whether to stop the server</option>
+          <option value="keep">Keep the server running</option>
+          <option value="stop">Stop the server</option>
+        </select></div>
+        <div class="hint" id="s-quit-hint"></div>
+      </div>
+      <div class="row" data-field="menubar_with_cli" data-kw="menu bar status item terminal micrinf start 메뉴 막대 터미널">
+        <label for="s-menubar" id="s-menubar-label">Menu bar</label>
+        <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> <span id="s-menubar-text">show the status item when the server is started in a terminal (<code>micrinf start</code>)</span></label></div>
+        <div class="hint" id="s-menubar-hint"></div>
+      </div>
+      <div class="row" data-field="check_updates" data-kw="updates version github 업데이트 새 버전">
+        <label for="s-updates" id="s-updates-label">Updates</label>
+        <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> <span id="s-updates-text">check for a newer Micrinf once a day</span></label></div>
+        <div class="hint" id="s-updates-hint"></div>
+      </div>
+    </section>
+
+    <section class="sec" id="sec-replies">
+      <h3 id="s-sec-replies">Replies</h3>
+      <div class="row" data-field="effort" data-kw="effort thinking reasoning 추론 강도 생각">
+        <label for="s-effort" id="s-effort-label">Default effort</label>
+        <div class="ctl"><select id="s-effort"><option value="off">off (recommended)</option><option value="low">low (2K)</option><option value="high">high (16K)</option><option value="xhigh">xhigh (32K)</option><option value="max">max (∞)</option></select></div>
+        <div class="hint" id="s-effort-hint"></div>
+      </div>
+      <div class="row" data-field="max_tokens" data-kw="max reply tokens length 최대 답변 토큰 길이">
+        <label for="s-maxtok" id="s-maxtok-label">Max reply tokens</label>
+        <div class="ctl"><input id="s-maxtok" type="number" min="1" step="1024" class="num"></div>
+      </div>
+      <div class="row" data-field="auto_compact" data-kw="auto summarize compact context 자동 요약 문맥">
+        <label for="s-auto" id="s-auto-label">Auto-summarize (90%)</label>
+        <div class="ctl"><label class="check"><input id="s-auto" type="checkbox"> <span id="s-auto-text"></span></label></div>
+      </div>
+    </section>
+
+    <details class="sec adv" id="sec-adv">
+      <summary><h3 id="s-sec-adv">Advanced</h3><span class="dim small" id="s-adv-sum"></span></summary>
+      <div class="row" data-field="kv_cache" data-kw="kv cache int8 f16 memory 캐시 메모리">
+        <label for="s-kv"><span id="s-kv-label">KV cache</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><select id="s-kv"><option value="int8">int8 (half the context memory)</option><option value="f16">f16 (bit-exact reference)</option></select></div>
+      </div>
+      <div class="row" data-field="max_concurrency" data-kw="concurrency requests at once parallel 동시 요청 병렬">
+        <label for="s-conc"><span id="s-conc-label">Requests at once</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><select id="s-conc"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>
+        <div class="hint" id="s-conc-hint"></div>
+      </div>
+      <div class="row" data-field="kv_tier" data-kw="ssd beyond memory disk 512K 1M 메모리 초과 디스크 experimental 실험">
+        <label for="s-tier"><span id="s-tier-label">Beyond memory (SSD)</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><label class="check"><input id="s-tier" type="checkbox"> <span id="s-tier-text">Contexts larger than memory, with the KV on the SSD (experimental)</span></label></div>
+        <div class="hint" id="s-tier-hint"></div>
+      </div>
+      <div class="row" data-field="port" data-kw="port network 포트 8484">
+        <label for="s-port"><span id="s-port-label">Port</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><input id="s-port" type="number" min="1024" max="65535" class="num"></div>
+        <div class="hint" id="s-port-hint"></div>
+      </div>
+      <div class="row" data-field="api_key" data-kw="api key authentication token password 인증 키 비밀번호">
+        <label for="s-key"><span id="s-key-label">API key</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><input id="s-key" type="password" spellcheck="false" autocomplete="off" placeholder="none (no authentication)"></div>
+      </div>
+      <div class="row" data-field="sampling.mode" data-kw="sampling manual temperature top_p top_k presence penalty 샘플링 직접 지정 온도">
+        <label id="s-samp-label">Sampling</label>
+        <div class="ctl">
+          <label class="check"><input type="radio" name="s-samp" value="auto"> <span id="s-samp-auto">auto (the model's defaults for the effort)</span></label>
+          <label class="check"><input type="radio" name="s-samp" value="manual"> <span id="s-samp-manual">manual</span></label>
+        </div>
+      </div>
+      <div class="row sub" id="s-manual">
+        <div class="grid4">
+          <div data-field="sampling.temperature"><label for="s-temp">temperature</label><input id="s-temp" type="number" step="0.05" min="0" max="2" class="num"></div>
+          <div data-field="sampling.top_p"><label for="s-topp">top_p</label><input id="s-topp" type="number" step="0.01" min="0" max="1" class="num"></div>
+          <div data-field="sampling.top_k"><label for="s-topk">top_k</label><input id="s-topk" type="number" step="1" min="1" max="1000" class="num"></div>
+          <div data-field="sampling.presence_penalty"><label for="s-pp">presence_penalty</label><input id="s-pp" type="number" step="0.1" min="0" max="2" class="num"></div>
+        </div>
+      </div>
+    </details>
+
+    <section class="sec" id="sec-connect">
+      <h3 id="s-connect-h">Connect other apps</h3>
+      <div class="hint dim" id="s-connect-hint"></div>
+      <div id="s-connect" class="connect"></div>
+    </section>
+
+    <section class="sec" id="sec-about">
+      <h3 id="s-sec-about">About</h3>
+      <div class="about dim" id="s-about"></div>
+    </section>
   </div>
-  <div id="s-stats" class="set-stats"></div>
   <div class="set-foot">
+    <span id="s-pending" class="pending" aria-live="polite"></span>
     <div id="s-msg" class="set-msg"></div>
-    <button id="s-cancel">Cancel</button>
+    <button id="s-revert">Revert</button>
+    <button id="s-cancel">Close</button>
     <button id="s-save" class="primary">Save</button>
   </div>
 </section>
 
-<div id="confirm" class="modal hidden">
+<div id="confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="c-title">
   <div class="dialog">
     <div id="c-title" class="dialog-title"></div>
     <div id="c-text" class="dialog-text"></div>
@@ -173,12 +231,12 @@
   </div>
 </div>
 
-<div id="modal" class="modal hidden">
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="q-title">
   <div class="dialog">
-    <div class="dialog-title">Stop the model server?</div>
-    <div class="dialog-text">Micrinf started the model server. Stopping it unloads the model and frees about 23 GB of
+    <div id="q-title" class="dialog-title">Stop the model server?</div>
+    <div id="q-text" class="dialog-text">Micrinf started the model server. Stopping it unloads the model and frees about 22 GB of
       memory. Keep it running if you also use the API (Claude Code, other apps) or want the next start to be instant.</div>
-    <label class="check remember"><input id="q-remember" type="checkbox"> Remember my choice (change it in Settings)</label>
+    <label class="check remember"><input id="q-remember" type="checkbox"> <span id="q-remember-text">Remember my choice (change it in Settings)</span></label>
     <div class="dialog-buttons">
       <button id="q-cancel">Cancel</button>
       <button id="q-keep">Keep running</button>

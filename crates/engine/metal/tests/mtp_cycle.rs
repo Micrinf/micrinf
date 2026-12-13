@@ -2,7 +2,8 @@
 //! token depends on a recurrent state (DeltaNet stand-in), the KV length, a PLE-like conv state and the n-gram context,
 //! all rolled back through src/mtp/rollback.rs; drafters with controlled acceptance.
 //! Checks: output == plain greedy decoding, accept counting, rollback of every state, MTP cache rows == base positions
-//! after each update, chained drafts at the right offsets and rewound.
+//! after each update, chained drafts at the right offsets and rewound; a block drafter (DFlash2-style: a whole block
+//! of drafts per update) with acceptance stopping at every position of the block.
 //! Run: cargo test --release --test mtp_cycle
 use micrinf_engine_metal::gpu::Result;
 use micrinf_engine_metal::mtp::cycle::{accept_len, generate, BusView, Drafter, SpecBase};
@@ -26,7 +27,9 @@ impl ToyState {
     }
     /// per-token values the "verify pass" produces
     fn rec_after(&self, tok: u32) -> u64 {
-        self.rec.wrapping_mul(6364136223846793005).wrapping_add(tok as u64 * 1442695040888963407 + 1)
+        self.rec
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add((tok as u64).wrapping_mul(1442695040888963407).wrapping_add(1))
     }
     fn ple_row(tok: u32, rec: u64) -> u64 {
         (tok as u64 * 3 + 1) ^ (rec >> 40)
@@ -93,7 +96,7 @@ impl MockBase {
             recs: vec![],
             ple_prev: vec![],
             ple_rows: vec![],
-            slots: StateSlots::new(5),
+            slots: StateSlots::new(9),
             last_rows: 0,
             verifies: 0,
         }
@@ -117,7 +120,7 @@ impl SpecBase for MockBase {
     }
     fn verify(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
         assert!(self.log.is_none(), "verify without commit");
-        assert!(ids.len() <= 4, "verify S <= 4");
+        assert!(ids.len() <= 8, "verify S <= 8 (a block verify pass)");
         self.log = Some(SpecLog::begin(self.st.kv.len(), &self.st.ctx, 0, ids));
         self.ple_prev = self.st.ple.clone();
         self.recs.clear();
@@ -364,5 +367,77 @@ fn ngram_and_ple_rollback_match_sequential() {
             s.consume(t);
         }
         assert_eq!(b.st, s, "keep {keep}");
+    }
+}
+
+/// A block drafter (as src/dflash): every update with a draft proposes a whole block of `block` drafts at once
+/// (the greedy continuation, the draft at depth `wrong_at(cycle)` replaced by a wrong token), handed out by
+/// `Drafter::drafts`; no chained steps.
+struct BlockDrafter {
+    first: u32,
+    rows: Vec<u32>,
+    eos_at: Option<usize>,
+    block: Vec<u32>,
+    block_size: usize,
+    cycle: usize,
+}
+
+impl Drafter<MockBase> for BlockDrafter {
+    fn update(&mut self, _base: &MockBase, next: &[u32], draft: bool) -> Result<Option<u32>> {
+        self.rows.extend_from_slice(next);
+        self.block.clear();
+        if !draft {
+            return Ok(None);
+        }
+        let mut s = ToyState::new();
+        s.consume(self.first);
+        for &t in &self.rows {
+            s.consume(t);
+        }
+        // the first wrong draft at depth cycle % (block + 1) (block: none wrong)
+        let wrong = self.cycle % (self.block_size + 1);
+        self.cycle += 1;
+        for j in 0..self.block_size {
+            let right = s.next(self.eos_at);
+            let d = if j == wrong { 1 + (right % (V as u32 - 1)) } else { right };
+            self.block.push(d);
+            s.consume(d);
+        }
+        Ok(Some(self.block[0]))
+    }
+    fn drafts(&mut self, first: u32, k: usize) -> Result<Vec<u32>> {
+        assert_eq!(self.block.first(), Some(&first));
+        Ok(self.block[..k.min(self.block.len())].to_vec())
+    }
+    fn chain(&mut self, _token: u32) -> Result<u32> {
+        panic!("a block drafter is never chained")
+    }
+    fn offset(&self) -> usize {
+        self.rows.len()
+    }
+    fn rewind(&mut self, _offset: usize) {}
+}
+
+#[test]
+fn block_drafts_equal_greedy_at_every_acceptance() {
+    for eos_at in [None, Some(40)] {
+        let p = prompt(11, 5);
+        let max_new = 70;
+        let want = greedy(&p, max_new, eos_at);
+        let mut base = MockBase::new(4, eos_at);
+        let mut dr = BlockDrafter { first: p[0], rows: vec![], eos_at, block: vec![], block_size: 7, cycle: 0 };
+        let (out, st) = generate(&mut base, &mut dr, &p, max_new, 7, |_| {}).unwrap();
+        assert_eq!(out, want, "eos_at {eos_at:?}");
+        // the state the base holds equals a sequential replay
+        let mut s = ToyState::new();
+        for &t in &base.st.kv {
+            s.consume(t);
+        }
+        assert_eq!(s, base.st);
+        if eos_at.is_none() {
+            // every acceptance length 0..=7 occurred (the bonus token follows each)
+            assert!(st.accept_hist.iter().all(|&n| n > 0), "{:?}", st.accept_hist);
+            assert_eq!(out.len(), max_new, "max_new reached inside a block");
+        }
     }
 }

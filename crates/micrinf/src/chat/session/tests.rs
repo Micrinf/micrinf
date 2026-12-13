@@ -80,6 +80,7 @@ impl Backend for Mock {
             prefill_s: 0.01,
             decode_s: 0.02,
             context: self.live.len(),
+            timing: None,
         })
     }
     fn save(&mut self, _: &str) -> anyhow::Result<()> {
@@ -212,7 +213,10 @@ fn tool_calls_length_and_commands() {
     assert!(md.contains("```tool_call\nBash {\n  \"command\": \"ls -la\"\n}\n```"));
     assert!(md.contains("<details><summary>Thinking"));
     assert!(md.contains("*[max tokens reached]*"));
-    assert!(h.s.stats_text().contains("all 3 turns"));
+    let st = h.s.stats_text();
+    assert!(st.contains("\nall: 3 turns | "), "{st}");
+    assert!(st.contains(" | Prefill ") && st.contains(" | Gen ") && st.contains("| reused "), "{st}");
+    println!("{st}");
 
     assert_eq!(command::execute(&mut h.s, command::Command::Reset, None), Outcome::Reset);
     assert!(h.s.messages.is_empty());

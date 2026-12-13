@@ -26,22 +26,49 @@ pub use micrinf_models::{
 
 /// The model choice (Settings, the first run): each published model, its folder, whether it can be downloaded now
 /// (`available`, else coming soon), whether it is downloaded (else how much of it is, and the free space), and which
-/// one `selected` (the folder the server starts with) is.
+/// one `selected` (the folder the server starts with) is; then the other model folders in the models folder (and the
+/// selected one when it is elsewhere), as `other` rows named after their folder (`repo` "dir:<path>").
 pub fn model_choices(selected: Option<&Path>) -> Value {
+    model_choices_in(&micrinf_models::models_dir(), selected)
+}
+
+/// [`model_choices`] for the models folder `models`.
+pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
     let chosen = selected.and_then(known_model);
-    MODELS
+    let mut rows: Vec<Value> = MODELS
         .iter()
         .map(|m| {
             let is = chosen.is_some_and(|c| c.repo == m.repo);
-            // the chosen folder may be elsewhere (a folder picked by hand)
-            let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| m.dir());
+            // the chosen folder may be elsewhere (a folder picked by hand); a folder in the models folder may be a
+            // symbolic link to the files elsewhere (it is used through the link)
+            let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| models.join(m.name()));
             let complete = has_model(&dir);
+            // the language modes: of the download (the table), and of the copy on this Mac (it may be older)
+            let heads: Vec<&str> = m.heads.iter().map(|h| h.as_str()).collect();
+            let modes: Vec<&str> = if complete {
+                micrinf_models::modes_in(&dir).iter().map(|h| h.as_str()).collect()
+            } else {
+                heads.clone()
+            };
             json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
-                   "available": m.available, "recommended": m.is_default(),
+                   "available": m.available, "recommended": m.is_default(), "heads": heads, "modes": modes,
                    "downloaded": complete, "partial_bytes": if complete { 0 } else { dir_bytes(&dir) },
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
-        .collect()
+        .collect();
+    let mut others = crate::settings::other_models(models);
+    if let Some(s) = selected.filter(|s| chosen.is_none() && has_model(s) && !others.iter().any(|o| o == s)) {
+        others.push(s.to_path_buf());
+    }
+    for dir in others {
+        let modes: Vec<&str> = micrinf_models::modes_in(&dir).iter().map(|h| h.as_str()).collect();
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        rows.push(json!({"repo": format!("dir:{}", dir.display()), "label": name, "other": true, "memory_gb": 0,
+                         "note": ["a model folder", "모델 폴더"], "size_bytes": dir_bytes(&dir), "dir": dir,
+                         "available": true, "recommended": false, "heads": modes, "modes": modes, "downloaded": true,
+                         "partial_bytes": 0, "free_bytes": null, "selected": selected == Some(dir.as_path())}));
+    }
+    Value::Array(rows)
 }
 
 /// The model a server runs, for the menu bar and the status line: the published model's label, else the folder name.
@@ -51,6 +78,13 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
         Some(m) => m.label.to_string(),
         None => p.file_name()?.to_string_lossy().into_owned(),
     })
+}
+
+/// The language mode of a server whose model offers both (`korean` / `global`), from its status; None for a model
+/// with one mode or an older server.
+pub fn mode_label(status: &Value) -> Option<&str> {
+    let modes = status.get("lang_modes").and_then(|m| m.as_array()).map_or(0, |m| m.len());
+    status.get("lang_mode").and_then(|m| m.as_str()).filter(|_| modes > 1)
 }
 
 /// The CLI's state directory (server.json, server.log): `$MICRINF_STATE_DIR`, else Micrinf's home.
@@ -137,6 +171,10 @@ pub struct Request {
     pub prompt_tokens: u64,
     /// prompt tokens read so far, those reused from the cache included
     pub read_tokens: u64,
+    /// prompt tokens to prefill (those reused from the cache excluded), cached tokens, and prefilled so far (the chat's live line)
+    pub prefill_tokens: u64,
+    pub cached_tokens: u64,
+    pub prefilled_tokens: u64,
     pub gen_tokens: u64,
     /// answer tokens per second since the previous status (`None` before a second look while answering)
     pub tok_s: Option<f64>,
@@ -180,6 +218,9 @@ pub fn active_requests(st: &Value, own_job: Option<u64>, rates: &mut Rates, now:
             priority: q.get("priority").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             prompt_tokens: n("prompt_tokens"),
             read_tokens: (n("reused_tokens") + n("prefilled_tokens")).min(n("prompt_tokens")),
+            prefill_tokens: n("prompt_tokens").saturating_sub(n("reused_tokens")),
+            cached_tokens: n("reused_tokens"),
+            prefilled_tokens: n("prefilled_tokens"),
             gen_tokens,
             tok_s,
         });
@@ -497,13 +538,22 @@ mod tests {
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
         // the chosen folder is shown where it is; the other model where the download would put it
-        let c = super::model_choices(Some(three));
+        let c = super::model_choices_in(Path::new("/nonexistent/models"), Some(three));
         assert_eq!((c[0]["selected"].as_bool(), c[1]["selected"].as_bool()), (Some(false), Some(true)));
         assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac"));
         assert_eq!(c[1]["downloaded"].as_bool(), Some(false));
         // 3.8-bit: recommended and offered; 3-bit: coming soon
         assert_eq!((c[0]["recommended"].as_bool(), c[0]["available"].as_bool()), (Some(true), Some(true)));
         assert_eq!((c[1]["recommended"].as_bool(), c[1]["available"].as_bool()), (Some(false), Some(false)));
+        // the language modes before the download: 3.8-bit has both heads; a model on this Mac: its files say
+        assert_eq!(c[0]["heads"], serde_json::json!(["korean", "global"]));
+        if c[0]["downloaded"] == false {
+            assert_eq!(c[0]["modes"], c[0]["heads"]);
+        } else {
+            // an older copy may have one head
+            assert_eq!(c[0]["modes"][0], "korean");
+        }
+        assert_eq!(c[1]["heads"], serde_json::json!(["korean"]));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));
         for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"] {
@@ -514,6 +564,47 @@ mod tests {
         std::fs::write(d.join("tokenizer/vocab.json.part"), b"x").unwrap();
         assert!(!super::has_model(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The models folder: a published model's folder may be a symbolic link to the files elsewhere (downloaded, used
+    /// through the link, nothing to download); another complete folder is listed by its name; a half folder is not.
+    #[test]
+    fn models_folder_with_a_link() {
+        use std::path::Path;
+        let root = std::env::temp_dir().join(format!("micrinf-app-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models = root.join("models");
+        let files = root.join("hf-download");
+        let fake = |d: &Path| {
+            for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"] {
+                std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+                std::fs::write(d.join(f), b"x").unwrap();
+            }
+        };
+        fake(&files);
+        fake(&models.join("my-model"));
+        std::fs::create_dir_all(models.join("half")).unwrap();
+        let link = models.join(super::MODELS[0].name());
+        std::os::unix::fs::symlink(&files, &link).unwrap();
+        let c = super::model_choices_in(&models, Some(&link));
+        let rows = c.as_array().unwrap();
+        assert_eq!(rows.len(), super::MODELS.len() + 1, "{c}");
+        assert_eq!(rows[0]["dir"].as_str(), Some(link.to_str().unwrap()));
+        assert_eq!((rows[0]["downloaded"].as_bool(), rows[0]["selected"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(rows[0]["partial_bytes"], 0);
+        let other = rows.last().unwrap();
+        assert_eq!((other["label"].as_str(), other["other"].as_bool()), (Some("my-model"), Some(true)));
+        assert_eq!(other["selected"].as_bool(), Some(false));
+        // the model to start from a models folder: the same name, else an installed one
+        assert_eq!(
+            crate::settings::model_in(&models, Some(&root.join("x").join(super::MODELS[0].name()))),
+            Some(link.clone())
+        );
+        assert_eq!(crate::settings::model_in(&models, Some(&link)), Some(link.clone()));
+        assert_eq!(crate::settings::model_in(&root.join("empty"), Some(&link)), None);
+        // the link is still there and the files behind it untouched
+        assert!(link.is_symlink() && files.join("d4p-rows4/experts.bin").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `/engine/v1/status` `sequences` (micrinf-server `engine::SeqStatus`) -> the active requests shown in
@@ -542,8 +633,8 @@ mod tests {
         assert_eq!((r[0].req_id, r[0].state, r[0].client, r[0].priority.as_str()), (7, "decode", "app", "interactive"));
         assert_eq!(r[0].tok_s, None, "no rate at the first look");
         assert_eq!(
-            (r[1].state, r[1].client, r[1].read_tokens, r[1].prompt_tokens),
-            ("prefill", "claude-code", 500, 1000)
+            (r[1].state, r[1].client, r[1].read_tokens, r[1].prompt_tokens, r[1].cached_tokens),
+            ("prefill", "claude-code", 500, 1000, 200)
         );
         assert_eq!((r[2].state, r[2].client), ("waiting", "zed"));
         // 2 s later: 50 more tokens

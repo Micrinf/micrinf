@@ -71,8 +71,8 @@ impl ChatTemplate {
         Ok(Self { env })
     }
 
-    /// Render like `render_messages` in the Python reference renderer: effort "off" -> enable_thinking=false, other efforts ->
-    /// reasoning_effort=<effort>, None -> template default ("high"). `tools` is only passed when non-empty.
+    /// Render like `render_messages` in the Python reference renderer: effort "off" -> enable_thinking=false, "max" ->
+    /// reasoning_effort=xhigh, other efforts -> reasoning_effort=<effort>, None -> template default ("high"). `tools` is only passed when non-empty.
     pub fn render(
         &self,
         messages: &serde_json::Value,
@@ -91,6 +91,10 @@ impl ChatTemplate {
         match effort {
             Some("off") => {
                 ctx.insert("enable_thinking", Value::from(false));
+            }
+            // max: xhigh without a thinking budget (the template knows xhigh, high, low and off)
+            Some("max") => {
+                ctx.insert("reasoning_effort", Value::from("xhigh"));
             }
             Some(e) => {
                 ctx.insert("reasoning_effort", Value::from(e));
@@ -118,6 +122,13 @@ pub const SYSTEM_HINTS: [&str; 2] = [
      Korean instead (e.g., 학: 배울 학).",
 ];
 
+/// The global mode's hint ([`SYSTEM_HINTS`] without what holds only for the head `a`: the global head outputs
+/// Hanja/Kanji and kana): the first message's sentence on English words in Korean answers. Not measured on its own.
+pub const GLOBAL_HINTS: [&str; 1] = [
+    "When answering in Korean, use natural Korean words instead of mixing English words into Korean sentences; proper \
+     nouns, code and widely used technical terms may stay in English.",
+];
+
 /// Whether a message value (plain or multi-part content) contains Hangul syllables or jamo.
 fn has_hangul(v: &serde_json::Value) -> bool {
     match v {
@@ -130,14 +141,15 @@ fn has_hangul(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Insert [`SYSTEM_HINTS`] into template messages as separate system messages, right after the leading system
-/// messages of the request (or at the front), if the conversation contains Hangul; otherwise leave them unchanged.
-pub fn add_system_hint(messages: &mut Vec<serde_json::Value>) {
-    if !messages.iter().any(has_hangul) {
+/// Insert `hints` ([`SYSTEM_HINTS`], [`GLOBAL_HINTS`]) into template messages as separate system messages, right after
+/// the leading system messages of the request (or at the front), if the conversation contains Hangul; otherwise leave
+/// them unchanged.
+pub fn add_system_hint(messages: &mut Vec<serde_json::Value>, hints: &[&str]) {
+    if hints.is_empty() || !messages.iter().any(has_hangul) {
         return;
     }
     let at = messages.iter().take_while(|m| m.get("role").and_then(|r| r.as_str()) == Some("system")).count();
-    for (k, h) in SYSTEM_HINTS.iter().enumerate() {
+    for (k, h) in hints.iter().enumerate() {
         messages.insert(at + k, serde_json::json!({"role": "system", "content": h}));
     }
 }
@@ -157,16 +169,31 @@ mod tests {
         use serde_json::json;
         let hint = |k: usize| json!({"role": "system", "content": SYSTEM_HINTS[k]});
         let mut m = vec![json!({"role": "user", "content": "안녕"})];
-        add_system_hint(&mut m);
+        add_system_hint(&mut m, &SYSTEM_HINTS);
         assert_eq!(m, vec![hint(0), hint(1), json!({"role": "user", "content": "안녕"})]);
         let sys = json!({"role": "system", "content": "Be brief."});
         let mut m = vec![sys.clone(), json!({"role": "user", "content": [{"type": "text", "text": "안녕"}]})];
-        add_system_hint(&mut m);
+        add_system_hint(&mut m, &SYSTEM_HINTS);
         assert_eq!(
             m,
             vec![sys, hint(0), hint(1), json!({"role": "user", "content": [{"type": "text", "text": "안녕"}]})]
         );
-        assert!(SYSTEM_HINTS.iter().all(|h| !h.contains("  ")), "line continuations must not leave double spaces");
+        assert!(
+            SYSTEM_HINTS.iter().chain(&GLOBAL_HINTS).all(|h| !h.contains("  ")),
+            "line continuations must not leave double spaces"
+        );
+        // the global mode's: the same sentence as in the first, nothing about Hanja / kana
+        assert!(SYSTEM_HINTS[0].contains(GLOBAL_HINTS[0]));
+        assert!(!GLOBAL_HINTS[0].contains("Hanja") && !GLOBAL_HINTS[0].contains("kana"));
+        let mut m = vec![json!({"role": "user", "content": "안녕"})];
+        add_system_hint(&mut m, &GLOBAL_HINTS);
+        assert_eq!(
+            m,
+            vec![json!({"role": "system", "content": GLOBAL_HINTS[0]}), json!({"role": "user", "content": "안녕"})]
+        );
+        let mut m = vec![json!({"role": "user", "content": "안녕"})];
+        add_system_hint(&mut m, &[]);
+        assert_eq!(m.len(), 1);
     }
 
     #[test]
@@ -174,7 +201,7 @@ mod tests {
         use serde_json::json;
         let m0 = vec![json!({"role": "system", "content": "Be brief."}), json!({"role": "user", "content": "hi"})];
         let mut m = m0.clone();
-        add_system_hint(&mut m);
+        add_system_hint(&mut m, &SYSTEM_HINTS);
         assert_eq!(m, m0);
     }
 }

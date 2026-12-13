@@ -31,6 +31,7 @@ use micrinf_server::client::RemoteEngine;
 use micrinf_server::engine::{CancelHandle, Engine, Job, WorkerEvent};
 use micrinf_server::parser::{OutputParser, ParseEvent};
 use micrinf_server::template::ChatTemplate;
+use micrinf_server::timing::{Meter, Timing};
 use micrinf_server::tokenizer::{is_eos, IncrementalDecoder, Tok};
 
 pub use micrinf_server::server::EFFORTS;
@@ -43,8 +44,8 @@ mod turn;
 
 pub use message::{Block, ChatMessage, Role};
 pub use stats::{
-    done_line, fmt_secs, fmt_tps, interrupted_line, live_line, phase_tps, stats_line, thinking_summary, turn_breakdown,
-    LiveTurn, TurnStats,
+    done_line, fmt_secs, fmt_tps, interrupted_line, live_line, phase_tps, stats_line, thinking_summary, totals_line,
+    turn_breakdown, LiveTurn, TurnStats,
 };
 use turn::*;
 
@@ -61,7 +62,7 @@ Summary of the earlier conversation:\n\n";
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionConfig {
     pub model_id: String,
-    /// xhigh | high | low | off
+    /// max | xhigh | high | low | off
     pub effort: String,
     pub system: Option<String>,
     /// sampling values set explicitly (`--temp`, `/temp`, ...); the others follow the effort's mode defaults
@@ -185,6 +186,25 @@ pub enum SessionEvent {
     },
 }
 
+/// The language mode of the model (`/mode`): the active one and the modes the model offers (`korean`; `global` too
+/// for a model with two output heads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeInfo {
+    pub active: micrinf_models::LangMode,
+    pub modes: &'static [micrinf_models::LangMode],
+}
+
+impl ModeInfo {
+    /// The model offers more than one mode.
+    pub fn choice(&self) -> bool {
+        self.modes.len() > 1
+    }
+}
+
+/// Builds the backend again in another language mode (`/mode`): a new session whose engine (in-process, or a
+/// restarted server) loads only that mode's head. The conversation stays in the session that switches.
+pub type Reload = Box<dyn FnMut(micrinf_models::LangMode) -> anyhow::Result<Session>>;
+
 /// The server a session is attached to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachInfo {
@@ -222,6 +242,14 @@ pub struct Session {
     pub history_stats: Vec<TurnStats>,
     /// tokens in the runner's live state as of the last turn (context meter)
     pub context_used: usize,
+    /// where `/effort`, `/thinking` and `/mode` are remembered (`crate::chat::prefs`; None: not saved)
+    pub prefs: Option<std::path::PathBuf>,
+    /// the language mode (None: not known, e.g. the CUDA engine)
+    pub mode: Option<ModeInfo>,
+    /// how `/mode` switches (None: it cannot here, e.g. a server started elsewhere)
+    pub reload: Option<Reload>,
+    /// the speculative decoding of the server (`dflash2`, `mtp` or `off`, from its status; None: not known)
+    pub speculate: Option<String>,
 }
 
 impl Session {
@@ -325,7 +353,66 @@ impl Session {
             last: None,
             history_stats: vec![],
             context_used: 0,
+            prefs: None,
+            mode: None,
+            reload: None,
+            speculate: None,
         }
+    }
+
+    /// `/mode`: load the model again with only the head of mode `m` (an in-process engine is stopped first: two
+    /// copies would not fit; an attached server is restarted by the reload). The conversation, settings and
+    /// statistics stay; the next turn prefills the conversation again. The choice is remembered on success.
+    pub fn switch_mode(&mut self, m: micrinf_models::LangMode) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("a reply is running; switch the mode when it is done".into());
+        }
+        let Some(mut reload) = self.reload.take() else {
+            return Err("the mode cannot be switched here".into());
+        };
+        if self.attached.is_none() {
+            self.shutdown(Duration::from_secs(60));
+        }
+        let r = reload(m);
+        self.reload = Some(reload);
+        match r {
+            Ok(new) => {
+                self.take_backend(new);
+                if let Some(p) = &self.prefs {
+                    crate::chat::prefs::update(p, |x| x.mode = Some(m));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                // the old engine is gone: stopped above, or its server stopped by the reload before it failed
+                let gone = match &self.client {
+                    Some(Client::Remote(r)) => r.status().is_err(),
+                    _ => true,
+                };
+                if gone {
+                    self.client = None;
+                    self.runner_state = RunnerState::Failed;
+                    self.runner_error = Some(e.clone());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Use `new`'s backend (engine or server, load state, mode) and keep this session's conversation.
+    fn take_backend(&mut self, mut new: Session) {
+        self.client = new.client.take();
+        self.worker = new.worker.take();
+        std::mem::swap(&mut self.status_rx, &mut new.status_rx);
+        self.runner_state = new.runner_state;
+        self.runner_error = new.runner_error.take();
+        self.can_cancel = new.can_cancel;
+        self.attached = new.attached.take();
+        self.load_started = new.load_started;
+        self.load_time = new.load_time;
+        self.mode = new.mode.take();
+        self.cfg.max_context = new.cfg.max_context;
     }
 
     /// Ctrl+C stops the running job (true), or only the display (the backend generates to the end).
@@ -405,6 +492,7 @@ impl Session {
             thinking_s,
             answer_s,
             decode_tps,
+            timing: t.meter.timing(now),
             interrupted_at: t.interrupted_at,
         })
     }

@@ -53,6 +53,10 @@ impl Engine {
     /// Builds lm4 on the GPU and writes it with a header to `path` (the model directory's [`lm4::FILE`]); returns
     /// whether the GPU-built copy is bit-identical to the lm4 the engine was using (loaded from a file or built).
     pub fn write_lm4_file(&mut self, path: &std::path::Path) -> Result<bool> {
+        if self.has_trellis_lm() {
+            // (lm4 is a placeholder then: the trellis stage-1 tensor replaces it, and there is no INT8 lm_head)
+            return Err(Error("the model's lm_head is trellis: it has no 4-bit copy (lm4) to write".into()));
+        }
         // SAFETY: GPU idle between steps
         let before: Vec<Vec<u8>> = self.lm4.iter().map(|b| unsafe { b.as_slice::<u8>() }.to_vec()).collect();
         self.build_lm4()?;
@@ -153,7 +157,8 @@ pub(super) fn plan_lm4(o: &EngineOpts, wd: &std::path::Path, lm4: &[Buffer; 3], 
 /// lm4 cache file (`cache_dir`/lm4-<size>-<mtime>.bin, keyed by dense-remote.safetensors); None without a cache dir.
 /// The output vocabulary ("vocabulary A") is whatever the dense file holds: `vocab_map` [V] (logits index -> token id)
 /// and lm_head [V, ...]. The lm_head GEMVs (kQmv / kMtpQmv, MLX qmv_fast) compute 4 rows per simdgroup without a tail,
-/// so V must be a multiple of 4; the block top-k kernels, the penalty bitmap and argmax take any V.
+/// so V must be a multiple of 4; the block top-k kernels need TOPK real rows in a partial last block; the penalty
+/// bitmap and argmax take any V.
 pub(crate) fn check_vocab_a(vocab_a: usize, lm_rows: usize) -> Result<()> {
     if vocab_a != lm_rows {
         return Err(Error(format!("vocab_map has {vocab_a} entries but lm_head has {lm_rows} rows")));
@@ -161,6 +166,14 @@ pub(crate) fn check_vocab_a(vocab_a: usize, lm_rows: usize) -> Result<()> {
     if vocab_a == 0 || !vocab_a.is_multiple_of(4) {
         return Err(Error(format!(
             "output vocabulary of {vocab_a} rows: must be a positive multiple of 4 (lm_head GEMV)"
+        )));
+    }
+    // the stage-1 top-k (kBlockTopkR / kPenTopk) takes TOPK candidates per block of BLOCK rows: a last block with
+    // fewer real rows would rank its padding among them
+    let tail = vocab_a % BLOCK;
+    if tail != 0 && tail < TOPK {
+        return Err(Error(format!(
+            "output vocabulary of {vocab_a} rows: its last block of {tail} rows is below {TOPK} (lm_head top-k)"
         )));
     }
     Ok(())
@@ -174,4 +187,21 @@ pub(super) fn lm4_cache_path(o: &EngineOpts, wd: &std::path::Path) -> Result<Opt
     let mt =
         md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
     Ok(Some(dir.join(format!("lm4-{}-{mt}.bin", md.len()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_vocabularies() {
+        // the model's heads: a (148,104 rows; last block 648) and full (248,320; last block 512)
+        assert!(check_vocab_a(148_104, 148_104).is_ok());
+        assert!(check_vocab_a(248_320, 248_320).is_ok());
+        assert!(check_vocab_a(4096, 4096).is_ok());
+        assert!(check_vocab_a(148_104, 148_100).is_err());
+        assert!(check_vocab_a(4098, 4098).is_err(), "not a multiple of 4");
+        assert!(check_vocab_a(4096 + 60, 4096 + 60).is_err(), "a last block of 60 rows");
+        assert!(check_vocab_a(4096 + 64, 4096 + 64).is_ok());
+    }
 }

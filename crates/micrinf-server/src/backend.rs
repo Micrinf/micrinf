@@ -76,6 +76,8 @@ pub struct End {
     pub decode_s: f64,
     /// tokens in live after the call
     pub context: usize,
+    /// the server's speed figures (set by the worker, `crate::timing`; None from a backend)
+    pub timing: Option<crate::timing::Timing>,
 }
 
 /// Result of `Backend::resize`.
@@ -541,6 +543,7 @@ fn end_of(e: micrinf_engine::backend::End) -> End {
         prefill_s: e.prefill_s,
         decode_s: e.decode_s,
         context: e.context,
+        timing: None,
     }
 }
 
@@ -612,6 +615,7 @@ fn cb_end(e: micrinf_engine_cuda::backend::End) -> End {
         prefill_s: e.prefill_s,
         decode_s: e.decode_s,
         context: e.context,
+        timing: None,
     }
 }
 

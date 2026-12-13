@@ -27,6 +27,10 @@ pub struct TurnStats {
     /// eos | length | error
     pub end: String,
     pub wall_s: f64,
+    /// the speed figures shown (`micrinf_server::timing`): the server's, else measured here
+    pub timing: Timing,
+    /// `timing` came from the server
+    pub server_timing: bool,
 }
 
 impl TurnStats {
@@ -54,32 +58,13 @@ pub fn phase_tps(tokens: usize, secs: f64, has_first: bool) -> Option<f64> {
 
 /// `9.3s`, `2m05s`
 pub fn fmt_secs(s: f64) -> String {
-    if s < 60.0 {
-        format!("{s:.1}s")
-    } else {
-        let s = s.round() as u64;
-        format!("{}m{:02}s", s / 60, s % 60)
-    }
+    micrinf_server::timing::fmt_secs(s)
 }
 
-/// The persistent line under a finished reply:
-/// `✓ 15.5s · thinking 318 tok (9.3s) + answer 96 tok (2.8s) · prefill 0.4s · 34.6 tok/s`.
-/// The overall tok/s is the runner's (generated / decode time), as in the status bar and `[stats]`.
+/// The persistent line under a finished reply (`micrinf_server::timing::done_line`):
+/// `15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/ 2048 cached) | Gen 34.6(~44.3) T/s (240 toks)`.
 pub fn done_line(s: &TurnStats) -> String {
-    let mut parts = vec![];
-    if s.thinking_tokens > 0 {
-        parts.push(format!("thinking {} tok ({})", s.thinking_tokens, fmt_secs(s.thinking_s)));
-    }
-    if s.answer_tokens() > 0 || s.thinking_tokens == 0 {
-        parts.push(format!("answer {} tok ({})", s.answer_tokens(), fmt_secs(s.answer_s)));
-    }
-    format!(
-        "✓ {} · {} · prefill {} · {} tok/s",
-        fmt_secs(s.wall_s),
-        parts.join(" + "),
-        fmt_secs(s.prefill_s),
-        fmt_tps(s.gen_tokens, s.decode_s, 1)
-    )
+    micrinf_server::timing::done_line(&s.timing)
 }
 
 /// `⏹ interrupted at 4.2s · 120 tok`
@@ -126,8 +111,10 @@ pub struct LiveTurn {
     pub thinking_s: f64,
     /// answer decode time so far
     pub answer_s: f64,
-    /// tokens/s of the current decode phase (thinking or answer), the number the live line shows
+    /// tokens/s of the current decode phase (thinking or answer)
     pub decode_tps: Option<f64>,
+    /// the speed figures so far (measured here: arrival times), the numbers the live line shows
+    pub timing: Timing,
     /// (seconds, tokens) at Ctrl+C
     pub interrupted_at: Option<(f64, usize)>,
 }
@@ -138,66 +125,36 @@ impl LiveTurn {
     }
 }
 
-/// The live line under the reply being generated:
-/// `⏳ reading prompt · 1.2s · 840/2048 tok`, `💭 thinking · 9.3s · 318 tok · 34.1 tok/s`,
-/// `✍ answering · 2.8s · 96 tok · 35.2 tok/s`, `⏹ interrupted at 4.2s · 120 tok`.
+/// The live line under the reply being generated: the finished line's fields as they become known
+/// (`micrinf_server::timing::live_line`), e.g. `1.2s | Prefill …`, `10.5s | Thinking 9.3 s | Prefill 412.8(~500.2)
+/// T/s (980 toks/ 2048 cached) | Gen 34.1(~40.8) T/s (318 toks)`; `⏹ interrupted at 4.2s · 120 tok`.
 pub fn live_line(l: &LiveTurn) -> String {
-    let tps = |t: Option<f64>| t.map(|t| format!(" · {t:.1} tok/s")).unwrap_or_default();
     if l.interrupted {
         return interrupted_line(l.interrupted_at);
     }
-    match l.phase {
-        Phase::Queued => format!("⏳ waiting for the model · {}", fmt_secs(l.elapsed)),
-        Phase::Prefill => {
-            let t = fmt_secs(l.prefill_elapsed.unwrap_or(0.0));
-            match l.progress {
-                Some((d, n)) => format!("⏳ reading prompt · {t} · {d}/{} tok", n.max(l.sent.unwrap_or(0))),
-                None => format!("⏳ reading prompt · {t}"),
-            }
-        }
-        Phase::Thinking => {
-            format!("💭 thinking · {} · {} tok{}", fmt_secs(l.thinking_s), l.thinking_tokens, tps(l.decode_tps))
-        }
-        Phase::Answering => {
-            format!("✍ answering · {} · {} tok{}", fmt_secs(l.answer_s), l.answer_tokens(), tps(l.decode_tps))
-        }
-    }
+    micrinf_server::timing::live_line(&l.timing, l.elapsed)
 }
 
-/// One /stats row: `thinking 318 tok 9.3s (34.1 tok/s) · answer 96 tok 2.8s (35.2 tok/s) · prefill 169 tok 0.41s ·
-/// 15.5s total · reused 20311 (live)`
+/// One /stats row: the reply's line, then the cache: `15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/
+/// 2048 cached) | Gen 34.6(~44.3) T/s (240 toks) | reused 2048 (live)`
 pub fn turn_breakdown(s: &TurnStats) -> String {
-    let tps = |t: Option<f64>| t.map(|t| format!("{t:.1}")).unwrap_or_else(|| "–".into());
     format!(
-        "thinking {} tok {} ({} tok/s) · answer {} tok {} ({} tok/s) · prefill {} tok {:.2}s · {} total · reused {} ({}){}",
-        s.thinking_tokens,
-        fmt_secs(s.thinking_s),
-        tps(s.thinking_tps()),
-        s.answer_tokens(),
-        fmt_secs(s.answer_s),
-        tps(s.answer_tps()),
-        s.sent,
-        s.prefill_s,
-        fmt_secs(s.wall_s),
+        "{} | reused {} ({}){}",
+        done_line(s),
         s.reused,
         s.base,
-        if s.end == "length" { " · max tokens" } else { "" }
+        if s.end == "length" { " | max tokens" } else { "" }
     )
 }
 
-/// `412 tok · prefill 169 tok 0.41s (412 tok/s) · decode 29.0 tok/s · reused 20311 (live) · ctx 20891`
+/// The last turn in /stats and the export: its row and the context, `... | reused 20311 (live) | ctx 20891`.
 pub fn stats_line(s: &TurnStats) -> String {
-    format!(
-        "{} tok{} · prefill {} tok {:.2}s ({} tok/s) · decode {:.2}s ({} tok/s) · reused {} ({}) · ctx {}",
-        s.gen_tokens,
-        if s.thinking_tokens > 0 { format!(" ({} thinking)", s.thinking_tokens) } else { String::new() },
-        s.sent,
-        s.prefill_s,
-        fmt_tps(s.sent, s.prefill_s, 0),
-        s.decode_s,
-        fmt_tps(s.gen_tokens, s.decode_s, 1),
-        s.reused,
-        s.base,
-        s.context
-    )
+    format!("{} | ctx {}", turn_breakdown(s), s.context)
+}
+
+/// The conversation's totals (`micrinf_server::timing::totals_line`): `12 turns | 3m05s | Thinking 1m10s | Prefill
+/// 980.2(~1290.5) T/s (24.1K toks/ 120.0K cached) | Gen 36.0(~45.2) T/s (5.2K toks)`.
+pub fn totals_line(turns: &[TurnStats]) -> String {
+    let t: Vec<Timing> = turns.iter().map(|x| x.timing.clone()).collect();
+    micrinf_server::timing::totals_line(&t)
 }

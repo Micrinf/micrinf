@@ -32,4 +32,5 @@ pub mod server;
 pub mod stats;
 pub mod structured;
 pub mod template;
+pub mod timing;
 pub mod tokenizer;

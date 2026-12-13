@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.3.0 - 2026-12-14
+
+The Mac version of the 3.8-bit model: new trellis formats for the experts and the dense tensors, and two output
+heads (korean / global). Speculative decoding with a DFlash 2 draft model and tree verification. A new speed line under
+each reply and more thinking options.
+
+### Mac
+
+- **New 3.8-bit Mac model: download it again.** The 3.8-bit model ([Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac),
+  updated in place) is now the Mac version: the experts, the dense tensors, the n-gram embedding and the lm_head are
+  trellis-coded in formats made for the Mac's GPU. 0.3.0 runs this model only; a 3.8-bit model downloaded with 0.2.x
+  must be downloaded again (the app's Settings › Model, or `micrinf download`). The 2.5-bit, 3-bit, 5.2-bit and 6-bit
+  models follow in the new format with later releases; models of the 0.2.x formats are not supported by 0.3.0.
+- **The output changes once:** the new model gives other greedy answers than the 0.2.x model did; with the same model
+  and version, greedy answers stay identical with and without speculative decoding.
+- **Language mode korean / global:** the 3.8-bit model has two output heads. `korean`: a vocabulary tuned for
+  Korean, English and code (148,104 tokens), slightly faster; `global`: all 248,320 tokens, ~3-5 % slower decode.
+  Only the chosen head is loaded. Until one is chosen, a Mac with a Korean language or region starts in `korean`,
+  others in `global`; the last choice is remembered (the app's settings; `/mode` in the chat). `micrinf --mode global`, `serve --mode` (alias `--lm-head a|full`), `/mode` in the
+  chat, Settings › Language mode in the app. In the global mode the built-in system hint keeps only the sentence
+  against unneeded English words in Korean answers.
+- **DFlash 2 speculative decoding, on by default:** a DFlash 2 block-diffusion draft model (Inco AI's
+  `incoai/Qwen4-35B-A3B-DFlash2`, included in the model's `dflash2/` folder) proposes several tokens per cycle, and
+  the model verifies a tree of up to 16 of them in one pass that branches where the draft is unsure. Greedy and
+  sampled requests both use it; greedy output is identical to plain decoding and sampled tokens follow exactly the
+  distribution of plain sampling. Without the draft the model's MTP head drafts, as before. `--speculate
+  auto|dflash2|mtp|off` (default `auto`), `--draft <dir>` for another draft, `--draft-tree N` (default 16); the app's
+  Settings › Speculative decoding; `micrinf status`, the chat's status bar and the app's top bar, status bar and Settings show which one runs. See
+  [docs/server.md](docs/server.md#speculative-decoding).
+  On an M5 MacBook Air (512-token greedy answers): about 68 / 64 / 75 tok/s in English / Korean / code with the
+  default DFlash 2 trees, against 56 / 55 / 56 with the MTP head.
+- **Speed line:** the line under a reply is now `15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/ 2048
+  cached) | Gen 34.6(~44.3) T/s (240 toks)` (total, thinking time, prompt speed average (~fastest chunk) and
+  prefilled/cached tokens, generation speed average (~fastest second) and tokens) for the whole reply, shown when the
+  reply ends (the status bar has the live figures meanwhile), measured by the server and also sent to clients
+  (`usage.micrinf`).
+- **Thinking options:** effort `off · low (2K) · high (16K) · xhigh (32K) · max (∞)` (`max`: no thinking budget); the
+  last effort is remembered; the thinking text shows as `auto`, `show` or `hide` (default `hide`: a one-line header;
+  Ctrl+T expands it), under the app's message box (bottom left, next to the effort) and in Settings, and with
+  `/thinking` in the chat.
+- **App: models folder.** Settings › Models folder (at the top) is the folder that holds the models (default
+  `~/.micrinf/models`; downloads go there and `micrinf download` uses it too); the model table below lists the models
+  in it, a folder there may be a symbolic link to the files elsewhere, and the language mode is its own row under the
+  table. An older setting that named a model folder becomes its parent folder. The update check is on unless turned
+  off.
+- **App: Settings page.** Korean / English display language (Settings, top right; applies at once). Section tabs
+  (Models, Server, Replies, Advanced, Connect other apps, About) and a search box; a bar at the bottom shows how many
+  changes are not saved yet (Save / Revert) and closing with unsaved changes asks first; fields that apply at once
+  (model, language mode, context size, language) are tagged, the ones that need a restart keep their tag; KV cache,
+  port, API key, requests at once, Beyond memory (SSD) and manual sampling are under a folded "Advanced"; long hints
+  are one line with "more"; "Current status" groups memory, context use (bar), thermal state and the requests in
+  flight (table). The chat's status bar no longer repeats ready / DFlash2 / language mode; the language mode (korean /
+  global) is shown in the top bar next to the model.
+
+### Fixes
+
+- `micrinf download` into a folder of an older version replaces every file that differs, also when its size is the
+  same (checked by SHA-256), and lists the files of the older version that are no longer needed. The model check
+  refuses an expert store whose parts come from two versions, with a hint to download again.
+- Conversations kept on disk across restarts (the persistent prefix cache) are restored only for the model that
+  computed them: after the model is downloaded again in place, the old model's conversations are dropped instead of
+  being reused.
+- The server keeps a model folder's path as given (a symbolic link is not resolved), so a link in the models folder
+  is shown and remembered under the model's name.
+- Speculative trees no longer fail with "context full" in the last cycles before the context limit.
+- Verify passes read the embedding table without re-reading its metadata (about 10 ms less per tree cycle).
+- The memory estimate counts the files the engine loads (the selected output head, the n-gram tier, the draft).
+- Malformed model files and request fields are errors instead of crashes or silently ignored options; a `null` field
+  of an OpenAI request no longer hides its default.
+- A thinking budget never exceeds the one asked for, and a pinned effort's budget applies when it equals the
+  request's.
+- App: one server restart at a time (shown as "stopping"); an invalid custom context size no longer stalls Settings;
+  no emphasis inside link URLs in answers; the live prefill speed no longer comes from the client's own timing.
+- A GPU synchronization fix in the fp16 GEMV kernels (same results).
+
+### Linux
+
+The server and download changes (speed line, thinking options, fixes) apply; the CUDA engine and its models are
+unchanged.
+
 ## 0.2.7 - 2026-12-12
 
 Linux only; the Mac app and engine are as in 0.2.6.

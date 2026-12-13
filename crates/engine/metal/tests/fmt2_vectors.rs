@@ -1,14 +1,16 @@
 //! The CPU reference decode of the trellis part codecs and records (src/codec.rs, store::TrellisMat::decode) and the
-//! INT8 embedding rows against the remote team's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
+//! INT8 embedding rows against the reference encoder's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
 //!
 //! * always: tests/data/fmt2_vectors_small.npz, the vectors' small arrays copied unchanged (in C order) from
-//!   fmt2_testvectors.npz: `seg_*` (random segments of all eight tail-biting rates with their states, mul1 and 3INST
-//!   values), `inst_*` (3INST edge states: inexact sums, round-half-even ties, extremes), `embed_*` (INT8 embedding
-//!   rows);
-//! * with MICRINF_FMT2_VECTORS=<path of fmt2_testvectors.npz> (9.4 MB, not in the repository) also the whole mul1
-//!   and 3INST codebooks (`cb_raw`, `cb_3inst`) and the whole records (`rec_<id>`, read as the mul1 id and as the
-//!   3INST id + 128 where the vectors list its rows; `rec7` read as format 6 in older vectors): every listed row bit
-//!   for bit.
+//!   fmt2_testvectors.npz and its extended draft: `seg_*` (random segments of all ten tail-biting rates with their
+//!   states; mul1, QTIP and C5 values at the rates 0..7, C8 values at 8 and 9), `inst_*` / `c5_*` (3INST edge states:
+//!   inexact sums, round-half-even ties, extremes), the constant tables, `embed_*` (INT8 embedding rows), `t8_*` (a
+//!   small C8 tensor, tests/c8_tensors.rs);
+//! * with MICRINF_FMT2_VECTORS=<path of fmt2_testvectors.npz or the extended draft> (not in the repository) also the
+//!   whole codebooks (`cb_raw`, `cb_3inst`, `cb_c5`, `cb_c8`) and the whole records (`rec_<id>`, read as the mul1 id
+//!   and as the 3INST id + 128 with the default rule, all-3INST and all-C5 where the vectors list its rows; the
+//!   extended records `rec_ext_<id>` with the extended table; `rec7` read as format 6 in older vectors): every listed
+//!   row bit for bit.
 //!
 //! The INT8 embedding (dense-remote.safetensors `model.embed_tokens` as U32 + F16 scales / biases): the vectors' 8 rows
 //! dequantized bit for bit (f32), and looked up through engine::weights::EmbedTable from a safetensors file holding
@@ -18,7 +20,7 @@
 use std::path::Path;
 
 use micrinf_engine_metal::{
-    codec::{Codebook, Codec, RATE_BITS},
+    codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
     engine::weights::{dequant_int8_row, EmbedTable},
     npy::{f16_to_f32, f32_to_f16, Npz},
     safetensors::SafeTensors,
@@ -29,31 +31,51 @@ fn small() -> Npz {
     Npz::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fmt2_vectors_small.npz")).unwrap()
 }
 
+/// The constant table `name` ([codes][4] u32) of the vectors.
+fn table(z: &Npz, name: &str) -> Vec<Inst3Consts> {
+    let (shape, t) = z.get::<u32>(name, "'<u4'").unwrap();
+    assert_eq!(shape[1], 4);
+    t.chunks(4).map(|k| Inst3Consts { mult: k[0], add: k[1], mask: k[2], xor: k[3] }).collect()
+}
+
 #[test]
 fn segments_all_rates() {
     let z = small();
+    let (c5, c8) = (Codebook::Inst3(Inst3Consts::C5), Codebook::Inst3(Inst3Consts::C8));
     for (c, &n) in RATE_BITS.iter().enumerate() {
         let (shape, words) = z.get::<u32>(&format!("seg_words_c{c}"), "'<u4'").unwrap();
         assert_eq!(shape, [4, n / 32]);
         let (_, states) = z.get::<u16>(&format!("seg_states_c{c}"), "'<u2'").unwrap();
-        let (_, mul1) = z.get::<u16>(&format!("seg_values_c{c}"), "'<f2'").unwrap();
-        let (_, inst3) = z.get::<u16>(&format!("seg_3inst_values_c{c}"), "'<f2'").unwrap();
-        let codec = Codec::tail(c, Codebook::Mul1);
-        // the 3INST value rule at every rate (the formats use it up to 3.5 bits only)
-        let codec3 = Codec { cb: Codebook::Inst3, ..codec };
-        for (si, seg) in words.chunks(n / 32).enumerate() {
-            let st = codec.states(seg);
-            for t in 0..128 {
-                assert_eq!(st[t], states[si * 128 + t] as u32, "rate {c} segment {si} state {t}");
-                assert_eq!(codec.value(st[t]), mul1[si * 128 + t], "rate {c} segment {si} value {t}");
-                assert_eq!(codec3.value(st[t]), inst3[si * 128 + t], "rate {c} segment {si} 3INST value {t}");
+        // values per codebook: mul1, QTIP and C5 at the rates 0..7, C8 at the rates 8 and 9
+        let mut cbs: Vec<(&str, Codebook)> = vec![];
+        if c < FMT2_CODES {
+            cbs.extend([("seg_values", Codebook::Mul1), ("seg_3inst_values", Codebook::QTIP), ("seg_c5_values", c5)]);
+        } else {
+            cbs.push(("seg_c8_values", c8));
+        }
+        for (name, cb) in cbs {
+            let (_, want) = z.get::<u16>(&format!("{name}_c{c}"), "'<f2'").unwrap();
+            let codec = Codec::tail(c, cb);
+            for (si, seg) in words.chunks(n / 32).enumerate() {
+                let st = codec.states(seg);
+                for t in 0..128 {
+                    assert_eq!(st[t], states[si * 128 + t] as u32, "rate {c} segment {si} state {t}");
+                    assert_eq!(codec.value(st[t]), want[si * 128 + t], "rate {c} segment {si} {name} {t}");
+                }
             }
         }
     }
-    let (_, s) = z.get::<u16>("inst_states", "'<u2'").unwrap();
-    let (_, want) = z.get::<u16>("inst_values", "'<f2'").unwrap();
-    let codec3 = Codec::tail(1, Codebook::Inst3);
-    assert_eq!(s.iter().map(|&s| codec3.value(s as u32)).collect::<Vec<_>>(), want, "3INST edge states");
+    for (prefix, k) in [("inst", Inst3Consts::QTIP), ("c5", Inst3Consts::C5)] {
+        let (_, s) = z.get::<u16>(&format!("{prefix}_states"), "'<u2'").unwrap();
+        let (_, m) = z.get::<u32>(&format!("{prefix}_m"), "'<u4'").unwrap();
+        let (_, want) = z.get::<u16>(&format!("{prefix}_values"), "'<f2'").unwrap();
+        let codec = Codec::tail(1, Codebook::Inst3(k));
+        assert_eq!(s.iter().map(|&s| k.m(s as u32)).collect::<Vec<_>>(), m, "{prefix} m");
+        assert_eq!(s.iter().map(|&s| codec.value(s as u32)).collect::<Vec<_>>(), want, "{prefix} edge states");
+    }
+    // the constant tables: C5 at the codes 0..7, C8 at 8 and 9
+    assert_eq!(table(&z, "inst3_table_c5"), [Inst3Consts::C5; 8]);
+    assert_eq!(table(&z, "inst3_table_ext"), [[Inst3Consts::C5; 8].as_slice(), &[Inst3Consts::C8; 2]].concat());
 }
 
 /// Rows `rows` of a decoded matrix as the reference computes them: f32(codebook value) * f32 row scale.
@@ -64,9 +86,10 @@ fn rows_f32(w: &[u16], scale: &[f32], cols: usize, rows: &[usize]) -> Vec<u32> {
 const GU_ROWS: [usize; 7] = [0, 1, 2, 3, 511, 512, 1023];
 const DN_ROWS: [usize; 5] = [0, 1, 2, 3, 2047];
 
-/// Decodes `rec` as format `id` and compares the reference rows `<name>_gate_up_rows` / `<name>_down_rows`.
-fn check_record(z: &Npz, rec: &[u8], id: i32, name: &str) {
-    let f = Format::of(id).unwrap();
+/// Decodes `rec` as format `id` of a store with the 3INST table `t` and compares the reference rows
+/// `<name>_gate_up_rows` / `<name>_down_rows`.
+fn check_record(z: &Npz, rec: &[u8], id: i32, t: &Inst3Table, name: &str) {
+    let f = Format::of_table(id, t).unwrap();
     assert_eq!(rec.len(), f.bytes(), "{name}: record size of format {id}");
     let (gu, dn) = f.layout().unwrap();
     let (gw, gs) = gu.decode(rec);
@@ -79,6 +102,15 @@ fn check_record(z: &Npz, rec: &[u8], id: i32, name: &str) {
     }
 }
 
+/// A store table: `max_rate_code` and the constants of the vectors' table `name`.
+fn store_table(z: &Npz, name: &str, max: usize) -> Inst3Table {
+    let mut t = Inst3Table { max_rate_code: Some(max), ..Inst3Table::DEFAULT };
+    for (c, k) in table(z, name).into_iter().enumerate() {
+        t.consts[c] = Some(k);
+    }
+    t
+}
+
 #[test]
 fn full_vectors() {
     let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else {
@@ -86,28 +118,54 @@ fn full_vectors() {
         return;
     };
     let z = Npz::open(Path::new(&path)).unwrap();
-    for (name, cb) in [("cb_raw", Codebook::Mul1), ("cb_3inst", Codebook::Inst3)] {
+    let names: Vec<String> = z.names().map(String::from).collect();
+    let has = |n: &str| names.iter().any(|m| m == n);
+    for (name, cb) in [
+        ("cb_raw", Codebook::Mul1),
+        ("cb_3inst", Codebook::QTIP),
+        ("cb_c5", Codebook::Inst3(Inst3Consts::C5)),
+        ("cb_c8", Codebook::Inst3(Inst3Consts::C8)),
+    ] {
+        if !has(name) {
+            continue;
+        }
         let (_, want) = z.get::<u16>(name, "'<f2'").unwrap();
         let codec = Codec::tail(1, cb);
         assert!((0..1u32 << 16).all(|s| codec.value(s) == want[s as usize]), "{name}");
     }
     let mut ids = Vec::new();
-    let names: Vec<String> = z.names().map(String::from).collect();
+    let default = Inst3Table::DEFAULT;
+    let all3i = Inst3Table { max_rate_code: Some(7), ..default };
+    let c5 = has("inst3_table_c5").then(|| store_table(&z, "inst3_table_c5", 7));
     for n in names.iter().filter(|n| n.starts_with("rec_") && n.matches('_').count() == 1) {
         let id: i32 = n[4..].parse().unwrap();
         let (_, rec) = z.get::<u8>(n, "'|u1'").unwrap();
-        check_record(&z, &rec, id, n);
+        check_record(&z, &rec, id, &default, n);
         ids.push(id);
-        // the same bytes as the 3INST id (rows `rec_<id + 128>_*`)
+        // the same bytes as the 3INST id (rows `rec_<id + 128>_*`): default rule, all 3INST, all C5
         let f = id + 128;
-        if names.iter().any(|m| *m == format!("rec_{f}_gate_up_rows")) {
-            check_record(&z, &rec, f, &format!("rec_{f}"));
-            ids.push(f);
+        let readings = [("", Some(default)), ("_all3i", Some(all3i)), ("_c5", c5)];
+        for (suffix, t) in readings {
+            let name = format!("rec_{f}{suffix}");
+            if let (Some(t), true) = (t, has(&format!("{name}_gate_up_rows"))) {
+                check_record(&z, &rec, f, &t, &name);
+                ids.push(f);
+            }
         }
     }
-    if names.iter().any(|n| n == "rec7") {
+    // extended ids (rate codes 8 / 9) with the extended table (C5, C8) and max rate code 9
+    if has("inst3_table_ext") {
+        let t = store_table(&z, "inst3_table_ext", 9);
+        for n in names.iter().filter(|n| n.starts_with("rec_ext_") && n.matches('_').count() == 2) {
+            let id: i32 = n[8..].parse().unwrap();
+            let (_, rec) = z.get::<u8>(n, "'|u1'").unwrap();
+            check_record(&z, &rec, id, &t, n);
+            ids.push(id);
+        }
+    }
+    if has("rec7") {
         let (_, rec7) = z.get::<u8>("rec7", "'|u1'").unwrap();
-        check_record(&z, &rec7, 6, "rec7_as6");
+        check_record(&z, &rec7, 6, &default, "rec7_as6");
         ids.push(6);
     }
     ids.sort();
@@ -182,4 +240,178 @@ fn embed_int8_rows() {
     );
     assert!(EmbedTable::locate(&SafeTensors::open(&path).unwrap(), h).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The C8 tensor vectors (`t8_*`): one 8 x 256 tensor in both layouts read through c8::C8Table from a safetensors file
+/// with the `fmt2_c8` table: the decoded weights W = (CB * scale) H diag(signs) (f64 here; the reference's f32 W
+/// rounding is matched to 1 ulp), the rotated mat-vec y = scale * CB x' (x' = H (signs * x)) and the embedding row
+/// lookup (rows1) of row 5; the table's checks (version, rate, constants, layout, listing).
+#[test]
+fn c8_tensor_vectors() {
+    use micrinf_engine_metal::c8::{self, C8Table, Layout, Tag};
+    let z = small();
+    let (s4, w4) = z.get::<u32>("t8_words_rows4", "'<u4'").unwrap();
+    let (s1, w1) = z.get::<u32>("t8_words_rows1", "'<u4'").unwrap();
+    let (_, sc) = z.get::<u32>("t8_scales", "'<f4'").unwrap();
+    let (_, sg) = z.get::<u8>("t8_signs", "'|i1'").unwrap();
+    let (_, x) = z.get::<u32>("t8_x", "'<f4'").unwrap();
+    let (_, wref) = z.get::<u32>("t8_W", "'<f4'").unwrap();
+    let (_, yref) = z.get::<u32>("t8_y", "'<f4'").unwrap();
+    let (_, r5) = z.get::<u32>("t8_row5", "'<f4'").unwrap();
+    let (rows, cols) = (8, 256);
+    assert_eq!((&s4[..], &s1[..]), (&[2, 32, 4, 2][..], &[8, 2, 32][..]));
+    let f = |v: &[u32]| v.iter().map(|&b| f32::from_bits(b)).collect::<Vec<f32>>();
+    let (sc, x, wref, yref, r5) = (f(&sc), f(&x), f(&wref), f(&yref), f(&r5));
+    let signs: Vec<i8> = sg.iter().map(|&b| b as i8).collect();
+    let u32b = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let f32b = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let dir = std::env::temp_dir().join(format!("micrinf-c8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c8 = "[293839371, 3955853116, 2684329983, 545596238]";
+    let write = |name: &str, meta: Option<String>, extra: bool| {
+        let path = dir.join(name);
+        let mut t: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("a.c8_words", "U32", s4.clone(), u32b(&w4)),
+            ("a.c8_scales", "F32", vec![rows], f32b(&sc)),
+            ("a.c8_signs", "I8", vec![cols], sg.clone()),
+            ("b.c8_words", "U32", s1.clone(), u32b(&w1)),
+            ("b.c8_scales", "F32", vec![rows], f32b(&sc)),
+            ("b.c8_signs", "I8", vec![cols], sg.clone()),
+        ];
+        if extra {
+            t.push(("c.c8_words", "U32", s1.clone(), u32b(&w1)));
+        }
+        write_safetensors_meta(&path, &t, meta.as_deref());
+        SafeTensors::open(&path).unwrap()
+    };
+    let meta = |version: u32, rate: u32, consts: &str, la: &str| {
+        let t = format!(
+            r#"{{"version": {version}, "consts": {consts}, "segment": 128, "tail_biting": true, "tensors": {{"a.c8": {{"rate_bits": {rate}, "layout": "{la}"}}, "b.c8": {{"rate_bits": 1024, "layout": "rows1"}}}}}}"#
+        );
+        Some(t)
+    };
+    let st = write("ok.safetensors", meta(2, 1024, c8, "rows4"), false);
+    let table = C8Table::parse(&st).unwrap().unwrap();
+    let (ta, tb) = (table.get("a", Tag::C8).unwrap(), table.get("b", Tag::C8).unwrap());
+    assert_eq!((ta.layout, tb.layout, ta.rows, ta.cols), (Layout::Rows4, Layout::Rows1, rows, cols));
+    // decoded weights: (value * scale) H diag(signs), in f64 against the reference's f32 W
+    let mut ys = Vec::new();
+    for (t, words) in [(ta, &w4), (tb, &w1)] {
+        let mut y = vec![0f64; rows];
+        for r in 0..rows {
+            let v = t.row_values(words, r);
+            let q: Vec<f64> = v.iter().map(|&h| f16_to_f32(h) as f64 * sc[r] as f64).collect();
+            for c in 0..cols {
+                let wv: f64 =
+                    (0..cols).map(|k| if (k & c).count_ones() % 2 == 0 { q[k] } else { -q[k] } * signs[c] as f64).sum();
+                assert_eq!(wv as f32, wref[r * cols + c], "{:?} W[{r}][{c}]", t.layout);
+            }
+            // the engine order: x' = H (signs * x) (here f64 of the f32 x), then scale * sum value * x'
+            let mut xr: Vec<f64> = x.iter().zip(&signs).map(|(&v, &s)| v as f64 * s as f64).collect();
+            let mut len = 1;
+            while len < cols {
+                for i in (0..cols).step_by(2 * len) {
+                    for j in i..i + len {
+                        let (a, b) = (xr[j], xr[j + len]);
+                        (xr[j], xr[j + len]) = (a + b, a - b);
+                    }
+                }
+                len *= 2;
+            }
+            y[r] = sc[r] as f64 * v.iter().zip(&xr).map(|(&h, &x)| f16_to_f32(h) as f64 * x).sum::<f64>();
+        }
+        ys.push(y);
+    }
+    assert_eq!(ys[0], ys[1], "both layouts decode the same tensor");
+    for r in 0..rows {
+        assert!((ys[0][r] - yref[r] as f64).abs() <= 1e-6 * yref[r].abs() as f64, "y[{r}] {} vs {}", ys[0][r], yref[r]);
+    }
+    // the engine's f32 rotation of the fp16-rounded input (c8::rotate) stays within fp16 rounding of x
+    let xr = c8::rotate(&x.iter().map(|&v| f32_to_f16(v)).collect::<Vec<_>>(), &signs);
+    let mut x64 = x.iter().zip(&signs).map(|(&v, &s)| v * s as f32).collect::<Vec<f32>>();
+    c8::fwht(&mut x64);
+    assert!(xr.iter().zip(&x64).all(|(a, b)| (a - b).abs() <= 1e-3 * 16.0), "rotation");
+    // embedding row 5 (rows1): signs * H (value * scale), f32 then fp16
+    let mut e = vec![0u16; cols];
+    let wr5 = &w1[5 * 2 * 32..6 * 2 * 32];
+    c8::embed_row(&tb.row_values(wr5, 0), sc[5], &signs, &mut e);
+    for c in 0..cols {
+        assert_eq!(e[c], f32_to_f16(r5[c]), "row 5 col {c}");
+    }
+    // refused tables: other version, rate, constants, layout; a tensor not listed; no table
+    let c5 = "[936265119, 888060807, 2415894527, 820322888]";
+    for (name, m, what) in [
+        ("v3", meta(3, 1024, c8, "rows4"), "version 3"),
+        ("r896", meta(2, 896, c8, "rows4"), "896 bits"),
+        ("c5", meta(2, 1024, c5, "rows4"), "constants"),
+        ("lay", meta(2, 1024, c8, "rows2"), "layout"),
+    ] {
+        let e = C8Table::parse(&write(&format!("{name}.safetensors"), m, false)).unwrap_err().0;
+        assert!(e.contains(what), "{name}: {e}");
+    }
+    let e = C8Table::parse(&write("extra.safetensors", meta(2, 1024, c8, "rows4"), true)).unwrap_err().0;
+    assert!(e.contains("c.c8_words is not listed"), "{e}");
+    let e = C8Table::parse(&write("none.safetensors", None, false)).unwrap_err().0;
+    assert!(e.contains("without the fmt2_c8 table"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`write_safetensors`] with a `__metadata__` entry `fmt2_c8` = `meta` (a JSON string).
+fn write_safetensors_meta(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)], meta: Option<&str>) {
+    let (mut hdr, mut data) = (Vec::new(), Vec::new());
+    if let Some(m) = meta {
+        hdr.push(format!(r#""__metadata__":{{"fmt2_c8":"{}"}}"#, m.replace('"', "\\\"")));
+    }
+    for (n, d, shape, b) in tensors {
+        let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+        hdr.push(format!(
+            r#""{n}":{{"dtype":"{d}","shape":[{}],"data_offsets":[{},{}]}}"#,
+            sh.join(","),
+            data.len(),
+            data.len() + b.len()
+        ));
+        data.extend_from_slice(b);
+    }
+    let hdr = format!("{{{}}}", hdr.join(","));
+    let mut f = (hdr.len() as u64).to_le_bytes().to_vec();
+    f.extend_from_slice(hdr.as_bytes());
+    f.extend_from_slice(&data);
+    std::fs::write(path, f).unwrap();
+}
+
+/// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; MICRINF_FMT2_VECTORS = the extended draft
+/// with `ng_records`): engine decode (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
+#[test]
+fn ngram_c8_vectors() {
+    use micrinf_engine_metal::engine::ngram::RowFmt;
+    let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else {
+        eprintln!("skipped: MICRINF_FMT2_VECTORS not set");
+        return;
+    };
+    let z = Npz::open(Path::new(&path)).unwrap();
+    if !z.names().any(|n| n == "ng_records") {
+        eprintln!("skipped: no ng_records in {path}");
+        return;
+    }
+    let (sh, rec) = z.get::<u8>("ng_records", "'|u1'").unwrap();
+    let (_, sg) = z.get::<u8>("ng_signs", "'|i1'").unwrap();
+    let (_, rows) = z.get::<u32>("ng_rows", "'<f4'").unwrap();
+    let (_, offs) = z.get::<u64>("ng_offsets", "'<i8'").unwrap();
+    let signs: [i8; 128] = std::array::from_fn(|i| sg[i] as i8);
+    let fmt = RowFmt::c8(&signs);
+    for (i, r) in rec.chunks(sh[1]).enumerate() {
+        let mut out = vec![0f32; 128];
+        fmt.decode(r, &mut out);
+        let (mut e2, mut n2) = (0f64, 0f64);
+        for (j, &o) in out.iter().enumerate() {
+            let w = f32::from_bits(rows[i * 128 + j]) as f64;
+            e2 += (o as f64 - w).powi(2);
+            n2 += w * w;
+        }
+        // f32 FWHT vs the f64 reference: relative RMS error of the row
+        assert!(e2 <= 1e-12 * n2, "record {i}: rel RMS err {}", (e2 / n2).sqrt());
+    }
+    let want: Vec<u64> =
+        [0u64, 1, 30, 31, 61, 62, 1_250_027].iter().map(|&r| 4096 + (r / 31) * 4096 + (r % 31) * 132).collect();
+    assert_eq!(offs, want);
 }

@@ -236,6 +236,12 @@ async fn plain_streaming_and_non_streaming() {
     }
     let n_out = msg["usage"]["output_tokens"].as_u64().unwrap();
     assert!(n_out > 5);
+    // the server's speed figures (crate::timing) in the streamed message_delta usage
+    let mi = &msg["usage"]["micrinf"];
+    assert_eq!(mi["gen_tokens"].as_u64(), Some(n_out), "{msg}");
+    assert_eq!(mi["prefill_tokens"].as_u64().unwrap() as usize, n_prompt, "{msg}");
+    assert!(mi["thinking_s"].as_f64().is_some() && mi["duration_s"].as_f64().unwrap() > 0.0, "{msg}");
+    assert!(mi["gen_tok_s_max"].as_f64().unwrap() >= mi["gen_tok_s"].as_f64().unwrap(), "{msg}");
 
     // (e) non-streaming, identical request -> snap == prompt is not a proper prefix -> full prefill (reset)
     let mut b2 = body.clone();
@@ -771,6 +777,8 @@ async fn openai_chat_completions() {
     assert_eq!(n_prompt as usize, s.last_gen()["n_ids"].as_u64().unwrap() as usize);
     assert_eq!(u["total_tokens"].as_u64().unwrap(), n_prompt + u["completion_tokens"].as_u64().unwrap());
     assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(u["micrinf"]["gen_tokens"], u["completion_tokens"], "{u}");
+    assert_eq!(u["micrinf"]["prefill_tokens"], u["prompt_tokens"], "{u}");
 
     // streaming with tools: reasoning deltas, content deltas, one tool call, finish tool_calls, usage chunk
     let tools = json!([{"type": "function", "function": {"name": "Bash", "description": "run",
@@ -794,6 +802,8 @@ async fn openai_chat_completions() {
     let usage = usage.expect("usage chunk with include_usage");
     let p1 = usage["prompt_tokens"].as_u64().unwrap() as usize;
     let g1 = usage["completion_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(usage["micrinf"]["gen_tokens"].as_u64().unwrap() as usize, g1, "{usage}");
+    assert!(usage["micrinf"]["prefill_tok_s"].as_f64().unwrap() > 0.0, "{usage}");
 
     // the tool result turn (assistant tool_calls with JSON-string arguments) reuses the cached prefix
     let body = json!({"model": "m", "stream": false, "tools": tools, "messages": [
@@ -889,7 +899,7 @@ async fn engine_api_stream_cancel_status_shutdown() {
     assert_eq!(st["engine"], "fake");
     assert_eq!(st["can_cancel"], true);
     assert_eq!(st["max_context"], 65536);
-    assert_eq!(st["model_dir"].as_str().unwrap(), common::model_dir().canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(st["model_dir"].as_str().unwrap(), std::path::absolute(common::model_dir()).unwrap().to_str().unwrap());
     assert_eq!(st["pid"].as_u64().unwrap() as u32, s.child.id());
     assert!(st["memory_bytes"].as_u64().unwrap() > 1 << 20);
     // the state file describes this server

@@ -13,7 +13,8 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use ratatui::Terminal;
 
-use micrinf::chat::session::{done_line, fmt_tps, Phase, Session, SessionConfig};
+use micrinf::chat::prefs::ThinkingMode;
+use micrinf::chat::session::{done_line, Phase, Session, SessionConfig};
 use micrinf::chat::session::{Role, TurnStats};
 use micrinf::tui::app::DOUBLE_PRESS;
 use micrinf::tui::App;
@@ -117,8 +118,8 @@ fn type_text(app: &mut App, s: &str) {
 
 #[test]
 fn renders_conversation_with_thinking_and_code() {
-    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=10"]), false, None);
-    let mut term = Terminal::new(TestBackend::new(100, 60)).unwrap();
+    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=10"]), ThinkingMode::Auto, None);
+    let mut term = Terminal::new(TestBackend::new(120, 60)).unwrap();
 
     // loading screen
     term.draw(|f| app.draw(f)).unwrap();
@@ -143,7 +144,8 @@ fn renders_conversation_with_thinking_and_code() {
                 term.draw(|f| app.draw(f)).unwrap();
                 let s = screen(&term);
                 assert!(s.contains("thinking…"), "{s}");
-                assert!(s.contains("💭 thinking · "), "{s}");
+                // no stats line under the reply until it ends (the status bar has the live figures)
+                assert!(!s.contains("s | Thinking ") && !s.contains("s | Prefill "), "{s}");
                 // the thinking text itself (gutter "│ "), not the user message that contains the canned reply
                 assert!(s.contains("│ The user wants a"), "{s}");
                 assert!(s.contains("generating… Ctrl+C to interrupt"), "{s}");
@@ -160,7 +162,7 @@ fn renders_conversation_with_thinking_and_code() {
     assert!(s.contains("❯ Show me code."), "{s}");
     assert!(s.contains("▸ thinking ("), "{s}");
     assert!(s.contains(" — Ctrl+T"), "{s}");
-    assert!(s.contains("✓ "), "{s}");
+    assert!(s.contains("s | Thinking ") && s.contains("s | Prefill "), "{s}");
     assert!(!s.contains("│ The user wants a"), "{s}");
     // the heading is rendered without its '#'
     assert!(s.lines().any(|l| l.trim() == "Example"), "{s}");
@@ -173,7 +175,7 @@ fn renders_conversation_with_thinking_and_code() {
     assert!(s.contains("● ready"), "{s}");
     assert!(s.contains("qwen4-35b-a3b"), "{s}");
     assert!(s.contains("effort high"), "{s}");
-    assert!(s.contains("decode"), "{s}");
+    assert!(s.contains("│ Gen "), "{s}");
     assert!(s.contains("ctx "), "{s}");
     assert!(s.contains("reused 0 (reset)"), "{s}");
 
@@ -225,7 +227,7 @@ fn renders_conversation_with_thinking_and_code() {
 
 #[test]
 fn ctrl_c_stops_the_reply() {
-    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), false, None);
+    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
     type_text(&mut app, &format!("FAKE_REPLY<<{}</think>{}>>", "hmm ".repeat(5), "word ".repeat(150)));
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -257,7 +259,7 @@ fn ctrl_c_stops_the_reply() {
     app.tick();
     term.draw(|f| app.draw(f)).unwrap();
     let s = screen(&term);
-    assert!(s.contains("⏹ interrupted at ") && !s.contains("stopping…") && !s.contains("✓ "), "{s}");
+    assert!(s.contains("⏹ interrupted at ") && !s.contains("stopping…") && !s.contains("s | Prefill "), "{s}");
     assert!(s.contains("● ready"), "{s}");
     // the next prompt is accepted right away
     type_text(&mut app, "next");
@@ -267,7 +269,7 @@ fn ctrl_c_stops_the_reply() {
 
 #[test]
 fn ctrl_c_without_backend_cancel_shows_finishing() {
-    let mut app = App::new(session_without_cancel(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), false, None);
+    let mut app = App::new(session_without_cancel(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
     type_text(&mut app, &format!("FAKE_REPLY<<{}</think>{}>>", "hmm ".repeat(5), "word ".repeat(60)));
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -305,8 +307,8 @@ fn ctrl_c_without_backend_cancel_shows_finishing() {
     dump(&s);
     assert!(s.contains("⏹ interrupted at "), "{s}");
     assert!(!s.contains("finishing…") && !s.contains("finishing in the background"), "{s}");
-    // the interrupted reply has no ✓ summary; the queued one, sent after it, has
-    assert_eq!(s.matches("✓ ").count(), 1, "{s}");
+    // the interrupted reply has no stats line; the queued one, sent after it, has
+    assert_eq!(s.matches("s | Prefill ").count(), 1, "{s}");
     assert!(s.contains("❯ next") && s.contains("Hello! How can I help?"), "{s}");
     assert!(s.contains("● ready") && !s.contains("queued ("), "{s}");
 }
@@ -319,18 +321,22 @@ fn line_with(s: &str, needle: &str) -> String {
         .unwrap_or_else(|| panic!("no {needle:?} in\n{s}"))
 }
 
-/// The number before ` tok/s` / ` t/s` in a line (the status bar's after `decode `).
-fn rate_in(line: &str, unit: &str) -> String {
-    let line = line.split_once("decode ").map(|(_, r)| r).unwrap_or(line);
-    let i = line.find(unit).unwrap_or_else(|| panic!("no {unit:?} in {line:?}"));
-    line[..i].rsplit(' ').next().unwrap().to_string()
+/// The `Gen …` field of a line (the reply's stats line or the status bar).
+fn gen_in(line: &str) -> String {
+    let (_, r) = line.split_once("Gen ").unwrap_or_else(|| panic!("no Gen in {line:?}"));
+    format!("Gen {}", r.split(" │").next().unwrap().split(" | ").next().unwrap().trim())
 }
 
+/// The phases of a reply show in the status bar while it generates; the stats line under the reply (the whole
+/// reply's averages) only once it ends.
 #[test]
-fn live_line_follows_the_phases() {
+fn stats_line_only_when_the_reply_ends() {
     // a ~5K-token prompt: the fake runner reports prefill progress per 2048-token chunk (250 ms each)
-    let mut app =
-        App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=20", "MICRINF_FAKE_CHUNK_DELAY_MS=250"]), false, None);
+    let mut app = App::new(
+        session(&["MICRINF_FAKE_TOKEN_DELAY_MS=20", "MICRINF_FAKE_CHUNK_DELAY_MS=250"]),
+        ThinkingMode::Auto,
+        None,
+    );
     let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
     app.session.wait_ready().unwrap();
     let reasoning = "Let me think about this step by step. ".repeat(4);
@@ -350,37 +356,21 @@ fn live_line_follows_the_phases() {
         }
         let s = screen(&term);
         match l.phase {
+            // while it generates: no stats line under the reply, the live figures are in the status bar
             Phase::Prefill if l.progress.is_some() && prefill_screen.is_none() => {
-                let line = line_with(&s, "⏳ reading prompt · ");
-                assert!(line.contains("2048/") && line.ends_with(" tok"), "{line}");
-                // no token arrives during the prefill, yet the elapsed time moves (~5×/s refresh)
-                std::thread::sleep(std::time::Duration::from_millis(220));
-                app.tick();
-                term.draw(|f| app.draw(f)).unwrap();
-                let s2 = screen(&term);
-                if app.live().map(|l| l.phase) == Some(Phase::Prefill) {
-                    assert_ne!(line_with(&s2, "⏳ reading prompt · "), line, "{s2}");
-                }
+                assert!(!s.contains("s | Prefill "), "{s}");
+                assert!(line_with(&s, "Gen ").contains("Prefill "), "{s}");
                 prefill_screen = Some(s);
             }
-            Phase::Thinking if l.thinking_tokens > 6 && thinking_screen.is_none() => {
-                let line = line_with(&s, "💭 thinking · ");
-                assert!(
-                    line.contains(&format!(" · {} tok · ", l.thinking_tokens)) && line.ends_with(" tok/s"),
-                    "{line}"
-                );
-                // the status bar's decode rate is the live line's
-                assert_eq!(rate_in(&line_with(&s, "decode "), " t/s"), rate_in(&line, " tok/s"), "{s}");
+            Phase::Thinking if l.thinking_tokens > 14 && thinking_screen.is_none() => {
+                assert!(!s.contains("s | Thinking ") && !s.contains("s | Prefill "), "{s}");
+                assert!(gen_in(&line_with(&s, "Gen ")).contains(" T/s ("), "{s}");
                 assert!(s.contains("thinking…") && s.contains("│ Let me think"), "{s}");
                 thinking_screen = Some(s);
             }
             Phase::Answering if l.answer_tokens() > 6 && answering_screen.is_none() => {
-                let line = line_with(&s, "✍ answering · ");
-                assert!(
-                    line.contains(&format!(" · {} tok · ", l.answer_tokens())) && line.ends_with(" tok/s"),
-                    "{line}"
-                );
-                assert_eq!(rate_in(&line_with(&s, "decode "), " t/s"), rate_in(&line, " tok/s"), "{s}");
+                assert!(!s.contains("s | Thinking ") && !s.contains("s | Prefill "), "{s}");
+                assert!(gen_in(&line_with(&s, "Gen ")).contains(" T/s ("), "{s}");
                 // the reasoning collapsed into a header with its stats
                 let header = line_with(&s, "▸ thinking (");
                 assert!(header.starts_with(&format!("▸ thinking ({} tok · ", l.thinking_tokens)), "{header}");
@@ -407,18 +397,16 @@ fn live_line_follows_the_phases() {
     assert_eq!(st.thinking_tokens, tok.encode(&format!("{reasoning}</think>")).unwrap().len());
     assert_eq!(st.answer_tokens(), tok.encode(&answer).unwrap().len() + 1); // + EOS
     assert!(st.thinking_s > 0.0 && st.answer_s > 0.0);
-    let line = line_with(&done, "✓ ");
+    let line = line_with(&done, "s | Thinking ");
     assert_eq!(line, done_line(&st), "{done}");
-    assert!(line.contains(&format!("thinking {} tok (", st.thinking_tokens)), "{line}");
-    assert!(line.contains(&format!(" + answer {} tok (", st.answer_tokens())), "{line}");
-    assert!(line.contains(" · prefill "), "{line}");
+    assert!(line.contains(&format!(" T/s ({} toks/ {} cached) | Gen ", st.sent, st.reused)), "{line}");
+    assert!(line.ends_with(&format!(" T/s ({} toks)", st.gen_tokens)), "{line}");
     assert!(
         line_with(&done, "▸ thinking (").starts_with(&format!("▸ thinking ({} tok · ", st.thinking_tokens)),
         "{done}"
     );
-    assert_eq!(rate_in(&line, " tok/s"), fmt_tps(st.gen_tokens, st.decode_s, 1));
-    assert_eq!(rate_in(&line_with(&done, "decode "), " t/s"), rate_in(&line, " tok/s"), "{done}");
-    assert!(!done.contains("✍ answering") && !done.contains("💭"), "{done}");
+    assert_eq!(gen_in(&line_with(&done, "│ Gen ")), gen_in(&line), "{done}");
+    println!("{line}");
 
     for (name, s) in [("prefill", &prefill_screen), ("thinking", &thinking_screen), ("answering", &answering_screen)] {
         dump(&format!("--- {name}\n{}", s.as_ref().unwrap()));
@@ -429,13 +417,12 @@ fn live_line_follows_the_phases() {
     type_text(&mut app, "/stats");
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE));
     let stats = &app.session.messages.last().unwrap().text;
-    assert!(stats.contains(&format!("#1   thinking {} tok ", st.thinking_tokens)), "{stats}");
-    assert!(stats.contains(&format!("answer {} tok ", st.answer_tokens())), "{stats}");
+    assert!(stats.contains(&format!("#1   {} | reused ", done_line(&st))), "{stats}");
 }
 
 #[test]
 fn compact_shows_the_summary_and_a_divider() {
-    let mut app = App::new(session(&[]), false, None);
+    let mut app = App::new(session(&[]), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     app.session.wait_ready().unwrap();
     let run = |app: &mut App, text: &str| {
@@ -495,7 +482,7 @@ fn replies(app: &App) -> Vec<String> {
 
 #[test]
 fn queue_sends_entries_in_order_after_each_answer() {
-    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=10"]), false, None);
+    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=10"]), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
     app.session.wait_ready().unwrap();
     let a = format!("FAKE_REPLY<<a</think>{}omega>>", "alpha ".repeat(40));
@@ -569,7 +556,7 @@ fn queue_sends_entries_in_order_after_each_answer() {
 
 #[test]
 fn queue_keys_ctrl_u_and_ctrl_c() {
-    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), false, None);
+    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     app.session.wait_ready().unwrap();
     let a = format!("FAKE_REPLY<<{}</think>{}>>", "hmm ".repeat(5), "word ".repeat(150));
@@ -643,7 +630,7 @@ fn queue_keys_ctrl_u_and_ctrl_c() {
 #[test]
 fn queue_pauses_when_a_message_is_refused() {
     let cfg = SessionConfig { max_context: 400, compact_at: 0.0, max_new: 100, ..thinking() };
-    let mut app = App::new(session_cfg(&["MICRINF_FAKE_TOKEN_DELAY_MS=5"], cfg), false, None);
+    let mut app = App::new(session_cfg(&["MICRINF_FAKE_TOKEN_DELAY_MS=5"], cfg), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     app.session.wait_ready().unwrap();
     send(&mut app, "FAKE_REPLY<<a</think>First answer.>>");
@@ -691,7 +678,7 @@ fn queue_pauses_when_a_message_is_refused() {
 
 #[test]
 fn quit_and_help_run_at_once_while_busy() {
-    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), false, None);
+    let mut app = App::new(session(&["MICRINF_FAKE_TOKEN_DELAY_MS=15"]), ThinkingMode::Auto, None);
     app.session.wait_ready().unwrap();
     send(&mut app, &format!("FAKE_REPLY<<a</think>{}>>", "word ".repeat(100)));
     send(&mut app, "queued");
@@ -711,7 +698,7 @@ fn quit_and_help_run_at_once_while_busy() {
 #[test]
 fn auto_compact_and_queued_compact_between_queued_turns() {
     let cfg = SessionConfig { max_context: 600, compact_at: 0.5, max_new: 100, ..thinking() };
-    let mut app = App::new(session_cfg(&[], cfg), false, None);
+    let mut app = App::new(session_cfg(&[], cfg), ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
     app.session.wait_ready().unwrap();
     let a = format!("{} FAKE_REPLY<<ok</think>Noted.>>", "alpha ".repeat(150));
@@ -803,7 +790,7 @@ fn queue_works_attached_to_a_server() {
     let (tok, tpl) = assets();
     let info = AttachInfo { url: server.base.clone(), pid: server.child.id(), started: false, load_s: None };
     let session = Session::attach(tok, tpl, RemoteEngine::new(server.base.clone(), None), info, thinking(), None);
-    let mut app = App::new(session, false, None);
+    let mut app = App::new(session, ThinkingMode::Auto, None);
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     app.session.wait_ready().unwrap();
     assert!(app.session.attached.is_some());

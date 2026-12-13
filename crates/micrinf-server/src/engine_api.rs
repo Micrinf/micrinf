@@ -4,11 +4,12 @@
 //! * `GET  /engine/v1/status`   -> server / model / engine state, memory, thermal state and the figures of the
 //!   last generation (JSON, see `status`)
 //! * `POST /engine/v1/generate` {ids, max_new, sampling: {temperature, top_p, top_k, presence_penalty, script_penalty,
-//!   ban, ban_once, dry_multiplier, dry_base, dry_allowed_length, loop_stop, seed}, label, think: {budget, effort}}
-//!   (`think`: the thinking budget of a response that starts in the reasoning, `crate::engine::ThinkBudget`)
+//!   ban, ban_once, dry_multiplier, dry_base, dry_allowed_length, loop_stop, seed}, label, think: {budget, effort},
+//!   thinking} (`think`: the thinking budget of a response that starts in the reasoning, `crate::engine::ThinkBudget`;
+//!   `thinking`: it starts there, for the thinking time of `end.timing`, `crate::timing`)
 //!   -> `application/x-ndjson`, one JSON object per line:
 //!   `{"event":"queued","job":7}` first, then `started` {reused, base}, `progress` {done, total}, `token` {id},
-//!   and finally `end` {reason: eos|length|cancelled|loop, n_prompt, n_gen, prefill_s, decode_s, context} or
+//!   and finally `end` {reason: eos|length|cancelled|loop, n_prompt, n_gen, prefill_s, decode_s, context, timing} or
 //!   `error` {message}. `ping` lines keep idle connections checked. Dropping the connection cancels the job.
 //! * `POST /engine/v1/cancel` {job} -> the job ends with `end` reason `cancelled` (or is skipped while queued). A
 //!   streamed OpenAI chat completion is a job too (its number is the `x-micrinf-job` response header): it then ends
@@ -108,6 +109,9 @@ pub struct GenerateRequest {
     /// thinking budget (absent: unlimited)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub think: Option<WireThink>,
+    /// the response starts in the reasoning (`</think>` ends the thinking time of `end.timing`; absent: false)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking: bool,
 }
 
 /// The thinking budget of a generation (`crate::engine::ThinkBudget`; the server tokenizes the early-stop text).
@@ -124,12 +128,34 @@ pub struct WireThink {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WireEvent {
-    Queued { job: u64 },
-    Started { reused: usize, base: String },
-    Progress { done: usize, total: usize },
-    Token { id: u32 },
-    End { reason: String, n_prompt: usize, n_gen: usize, prefill_s: f64, decode_s: f64, context: usize },
-    Error { message: String },
+    Queued {
+        job: u64,
+    },
+    Started {
+        reused: usize,
+        base: String,
+    },
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Token {
+        id: u32,
+    },
+    End {
+        reason: String,
+        n_prompt: usize,
+        n_gen: usize,
+        prefill_s: f64,
+        decode_s: f64,
+        context: usize,
+        /// the server's speed figures (`crate::timing`; absent from older servers)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<crate::timing::Timing>,
+    },
+    Error {
+        message: String,
+    },
     Ping,
 }
 
@@ -146,6 +172,7 @@ impl WireEvent {
                 prefill_s: e.prefill_s,
                 decode_s: e.decode_s,
                 context: e.context,
+                timing: e.timing.clone(),
             },
             WorkerEvent::Error(m) => WireEvent::Error { message: m.clone() },
         }
@@ -157,7 +184,7 @@ impl WireEvent {
             WireEvent::Started { reused, base } => WorkerEvent::Started { reused: *reused, base: base.clone() },
             WireEvent::Progress { done, total } => WorkerEvent::Progress(*done, *total),
             WireEvent::Token { id } => WorkerEvent::Token(*id),
-            WireEvent::End { reason, n_prompt, n_gen, prefill_s, decode_s, context } => WorkerEvent::End(End {
+            WireEvent::End { reason, n_prompt, n_gen, prefill_s, decode_s, context, timing } => WorkerEvent::End(End {
                 reason: match reason.as_str() {
                     "eos" => EndReason::Eos,
                     "length" => EndReason::Length,
@@ -169,6 +196,7 @@ impl WireEvent {
                 prefill_s: *prefill_s,
                 decode_s: *decode_s,
                 context: *context,
+                timing: timing.clone(),
             }),
             WireEvent::Error { message } => WorkerEvent::Error(message.clone()),
             WireEvent::Queued { .. } | WireEvent::Ping => return None,
@@ -206,6 +234,11 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "model_id": st.cfg.model_id,
         "model_dir": st.info.model_dir,
         "engine": crate::brand::engine_label(&st.info.engine),
+        // korean (lm head a) or global (all tokens); lang_modes: what the model offers
+        "lang_mode": st.info.lang_mode.map(|m| m.as_str()),
+        "lang_modes": st.info.lang_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+        // speculative decoding in use: dflash2 (draft model), mtp (the model's MTP head) or off
+        "speculate": st.info.speculate,
         "max_context": st.max_context(),
         "slots": st.info.slots,
         "can_cancel": es.can_cancel,
@@ -301,6 +334,7 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
             let b = crate::sampling::think_budget(t.budget, None, max_new)?;
             crate::engine::ThinkBudget::new(&st.tok, b, &t.effort)
         }),
+        reasoning_end: crate::server::reasoning_end(&st.tok, req.thinking),
         events: tx,
         enqueued: Instant::now(),
     };

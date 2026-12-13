@@ -1,8 +1,8 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Routed-expert row kernels for every record format of the expert store (FP16, INT8 g128, INT4 asymmetric g64,
-// trellis 4 / 6 / 3 / 2-bit rows4), the mul1 trellis codebook and the orthonormal Hadamard rotations (from the authors'
-// earlier offload-MoE CUDA work).
+// trellis 4 / 6 / 3 / 2-bit rows4), the mul1 trellis codebook (ExLlamaV3's, see NOTICE) and the orthonormal Hadamard
+// rotations (from the Micrinf authors' own offload-MoE kernels).
 #pragma once
 #include <cuda_fp16.h>
 #include <stdint.h>

@@ -6,7 +6,7 @@
 //!
 //! | mode | effort | temperature | top_p | top_k | presence_penalty |
 //! |---|---|---|---|---|---|
-//! | thinking | xhigh, high, low | 0.6 | 0.95 | 20 | 0 |
+//! | thinking | max, xhigh, high, low | 0.6 | 0.95 | 20 | 0 |
 //! | non-thinking | off | 0.7 | 0.8 | 20 | 0 |
 //!
 //! A value set explicitly (command line, chat command, request field) overrides the mode default; the others follow
@@ -69,7 +69,7 @@ impl Default for ThinkBudgets {
 }
 
 impl ThinkBudgets {
-    /// The budget of a template effort (0: unlimited; `off` has no reasoning).
+    /// The budget of an effort (0: unlimited, `max`; `off` has no reasoning).
     pub fn of(&self, effort: &str) -> u32 {
         match effort {
             "low" => self.low,
@@ -94,10 +94,23 @@ impl ThinkBudgets {
                 Some("low") => self.low = n,
                 Some("high") => self.high = n,
                 Some("xhigh") => self.xhigh = n,
+                Some("max") => return Err("max has no thinking budget (use xhigh=N)".into()),
                 _ => return Err(format!("expected low, high or xhigh before '=', got {effort:?}")),
             }
         }
         Ok(self)
+    }
+}
+
+impl ThinkBudgets {
+    /// An effort choice with its thinking budget: `off`, `low (2K)`, `high (16K)`, `xhigh (32K)`, `max (∞)`.
+    pub fn label(&self, effort: &str) -> String {
+        match (effort, self.of(effort)) {
+            ("off", _) => "off".into(),
+            (e, 0) => format!("{e} (∞)"),
+            (e, n) if n % 1024 == 0 => format!("{e} ({}K)", n / 1024),
+            (e, n) => format!("{e} ({n})"),
+        }
     }
 }
 
@@ -109,14 +122,15 @@ impl std::fmt::Display for ThinkBudgets {
 
 /// The thinking budget of a request: its own value (`requested`, [`requested_think_budget`]), else its effort's
 /// (`default`); 0 = unlimited (None). The answer keeps room: when max_new < budget + [`ANSWER_ROOM`] the budget is
-/// max_new - [`ANSWER_ROOM`], at least [`MIN_THINK_BUDGET`] (None when even that does not end before max_new).
+/// max_new - [`ANSWER_ROOM`], at least [`MIN_THINK_BUDGET`] (never above the budget asked for; None when it does not
+/// end before max_new).
 pub fn think_budget(default: u32, requested: Option<u32>, max_new: u32) -> Option<u32> {
     let b = requested.unwrap_or(default);
     if b == 0 {
         return None;
     }
     let b = if max_new < b.saturating_add(ANSWER_ROOM) {
-        max_new.saturating_sub(ANSWER_ROOM).max(MIN_THINK_BUDGET)
+        max_new.saturating_sub(ANSWER_ROOM).max(MIN_THINK_BUDGET).min(b)
     } else {
         b
     };
@@ -295,6 +309,10 @@ mod tests {
         assert_eq!(think_budget(b.of("low"), None, 1000), Some(744));
         assert_eq!(think_budget(b.of("low"), None, 300), Some(128));
         assert_eq!(think_budget(b.of("low"), None, 100), None);
+        // a budget below MIN_THINK_BUDGET is kept, never raised (nor dropped to unlimited)
+        assert_eq!(think_budget(b.of("low"), Some(50), 200), Some(50));
+        assert_eq!(think_budget(b.of("low"), Some(50), 100), Some(50));
+        assert_eq!(think_budget(b.of("low"), Some(50), 50), None);
         // request fields
         let r = |v: Value| requested_think_budget(&v);
         assert_eq!(r(json!({"thinking": {"type": "enabled", "budget_tokens": 4096}})), Ok(Some(4096)));
@@ -303,7 +321,11 @@ mod tests {
         assert_eq!(r(json!({"thinking": {"type": "adaptive"}})), Ok(None));
         assert!(r(json!({"thinking_budget": "lots"})).is_err());
         // --think-budget
-        assert_eq!(b.parse_over("low=4096,max=0").unwrap(), ThinkBudgets { low: 4096, high: 16384, xhigh: 0 });
+        assert_eq!(b.parse_over("low=4096,xhigh=0").unwrap(), ThinkBudgets { low: 4096, high: 16384, xhigh: 0 });
+        assert!(b.parse_over("max=4096").is_err());
+        assert_eq!(b.of("max"), 0);
+        let labels: Vec<String> = ["off", "low", "high", "xhigh", "max"].iter().map(|e| b.label(e)).collect();
+        assert_eq!(labels, ["off", "low (2K)", "high (16K)", "xhigh (32K)", "max (∞)"]);
         assert_eq!(b.parse_over("0").unwrap().of("high"), 0);
         assert_eq!(THINK_BUDGETS.parse_over(&ThinkBudgets { low: 1, high: 2, xhigh: 3 }.to_string()).unwrap().xhigh, 3);
         assert!(b.parse_over("off=10").is_err() && b.parse_over("low=x").is_err());

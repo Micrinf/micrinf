@@ -163,6 +163,7 @@ impl RemoteEngine {
             sampling: WireSampling::from(&job.sampling),
             label: Some(job.label),
             think: job.think.map(|t| crate::engine_api::WireThink { budget: t.budget, effort: t.effort }),
+            thinking: job.reasoning_end.is_some(),
         };
         let events = job.events;
         rt().spawn(async move {

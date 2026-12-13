@@ -37,7 +37,8 @@ cargo run --release -p micrinf-server --example micrinf-gen -- --model ~/.micrin
 ```
 
 Compare the printed token ids before and after the change. Kernel changes should keep the output bit-identical unless
-the change is meant to alter numerics.
+the change is meant to alter numerics. Multi-row kernels (verify, tree and merged passes) must give every row the same
+bits as a decode step of that row, at every row count (`tests/model.rs` block_verify / tree_verify check this).
 
 The engine checks on the real model (sequences, paged KV, merged passes, swap, resize, beyond-RAM sequences) run
 with the model's folder set; each check loads the model (one at a time):

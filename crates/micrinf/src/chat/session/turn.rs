@@ -27,6 +27,8 @@ pub(super) struct Turn {
     pub(super) answer_announced: bool,
     pub(super) cancel: CancelHandle,
     pub(super) compact: Option<CompactJob>,
+    /// the speed figures measured here (arrival times), for the live line and a server that sends none
+    pub(super) meter: Meter,
 }
 
 /// A running compaction.
@@ -186,6 +188,7 @@ impl Session {
         let think = micrinf_server::sampling::think_budget(self.cfg.think_budgets.of(effort), None, max_new)
             .filter(|_| in_thinking)
             .and_then(|b| micrinf_server::engine::ThinkBudget::new(&self.tok, b, effort));
+        let reasoning_end = micrinf_server::server::reasoning_end(&self.tok, in_thinking);
         let job = Job {
             req_id: self.req_counter.fetch_add(1, Ordering::Relaxed) + 1,
             priority: micrinf_server::engine::Priority::Interactive,
@@ -196,6 +199,7 @@ impl Session {
             sampling: Sampling { ban: self.tok.chat_ban(false, in_thinking), ..self.sampling() },
             mask: None,
             think,
+            reasoning_end,
             events: tx,
             enqueued: Instant::now(),
         };
@@ -218,6 +222,7 @@ impl Session {
             decoder: IncrementalDecoder::new(),
             parser: OutputParser::new(in_thinking, vec![], HashMap::new()),
             submitted: Instant::now(),
+            meter: Meter::new(Instant::now(), 0, reasoning_end),
             started: None,
             first_token: None,
             last_token: None,

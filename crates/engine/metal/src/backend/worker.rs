@@ -2,11 +2,12 @@
 
 use super::*;
 
-pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cancel: Arc<AtomicBool>) {
+pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Receiver<Cmd>, cancel: Arc<AtomicBool>) {
     let mut slots: HashMap<String, Snap> = HashMap::new();
     // light checkpoints (recurrent state only; the MTP head has none)
     let mut cps: HashMap<String, Snapshot> = HashMap::new();
     let mut sq = Seqs::new(e.seqs());
+    sq.dflash = d;
     let mut rng = Rng::new(0x5eed);
     let mut warm = KeepWarm::new();
     let mut pin = PinRetry::new();
@@ -112,6 +113,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cance
                 }
                 sq.snaps[slot] = None;
                 sq.tasks[slot] = None;
+                sq.draft_clear(slot);
                 let _ = tx.send(Ok(()));
             }
             Cmd::SwapOut(tx) => {
@@ -149,6 +151,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cance
             }
             Cmd::LoadPersisted(path, tx) => {
                 let slot = e.selected();
+                sq.draft_clear(slot);
                 let r = guard(|| {
                     let p = e.load_persisted(&path)?;
                     sync_mtp(&e, &mut m);
@@ -183,6 +186,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cance
                 if e.long().is_some() {
                     long_off(&mut e, &mut m, &mut sq);
                 }
+                sq.draft_clear(e.selected());
                 let r = match slots.get(&n) {
                     Some(s) => match reserve(&mut e, &mut m, s.e.pos + 1) {
                         Ok(true) => {
@@ -203,6 +207,10 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cance
             }
             Cmd::LoadCheckpoint(n, kv, tx) => {
                 let slot = e.selected();
+                if kv != KvSource::Live {
+                    // (the live rows are this conversation's: the draft's ring stays valid up to its position)
+                    sq.draft_clear(slot);
+                }
                 if e.long().is_some() && kv != KvSource::Live {
                     long_off(&mut e, &mut m, &mut sq);
                 }
@@ -274,6 +282,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, rx: Receiver<Cmd>, cance
                     m.cache.reset();
                 }
                 sq.snaps[slot] = None;
+                sq.draft_clear(slot);
                 let _ = tx.send(Ok(()));
             }
             Cmd::Resize(cap, tx) => {

@@ -19,19 +19,61 @@ impl Engine {
         let st = SafeTensors::open(&wd.join("dense-remote.safetensors"))?;
         ngram::set_nocache(&st.file); // embedding rows read per token
         let mut plan = Plan::new();
-        let groups = weights::dense_groups(&st, cfg.layers);
+        // trellis-coded tensors of the dense file (src/c8.rs): a tensor with `<base>.c8_words` is never read as INT8
+        let c8t = crate::c8::C8Table::parse(&st)?.unwrap_or_default();
+        // the selected lm_head (EngineOpts::lm_head): the other one's tensors are not read
+        let (lmb, other) = match o.lm_head {
+            LmHeadChoice::A => ("lm_head", "lm_head_full."),
+            LmHeadChoice::Full => {
+                let has = |t| c8t.get("lm_head_full", t).is_some();
+                if !(has(crate::c8::Tag::C8) && has(crate::c8::Tag::S1)) {
+                    return Err(Error(
+                        "this model has no full-vocabulary lm_head (lm_head_full.c8 / .s1): use lm head `a`".into(),
+                    ));
+                }
+                ("lm_head_full", "lm_head.")
+            }
+        };
+        let groups: Vec<weights::Group> = weights::dense_groups(&st, cfg.layers)
+            .into_iter()
+            .filter(|g| !g.names.iter().any(|n| n.starts_with(other)))
+            .collect();
         let dense_file = plan.open(&wd.join("dense-remote.safetensors"))?;
         let arena = Arena::plan(&gpu, &st, &groups, &mut plan, dense_file)?;
-        let vocab_map = {
+        let vocab_map = if o.lm_head == LmHeadChoice::Full {
+            // the full head's rows are in token-id order
+            (0..c8t.get(lmb, crate::c8::Tag::C8).unwrap().rows as i32).collect()
+        } else {
             let tv = st.info("vocab_map")?;
             let mut v = vec![0i32; ((tv.end - tv.begin) / 4) as usize];
             std::os::unix::fs::FileExt::read_exact_at(&st.file, crate::gpu::bytes_of_mut(&mut v), tv.begin)?;
             v
         };
         let vocab_a = vocab_map.len();
-        check_vocab_a(vocab_a, st.info("lm_head.weight")?.shape[0])?;
-
+        let c8lin = |t: &crate::c8::TTensor| -> Result<QLin> {
+            let bits = t.codec.nb / 128;
+            Ok(QLin {
+                w: arena.off(&t.key("words"))?,
+                s: arena.off(&t.key("scales"))?,
+                b: 0,
+                n: t.rows,
+                k: t.cols,
+                bits,
+                c8: Some(C8Lin {
+                    sg: arena.off(&t.key("signs"))?,
+                    n0: t.rows,
+                    s1: t.tag == crate::c8::Tag::S1,
+                    one_x: false,
+                }),
+            })
+        };
         let ql = |p: &str, bits: usize| -> Result<QLin> {
+            if let Some(t) = c8t.get(p, crate::c8::Tag::C8) {
+                if t.layout != crate::c8::Layout::Rows4 {
+                    return Err(Error(format!("{p}: a trellis projection must be in the rows4 layout")));
+                }
+                return c8lin(t);
+            }
             let w = format!("{p}.weight");
             let shp = arena.shape(&w)?.to_vec();
             Ok(QLin {
@@ -41,13 +83,28 @@ impl Engine {
                 n: shp[0],
                 k: shp[1] * 32 / bits,
                 bits,
+                c8: None,
             })
         };
-        // fused (rows concatenated): first part's offsets, summed rows
+        // fused (rows concatenated): first part's offsets, summed rows; trellis pairs keep their own signs (back to
+        // back: the second tensor's x' is rotated with the signs K further on)
         let ql2 = |p1: &str, p2: &str| -> Result<QLin> {
             let a = ql(p1, 8)?;
             let b2 = ql(p2, 8)?;
-            Ok(QLin { n: a.n + b2.n, ..a })
+            match (a.c8, b2.c8) {
+                (None, None) => Ok(QLin { n: a.n + b2.n, ..a }),
+                (Some(ca), Some(cb)) => {
+                    let together = b2.w == a.w + a.n * a.k && b2.s == a.s + a.n * 4 && cb.sg == ca.sg + a.k;
+                    if !together || a.k != b2.k {
+                        return Err(Error(format!("{p1} / {p2}: trellis pair not placed back to back")));
+                    }
+                    let one_x = c8t.signs_shared(p1, p2, crate::c8::Tag::C8);
+                    Ok(QLin { n: a.n + b2.n, c8: Some(C8Lin { n0: a.n, one_x, ..ca }), ..a })
+                }
+                _ => {
+                    Err(Error(format!("{p1} / {p2}: one INT8 and one trellis tensor (a fused pair must be one kind)")))
+                }
+            }
         };
         let hl = |p: &str| -> Result<HLin> {
             let w = format!("{p}.weight");
@@ -61,10 +118,15 @@ impl Engine {
         };
         let off = |n: &str| arena.off(n);
         let hyper = |p: &str, comb: bool| -> Result<HyperW> {
+            let (down, up) = (ql(&format!("{p}input_mix_weight_down"), 8)?, ql(&format!("{p}input_mix_weight_up"), 8)?);
+            // (the mixing kernels take both as one kind: a mixed pair would scale the hyper-connection streams wrong)
+            if down.c8.is_some() != up.c8.is_some() {
+                return Err(Error(format!("{p}input_mix_weight_down / _up: must be both trellis or both INT8")));
+            }
             Ok(HyperW {
                 norm: off(&format!("{p}hc_norm.weight"))?,
-                down: ql(&format!("{p}input_mix_weight_down"), 8)?,
-                up: ql(&format!("{p}input_mix_weight_up"), 8)?,
+                down,
+                up,
                 inject: if comb { Some(hl(&format!("{p}block_inject_weight"))?) } else { None },
             })
         };
@@ -72,8 +134,8 @@ impl Engine {
         // experts
         let store = wd.join("d4p-rows4");
         let index: Vec<IndexEntry> = read_index(&store.join("index.npy"))?;
-        crate::store::check_store_json(&std::fs::read(store.join("store.json"))?, &index)?;
-        let codecs = crate::store::codecs_of(&index);
+        let inst3 = crate::store::check_store_json(&std::fs::read(store.join("store.json"))?, &index)?;
+        let codecs = crate::store::codecs_of(&index, &inst3);
         let ebin = plan.open(&store.join("experts.bin"))?;
         let mut bank_signs = Vec::with_capacity(cfg.layers);
 
@@ -118,7 +180,7 @@ impl Engine {
                 })
             };
             let m = format!("{p}mlp.");
-            let (bank, signs) = plan_layer_bank(&gpu, &index, &mut plan, ebin, li as i32)?;
+            let (bank, signs) = plan_layer_bank(&gpu, &index, &inst3, &mut plan, ebin, li as i32)?;
             bank_signs.push(signs);
             let special = match bank.special.as_slice() {
                 [] => None,
@@ -155,16 +217,56 @@ impl Engine {
             });
         }
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
-        let lm8 = ql("lm_head", 8)?;
+        // lm_head: stage 2 rows (INT8, or trellis rows1) and the stage-1 copy (lm4 below, or the trellis `s1` tensor)
+        let lm8 = match c8t.get(lmb, crate::c8::Tag::C8) {
+            Some(t) if t.layout == crate::c8::Layout::Rows1 => c8lin(t)?,
+            Some(_) => return Err(Error("lm_head.c8: the rescoring rows must be in the rows1 layout".into())),
+            None => ql(lmb, 8)?,
+        };
+        check_vocab_a(vocab_a, lm8.n)?;
+        if lm8.k != H {
+            return Err(Error(format!("{lmb}: {} columns, expected {H}", lm8.k)));
+        }
+        let lm_s1 = c8t.get(lmb, crate::c8::Tag::S1).map(c8lin).transpose()?;
+        if lm8.c8.is_some() && lm_s1.is_none() {
+            return Err(Error("lm_head.c8 without its stage-1 copy lm_head.s1".into()));
+        }
+        if let Some(s1) = &lm_s1 {
+            if s1.n != vocab_a || s1.k != H {
+                return Err(Error(format!("lm_head.s1: {}x{} (expected {vocab_a}x{H})", s1.n, s1.k)));
+            }
+        }
+        // one rotation of the final hidden state serves both stages when their signs agree
+        let lm_share = match (&lm_s1, c8t.get(lmb, crate::c8::Tag::S1), c8t.get(lmb, crate::c8::Tag::C8)) {
+            (Some(_), Some(a), Some(b2)) => {
+                let read = |t: &crate::c8::TTensor| -> Result<Vec<u8>> {
+                    let i = st.info(&t.key("signs"))?;
+                    let mut v = vec![0u8; (i.end - i.begin) as usize];
+                    std::os::unix::fs::FileExt::read_exact_at(&st.file, &mut v, i.begin)?;
+                    Ok(v)
+                };
+                read(a)? == read(b2)?
+            }
+            _ => false,
+        };
         let ngram = NGram::new(&cfg, ngram::Store::locate(&cfg, &wd)?, &mut plan)?;
         let mtp_path = wd.join("mtp/mtp-int8.safetensors");
+        let mtp_c8 = SafeTensors::open(&mtp_path).map(|s| s.metadata.contains_key("fmt2_c8")).unwrap_or(false);
         let mtp_w = match with_mtp && mtp_path.exists() {
             true => Some(MtpWeights::plan(&gpu, &mtp_path, &mut plan)?),
             false => None,
         };
-        let lm4 =
-            [gpu.buffer(vocab_a * H / 2)?, gpu.buffer(vocab_a * H / 128 * 2)?, gpu.buffer(vocab_a * H / 128 * 2)?];
-        let lm4_src = plan_lm4(o, &wd, &lm4, &mut plan)?;
+        // (a trellis stage 1 replaces lm4: placeholders)
+        let lm4 = match lm_s1 {
+            Some(_) => [gpu.buffer(256)?, gpu.buffer(256)?, gpu.buffer(256)?],
+            None => {
+                [gpu.buffer(vocab_a * H / 2)?, gpu.buffer(vocab_a * H / 128 * 2)?, gpu.buffer(vocab_a * H / 128 * 2)?]
+            }
+        };
+        let lm4_src = match lm_s1 {
+            Some(_) => Lm4Src::None,
+            None => plan_lm4(o, &wd, &lm4, &mut plan)?,
+        };
         let plan_bytes = plan.bytes();
         let loading = plan.start();
         // ask for residency of the weight buffers now, while they are being filled: requested after the reads (at the
@@ -173,21 +275,58 @@ impl Engine {
 
         // ---------------------------------------------------------------- pipelines
         let mut reg = Reg::default();
-        let mut add_ql = |reg: &mut Reg, l: &QLin| reg.add("kQmv", t_qmv(l.k, l.n, l.bits), &[]);
-        let add_hl = |reg: &mut Reg, l: &HLin, gate: bool| reg.add("kGemvF16", t_gemv(l.n, l.k, gate), &[]);
-        let hyper_regs = |reg: &mut Reg, h: &HyperW, _add_ql: &mut dyn FnMut(&mut Reg, &QLin)| {
-            reg.add("kQmvHyperDown", t_hdown(h.down.k, h.down.n), &[]);
+        let add_ql = |reg: &mut Reg, l: &QLin| {
+            if l.c8.is_some() {
+                reg.add_ql(l)
+            } else if a1q8_fits(l) {
+                {
+                    reg.add("kA1Q8A", t_a1q8a(l, 0, 0, 1), &[]);
+                    reg.add("kA1Q8", t_a1q8(l, 0, 0, 1), &[])
+                }
+            } else {
+                reg.add("kQmv", t_qmv(l.k, l.n, l.bits), &[])
+            }
+        };
+        let add_inj = |reg: &mut Reg, l: &QLin| {
+            if l.c8.is_some() {
+                reg.add_inject(l)
+            } else if a1q8_fits(l) {
+                {
+                    reg.add("kA1Q8A", t_a1q8a(l, 0, 1, 1), &[]);
+                    reg.add("kA1Q8", t_a1q8(l, 0, 1, 1), &[])
+                }
+            } else {
+                reg.add("kQmvInject", t_inject(l.k, l.n), &[])
+            }
+        };
+        let add_hl = |reg: &mut Reg, l: &HLin, gate: bool| {
+            if !gate && a1f16_fits(l.k, l.n) {
+                reg.add("kA1Q8", t_a1q8_kn(l.k, l.n, 0, 0, 1, true), &[]);
+                if a1f16_alu(1) {
+                    reg.add("kA1Q8A", t_a1q8a_kn(l.k, l.n, 0, 0, 1, true), &[]);
+                }
+            } else {
+                reg.add("kGemvF16", t_gemv(l.n, l.k, gate), &[]);
+            }
+        };
+        let hyper_regs = |reg: &mut Reg, h: &HyperW| {
+            if a1h_fits(h) {
+                reg.add("kA1HDown", t_a1hdown(h, true, 1), &[]);
+                reg.add("kA1HDownA", t_a1hdowna(h), &[]);
+                reg.add("kA1HUp", t_a1hup(true, true, 1), &[]);
+                reg.add("kA1HUp", t_a1hup(false, true, 1), &[]);
+            }
+            reg.add_hyper(h);
             if let Some(inj) = &h.inject {
-                reg.add("kGemvHn", t_gemv_hn(inj.n, inj.k), &[]);
+                reg.add("kGemvHn", t_gemv_hn(inj.n, inj.k, false), &[]);
+                reg.add("kGemvHn", t_gemv_hn(inj.n, inj.k, true), &[]);
             }
         };
         reg.add("kRms", t_rms(H, H, H, 4), &[]);
-        reg.add("kQmvHyperUp", t_hup(true), &[]);
-        reg.add("kQmvHyperUp", t_hup(false), &[]);
         reg.add("kEmbed", vec![("H", i(H as i64)), ("NS", i(4))], &[]);
         for l in &layers {
-            hyper_regs(&mut reg, &l.attn_hc, &mut add_ql);
-            hyper_regs(&mut reg, &l.mlp_hc, &mut add_ql);
+            hyper_regs(&mut reg, &l.attn_hc);
+            hyper_regs(&mut reg, &l.mlp_hc);
             if let Some(p) = &l.ple {
                 add_hl(&mut reg, &p.key, false);
                 add_hl(&mut reg, &p.val, false);
@@ -196,32 +335,81 @@ impl Engine {
                 Mixer::Lin(w) => {
                     add_ql(&mut reg, &w.qkvz);
                     add_hl(&mut reg, &w.ba, false);
-                    reg.add("kQmvInject", t_inject(w.out.k, w.out.n), &[]);
+                    add_inj(&mut reg, &w.out);
                 }
                 Mixer::Attn(w) => {
                     add_ql(&mut reg, &w.q);
                     add_hl(&mut reg, &w.kv, false);
                     add_hl(&mut reg, &w.iqk, false);
-                    reg.add("kQmvInject", t_inject(w.o.k, w.o.n), &[]);
+                    add_inj(&mut reg, &w.o);
                 }
             }
             add_hl(&mut reg, &l.moe.router, false);
+            reg.add("kGemvF16", t_gemv_rz(l.moe.router.n, l.moe.router.k), &[]);
             add_ql(&mut reg, &l.moe.sgu);
+            if a1q8_fits(&l.moe.sdown) {
+                reg.add("kA1Q8", t_a1q8(&l.moe.sdown, 1, 0, 1), &[]);
+                reg.add("kA1Q8A", t_a1q8a(&l.moe.sdown, 1, 0, 1), &[]);
+            }
+            reg.add_swiglu(&l.moe.sdown);
             if let Some(_sp) = &l.moe.special {
                 reg.add("kGemvF16", t_gemv(1024, H, true), &[]);
                 reg.add("kGemvF16", t_gemv(H, 512, true), &[]);
             }
         }
-        hyper_regs(&mut reg, &mixer, &mut add_ql);
-        reg.add("kQmv", t_qmv(H, vocab_a, 4), &[]);
-        reg.add("kQmvSwiglu", t_swiglu_qmv(), &[]);
-        reg.add("kDot", vec![("K", i(H as i64)), ("OUT_SIG", b(true))], &[]);
-        reg.add("kHadamardSin", vec![], &[]);
+        hyper_regs(&mut reg, &mixer);
+        match &lm_s1 {
+            Some(s1) => reg.add_lm(s1, &lm8, vocab_a.div_ceil(BLOCK) * TOPK),
+            None => reg.add("kQmv", t_qmv(H, vocab_a, 4), &[]),
+        }
+        if a1lm_on() {
+            reg.add("kDfLm4N", t_a1lm(vocab_a, 1), &[]);
+            reg.add("kDfLm4A", t_a1lma(vocab_a), &[]);
+        }
+        reg.add("kDot", t_dot(0), &[]);
+        reg.add("kHadamardSin", vec![("RZ", b(false))], &[]);
+        reg.add("kHadamardSin", vec![("RZ", b(true))], &[]);
+        reg.add("kDot", t_dot(8), &[]);
         reg.add("kRouterTopK", t_router(), &[]);
         reg.add("kExpA", t_exp_a(), &[]);
+        if exp_mw() > 1 {
+            reg.add("kExpAW", t_exp_aw(), &[]);
+        }
         reg.add("kExpB", t_exp_b(), &[]);
+        if exp_mwb() > 1 {
+            reg.add("kExpBW", vec![("MW", i(exp_mwb() as i64))], &[]);
+        }
         reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], &[]);
         reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], &[]);
+        // routed experts of 3-4 row verify passes, one decode per distinct expert
+        for r in 3..=4i64 {
+            reg.add("kVExpAN", vec![("RP", i(EXP_RP as i64)), ("R", i(r))], &[]);
+            reg.add("kVExpBN", vec![("RB", i(EXP_RB as i64)), ("R", i(r))], &[]);
+        }
+        // verify passes of 2.. rows grouped by expert (from XTILE_MIN rows: expert tiles)
+        for r in 2..verify::XTILE_MIN as i64 {
+            reg.add("kVExpAG", t_exp_ag(r as usize), &[]);
+            reg.add("kVExpBG", t_exp_bg(r as usize), &[]);
+        }
+        reg.add("kVHad", vec![], &[]);
+        // expert tiles of grouped verify passes (column tiles, A1 canonical tiles)
+        reg.add("kXColA", vec![("RP", i(EXP_RP as i64))], &[]);
+        reg.add("kXColB", vec![("RB", i(EXP_RB as i64))], &[]);
+        let mut staged = Vec::new();
+        for r in verify::GROUPED_MIN..=verify::TMAX {
+            if let Some(c) = verify::xcfg(r) {
+                reg.add("kXGroup", verify::t_xgroup(r, c), &[]);
+                if c.smin <= r && c.kind == verify::XKind::Can && !staged.contains(&c) {
+                    staged.push(c);
+                    reg.add("kXCanA", vec![], &[]);
+                    reg.add("kXCanB", vec![], &[]);
+                }
+            }
+        }
+        if !staged.is_empty() {
+            reg.add("kXGather", verify::t_xgather(H, 8), &[]);
+            reg.add("kXGather", verify::t_xgather(512, 1), &[]);
+        }
         reg.add("kSwiglu", vec![("I", i(512))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(false))], &[]);
         reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]);
@@ -241,7 +429,35 @@ impl Engine {
             &[],
         );
         let nb = vocab_a.div_ceil(BLOCK);
-        reg.add("kQ8RowsScatter", vec![("K", i(H as i64)), ("M", i((nb * TOPK) as i64))], &[]);
+        // the multi-row (verify / merged) passes' trellis kernels (decode library)
+        let hyper_multi = |reg: &mut Reg, h: &HyperW| {
+            reg.add_multi(&h.down, 2, false);
+            reg.add_multi(&h.up, 3, false);
+        };
+        for l in &layers {
+            hyper_multi(&mut reg, &l.attn_hc);
+            hyper_multi(&mut reg, &l.mlp_hc);
+            match &l.mixer {
+                Mixer::Lin(w) => {
+                    reg.add_multi(&w.qkvz, 0, false);
+                    reg.add_multi(&w.out, 0, true);
+                }
+                Mixer::Attn(w) => {
+                    reg.add_multi(&w.q, 0, false);
+                    reg.add_multi(&w.o, 0, true);
+                }
+            }
+            reg.add_multi(&l.moe.sgu, 0, false);
+            reg.add_multi(&l.moe.sdown, 1, false);
+        }
+        hyper_multi(&mut reg, &mixer);
+        if let Some(s1) = &lm_s1 {
+            reg.add_multi(s1, 0, false);
+            reg.add_multi_lm(s1, &lm8, verify::TMAX, nb * TOPK, H);
+        }
+        if lm8.c8.is_none() {
+            reg.add("kQ8RowsScatter", vec![("K", i(H as i64)), ("M", i((nb * TOPK) as i64))], &[]);
+        }
         reg.add("kArgmax", vec![("V", i(vocab_a as i64))], &[]);
         reg.add("kPenTopk", vec![("V", i(vocab_a as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))], &[]);
         reg.add("kPenArgmax", vec![("V", i(vocab_a as i64)), ("VP", i(vocab_a as i64))], &[]);
@@ -295,6 +511,8 @@ impl Engine {
             dn: f16b(256)?,
             bi: f16b(8)?,
             mixed: f16b(H)?,
+            xlm: f16b(2 * H)?,
+            c8z: gpu.buffer(4 * HC)?,
             inj: f16b(8)?,
             qkvz: f16b(12288)?,
             ba: f16b(64)?,
@@ -336,6 +554,7 @@ impl Engine {
             dprm: gpu.buffer_from(&dprm)?,
             spprm: gpu.buffer_from(&spprm)?,
             dh: gpu.buffer(16)?,
+            one: gpu.buffer_from(&[1i32])?,
             vmap: gpu.buffer_from(&vocab_map)?,
         };
         let pidx = reg.index.clone();
@@ -349,6 +568,8 @@ impl Engine {
             arena,
             lm8,
             lm4,
+            lm_s1,
+            lm_share,
             mixer,
             layers,
             codecs,
@@ -368,8 +589,14 @@ impl Engine {
             pf: None,
             vf: None,
             bus_src: verify::BusSrc::None,
-            pending_copy: std::cell::RefCell::new(None),
+            bus_pos: 0,
+            verify_rows: verify::SMAX,
+            block_min: 3,
+            grouped_min: verify::GROUPED_MIN,
+            capture: None,
+            pending_copy: std::cell::RefCell::new(Vec::new()),
             mtp_w,
+            mtp_c8,
             pen,
             idx_stride: if crate::stats::on() { 8 * 4 } else { 0 },
             slot: 0,
@@ -430,6 +657,7 @@ impl Engine {
             Lm4Src::None => false,
         };
         let cached = ok
+            || e.lm_s1.is_some()
             || match &lm4_cache {
                 Some(p) => e.load_lm4(p).unwrap_or(false),
                 None => false,
@@ -453,6 +681,7 @@ impl Engine {
         eprintln!(
             "lm4 (4-bit copy of lm_head: {}) + warm-up in {:.2} s; engine ready in {:.1} s; resident set {:.2} GB",
             match (lm4_src, ok, cached) {
+                _ if e.lm_s1.is_some() => "not used: trellis stage 1",
                 (Lm4Src::Model(_), true, _) => "model file",
                 (_, _, true) => "cache",
                 _ => "built on the GPU",

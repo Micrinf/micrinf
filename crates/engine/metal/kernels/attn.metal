@@ -159,7 +159,12 @@
 // ===== kHadamardSin
   // xh = hadamard_transform(x * sin, scale 1) for N = 2048 fp16 values: the fp16 product (MLX multiply) then MLX
   // hadamard_n<half, 2048, 16, 4> (hadamard.h: two radix-16 stages and a final radix-8 stage in threadgroup fp16
-  // memory, float butterflies, fp16 rounding after each stage). Grid (128, 1, 1), threadgroup (128, 1, 1).
+  // memory, float butterflies, fp16 rounding after each stage). Grid (128, 1, 1), threadgroup (128, 1, 1). RZ: grid
+  // (128, R, 1), threadgroup y = row (x / output rows of 2048).
+  if (RZ) {
+    x += size_t(threadgroup_position_in_grid.y) * 2048;
+    xh += size_t(threadgroup_position_in_grid.y) * 2048;
+  }
   constexpr short N = 2048, max_radix = 16, read_width = 4;
   constexpr short num_threads = N / max_radix;
   constexpr short logN = 11, logR = 4;

@@ -51,8 +51,9 @@ pub struct Config {
     pub repeat: crate::backend::Repeat,
     /// thinking budget per effort (`--think-budget`; a request's `thinking.budget_tokens` / `thinking_budget` wins)
     pub think_budgets: crate::sampling::ThinkBudgets,
-    /// add [`crate::template::SYSTEM_HINTS`] as system messages to chat requests (`--no-system-hint` turns it off)
-    pub system_hint: bool,
+    /// system messages added to chat requests (`crate::template::SYSTEM_HINTS` / `GLOBAL_HINTS` by mode; empty:
+    /// `--no-system-hint`)
+    pub system_hint: &'static [&'static str],
     /// KV capacity of the runner at start (`--max-context`); the current one is `AppState::max_context` (it changes
     /// with `POST /engine/v1/context`). Prompt + max_new must fit.
     pub max_context: usize,
@@ -84,6 +85,12 @@ pub struct ServerInfo {
     pub state_dir: Option<PathBuf>,
     /// requests served at once (`--max-concurrency`): the KV pool is sized for them (`memory::pool_tokens`)
     pub max_concurrency: usize,
+    /// the language mode (`--mode`, Mac) and the modes the model offers (`micrinf_models::modes_in`); None: the
+    /// engine has no choice (Linux)
+    pub lang_mode: Option<micrinf_models::LangMode>,
+    pub lang_modes: &'static [micrinf_models::LangMode],
+    /// the speculative decoding in use: `dflash2`, `mtp` or `off`
+    pub speculate: &'static str,
 }
 
 pub struct AppState {
@@ -397,16 +404,18 @@ pub fn client_name(headers: &HeaderMap) -> Option<&'static str> {
 /// through `ANTHROPIC_CUSTOM_HEADERS`.
 pub const EFFORT_HEADER: &str = "x-micrinf-effort";
 
-/// The template efforts (thinking budget), most first; `off` = no thinking.
-pub const EFFORTS: [&str; 4] = ["xhigh", "high", "low", "off"];
+/// The efforts (thinking budget, `crate::sampling::ThinkBudgets`), most first; `off` = no thinking, `max` = xhigh
+/// without a thinking budget (the template's effort is xhigh: `crate::template::ChatTemplate::render`).
+pub const EFFORTS: [&str; 5] = ["max", "xhigh", "high", "low", "off"];
 
-/// An effort name of the API (`off`/`none`/`disabled`, `low`, `medium`/`high`, `xhigh`/`max`) -> template effort.
+/// An effort name of the API (`off`/`none`/`disabled`, `low`, `medium`/`high`, `xhigh`, `max`) -> effort.
 pub fn parse_effort(s: &str) -> Option<&'static str> {
     match s.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disabled" => Some("off"),
         "low" => Some("low"),
         "medium" | "high" => Some("high"),
-        "xhigh" | "max" => Some("xhigh"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
         _ => None,
     }
 }
@@ -428,18 +437,18 @@ pub fn effort_override(cfg: &Config, headers: &HeaderMap, anthropic: bool) -> Re
     Ok(if anthropic { cfg.anthropic_effort.clone() } else { None })
 }
 
-/// Applies an effort override (see `effort_override`); the request's own effort is kept in `requested_effort`.
+/// Applies an effort override (see `effort_override`); the request's own effort is kept in `requested_effort` (also
+/// when it is the same: the pinned effort's thinking budget applies either way, `think_of`).
 pub fn pin_effort(mapped: &mut Mapped, effort: Option<String>) {
     if let Some(e) = effort {
-        if e != mapped.effort {
-            mapped.requested_effort = Some(std::mem::replace(&mut mapped.effort, e));
-        }
+        mapped.requested_effort = Some(std::mem::replace(&mut mapped.effort, e));
     }
 }
 
-/// `effort` for the request log line: "low" or "low (pinned; request: high)".
+/// `effort` for the request log line: "low", "low (pinned)" or "low (pinned; request: high)".
 pub fn effort_label(m: &Mapped) -> String {
     match &m.requested_effort {
+        Some(r) if *r == m.effort => format!("{} (pinned)", m.effort),
         Some(r) => format!("{} (pinned; request: {r})", m.effort),
         None => m.effort.clone(),
     }
@@ -465,6 +474,11 @@ pub fn think_of(
     Ok(b.and_then(|b| ThinkBudget::new(&st.tok, b, effort)))
 }
 
+/// `</think>` when the response starts in the reasoning (`Job::reasoning_end`: it times the thinking).
+pub fn reasoning_end(tok: &crate::tokenizer::Tok, in_thinking: bool) -> Option<u32> {
+    in_thinking.then(|| tok.token_id("</think>")).flatten()
+}
+
 /// ` think_budget=N` for a request log line (empty: unlimited).
 pub fn think_label(t: &Option<ThinkBudget>) -> String {
     t.as_ref().map(|t| format!(" think_budget={}", t.budget)).unwrap_or_default()
@@ -472,9 +486,7 @@ pub fn think_label(t: &Option<ThinkBudget>) -> String {
 
 /// Template inputs (reasoning re-inserted, `crate::reasoning`) -> rendered prompt -> token ids.
 pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
-    if st.cfg.system_hint {
-        crate::template::add_system_hint(&mut mapped.messages);
-    }
+    crate::template::add_system_hint(&mut mapped.messages, st.cfg.system_hint);
     let n = st.reasoning.lock().unwrap().fill(&mut mapped.messages);
     if n > 0 {
         tracing::debug!("re-inserted the reasoning of {n} assistant message(s)");
@@ -559,13 +571,19 @@ struct Responder {
     usage_full_input: bool,
     stop_sequence: Option<String>,
     finished: bool,
+    /// the server's speed figures, once the generation ended (`usage.micrinf`)
+    timing: Option<crate::timing::Timing>,
 }
 
 impl Responder {
     fn usage(&self) -> Value {
         let input = if self.usage_full_input { self.n_prompt } else { self.n_prompt - self.reused };
-        json!({"input_tokens": input, "cache_creation_input_tokens": 0,
-               "cache_read_input_tokens": self.reused, "output_tokens": self.n_gen})
+        let mut u = json!({"input_tokens": input, "cache_creation_input_tokens": 0,
+               "cache_read_input_tokens": self.reused, "output_tokens": self.n_gen});
+        if let Some(t) = &self.timing {
+            u["micrinf"] = json!(t);
+        }
+        u
     }
 
     fn message_start(&self) -> SseEvent {
@@ -630,6 +648,7 @@ impl Responder {
         if self.finished {
             return out;
         }
+        self.timing = end.and_then(|e| e.timing.clone());
         if !self.parser.is_done() {
             let tail = self.decoder.flush(&self.tok);
             let mut evs = self.parser.push(&tail);
@@ -750,6 +769,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         sampling,
         mask,
         think,
+        reasoning_end: reasoning_end(&st.tok, prepared.in_thinking),
         events: tx,
         enqueued: Instant::now(),
     };
@@ -771,6 +791,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         usage_full_input: cfg.usage_full_input,
         stop_sequence: None,
         finished: false,
+        timing: None,
     };
     if stream {
         stream_response(responder, rx, cfg.ping_interval, guard)

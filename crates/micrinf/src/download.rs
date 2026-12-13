@@ -7,8 +7,10 @@
 //! `<path>.part` and renamed when complete, so an interrupted download resumes with a Range request. Files over
 //! 256 MB are fetched in 64 MB ranges written at their offsets of a preallocated `.part`, the finished ranges listed
 //! in `<path>.part.ranges` for resuming; the `--jobs` connections are shared by these ranges and the smaller files
-//! (one request each). A complete file (same size) is skipped; a new download is checked against the size and, for
-//! LFS files, the SHA-256 the API gives. Free disk space is checked first. A token comes from `HF_TOKEN` or
+//! (one request each). A file already here with the listed size is kept only when it is the same file: for LFS files
+//! its SHA-256 matches the API's (computed once and remembered by size and modification time in
+//! `.micrinf-verified.json`), small non-LFS files are fetched again. A new download is checked against the size and,
+//! for LFS files, the SHA-256. Free disk space is checked first. A token comes from `HF_TOKEN` or
 //! `$HF_HOME/token` (`~/.cache/huggingface/token`, what `hf auth login` writes); `HF_ENDPOINT` overrides
 //! `https://huggingface.co`.
 //! `--json` prints progress as JSON lines on stdout (for the Mac app).
@@ -69,7 +71,7 @@ fn not_published(repo: &str) -> Option<String> {
     let m = micrinf_models::by_repo(repo).filter(|m| !m.available)?;
     let now: Vec<&str> = micrinf_models::by_bits().into_iter().filter(|m| m.available).map(|m| m.repo).collect();
     Some(format!(
-        "the {} model ({repo}) is not published yet (coming soon; this version can run it). Available now: {}",
+        "the {} model ({repo}) is not available for this version yet (coming soon). Available now: {}",
         m.label,
         now.join(", ")
     ))
@@ -80,6 +82,7 @@ fn default_dir(repo: &str) -> PathBuf {
     micrinf_server::daemon::models_dir().join(repo.rsplit('/').next().unwrap_or(repo))
 }
 
+#[derive(Clone)]
 struct RemoteFile {
     path: String,
     size: u64,
@@ -181,6 +184,62 @@ fn part_path(dest: &Path) -> PathBuf {
 
 fn len(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The SHA-256 of a file (hex).
+fn sha256_file(p: &Path) -> Result<String> {
+    let mut h = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
+    Ok(format!("{:x}", h.finalize()))
+}
+
+/// `.micrinf-verified.json` of a model directory: path -> [size, modification time (ns), SHA-256] of files whose hash
+/// was computed, so a file that has not changed since is not hashed again.
+const VERIFIED: &str = ".micrinf-verified.json";
+
+fn file_key(p: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()))
+}
+
+fn read_verified(dir: &Path) -> serde_json::Map<String, Value> {
+    std::fs::read(dir.join(VERIFIED))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn remember_verified(dir: &Path, path: &str, sha: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some((size, mtime)) = file_key(&dir.join(path)) else { return };
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = read_verified(dir);
+    m.insert(path.to_string(), json!([size, mtime.to_string(), sha]));
+    let _ = std::fs::write(dir.join(VERIFIED), Value::Object(m).to_string());
+}
+
+/// Whether the file at `f.path` in `dir` is the listed one: same size and, for an LFS file, the same SHA-256 (from
+/// the remembered hashes while the file is unchanged, else computed). A non-LFS file (small) is never taken as is.
+fn same_file(dir: &Path, f: &RemoteFile, verified: &serde_json::Map<String, Value>) -> Result<bool> {
+    let dest = dir.join(&f.path);
+    let (Some(want), Some((size, mtime))) = (&f.sha256, file_key(&dest)) else { return Ok(false) };
+    if size != f.size || !dest.is_file() {
+        return Ok(false);
+    }
+    let known = verified.get(&f.path).and_then(|v| v.as_array()).and_then(|v| {
+        let (s, t, h) = (v.first()?.as_u64()?, v.get(1)?.as_str()?, v.get(2)?.as_str()?);
+        (s == size && t == mtime.to_string()).then(|| h.to_string())
+    });
+    let sha = match known {
+        Some(h) => h,
+        None => {
+            let h = sha256_file(&dest)?;
+            remember_verified(dir, &f.path, &h);
+            h
+        }
+    };
+    Ok(&sha == want)
 }
 
 /// `<file>.part.ranges`: the finished ranges of a ranged `.part`, a header line, then one range index per line.
@@ -321,12 +380,7 @@ async fn fetch(hf: &Hf, dir: &Path, f: &RemoteFile, step: u64, pool: &Semaphore,
     }
     if let Some(want) = &f.sha256 {
         let p = part.clone();
-        let sum = tokio::task::spawn_blocking(move || -> Result<String> {
-            let mut h = Sha256::new();
-            std::io::copy(&mut std::fs::File::open(&p)?, &mut h)?;
-            Ok(format!("{:x}", h.finalize()))
-        })
-        .await??;
+        let sum = tokio::task::spawn_blocking(move || sha256_file(&p)).await??;
         if &sum != want {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(ranges_path(&part));
@@ -336,6 +390,9 @@ async fn fetch(hf: &Hf, dir: &Path, f: &RemoteFile, step: u64, pool: &Semaphore,
     // the list goes first: a full-length .part without one counts as complete, and is checked again
     let _ = std::fs::remove_file(ranges_path(&part));
     std::fs::rename(&part, &dest).with_context(|| format!("renaming {}", part.display()))?;
+    if let Some(sha) = &f.sha256 {
+        remember_verified(dir, &f.path, sha);
+    }
     prog.files_done.fetch_add(1, Ordering::Relaxed);
     prog.event(json!({"event": "file", "path": f.path, "size": f.size}));
     Ok(())
@@ -479,15 +536,34 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
         a.include.is_empty() || a.include.iter().any(|i| p == i || (i.ends_with('/') && p.starts_with(i.as_str())))
     };
     let files: Vec<RemoteFile> = hf.list().await?.into_iter().filter(|f| wanted(&f.path)).collect();
+    let todo_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     if files.is_empty() {
         bail!("no files to download");
     }
     let total: u64 = files.iter().map(|f| f.size).sum();
-    // bytes already here: complete files, and the .part of the others
+    // files already here with the listed size: the same file (by hash, see same_file), or fetched again
+    let candidates: Vec<usize> =
+        (0..files.len()).filter(|&i| f_here(dir, &files[i]) && files[i].sha256.is_some()).collect();
+    if !candidates.is_empty() && !prog.json {
+        println!("checking {} files already in {}", candidates.len(), dir.display());
+    }
+    let same: Vec<bool> = {
+        let verified = Arc::new(read_verified(dir));
+        let checks = candidates.iter().map(|&i| {
+            let (dir, f, verified) = (dir.to_path_buf(), files[i].clone(), verified.clone());
+            tokio::task::spawn_blocking(move || same_file(&dir, &f, &verified))
+        });
+        let mut same = vec![false; files.len()];
+        for (&i, r) in candidates.iter().zip(futures_util::future::join_all(checks).await) {
+            same[i] = r??;
+        }
+        same
+    };
+    // bytes already here: the same files, and the .part of the others
     let (mut have, mut todo) = (0u64, vec![]);
-    for f in files {
+    for (i, f) in files.into_iter().enumerate() {
         let dest = dir.join(&f.path);
-        if len(&dest) == f.size && dest.is_file() {
+        if same[i] {
             have += f.size;
         } else {
             have += have_bytes(&part_path(&dest), f.size, a.range_size);
@@ -553,6 +629,22 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
         println!("done: {} ({:.1} GB)", dir.display(), gb(total));
     }
     if a.include.is_empty() {
+        let listed: std::collections::HashSet<&str> = todo_paths.iter().map(String::as_str).collect();
+        let (extra, bytes) = extra_files(dir, &listed);
+        if !extra.is_empty() && !prog.json {
+            println!(
+                "{} files here are not part of {} (from an older version?), {:.1} GB; they can be deleted:",
+                extra.len(),
+                hf.repo,
+                gb(bytes)
+            );
+            for p in extra.iter().take(20) {
+                println!("  {}", dir.join(p).display());
+            }
+            if extra.len() > 20 {
+                println!("  ... and {} more", extra.len() - 20);
+            }
+        }
         let report = micrinf_server::model::check_model(dir);
         for w in &report.warnings {
             eprintln!("warning: {w}");
@@ -568,6 +660,40 @@ fn gb(b: u64) -> f64 {
     b as f64 / 1e9
 }
 
+/// Files under `dir` that are not in `listed` (relative paths, sorted) and their total size; download leftovers
+/// (`.part`, `.part.ranges`) and the hash list are not counted.
+fn extra_files(dir: &Path, listed: &std::collections::HashSet<&str>) -> (Vec<String>, u64) {
+    let (mut out, mut bytes, mut stack) = (vec![], 0u64, vec![dir.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Some(rel) = p.strip_prefix(dir).ok().and_then(|r| r.to_str()).map(str::to_string) else { continue };
+            if rel == VERIFIED || rel.ends_with(".part") || rel.ends_with(".part.ranges") || rel.ends_with(".DS_Store")
+            {
+                continue;
+            }
+            if !listed.contains(rel.as_str()) {
+                bytes += len(&p);
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    (out, bytes)
+}
+
+/// A file with the listed size is here.
+fn f_here(dir: &Path, f: &RemoteFile) -> bool {
+    let dest = dir.join(&f.path);
+    len(&dest) == f.size && dest.is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +707,39 @@ mod tests {
         assert_eq!(next_link("<https://x>; rel=\"prev\""), None);
         assert_eq!(part_path(Path::new("/a/b.bin")), PathBuf::from("/a/b.bin.part"));
         assert!(free_bytes(Path::new("/tmp/does/not/exist")).unwrap() > 0);
+    }
+
+    /// A file with the listed size counts as here only with the listed SHA-256 (remembered while unchanged); a
+    /// non-LFS file is fetched again; files not in the repository are listed.
+    #[test]
+    fn same_size_files_are_checked_by_hash() {
+        let dir = std::env::temp_dir().join(format!("micrinf-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d4p-rows4")).unwrap();
+        std::fs::write(dir.join("d4p-rows4/index.npy"), b"old index").unwrap();
+        let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+        let f = |p: &str, b: &[u8], lfs: bool| RemoteFile {
+            path: p.into(),
+            size: b.len() as u64,
+            sha256: lfs.then(|| sha(b)),
+        };
+        let none = serde_json::Map::new();
+        // same size, other content: not the same file
+        assert!(!same_file(&dir, &f("d4p-rows4/index.npy", b"new index", true), &none).unwrap());
+        assert!(same_file(&dir, &f("d4p-rows4/index.npy", b"old index", true), &none).unwrap());
+        // remembered: the stored hash is used while the file is unchanged
+        let v = read_verified(&dir);
+        assert_eq!(v["d4p-rows4/index.npy"][2].as_str(), Some(sha(b"old index").as_str()));
+        assert!(same_file(&dir, &f("d4p-rows4/index.npy", b"old index", true), &v).unwrap());
+        // non-LFS: fetched again; another size: not the same
+        assert!(!same_file(&dir, &f("d4p-rows4/index.npy", b"old index", false), &none).unwrap());
+        assert!(!same_file(&dir, &f("d4p-rows4/index.npy", b"other size!", true), &none).unwrap());
+        // leftovers of an older version are listed (not the hash list)
+        std::fs::create_dir_all(dir.join("ngram-fp8")).unwrap();
+        std::fs::write(dir.join("ngram-fp8/a.safetensors"), b"12345").unwrap();
+        let listed: std::collections::HashSet<&str> = ["d4p-rows4/index.npy"].into_iter().collect();
+        assert_eq!(extra_files(&dir, &listed), (vec!["ngram-fp8/a.safetensors".to_string()], 5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The finished ranges of a `.part`: from its list, else (a single-stream `.part`) from its length, rounded down
@@ -628,15 +787,15 @@ mod tests {
             assert_eq!(default_dir(three).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-3bit-Mac");
             // coming soon: accepted by --repo, refused with a message instead of a download
             let msg = not_published(three).unwrap();
-            assert!(msg.contains("not published yet") && msg.contains(brand::MODEL_REPO), "{msg}");
-            // 2.5-bit, 5.2-bit and 6-bit: downloadable (#7: 5.2bit could not be chosen)
+            assert!(msg.contains("not available for this version yet") && msg.contains(brand::MODEL_REPO), "{msg}");
+            // 2.5-bit, 5.2-bit and 6-bit: accepted by --repo, not offered until their Mac version is out
             for r in [
                 "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
                 "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
                 "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
             ] {
                 assert_eq!(T::parse_from(["t", "--repo", r]).a.repo, r);
-                assert_eq!(not_published(r), None);
+                assert!(not_published(r).is_some());
             }
         }
     }

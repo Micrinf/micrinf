@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::backend::{Backend, End, EndReason, From, GenEvent, Quota, Resized, RunOut, Sampling, TokenMask};
 use crate::cache::{Base, Op, Plan, StateCache};
+use crate::timing::{Meter, Timing};
 
 /// Scheduling class of a job (crate::engine scheduler): lower runs first / gets more GPU time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize)]
@@ -97,13 +98,33 @@ impl Default for SchedConfig {
 /// Persistent prefix cache across restarts: at shutdown the idle sequences' conversations (most recently used first,
 /// at least `min_tokens` each) are saved to `dir` (Backend::persist) while the total stays within `max_bytes` and the
 /// disk keeps `min_free` bytes free; at start they are loaded back into the sequences (and the files deleted), so the
-/// next turn of a long conversation needs no prefill.
+/// next turn of a long conversation needs no prefill. Each saved conversation names the model it was computed with
+/// (`model`, [`model_key`]): one saved by another model (e.g. the model re-downloaded in place by a new version) is not
+/// restored.
 #[derive(Debug, Clone)]
 pub struct PersistConfig {
     pub dir: std::path::PathBuf,
     pub max_bytes: u64,
     pub min_tokens: usize,
     pub min_free: u64,
+    /// the model's identity ([`model_key`]; empty: not checked)
+    pub model: String,
+}
+
+/// The identity of the model in `dir` for the persistent prefix cache: the size and modification time of its weight
+/// files (through symbolic links), so a model replaced in place does not reuse the old model's conversations.
+pub fn model_key(dir: &std::path::Path) -> String {
+    ["dense-remote.safetensors", "d4p-rows4/experts.bin", "d4p-rows4/index.npy"]
+        .iter()
+        .map(|f| match std::fs::metadata(dir.join(f)) {
+            Ok(m) => {
+                let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                format!("{}:{}", m.len(), t.map_or(0, |t| t.as_nanos()))
+            }
+            Err(_) => "-".into(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 impl PersistConfig {
@@ -115,7 +136,13 @@ impl PersistConfig {
             max_bytes: (gb * 1e9) as u64,
             min_tokens: std::env::var("MICRINF_PERSIST_MIN_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
             min_free: 3_000_000_000,
+            model: String::new(),
         })
+    }
+
+    /// Conversations of the model in `dir` only ([`model_key`]).
+    pub fn for_model(self, dir: &std::path::Path) -> PersistConfig {
+        PersistConfig { model: model_key(dir), ..self }
     }
 }
 
@@ -142,6 +169,8 @@ pub struct Job {
     pub mask: Option<Box<dyn TokenMask>>,
     /// thinking budget (None: unlimited)
     pub think: Option<ThinkBudget>,
+    /// `</think>` when the response starts in the reasoning: it ends the thinking time (`crate::timing`)
+    pub reasoning_end: Option<u32>,
     pub events: mpsc::UnboundedSender<WorkerEvent>,
     pub enqueued: Instant,
 }
@@ -335,6 +364,8 @@ pub struct LastJob {
     /// the thinking budget that ended the reasoning ([`ThinkBudget`]; absent: it ended on its own)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think_budget: Option<u32>,
+    /// the speed figures as the clients show them (`crate::timing`)
+    pub timing: Timing,
 }
 
 struct Shared {
@@ -585,6 +616,7 @@ fn worker(
                 prefill_s: 0.0,
                 decode_s: 0.0,
                 context: cache.live().map(|l| l.len()).unwrap_or(0),
+                timing: None,
             }));
         } else {
             // a panic (a bug in the backend or the cache) fails this job; the worker keeps serving
@@ -670,6 +702,8 @@ struct Prepared {
     /// `generated[..resumed]` came before the backend's current generation (the reasoning the budget ended and the
     /// early-stop text); 0: one generation
     resumed: usize,
+    /// the speed figures (`crate::timing`)
+    meter: Meter,
 }
 
 impl Prepared {
@@ -744,9 +778,12 @@ fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) 
     }
     let remainder = job.ids.len() - plan.reused;
     // cached = the client's prompt tokens minus those prefilled (with a text match the prompt's tokens differ)
-    let _ = job.events.send(WorkerEvent::Started { reused: n_prompt.saturating_sub(remainder), base: source.clone() });
+    let cached = n_prompt.saturating_sub(remainder);
+    let _ = job.events.send(WorkerEvent::Started { reused: cached, base: source.clone() });
     let think = job.think.take().map(|b| ThinkRun { b, seen: 0, closed: false, first: None });
-    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new(), think, resumed: 0 }
+    let mut meter = Meter::new(job.enqueued, remainder, job.reasoning_end);
+    meter.set_cached_tokens(cached);
+    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new(), think, resumed: 0, meter }
 }
 
 /// Ends the reasoning of `p` at its budget ([`ThinkBudget`]): the generation that stopped at a unit boundary
@@ -769,6 +806,7 @@ fn resume_after_think(
         p.generated.push(t);
         let _ = p.job.events.send(WorkerEvent::Token(t));
     }
+    p.meter.forced(&k.b.forced, Instant::now());
     p.resumed = p.generated.len();
     let max_new = (p.job.max_new as usize).saturating_sub(p.generated.len()).max(1) as u32;
     let mut s = p.job.sampling.clone();
@@ -796,7 +834,7 @@ fn finish_job(
     result: anyhow::Result<End>,
     extra: &str,
 ) -> Option<LastJob> {
-    let Prepared { job, plan, source, queue_s, t0, generated, think, resumed } = p;
+    let Prepared { job, plan, source, queue_s, t0, generated, think, resumed, meter } = p;
     let send = |ev: WorkerEvent| {
         let _ = job.events.send(ev);
     };
@@ -825,6 +863,8 @@ fn finish_job(
                 },
                 None => end,
             };
+            let timing = meter.timing(Instant::now());
+            let end = End { timing: Some(timing.clone()), ..end };
             saved.extend(backend.take_checkpoints());
             let drops = cache.checkpoints_saved(&job.ids, &saved);
             for n in &drops {
@@ -855,6 +895,7 @@ fn finish_job(
                 end: end.reason.as_str(),
                 thermal_state: crate::model::thermal_state(),
                 think_budget: budget,
+                timing,
             };
             let think = budget.map(|b| format!(" think_budget={b}")).unwrap_or_default();
             tracing::info!(
@@ -915,16 +956,20 @@ fn run_job(
     };
     let masked = mask.map_or(Ok(()), |m| backend.set_mask(m));
     let mut generated = Vec::new();
+    let meter = &mut p.meter;
+    meter.resume(Instant::now());
     let result = masked.and_then(|()| {
         let ev = p.job.events.clone();
-        backend.generate(p.plan.from, p.remainder(), p.job.max_new, &p.job.sampling, &mut |e| {
+        backend.generate(p.plan.from, &p.job.ids[p.plan.reused..], p.job.max_new, &p.job.sampling, &mut |e| {
             reassert();
             match e {
                 GenEvent::Token(t) => {
+                    meter.token(t, Instant::now());
                     generated.push(t);
                     let _ = ev.send(WorkerEvent::Token(t));
                 }
                 GenEvent::Progress(d, n) => {
+                    meter.progress(d, Instant::now());
                     let _ = ev.send(WorkerEvent::Progress(d, n));
                 }
                 GenEvent::Checkpoint(..) => {}
@@ -1046,6 +1091,7 @@ impl Sched {
             prefill_s: 0.0,
             decode_s: 0.0,
             context: 0,
+            timing: None,
         }));
         self.shared.done.fetch_add(1, Ordering::Relaxed);
     }
@@ -1085,7 +1131,7 @@ impl Sched {
             match self.select(i).and_then(|_| self.backend.persist(&path)) {
                 Ok(Some(bytes)) => {
                     total += bytes;
-                    index.push(serde_json::json!({"file": format!("seq{i}"), "tokens": ids}));
+                    index.push(serde_json::json!({"file": format!("seq{i}"), "model": pc.model, "tokens": ids}));
                     notes.push(format!("sequence {i}: {} tokens, {:.2} GB", ids.len(), bytes as f64 / 1e9));
                 }
                 Ok(None) => {}
@@ -1111,6 +1157,11 @@ impl Sched {
         let mut loaded = 0;
         for (i, en) in entries.iter().take(self.n()).enumerate() {
             let (Some(file), Some(tokens)) = (en["file"].as_str(), en["tokens"].as_array()) else { continue };
+            // computed by another model (or saved before the model was named): its KV does not fit this one
+            if !pc.model.is_empty() && en["model"].as_str() != Some(pc.model.as_str()) {
+                tracing::info!("sequence {i}: saved conversation is from another model: not restored");
+                continue;
+            }
             let ids: Vec<u32> = tokens.iter().filter_map(|t| t.as_u64().map(|t| t as u32)).collect();
             let t = Instant::now();
             match self.select(i).and_then(|_| self.backend.load_persisted(&pc.dir.join(file))) {
@@ -1531,14 +1582,15 @@ impl Sched {
         let t = Instant::now();
         let backend = self.backend.as_mut();
         let r = {
-            let mut sinks: Vec<(usize, &mut Vec<u32>, mpsc::UnboundedSender<WorkerEvent>)> = group
+            let mut sinks: Vec<(usize, &mut Vec<u32>, &mut Meter, mpsc::UnboundedSender<WorkerEvent>)> = group
                 .iter()
                 .zip(acts.iter_mut())
-                .map(|(&q, a)| (q, &mut a.p.generated, a.p.job.events.clone()))
+                .map(|(&q, a)| (q, &mut a.p.generated, &mut a.p.meter, a.p.job.events.clone()))
                 .collect();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 backend.run_merged(&group, &mut |q, e| {
-                    if let (Some((_, gen, ev)), GenEvent::Token(t)) = (sinks.iter_mut().find(|s| s.0 == q), e) {
+                    if let (Some((_, gen, meter, ev)), GenEvent::Token(t)) = (sinks.iter_mut().find(|s| s.0 == q), e) {
+                        meter.token(t, Instant::now());
                         gen.push(t);
                         let _ = ev.send(WorkerEvent::Token(t));
                     }
@@ -1610,13 +1662,15 @@ impl Sched {
         let ev = a.p.job.events.clone();
         // (a continuation after the thinking budget prefills a few tokens: no progress for the client)
         let resumed = a.p.resumed > 0;
-        let (gen, pre, think) = (&mut a.p.generated, &mut a.prefilled, &mut a.p.think);
+        let (gen, pre, think, meter) = (&mut a.p.generated, &mut a.prefilled, &mut a.p.think, &mut a.p.meter);
+        meter.resume(t);
         let wake = self.shared.wake.clone();
         let backend = self.backend.as_mut();
         let mut cps: Vec<(String, u64)> = Vec::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             backend.run(slot, quota, &mut |e| match e {
                 GenEvent::Token(t) => {
+                    meter.token(t, Instant::now());
                     gen.push(t);
                     let _ = ev.send(WorkerEvent::Token(t));
                     if think.as_mut().is_some_and(|k| k.due(gen)) {
@@ -1625,6 +1679,7 @@ impl Sched {
                     }
                 }
                 GenEvent::Progress(d, n) if !resumed => {
+                    meter.progress(d, Instant::now());
                     *pre = d;
                     let _ = ev.send(WorkerEvent::Progress(d, n));
                 }
@@ -1675,11 +1730,12 @@ impl Sched {
             self.acts[slot] = Some(a);
             return;
         }
-        let (gen, ev) = (&mut a.p.generated, a.p.job.events.clone());
+        let (gen, meter, ev) = (&mut a.p.generated, &mut a.p.meter, a.p.job.events.clone());
         let backend = self.backend.as_mut();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             backend.run(slot, Quota { cancel: true, ..Quota::default() }, &mut |e| {
                 if let GenEvent::Token(t) = e {
+                    meter.token(t, Instant::now());
                     gen.push(t);
                     let _ = ev.send(WorkerEvent::Token(t));
                 }

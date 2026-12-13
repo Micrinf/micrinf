@@ -5,3 +5,7 @@
 .DS_Store
 /testdata/
 *.swp
+
+# editor / patch leftovers
+*.orig
+*.rej

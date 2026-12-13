@@ -28,48 +28,15 @@
 use super::*;
 use std::mem::swap;
 
-/// Embedding rows kept for merged passes (4 KB each: 32 MB).
-const MCACHE_EMB_ROWS: usize = 8192;
-
 /// Embedding rows through the merged passes' row cache ([`Engine::multi_embeddings`]).
 pub struct MergedEmb<'a> {
     table: &'a EmbTable,
-    cache: &'a std::sync::RwLock<HashMap<u32, Box<[u16]>>>,
+    cache: &'a weights::EmbCache,
 }
 
 impl crate::mtp::Embeddings for MergedEmb<'_> {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
-        let mut miss = Vec::new();
-        {
-            let c = self.cache.read().unwrap();
-            for (j, &t) in ids.iter().enumerate() {
-                match c.get(&t) {
-                    Some(r) => out[j * H..(j + 1) * H].copy_from_slice(r),
-                    None => miss.push(j),
-                }
-            }
-        }
-        if miss.is_empty() {
-            return Ok(());
-        }
-        // uncached SSD reads: in parallel
-        let mid: Vec<u32> = miss.iter().map(|&j| ids[j]).collect();
-        let mut rows = vec![0u16; mid.len() * H];
-        std::thread::scope(|sc| {
-            let hs: Vec<_> =
-                mid.iter().zip(rows.chunks_mut(H)).map(|(t, o)| sc.spawn(|| self.table.embed_rows(&[*t], o))).collect();
-            hs.into_iter().try_for_each(|h| h.join().unwrap_or_else(|_| Err(Error("embedding thread".into()))))
-        })?;
-        let mut c = self.cache.write().unwrap();
-        if c.len() + mid.len() > MCACHE_EMB_ROWS {
-            c.clear();
-        }
-        for (k, &j) in miss.iter().enumerate() {
-            let r = &rows[k * H..(k + 1) * H];
-            out[j * H..(j + 1) * H].copy_from_slice(r);
-            c.insert(ids[j], r.to_vec().into_boxed_slice());
-        }
-        Ok(())
+        self.cache.rows(ids, H, out, |m, o| self.table.embed_rows(m, o))
     }
 }
 
@@ -344,9 +311,7 @@ impl Engine {
     fn mlm(&self, enc: &Recorder, gs: &[G], s: usize) -> Result<()> {
         let vf = self.vf.as_ref().unwrap();
         let v = self.vocab_a;
-        let l4 = QLin { w: 0, s: 0, b: 0, n: v, k: H, bits: 4 };
-        let w4 = [Arg::from(&self.lm4[0]), Arg::from(&self.lm4[1]), Arg::from(&self.lm4[2])];
-        self.vqmv(enc, &l4, w4, 0, 0, Arg::from(&vf.mixed), None, None, Arg::from(&vf.logits), s)?;
+        self.lm_stage1_rows(enc, s)?;
         enc.barrier();
         let nb = v.div_ceil(BLOCK);
         let tb: TA = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
@@ -356,17 +321,7 @@ impl Engine {
         }
         enc.barrier();
         let m = s * vf.mpr;
-        let l8 = self.lm8;
-        let tq: TA = vec![("K", i(H as i64)), ("M", i(m as i64)), ("MPR", i(vf.mpr as i64)), ("OutT", t(Dtype::F16))];
-        let args = [
-            Arg::from(&vf.mixed),
-            self.wa(l8.w),
-            self.wa(l8.s),
-            self.wa(l8.b),
-            Arg::from(&vf.cand),
-            Arg::from(&vf.exact),
-        ];
-        self.vd(enc, "kQ8Rows", &tq, &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])?;
+        self.lm_stage2_rows(enc, m)?;
         enc.barrier();
         let tsc: TA = vec![("MPR", i(vf.mpr as i64)), ("VP", i(v as i64))];
         self.vd(
@@ -408,9 +363,14 @@ impl Engine {
         // the MoE stage only depends on the number of rows; routed experts per sequence (vmoe with the groups set):
         // kVExpA / kVExpB for a sequence of 2 rows (consecutive tokens share ~45 % of their experts), the (row, expert)
         // pairs otherwise (different sequences share ~2 %, v0.2 A1b; kVExpAN / kVExpBN for 3-4 rows lost to the pairs,
-        // v0.2 C2, and are not built)
-        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s };
-        *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
+        // v0.2 C2, and are not built). A1: passes of GROUPED_MIN+ rows take the grouped expert tiles over all their rows
+        // (canonical NAX tiles for experts several rows picked, across sequences): bit-identical with the per-sequence
+        // kernels, since every expert kernel sums in the canonical order
+        let a1g = super::verify::a1nax().0 && s >= GROUPED_MIN;
+        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: a1g, tree: false };
+        if !a1g {
+            *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
+        }
         for (li, l) in self.layers.iter().enumerate() {
             if let Some(p) = &l.ple {
                 self.mple(enc, p, gs, s)?;
@@ -421,7 +381,7 @@ impl Engine {
                 Mixer::Attn(w) => self.mattn(enc, li, w, gs, s)?,
             }
             self.vhyper(enc, &l.mlp_hc, s)?;
-            self.vmoe(enc, li, &l.moe, vk, Some(false))?;
+            self.vmoe(enc, li, &l.moe, vk, if a1g { None } else { Some(false) })?;
         }
         self.vhyper(enc, &self.mixer, s)?;
         v.mgrp.borrow_mut().clear();
@@ -527,18 +487,7 @@ impl Engine {
                 let mut e = vec![0u16; x.len() * H];
                 // (embedding rows: always through the row cache, which the merged MTP head pass fills with the
                 // tokens it consumed, so a stream's next input token is read from the SSD once)
-                for (row, &t) in e.chunks_mut(H).zip(x) {
-                    if let Some(r) = memb.read().unwrap().get(&t) {
-                        row.copy_from_slice(r);
-                        continue;
-                    }
-                    weights::read_embedding(st, t as usize, H, row)?;
-                    let mut m = memb.write().unwrap();
-                    if m.len() >= MCACHE_EMB_ROWS {
-                        m.clear();
-                    }
-                    m.insert(t, row.to_vec().into_boxed_slice());
-                }
+                memb.rows(x, H, &mut e, |m, o| weights::read_embeddings(st, m, H, o))?;
                 let lk = if has_ple { Some(ng.lookup_f16(ctx, x)?) } else { None };
                 Ok((e, lk))
             };
@@ -740,7 +689,7 @@ impl Engine {
         if !copies.is_empty() {
             let p = self.gpu.copy_submit(&copies)?;
             self.settle()?;
-            *self.pending_copy.borrow_mut() = Some(p);
+            self.pending_copy.borrow_mut().push(p);
         }
         for (q, off, par, ctx) in upd {
             self.vf.as_mut().unwrap().mpend[q] = None;
@@ -759,7 +708,7 @@ impl Engine {
     }
 
     /// kMQmv instances for every INT8 / 4-bit linear of the pass at the current rows per simdgroup (once).
-    fn build_mqmv(&mut self) -> Result<()> {
+    pub(super) fn build_mqmv(&mut self) -> Result<()> {
         if self.vf.as_ref().unwrap().mq_built {
             return Ok(());
         }
@@ -772,7 +721,7 @@ impl Engine {
             ls.push((l.moe.sgu, 0));
             ls.push((l.moe.sdown, 1));
         }
-        ls.push((QLin { w: 0, s: 0, b: 0, n: self.vocab_a, k: H, bits: 4 }, 0));
+        ls.push((QLin::lm4(self.vocab_a), 0));
         let mut insts = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (l, xm) in ls {
@@ -792,7 +741,9 @@ impl Engine {
         // hyper-connection up and the fp16 multi-row GEMVs with unrolled loops
         if let Some(h) = self.layers.first().map(|l| &l.attn_hc) {
             for m in 1..=MMAX {
-                insts.push(ms::spec("kMQmvSplitHn").instance(&t_vsplit(h.down.k, h.down.n, m)));
+                for hnb in [false, true] {
+                    insts.push(ms::spec("kMQmvSplitHn").instance(&t_vsplit(h.down.k, h.down.n, m, hnb)));
+                }
                 insts.push(ms::spec("kMHyperUpW").instance(&t_mhup(true, m)));
                 insts.push(ms::spec("kMHyperUpW").instance(&t_mhup(false, m)));
             }
@@ -810,6 +761,11 @@ impl Engine {
         let mut seen_h = std::collections::HashSet::new();
         for l in hl {
             if seen_h.insert((l.n, l.k)) {
+                if a1f16_fits(l.k, l.n) {
+                    for mb in A1_MBS {
+                        insts.push(ms::spec("kA1Q8").instance(&t_a1q8_kn(l.k, l.n, 0, 0, mb, true)));
+                    }
+                }
                 for m in 1..=MMAX {
                     if let Some(t) = t_vgemv(l.n, l.k, m) {
                         insts.push(ms::spec("kMGemvM").instance(&t));

@@ -12,33 +12,57 @@ micrinf start                    # start the server in the background (loads the
 micrinf start -- --port 9000     # ... with serve options after --
 micrinf stop                     # stop it; returns once its memory is free (a new server can then pin its own)
 micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
-micrinf download                 # the default model (3.8-bit, about 42 GB, resumable)
-micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac   # another model (see Models below)
+micrinf download                 # the model (3.8-bit, about 45 GB, resumable; see Models below)
 micrinf context 128K             # change the running server's context size, keeping the conversation
 micrinf context                  # current size and the memory of each size
 micrinf stats                    # usage statistics of a server started with `start -- --stats`
 micrinf serve                    # the server in the foreground (Ctrl+C stops it)
 ```
 
-In the chat, `/help` lists the commands: `/effort high` turns thinking on, `/compact` summarizes a long
-conversation, `/reset` starts a new one, `/save file.md` exports it. Ctrl+C stops a reply; press it twice to quit.
+In the chat, `/help` lists the commands: `/effort high` turns thinking on (`/effort` alone lists the efforts with
+their thinking budgets: `off, low (2K), high (16K), xhigh (32K), max (∞)`), `/thinking auto|show|hide` chooses how
+the thinking text shows (default `hide`: a one-line header; Ctrl+T expands it), `/compact` summarizes a long
+conversation, `/reset` starts a new one, `/save file.md` exports it. `/mode korean|global` switches the language mode
+of a model with two output heads (see [Language mode](#language-mode)). The last `/effort`, `/thinking` and `/mode` are
+remembered for the next chat (`~/.micrinf/chat-prefs.json`). Ctrl+C stops a reply; press it twice to quit.
 
 ## Models
 
 The first `micrinf`, `micrinf start` or `micrinf serve` without a model lists the published models and asks which one
 to download (Enter: the recommended 3.8-bit). The choice is remembered as `model_dir` in `~/.micrinf/app.json`, the
 same setting as the app's Settings › Model, and starts directly from then on; if that folder is gone, a fully
-downloaded model in `~/.micrinf/models` is used (and remembered) instead. Without a terminal (scripts, CI, a pipe)
+downloaded model in the models folder is used (and remembered) instead. The models folder is `~/.micrinf/models`
+unless the app's Settings › Models folder names another (`models_dir` in app.json; `micrinf download` uses it too). A
+model folder there may be a symbolic link to the files elsewhere: it is used through the link, under its name. Without a terminal (scripts, CI, a pipe)
 nothing is downloaded: the error lists the `micrinf download --repo` commands. `--model <dir>` or `$MICRINF_MODEL`
 overrides the choice.
 
 | Model | `micrinf download --repo` | Memory at 64K | On disk |
 |---|---|---|---|
-| 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | about 42 GB |
-| 5.2-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | about 47 GB |
-| 6-bit (48 GB+ Macs) | `Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac` | about 31 GB | about 51 GB |
-| 2.5-bit (the smallest, faster than 3.8-bit; 0.2.6+) | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15.5 GB | about 30 GB |
-| 3-bit | coming soon | about 18 GB | about 32 GB |
+| 3.8-bit | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | about 45 GB |
+
+Micrinf 0.3.0 runs the Mac version of the 3.8-bit model released with it (new trellis formats for the experts and the
+dense tensors, two output heads). A 3.8-bit model downloaded with 0.2.x must be downloaded again (same repository,
+updated in place). Other sizes (2.5-bit, 3-bit, 5.2-bit, 6-bit) follow in the new format with later releases; models
+of the 0.2.x formats are not supported by 0.3.0.
+
+### Language mode
+
+A model with two output heads (the 3.8-bit model from this release on) runs in one of two language modes; only that
+head is loaded:
+
+| Mode | |
+|---|---|
+| `korean` | vocabulary tuned for Korean, English and code (148,104 tokens), slightly faster |
+| `global` | all 248,320 tokens (every language), ~3-5 % slower decode |
+
+`micrinf --mode global` (or `micrinf start -- --mode global`, `micrinf serve --mode global`; `--lm-head a|full` is the
+same) starts it in that mode; in the chat `/mode` shows the mode and `/mode global` switches (the server restarts with
+the same options and the conversation is kept; the choice is remembered). The app has the same choice in Settings ›
+Language mode (under the model table). Until a mode is chosen, `micrinf` and the app start in `korean` on a Mac whose
+language or region is Korean and in `global` elsewhere; `micrinf start` and `serve` without `--mode` start in
+`korean`. Models with one head have only `korean`: `global` is refused with an explanation. `micrinf status` and
+the status endpoint (`lang_mode`, `lang_modes`) show the mode.
 
 ## Serve options
 
@@ -48,11 +72,13 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 |---|---|---|
 | `--port`, `--host` | `8484`, `127.0.0.1` | Address to listen on. |
 | `--max-context` | `65536` | Context size in tokens (see the table below). |
-| `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`. |
+| `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`, `max` (no thinking budget). |
 | `--force-effort` | | One effort for every request. |
 | `--think-budget` | `low=2048,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
 | `--api-key` | | Require this key (`x-api-key` or `Authorization: Bearer`). |
 | `--model <dir>` | the chosen model | Model directory (or `$MICRINF_MODEL`; see [Models](#models)). |
+| `--mode` (or `--lm-head a\|full`) | `korean` | Language mode of a model with two output heads: `korean` or `global` ([Language mode](#language-mode)). |
+| `--speculate`, `--mtp`, `--draft`, `--draft-tokens`, `--draft-tree` | `auto` | Speculative decoding ([below](#speculative-decoding)). |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | by mode | Server defaults when a request sets none. |
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). |
@@ -63,6 +89,25 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--no-mlock` | | Do not pin the model in memory (it may then be slow after idling). |
 
 `micrinf serve --help` lists every option.
+
+## Speculative decoding
+
+Answers are generated with drafts that the model checks in one pass: the greedy output is identical with and without
+them, and sampled tokens follow the same distribution. By default (`auto`) the server uses the DFlash 2 draft model
+that comes with the 3.8-bit Mac model (its `dflash2/` folder) and verifies trees of up to 16 drafts per cycle; a model
+folder without it uses the model's own MTP head (the server says so in one line). `micrinf status`, the status
+endpoint (`speculate`: `dflash2`, `mtp` or `off`) and the app's status bar show which one runs; the app's
+Settings › Speculative decoding chooses `auto`, `mtp` or `off`.
+
+| Option | Default | |
+|---|---|---|
+| `--speculate auto\|dflash2\|mtp\|off` | `auto` | `auto`: `dflash2` when a draft is found (`--draft` or the model's `dflash2/`), else `mtp`. `dflash2`: the DFlash 2 draft model (Mac only; an error without one); it replaces the MTP head. `mtp`: the model's own MTP head drafts. `off`: no drafts. |
+| `--mtp N` | `1` | MTP drafts per cycle (0 = off). |
+| `--draft <dir>` | the model's `dflash2/` | The DFlash 2 draft directory (`config.json` and one `.safetensors` file). Without it, the draft that comes with the model (`<model>/dflash2/`) is used. Quantized to INT8 at load. |
+| `--draft-tokens N` | `0` | DFlash2 chain: drafts verified per cycle, 0..=7 (0 = chosen per cycle from the measured acceptance). |
+| `--draft-tree N` | `16` | DFlash2: verify a tree of up to N rows per cycle (2..=16, larger values are capped at 16; 0 = a chain of drafts). Greedy and sampled requests both use the tree. |
+
+For example `micrinf start -- --speculate mtp` uses the MTP head even when the model has a draft.
 
 ## Several requests at once
 

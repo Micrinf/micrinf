@@ -67,8 +67,8 @@ pub enum Cmd {
     },
     #[cfg_attr(
         target_os = "macos",
-        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit default (~42 GB), or another",
-        doc = " published model with `--repo` (5.2-bit, 6-bit; 3-bit and 2.5-bit coming soon)"
+        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit model (~45 GB); other sizes",
+        doc = " come later"
     )]
     #[cfg_attr(
         not(target_os = "macos"),
@@ -265,15 +265,41 @@ mod tests {
         assert_eq!(parse_context("100000"), Ok(100000));
         assert!(parse_context("2M").is_err() && parse_context("0").is_err() && parse_context("big").is_err());
     }
-
+    /// Thinking is off unless asked for (the chat: `--effort`, else its last /effort, else off; `micrinf serve --default-effort`).
     /// Thinking is off unless asked for (the chat's `--effort`, `micrinf serve --default-effort`, a new session).
     #[test]
     fn effort_defaults_to_off() {
-        assert_eq!(Cli::parse_from([micrinf_server::brand::CLI]).chat.effort, "off");
+        assert_eq!(Cli::parse_from([micrinf_server::brand::CLI]).chat.effort, None);
         match Cli::parse_from(["micrinf", "serve"]).command {
             Some(Cmd::Serve(a)) => assert_eq!(a.default_effort, "off"),
             c => panic!("{c:?}"),
         }
         assert_eq!(crate::chat::session::SessionConfig::default().effort, "off");
+    }
+
+    /// `--mode korean|global` (also `--lm-head a|full`) on the chat and on `serve`; the chat without it uses its last
+    /// /mode (none here), the server korean.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn language_mode_options() {
+        use micrinf_models::LangMode::{Global, Korean};
+        let chat = |args: &[&str]| Cli::try_parse_from(["micrinf"].iter().chain(args)).map(|c| c.chat.mode);
+        assert_eq!(chat(&[]).unwrap(), None);
+        assert_eq!(chat(&["--mode", "global"]).unwrap(), Some(Global));
+        assert_eq!(chat(&["--mode=korean"]).unwrap(), Some(Korean));
+        assert_eq!(chat(&["--lm-head", "full"]).unwrap(), Some(Global));
+        assert_eq!(chat(&["--lm-head", "a"]).unwrap(), Some(Korean));
+        assert!(chat(&["--mode", "english"]).is_err());
+        assert_eq!(Cli::parse_from(["micrinf"]).chat.saved_mode, None);
+        let serve =
+            |args: &[&str]| match Cli::try_parse_from(["micrinf", "serve"].iter().chain(args)).map(|c| c.command) {
+                Ok(Some(Cmd::Serve(a))) => Ok(a.mode),
+                Ok(c) => panic!("{c:?}"),
+                Err(e) => Err(e),
+            };
+        assert_eq!(serve(&[]).unwrap(), Korean);
+        assert_eq!(serve(&["--mode", "global"]).unwrap(), Global);
+        assert_eq!(serve(&["--lm-head=full"]).unwrap(), Global);
+        assert!(serve(&["--mode", "x"]).is_err());
     }
 }

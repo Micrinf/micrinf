@@ -2,7 +2,7 @@
 //!
 //!   cargo run --release -p micrinf-server --example micrinf-gen -- [--model <dir>]
 //!       (--ids 1,2,3 | --ids-file <file> | --prompt <text>) [--max-tokens 64] [--capacity 131072] [--chunk 2048]
-//!       [--mtp 0,1,..] [--kv-cache int8|f16] [--text]
+//!       [--mtp 0,1,..] [--kv-cache int8|f16] [--lm-head a|full] [--text]
 //!
 //! The model directory defaults to $MICRINF_MODEL. Prints the generated ids (comma separated) on stdout (`--text`:
 //! the decoded text instead) and timings on stderr. The prompt is prefilled in chunks of `--chunk` rows (default
@@ -52,6 +52,7 @@ fn run() -> Res<()> {
     let (mut capacity, mut chunk, mut text) = (131072usize, 2048usize, false);
     let mut mtp: Vec<usize> = Vec::new();
     let mut kv_cache = micrinf_engine::kv::KvCache::default();
+    let mut lm_head = micrinf_engine::engine::LmHeadChoice::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{a}: value missing"));
@@ -66,6 +67,7 @@ fn run() -> Res<()> {
             "--mtp" => mtp = next()?.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>()?,
             "--text" => text = true,
             "--kv-cache" => kv_cache = next()?.parse()?,
+            "--lm-head" => lm_head = next()?.parse()?,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -94,6 +96,7 @@ fn run() -> Res<()> {
     o.capacity = capacity;
     o.prefill_rows = if chunk <= 1 { 0 } else { chunk };
     o.kv_cache = kv_cache;
+    o.lm_head = lm_head;
     eprintln!("KV cache {kv_cache}");
     if micrinf_server::stats::enabled_by_env() {
         micrinf_engine::stats::enable();
@@ -162,7 +165,8 @@ fn run_mtp(
     let shared = e.shared_head();
     let emb = e.embedding_table()?;
     e.enable_verify()?;
-    let hopts = HeadOpts { cap: e.capacity, max_rows: e.spec_chunk(), vocab_a: e.vocab_a, kv: e.kv };
+    let hopts =
+        HeadOpts { cap: e.capacity, max_rows: e.spec_chunk(), vocab_a: e.vocab_a, kv: e.kv, lm_c8: e.has_trellis_lm() };
     let mut head = MtpHead::new(&gpu, &o.weights_dir().join("mtp/mtp-int8.safetensors"), hopts, e.cfg.rope_theta)?;
     let mut cache = MtpCache::new(&gpu, e.capacity, e.kv)?;
     // the head's attention reads the MTP K / V through the selected sequence's page table (as the backend sets it)

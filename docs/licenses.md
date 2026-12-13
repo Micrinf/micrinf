@@ -7,14 +7,14 @@ in `NOTICE`. This page summarizes what applies to which part of the repository a
 
 | part | license | notes |
 |---|---|---|
-| everything under `crates/`, `tools/`, `docs/`, `docker/` | Apache-2.0, Copyright The Micrinf Authors | `LICENSE`; kernel sources carry an SPDX header |
+| everything under `crates/`, `tools/`, `docs/`, `docker/` | Apache-2.0, Copyright The Micrinf Authors | `LICENSE`; kernel sources carry an SPDX header (except the verbatim MLX header `nax.metal`) |
 | Metal kernels ported from Apple MLX (`crates/engine/metal/...`, listed in NOTICE) | MIT (Apple Inc.) for the ported portions | the MLX notice is in NOTICE and in each file |
 | `crates/engine/metal/kernels/nax.metal` | MIT (Apple Inc.), verbatim MLX header | |
 | CUDA kernels ported from those Metal kernels (`crates/engine/cuda/kernels/kernels.cu`, `common.cuh`) | Apache-2.0, with the MLX-derived portions under MIT | listed in NOTICE |
 | CUDA routed-expert kernels (`crates/engine/cuda/kernels/trellis.cuh`) | Apache-2.0 | Micrinf's own code (trellis codebook, rows4 layout, format kernels) |
 
-No code from TensorRT, TensorRT-LLM, CUTLASS / CuTe DSL or any prebuilt NVIDIA binary (cubins, static libraries) is
-included. The CUDA kernels are compiled from source at build time.
+No code from TensorRT, TensorRT-LLM, TensorRT-Edge-LLM, CUTLASS / CuTe DSL or any prebuilt NVIDIA binary (cubins,
+static libraries) is included. The CUDA kernels are compiled from source at build time.
 
 The trellis weight code (bitshift trellis with a hashed codebook, random Hadamard incoherence processing) follows
 the published QTIP / QuIP# methods; no code from their implementations is included. The CPU trellis kernel of the RTX
@@ -47,3 +47,7 @@ images).
 
 - The model weights are not part of this repository or the images; the model directory is downloaded separately and
   is subject to the model's own license.
+- Speculative decoding with `--speculate dflash2` runs a DFlash 2 draft model (`incoai/Qwen4-35B-A3B-DFlash2`,
+  Apache-2.0): the copy in the model directory's `dflash2/` folder (unmodified, with its license), or another one given
+  with `--draft`. It is not part of this repository or the images. Micrinf's draft and tree code is its own implementation of the published
+  method; no code from other DFlash implementations (such as SGLang) is included.

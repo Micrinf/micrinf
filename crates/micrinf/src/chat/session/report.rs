@@ -122,26 +122,10 @@ impl Session {
         if !h.is_empty() {
             let prompt: usize = h.iter().map(|x| x.prompt_tokens).sum();
             let reused: usize = h.iter().map(|x| x.reused).sum();
-            let sent: usize = h.iter().map(|x| x.sent).sum();
-            let gen: usize = h.iter().map(|x| x.gen_tokens).sum();
-            let think: usize = h.iter().map(|x| x.thinking_tokens).sum();
-            let think_s: f64 = h.iter().map(|x| x.thinking_s).sum();
-            let ans_s: f64 = h.iter().map(|x| x.answer_s).sum();
-            let pf: f64 = h.iter().map(|x| x.prefill_s).sum();
-            let dc: f64 = h.iter().map(|x| x.decode_s).sum();
             s.push_str(&format!(
-                "all {} turns: prompt {prompt} tokens, reused {reused} ({:.0}%), prefilled {sent} in {pf:.2}s ({} tok/s), \
-                 generated {gen} in {dc:.2}s ({} tok/s)",
-                h.len(),
+                "all: {} | prompt {prompt} tokens, reused {reused} ({:.0}%)",
+                totals_line(h),
                 100.0 * reused as f64 / prompt.max(1) as f64,
-                fmt_tps(sent, pf, 0),
-                fmt_tps(gen, dc, 1),
-            ));
-            s.push_str(&format!(
-                "\n  of which thinking {think} tok in {} and answer {} tok in {}",
-                fmt_secs(think_s),
-                gen - think,
-                fmt_secs(ans_s)
             ));
         }
         s.trim_end().to_string()

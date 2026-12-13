@@ -17,6 +17,10 @@ pub struct SafeTensors {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// absolute offset of the data section (8 + header length)
     pub data_start: u64,
+    /// `__metadata__` (string values)
+    pub metadata: BTreeMap<String, String>,
+    /// the embedding table of the file, located on first use (engine::weights::read_embedding)
+    pub embed: std::sync::OnceLock<std::result::Result<crate::engine::weights::EmbedTable, String>>,
 }
 
 impl SafeTensors {
@@ -25,16 +29,25 @@ impl SafeTensors {
         let mut n = [0u8; 8];
         file.read_exact(&mut n)?;
         let n = u64::from_le_bytes(n);
+        if n > 256 << 20 {
+            return Err(Error(format!("{}: safetensors header of {n} bytes", path.display())));
+        }
         let mut hdr = vec![0u8; n as usize];
         file.read_exact(&mut hdr)?;
         let text = std::str::from_utf8(&hdr).map_err(|_| Error("safetensors header utf8".into()))?;
         let data_start = 8 + n;
         let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
         let Json::Obj(top) = parse_json(text.as_bytes(), "safetensors header")? else {
             return Err(Error("safetensors header is not an object".into()));
         };
         for (name, v) in top {
             if name == "__metadata__" {
+                if let Json::Obj(m) = v {
+                    metadata.extend(
+                        m.into_iter().filter_map(|(k, v)| if let Json::Str(s) = v { Some((k, s)) } else { None }),
+                    );
+                }
                 continue;
             }
             let Json::Obj(f) = v else { return Err(Error(format!("{name}: not an object"))) };
@@ -46,11 +59,15 @@ impl SafeTensors {
             };
             let num = |j: &Json| if let Json::Num(v) = j { Ok(*v) } else { Err(Error(format!("{name}: bad number"))) };
             let shape = shape.iter().map(|j| num(j).map(|v| v as usize)).collect::<Result<Vec<_>>>()?;
-            let (a, b) = (num(&off[0])?, num(&off[1])?);
+            let [a, b] = &off[..] else { return Err(Error(format!("{name}: data_offsets must be [begin, end]"))) };
+            let (a, b) = (num(a)?, num(b)?);
+            if b < a {
+                return Err(Error(format!("{name}: data_offsets end {b} < begin {a}")));
+            }
             tensors
                 .insert(name, TensorInfo { dtype: dtype.clone(), shape, begin: data_start + a, end: data_start + b });
         }
-        Ok(SafeTensors { file, tensors, data_start })
+        Ok(SafeTensors { file, tensors, data_start, metadata, embed: std::sync::OnceLock::new() })
     }
 
     pub fn info(&self, name: &str) -> Result<&TensorInfo> {
@@ -78,6 +95,8 @@ pub(crate) enum Json {
     Str(String),
     Num(u64),
     Bool(bool),
+    Null,
+    /// negative or fractional numbers (not needed as numbers)
     Other,
 }
 
@@ -132,7 +151,8 @@ impl Parser<'_> {
                     self.i += 1;
                     match e {
                         b'u' => {
-                            let h = std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| self.err("\\u"))?;
+                            let h = self.s.get(self.i..self.i + 4).ok_or_else(|| self.err("\\u"))?;
+                            let h = std::str::from_utf8(h).map_err(|_| self.err("\\u"))?;
                             let cp = u32::from_str_radix(h, 16).map_err(|_| self.err("\\u"))?;
                             self.i += 4;
                             let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
@@ -222,10 +242,38 @@ impl Parser<'_> {
                 Ok(match self.s[st..self.i].trim_ascii_end() {
                     b"true" => Json::Bool(true),
                     b"false" => Json::Bool(false),
+                    b"null" => Json::Null,
                     _ => Json::Other,
                 })
             }
             None => Err(self.err("unexpected end")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Malformed headers are errors, not panics.
+    #[test]
+    fn malformed_headers() {
+        let d = std::env::temp_dir().join(format!("micrinf-st-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let open = |h: &str| {
+            let mut f = (h.len() as u64).to_le_bytes().to_vec();
+            f.extend(h.as_bytes());
+            f.extend([0u8; 16]);
+            let p = d.join("t.safetensors");
+            std::fs::write(&p, f).unwrap();
+            SafeTensors::open(&p).map(|s| s.tensors.len())
+        };
+        assert_eq!(open(r#"{"a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}"#).unwrap(), 1);
+        assert!(open(r#"{"a": {"dtype": "U8", "shape": [4], "data_offsets": [0]}}"#).is_err());
+        assert!(open(r#"{"a": {"dtype": "U8", "shape": [4], "data_offsets": [8, 4]}}"#).is_err());
+        assert!(open(r#"{"a\u12"#).is_err());
+        assert!(matches!(parse_json(b"[null, 1.5, -2, true]", "t").unwrap(),
+            Json::Arr(v) if matches!(v[..], [Json::Null, Json::Other, Json::Other, Json::Bool(true)])));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

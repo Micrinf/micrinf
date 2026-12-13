@@ -339,6 +339,7 @@ impl FakeBackend {
             prefill_s: t.t0.elapsed().as_secs_f64(),
             decode_s: 0.0,
             context: 0,
+            timing: None,
         }
     }
 
@@ -411,6 +412,7 @@ impl FakeBackend {
             prefill_s: t.prefill_s,
             decode_s: t.t1.map_or(0.0, |t1| t1.elapsed().as_secs_f64()),
             context: self.live.len(),
+            timing: None,
         }
     }
 

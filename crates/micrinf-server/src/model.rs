@@ -2,7 +2,8 @@
 //!
 //! A model directory is laid out like the Hugging Face upload (`hf download Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac
 //! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, `ngram-fp8/` + `ngram-tiers/` (or the
-//! trellis n-gram store `ngram-trellis/`, CUDA engine), `tokenizer/`, optional `mtp/`. `micrinf download` puts it in
+//! C8 table `ngram-c8b/` + `ngram-c8b-tiers/`, or the trellis n-gram store `ngram-trellis/`, CUDA engine),
+//! `tokenizer/`, optional `mtp/`. `micrinf download` puts it in
 //! `<home>/models/<repository name>`. Which one starts: `--model <dir>`, else the `MICRINF_MODEL` environment
 //! variable, else the remembered default or an installed published model (`micrinf_models::start_dir`).
 use std::path::{Path, PathBuf};
@@ -46,8 +47,13 @@ pub fn find_with(
     start: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Option<ModelPaths>> {
     let Some(model_dir) = model.or(env).map(Path::to_path_buf).or_else(start) else { return Ok(None) };
-    let model_dir =
-        model_dir.canonicalize().with_context(|| format!("model directory {} does not exist", model_dir.display()))?;
+    // absolute, but a symbolic link is kept as it is (a model folder in the models directory that links to the files
+    // elsewhere keeps its name: the published model it is)
+    if !model_dir.exists() {
+        bail!("model directory {} does not exist", model_dir.display());
+    }
+    let model_dir = std::path::absolute(&model_dir)
+        .with_context(|| format!("model directory {} does not exist", model_dir.display()))?;
     if !model_dir.is_dir() {
         bail!("{} is not a directory (--model expects the model directory)", model_dir.display());
     }
@@ -91,6 +97,34 @@ pub fn engine_opts(
     o.mtp = mtp;
     o.cache_dir = Some(state_dir.join("cache"));
     o
+}
+
+/// The engine's lm head for a language mode: korean = `a`, global = `full`.
+#[cfg(target_os = "macos")]
+pub fn lm_head(m: micrinf_models::LangMode) -> micrinf_engine::engine::LmHeadChoice {
+    match m {
+        micrinf_models::LangMode::Korean => micrinf_engine::engine::LmHeadChoice::A,
+        micrinf_models::LangMode::Global => micrinf_engine::engine::LmHeadChoice::Full,
+    }
+}
+
+/// Why the model in `model_dir` cannot run in mode `m` (only `global` can be missing).
+pub fn mode_unavailable(m: micrinf_models::LangMode, model_dir: &Path) -> Option<String> {
+    (!micrinf_models::modes_in(model_dir).contains(&m)).then(|| {
+        format!(
+            "the global mode (all languages) is not available for this model: {} has only the korean vocabulary (one \
+             output head). Use the korean mode, or a model with both heads",
+            model_dir.display()
+        )
+    })
+}
+
+/// `--mode` for the model in `model_dir`: an error when the model does not offer it.
+pub fn check_mode(m: micrinf_models::LangMode, model_dir: &Path) -> Result<()> {
+    match mode_unavailable(m, model_dir) {
+        Some(e) => bail!("--mode {m}: {e}"),
+        None => Ok(()),
+    }
 }
 
 // ---- checks ------------------------------------------------------------------------------------------------
@@ -308,9 +342,30 @@ pub fn expert_store_bytes(index: &Path) -> Option<u64> {
         .max()
 }
 
-/// The n-gram files of `dir` (relative path, minimum size): the trellis store when its format.json is there (with the
-/// shard files it lists, at their exact sizes), else the FP8 table.
+/// The C8 n-gram table (fmt2 spec 8.2 Part C; its shard files are listed in format.json) and its resident tier
+pub const NGRAM_C8_FILES: &[(&str, u64)] = &[
+    ("ngram-c8b/format.json", 100),
+    ("ngram-c8b-tiers/resident.bin", 1 << 20),
+    ("ngram-c8b-tiers/resident-ids.npy", 1),
+    ("ngram-c8b-tiers/resident-rank.npy", 1),
+];
+
+/// The n-gram files of `dir` (relative path, minimum size): the C8 table or the trellis store when its format.json
+/// is there (with the shard files it lists, at their exact sizes), else the FP8 table.
 fn ngram_files(dir: &Path) -> Vec<(String, u64)> {
+    let cj = dir.join("ngram-c8b/format.json");
+    if cj.exists() {
+        let mut v: Vec<(String, u64)> = NGRAM_C8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+        let j: serde_json::Value =
+            std::fs::read_to_string(&cj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        for f in j["shards"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(rows)) = (f["file"].as_str(), f["rows"].as_u64()) {
+                // a 4096-byte header page, then blocks of 4096 bytes of 31 records
+                v.push((format!("ngram-c8b/{name}"), 4096 + rows.div_ceil(31) * 4096));
+            }
+        }
+        return v;
+    }
     let fj = dir.join("ngram-trellis/format.json");
     if !fj.exists() {
         return NGRAM_FP8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
@@ -336,6 +391,29 @@ pub const EXPECTED_CONFIG: &[&str] = &[
     "config num_experts_per_tok 8",
 ];
 
+/// The expert store's three sizes disagree: experts.bin larger than the end of its index's last record, or
+/// store.json's `total_bytes` not that end (or, without a readable index, not experts.bin's size). Files of two
+/// model versions (e.g. a re-download that kept an older file) give this.
+fn store_mismatch(dir: &Path, index_end: Option<u64>) -> Option<String> {
+    let st = dir.join("d4p-rows4");
+    let size = std::fs::metadata(st.join("experts.bin")).ok().map(|m| m.len());
+    let total = std::fs::read(st.join("store.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("total_bytes").and_then(|t| t.as_u64()));
+    let what = match (index_end, size, total) {
+        (Some(e), Some(s), _) if s > e => format!("experts.bin is {s} bytes, its index.npy describes {e}"),
+        (Some(e), _, Some(t)) if t != e => format!("store.json says {t} bytes, index.npy describes {e}"),
+        (None, Some(s), Some(t)) if s > t => format!("experts.bin is {s} bytes, store.json says {t}"),
+        _ => return None,
+    };
+    Some(format!(
+        "the expert store in {} does not match itself ({what}): files of two model versions? Download the model \
+         again (`micrinf download` replaces the files that differ)",
+        st.display()
+    ))
+}
+
 /// Every file the engine needs, with plausible sizes, and the model config.
 pub fn check_model(dir: &Path) -> Report {
     let mut r = Report::default();
@@ -352,6 +430,9 @@ pub fn check_model(dir: &Path) -> Report {
             Ok(m) => r.errors.push(format!("{} is only {} bytes (incomplete download?)", p.display(), m.len())),
             Err(_) => missing.push(rel),
         }
+    }
+    if let Some(e) = store_mismatch(dir, store) {
+        r.errors.push(e);
     }
     if !missing.is_empty() {
         r.errors.push(format!(
@@ -599,16 +680,21 @@ mod tests {
         let nope = tmp.join("nope");
         let never = || -> Option<PathBuf> { panic!("not asked when --model or the environment names one") };
         let p = find_with(Some(&m), Some(&other), never).unwrap().unwrap();
-        assert_eq!(p.model_dir, m.canonicalize().unwrap());
-        assert_eq!(find_with(None, Some(&other), never).unwrap().unwrap().model_dir, other.canonicalize().unwrap());
-        assert_eq!(find_with(None, None, || Some(m.clone())).unwrap().unwrap().model_dir, m.canonicalize().unwrap());
+        assert_eq!(p.model_dir, m);
+        assert_eq!(find_with(None, Some(&other), never).unwrap().unwrap().model_dir, other);
+        assert_eq!(find_with(None, None, || Some(m.clone())).unwrap().unwrap().model_dir, m);
+        // a symbolic link to the model folder stays the link (its name is the published model's), and checks through it
+        let link = tmp.join(micrinf_models::DEFAULT.name());
+        std::os::unix::fs::symlink(&m, &link).unwrap();
+        assert_eq!(find_with(Some(&link), None, never).unwrap().unwrap().model_dir, link);
+        assert_eq!(check_model(&link).errors.len(), check_model(&m).errors.len());
         assert_eq!(find_with(None, None, || None).unwrap(), None);
         assert!(find_with(Some(&nope), None, || Some(m.clone())).is_err());
         let e = no_model();
         assert!(e.contains("download --repo") && e.contains("--model") && e.contains(MODEL_ENV), "{e}");
         assert!(e.contains(&format!("{} ", micrinf_models::DEFAULT.repo)) && e.contains("(recommended)"), "{e}");
         #[cfg(target_os = "macos")]
-        assert!(!e.contains("-3bit-Mac ") && e.contains("2.5bit-Mac "), "3-bit not offered yet: {e}");
+        assert!(!e.contains("-3bit-Mac ") && !e.contains("2.5bit-Mac "), "only 3.8-bit offered: {e}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
@@ -664,6 +750,30 @@ mod store_size_tests {
         assert!(!experts_bin_error(&dir));
         f.set_len((4 << 30) - 1).unwrap();
         assert!(experts_bin_error(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An index of an older version beside a newer experts.bin (or store.json) is refused with a re-download hint.
+    #[test]
+    fn expert_store_parts_must_agree() {
+        let dir = std::env::temp_dir().join(format!("micrinf-store-match-{}", std::process::id()));
+        let st = dir.join("d4p-rows4");
+        std::fs::create_dir_all(&st).unwrap();
+        let end = (5i64 << 30) + 4096;
+        write_index(&st.join("index.npy"), &[(0, 4096), (end - 4096, 4096)]);
+        let f = std::fs::File::create(st.join("experts.bin")).unwrap();
+        f.set_len(end as u64).unwrap();
+        let mismatch = |d: &Path| check_model(d).errors.iter().any(|e| e.contains("does not match itself"));
+        assert!(!mismatch(&dir));
+        std::fs::write(st.join("store.json"), format!("{{\"total_bytes\": {end}}}")).unwrap();
+        assert!(!mismatch(&dir));
+        // the newer experts.bin is larger than the old index's records
+        f.set_len(end as u64 + 4096).unwrap();
+        assert!(mismatch(&dir));
+        f.set_len(end as u64).unwrap();
+        // store.json of another version
+        std::fs::write(st.join("store.json"), format!("{{\"total_bytes\": {}}}", end + 4096)).unwrap();
+        assert!(mismatch(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

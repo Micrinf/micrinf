@@ -33,9 +33,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use crate::dflash::DraftModel;
 pub use crate::engine::repeat::Repeat;
 pub use crate::engine::seq::{PoolInfo, Region};
-use crate::engine::{EmbTable, Engine, EngineOpts, SharedHead, Snapshot};
+use crate::engine::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHead, Snapshot};
 use crate::gpu::{Error, Gpu, Result};
 use crate::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
 
@@ -234,16 +235,23 @@ impl MetalBackend {
             .spawn(move || {
                 let r = Engine::open(&opts, opts.mtp > 0).and_then(|mut e| {
                     let m = if opts.mtp > 0 { Some(Mtp::new(&mut e, &opts)?) } else { None };
-                    Ok((e, m))
+                    let d = match &opts.dflash {
+                        Some(o) if opts.mtp == 0 => Some(Dfl::new(&mut e, o)?),
+                        Some(_) => {
+                            return Err(Error("DFlash2 and MTP speculation are exclusive (mtp must be 0)".into()))
+                        }
+                        None => None,
+                    };
+                    Ok((e, m, d))
                 });
                 match r {
-                    Ok((e, m)) => {
+                    Ok((e, m, d)) => {
                         // the model is loaded: lock what the wiring limit allows now (crate::mlock; the GPU buffers
                         // usually only once Metal has unwired them, retried by the worker while idle)
                         crate::mlock::lock_pending();
                         eprintln!("{}", crate::mlock::describe());
                         let _ = ready_tx.send(Ok(()));
-                        worker(e, m, rx, cflag);
+                        worker(e, m, d, rx, cflag);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -478,7 +486,13 @@ impl Mtp {
         }
         e.enable_verify()?;
         let gpu = e.gpu.share();
-        let hopts = HeadOpts { cap: e.capacity, max_rows: e.spec_chunk(), vocab_a: e.vocab_a, kv: e.kv };
+        let hopts = HeadOpts {
+            cap: e.capacity,
+            max_rows: e.spec_chunk(),
+            vocab_a: e.vocab_a,
+            kv: e.kv,
+            lm_c8: e.has_trellis_lm(),
+        };
         let head = match e.take_mtp_weights() {
             Some(w) => MtpHead::with_weights(&gpu, w, None, hopts, e.cfg.rope_theta)?,
             None => MtpHead::new(&gpu, &o.weights_dir().join("mtp/mtp-int8.safetensors"), hopts, e.cfg.rope_theta)?,
@@ -495,6 +509,111 @@ impl Mtp {
         m.gpu.sync_residency();
         eprintln!("MTP k={} ready in {:.1} s", o.mtp, t0.elapsed().as_secs_f64());
         Ok(m)
+    }
+}
+
+/// Positions of a generation's first tree proposal (then the deepest row of the last tree + 1).
+const TREE_DEPTH0: usize = 4;
+
+/// The DFlash2 draft (src/dflash) with the shared base parts: its model holds one context ring per sequence.
+struct Dfl {
+    gpu: Gpu,
+    model: DraftModel,
+    shared: SharedHead,
+    emb: EmbTable,
+    /// vocabulary-A index -> token id, and back (-1: not in vocabulary A)
+    vmap: Vec<i32>,
+    rev: Vec<i32>,
+    /// drafts verified per cycle (0: chosen per cycle by crate::dflash::DraftLen) and the most a block has
+    k: usize,
+    max: usize,
+    /// greedy generations: a tree of up to `tree` rows per cycle (0: chains; crate::dflash::tree)
+    tree: usize,
+    /// sampled generations: a tree of up to `tree_s` rows per cycle (0: adaptive chains) with `kids_s` candidate
+    /// children per node
+    tree_s: usize,
+    kids_s: usize,
+    tree_cost: crate::dflash::tree::TreeCost,
+}
+
+impl Dfl {
+    fn new(e: &mut Engine, o: &DraftOpts) -> Result<Dfl> {
+        let t0 = Instant::now();
+        let cfg = crate::dflash::DraftConfig::load(&o.dir)?;
+        if cfg.vocab != e.cfg.vocab {
+            return Err(Error(format!("DFlash2 draft vocabulary {} != the model's {}", cfg.vocab, e.cfg.vocab)));
+        }
+        e.set_verify_rows(cfg.block)?;
+        e.set_capture(&cfg.capture_layers())?;
+        e.enable_verify()?;
+        let max_rows = crate::engine::TREE_MAX_ROWS;
+        if o.tree > max_rows {
+            eprintln!("DFlash2: trees of {} rows capped at {max_rows}", o.tree);
+        }
+        let tree = o.tree.min(max_rows);
+        // sampled requests verify trees too (MICRINF_TREE_SAMPLED: 0 = adaptive chains instead, 1 = default: as many
+        // rows as greedy trees, n >= 2: up to n rows; MICRINF_TREE_KIDS_S: candidate children per node)
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+        let tree_s = match env("MICRINF_TREE_SAMPLED").unwrap_or(1) {
+            0 => 0,
+            1 => tree,
+            n => n.min(max_rows),
+        };
+        let tree_s = if tree >= 2 && tree_s >= 2 { tree_s } else { 0 };
+        let kids_s = env("MICRINF_TREE_KIDS_S").filter(|&k| k >= 1).unwrap_or(crate::dflash::tree::KIDS);
+        if tree >= 2 {
+            e.enable_tree()?;
+        }
+        let gpu = e.gpu.share();
+        let mut model = DraftModel::load(&gpu, &o.dir, e.seqs(), 256, Some(e.vocab_a))?;
+        if e.has_trellis_lm() {
+            // the draft's candidates read the target's trellis lm_head (no 4-bit / INT8 copy exists)
+            model.set_trellis_lm(&gpu)?;
+        }
+        let max = cfg.block - 1;
+        let k = o.drafts.min(max);
+        let mut rev = vec![-1i32; e.cfg.vocab];
+        for (i, &t) in e.vocab_map.iter().enumerate() {
+            if t >= 0 && (t as usize) < rev.len() {
+                rev[t as usize] = i as i32;
+            }
+        }
+        let d = Dfl {
+            shared: e.shared_head(),
+            emb: e.embedding_table()?,
+            vmap: e.vocab_map.clone(),
+            rev,
+            k,
+            max,
+            tree: if tree >= 2 { tree } else { 0 },
+            tree_s,
+            kids_s,
+            tree_cost: crate::dflash::tree::TreeCost::from_env(),
+            gpu,
+            model,
+        };
+        d.gpu.sync_residency();
+        eprintln!(
+            "DFlash2 draft ({} drafts per cycle, {:.2} GB) ready in {:.1} s",
+            if d.tree > 0 {
+                if d.tree_s > 0 {
+                    format!(
+                        "greedy / sampled: trees of up to {} / {} rows ({} candidates per sampled node); chains: \
+                         adaptive 0..={}",
+                        d.tree, d.tree_s, d.kids_s, d.max
+                    )
+                } else {
+                    format!("greedy: trees of up to {} rows; sampled: adaptive 0..={}", d.tree, d.max)
+                }
+            } else if d.k == 0 {
+                format!("adaptive 0..={}", d.max)
+            } else {
+                d.k.to_string()
+            },
+            d.model.gpu_bytes() as f64 / 1e9,
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(d)
     }
 }
 
@@ -560,6 +679,8 @@ struct Task {
     rng: Rng,
     /// speculative decoding (MTP)
     mtp: bool,
+    /// speculative decoding (DFlash2 draft)
+    dflash: bool,
     phase: Phase,
     end: End,
     t0: Instant,
@@ -567,6 +688,16 @@ struct Task {
     st: SpecStats,
     /// the MTP drafter's chain row after this task's last cycle
     last_row: Option<usize>,
+    /// DFlash2 cycles: wall seconds of the cycles, and of the draft's stages in them (crate::dflash::draft::Prof)
+    dfl_prof: (f64, crate::dflash::draft::Prof),
+    /// DFlash2: the draft count of the next proposal (adaptive mode)
+    dfl_len: crate::dflash::DraftLen,
+    /// DFlash2 trees: the acceptance model and the positions of the next proposal
+    tree_acc: crate::dflash::tree::AcceptModel,
+    /// DFlash2 trees: the context for prompt-lookup chains (None until the first tree cycle, or off)
+    lookup: Option<crate::dflash::lookup::Lookup>,
+    tree_depth: usize,
+    tree_stats: crate::dflash::tree::TreeStats,
     /// profile: run calls, units, seconds in `select`, seconds in units
     prof: (usize, usize, f64, f64),
 }
@@ -579,15 +710,27 @@ struct Seqs {
     mtp_off: Vec<usize>,
     /// sequence of the last MTP head pass (a chained draft continues the head's output bus only right after it)
     last_mtp: Option<usize>,
+    /// the DFlash2 draft (EngineOpts::dflash)
+    dflash: Option<Dfl>,
 }
 
 impl Seqs {
+    /// Forgets sequence `slot`'s DFlash2 draft context (after its state was replaced: reset, release, a loaded
+    /// slot / checkpoint / snapshot): the draft's ring is keyed by position only, so a new state reaching the ring's
+    /// next position would continue another conversation's context rows.
+    fn draft_clear(&mut self, slot: usize) {
+        if let Some(d) = self.dflash.as_mut() {
+            d.model.clear(slot);
+        }
+    }
+
     fn new(n: usize) -> Seqs {
         Seqs {
             snaps: (0..n).map(|_| None).collect(),
             tasks: (0..n).map(|_| None).collect(),
             mtp_off: vec![0; n],
             last_mtp: None,
+            dflash: None,
         }
     }
 }

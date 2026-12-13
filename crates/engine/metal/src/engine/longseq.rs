@@ -951,6 +951,10 @@ impl Engine {
 
     /// One decode step of the beyond-RAM sequence (relaxed tier), with the page I/O around it.
     pub fn long_step(&mut self, token: u32) -> Result<Step> {
+        let lcap = self.long.as_ref().ok_or_else(|| Error("long context off".into()))?.o.lcap;
+        if self.pos >= lcap {
+            return Err(Error(format!("context full ({lcap} tokens)")));
+        }
         if self.long_pf.is_some() {
             self.long_pf_end();
         }

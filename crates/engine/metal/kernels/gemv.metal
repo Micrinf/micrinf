@@ -30,9 +30,14 @@
   // "gemv_" kernel that mx::matmul(x, transpose(W)) runs for one row) with the same tile parameters as MLX's
   // gemv_axbpy dispatch picks (BM, BN, SM, SN, TM, TN), float accumulation.
   // GATE: the whole GEMV is skipped unless expert `prm[0]` is among idx[0..8) (FP16 routed experts).
-  // Grid (ceil(N / (BM SM TM)) * 32, BN, BM), threadgroup (32, BN, BM).
+  // Grid (ceil(N / (BM SM TM)) * 32, BN, BM), threadgroup (32, BN, BM). RZ: grid z = BM R, threadgroup z = input row
+  // (x rows of K, y rows of N; every row as its own dispatch would compute it).
   constexpr int blockM = BM * SM * TM;
   threadgroup float tgp_memory[BN > 1 ? BN * (blockM + TM) : 1];
+  if (RZ) {
+    x += size_t(threadgroup_position_in_grid.z) * K;
+    y += size_t(threadgroup_position_in_grid.z) * N;
+  }
   if (GATE) {
     bool hit = false;
     for (int k = 0; k < 8; k++) hit = hit || (idx[k] == prm[0]);
@@ -43,7 +48,12 @@
 // ===== kGemvHn
   // kGemvF16 on hn = rms(hx, hc_norm, group 2048) computed on the fly (block_inject of a hyper-connection): the 1/rms
   // of the 4 streams are recomputed by this threadgroup in MLX's reduction order (q4_hyper_inv), so the result is
-  // bit-identical to kRms followed by kGemvF16. Grid / threadgroup as kGemvF16 (BN * BM simdgroups).
+  // bit-identical to kRms followed by kGemvF16. Grid / threadgroup as kGemvF16 (BN * BM simdgroups); RZ as kGemvF16
+  // (hx rows of K).
+  if (RZ) {
+    hx += size_t(threadgroup_position_in_grid.z) * K;
+    y += size_t(threadgroup_position_in_grid.z) * N;
+  }
   constexpr int blockM = BM * SM * TM;
   threadgroup float tgp_memory[BN > 1 ? BN * (blockM + TM) : 1];
   threadgroup float part[64];
@@ -55,7 +65,11 @@
   // y[0] = fp16(dot(a, b)) for K <= 16384 fp16 values: MLX dot_product (dot.h, 32 items per thread, 512 threads) whose
   // single partial is then copied (MLX all-reduce of one element + cast), as mx::matmul does for a [1, K] x [K, 1]
   // product. OUT_SIG: write sigmoid of the fp16 result instead (MLX Sigmoid in fp16). Grid (512, 1, 1), threadgroup
-  // (512, 1, 1).
+  // (512, 1, 1). YS > 0: grid (512, R, 1), threadgroup y = input row (a rows of K, y[row YS]).
+  if (YS > 0) {
+    a += size_t(threadgroup_position_in_grid.y) * K;
+    y += size_t(threadgroup_position_in_grid.y) * YS;
+  }
   constexpr int ITEMS = 32, VEC = 8, SG = 16;
   uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, simd_id = simdgroup_index_in_threadgroup;
   int start = (simd_id * 32) * ITEMS + lane * VEC;

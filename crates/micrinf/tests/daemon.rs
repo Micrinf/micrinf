@@ -142,7 +142,8 @@ fn start_status_attach_cancel_stop() {
     let o = e.run(&p);
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert_eq!(text(&o.stdout), "Hello! How can I help?\n");
-    assert!(text(&o.stderr).contains("✓ "), "{}", text(&o.stderr));
+    // the stats line (-v): `0.1s | Prefill … T/s (24 toks/ 0 cached) | Gen … T/s (8 toks)`
+    assert!(text(&o.stderr).contains("| Prefill ") && text(&o.stderr).contains("| Gen "), "{}", text(&o.stderr));
     assert_eq!(e.ends(), vec!["eos"]);
 
     // without a terminal, the chat points to -p
@@ -231,7 +232,7 @@ fn start_uses_the_app_model_choice() {
     let o = e.run(&["start", "--", "--fake", "--port", "0"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let s = text(&e.run(&["status"]).stdout);
-    assert!(s.contains(&format!("· {}", model.canonicalize().unwrap().display())), "{s}");
+    assert!(s.contains(&format!("· {}", std::path::absolute(&model).unwrap().display())), "{s}");
     assert!(e.run(&["stop"]).status.success());
     // a folder that is gone and no model installed: status says how to download one
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model"}"#).unwrap();
@@ -256,7 +257,7 @@ fn start_falls_back_to_an_installed_model() {
     let o = e.run(&["start", "--", "--fake", "--port", "0"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let s = text(&e.run(&["status"]).stdout);
-    assert!(s.contains(&format!("· {}", dir.canonicalize().unwrap().display())), "{s}");
+    assert!(s.contains(&format!("· {}", std::path::absolute(&dir).unwrap().display())), "{s}");
     assert!(e.run(&["stop"]).status.success());
     // remembered, the other settings kept
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.state.join("app.json")).unwrap()).unwrap();
