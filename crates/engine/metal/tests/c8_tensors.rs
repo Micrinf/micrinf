@@ -272,7 +272,8 @@ fn fused_decode_kernels(gpu: &Gpu) {
         };
         let nt = 1 + (n0 < n) as usize;
         let bb = bufs(gpu, &t);
-        let tp = [("K", k), ("N", n), ("N0", n0), ("XF", xf), ("RP", RP), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
+        let tp = [("K", k), ("N", n), ("N0", n0), ("XF", xf), ("RP", RP), ("CK", 8), ("FA", fa())]
+            .map(|(a, v)| (a, i(v as i64)));
         let ps = build(gpu, vec![spec("kC8Mv").instance(&tp, &[]), rot_inst(k, nt, xf), mvn_inst(k, n, n0, 1, 0)]);
         let x = r.h(if xf == 1 { 2 * k } else { k }, 3.0);
         let xb = gpu.buffer_from(&x).unwrap();
@@ -292,7 +293,7 @@ fn fused_decode_kernels(gpu: &Gpu) {
     let (k, n) = (4096, 2048);
     let t = Tensor::new(&mut r, n, k, Tag::C8);
     let bb = bufs(gpu, &t);
-    let tp = [("K", k), ("N", n), ("NS", ns), ("RP", RP), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
+    let tp = [("K", k), ("N", n), ("NS", ns), ("RP", RP), ("CK", 8), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
     let ps = build(gpu, vec![spec("kC8MvInject").instance(&tp, &[]), rot_inst(k, 1, 0), mvn_inst(k, n, n, 1, 0)]);
     let (x, h0, inj) = (r.h(k, 2.0), r.h(ns * n, 4.0), r.h(ns, 1.0));
     let [xb, h0b, ib] = [&x, &h0, &inj].map(|v| gpu.buffer_from(v).unwrap());
@@ -317,13 +318,14 @@ fn fused_decode_kernels(gpu: &Gpu) {
     let td = Tensor::new(&mut r, nd, kd, Tag::C8);
     let tu = Tensor::new(&mut r, ns * h, nd, Tag::C8);
     let (bd, bu) = (bufs(gpu, &td), bufs(gpu, &tu));
-    let tpd = [("K", kd), ("N", nd), ("RP", RP), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
+    let tpd = [("K", kd), ("N", nd), ("RP", RP), ("CK", 8), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
     let tpu = vec![
         ("K", i(nd as i64)),
         ("H", i(h as i64)),
         ("NS", i(ns as i64)),
         ("COMB", b(true)),
         ("RP", i(RP as i64)),
+        ("CK", i(8)),
         ("FA", i(fa() as i64)),
     ];
     let ps = build(
@@ -403,7 +405,8 @@ fn rescoring_rows(gpu: &Gpu) {
         vec![
             rot_inst(k, 1, 0),
             mvn_inst(k, n, n, 1, 0),
-            spec("kC8Rows").instance(&[("K", i(k as i64)), ("M", i(m as i64)), ("FA", i(fa() as i64))], &[]),
+            spec("kC8Rows")
+                .instance(&[("K", i(k as i64)), ("M", i(m as i64)), ("CK", i(8)), ("FA", i(fa() as i64))], &[]),
         ],
     );
     let x = r.h(k, 2.0);
@@ -439,7 +442,7 @@ fn c8_dequant_rows() {
         let t = if n1 > 0 { concat(&a, &Tensor::new(&mut r, n1, k, Tag::C8)) } else { a };
         let n = n0 + n1;
         let bb = bufs(&gpu, &t);
-        let p = pf_build(&gpu, &[PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64])]).unwrap();
+        let p = pf_build(&gpu, &[PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64, 8])]).unwrap();
         let out = gpu.buffer(n * k * 2).unwrap();
         run(&gpu, &p[0], &[Arg::from(&bb.w), Arg::from(&bb.sc), Arg::from(&bb.sg), Arg::from(&out)], [n * 256, 1, 1]);
         let got = out.to_vec::<u16>();
@@ -621,7 +624,8 @@ fn c8_canonical_nax_rows() {
     let (k, n, ns) = (4096, 2048, 4);
     let t = Tensor::new(&mut r, n, k, Tag::C8);
     let bb = bufs(&gpu, &t);
-    let tp = [("K", k), ("N", n), ("NS", ns), ("R", 1), ("RP", RP), ("FA", 2)].map(|(a, v)| (a, i(v as i64)));
+    let tp =
+        [("K", k), ("N", n), ("NS", ns), ("R", 1), ("RP", RP), ("CK", 8), ("FA", 2)].map(|(a, v)| (a, i(v as i64)));
     let ps = build(&gpu, vec![spec("kC8MvNInject").instance(&tp, &[]), can(k, n, n, 0, 1)]);
     let rows = 17;
     let (xr, h0, inj) = (r.h(rows * k, 8.0), r.h(rows * ns * n, 4.0), r.h(rows * ns, 1.0));

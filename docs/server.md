@@ -39,16 +39,17 @@ overrides the choice.
 
 | Model | `micrinf download --repo` | Memory at 64K | On disk |
 |---|---|---|---|
-| 3.8-bit | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | about 45 GB |
+| 2.5-bit | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15 GB | 37.8 GB |
+| 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | 44.8 GB |
+| 5.2-bit | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | 50.5 GB |
 
-Micrinf 0.3.0 runs the Mac version of the 3.8-bit model released with it (new trellis formats for the experts and the
-dense tensors, two output heads). A 3.8-bit model downloaded with 0.2.x must be downloaded again (same repository,
-updated in place). Other sizes (2.5-bit, 3-bit, 5.2-bit, 6-bit) follow in the new format with later releases; models
-of the 0.2.x formats are not supported by 0.3.0.
+Use Micrinf 0.3.1 or later for the new 2.5-bit and 5.2-bit Mac editions. We recommend at least 48 GB of
+memory for 5.2-bit. Update models from 0.2.x in Settings or with `micrinf download --repo` and the repository
+name above. The 3.8-bit model from 0.3.0 still works.
 
 ### Language mode
 
-A model with two output heads (the 3.8-bit model from this release on) runs in one of two language modes; only that
+All three Mac editions offer two language modes. Only the selected
 head is loaded:
 
 | Mode | |
@@ -86,7 +87,15 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)). The app starts the server with its setting (4 by default). On Linux 1-32 (Thor default 4), see [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
+| `--idle-unlock-minutes` | `10` | On Mac, release memory locks after this many idle minutes. Set to 0 to keep locks. The server retains the prefix cache and resumes automatically on the next request. Paging may delay the first response. |
 | `--no-mlock` | | Do not pin the model in memory (it may then be slow after idling). |
+
+On 16 GB and 24 GB Macs, Micrinf leaves routed expert weights pageable by default. It still tries to lock fixed weights, shared experts, KV buffers and CPU data within the system limits. This does not reduce the GPU memory required to run the model. Set `MICRINF_MLOCK=non-experts` to select this policy on another Mac or `MICRINF_MLOCK=all` to include routed experts.
+
+Chat requests from the app, OpenAI Chat Completions and Anthropic Messages can recover once from repetitive
+reasoning or a repeated sentence in prose. Recovery skips tools and structured output. A correction uses the
+live KV state and counts toward the token limit. The instruction stays private, so the next turn may need to
+read the conversation again. Disabling both DRY and loop stop disables recovery as well.
 
 `micrinf serve --help` lists every option.
 
@@ -94,7 +103,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 
 Answers are generated with drafts that the model checks in one pass: the greedy output is identical with and without
 them, and sampled tokens follow the same distribution. By default (`auto`) the server uses the DFlash 2 draft model
-that comes with the 3.8-bit Mac model (its `dflash2/` folder) and verifies trees of up to 16 drafts per cycle; a model
+that comes with each Mac model (its `dflash2/` folder) and verifies trees of up to 16 drafts per cycle; a model
 folder without it uses the model's own MTP head (the server says so in one line). `micrinf status`, the status
 endpoint (`speculate`: `dflash2`, `mtp` or `off`) and the app's status bar show which one runs; the app's
 Settings › Speculative decoding chooses `auto`, `mtp` or `off`.

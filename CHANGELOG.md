@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 - 2026-12-14
+
+- Choose 2.5-bit, 3.8-bit (default) or 5.2-bit in the Mac app and CLI. All three offer korean and global
+  language modes and include DFlash 2. The 3.8-bit model from 0.3.0 needs no download.
+- Update older Mac model folders and resume interrupted downloads with verified progress.
+- Select greedy decoding in the app. Use server timing for live prompt speed.
+- Release memory locks after ten idle minutes and resume on demand. On 16 GB and 24 GB Macs, routed experts
+  stay pageable. Memory estimates account for streamed embeddings and the selected draft.
+- Recover once from repetitive reasoning or repeated prose in chat. Preserve long literal strings in
+  recognized code spans and tool calls.
+
 ## 0.3.0 - 2026-12-14
 
 The Mac version of the 3.8-bit model: new trellis formats for the experts and the dense tensors, and two output

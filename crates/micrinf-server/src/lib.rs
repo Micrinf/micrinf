@@ -10,6 +10,7 @@
 #[cfg(not(target_os = "macos"))]
 extern crate micrinf_engine_cuda as micrinf_engine;
 
+mod answer_guard;
 pub mod backend;
 pub mod brand;
 pub mod cache;
@@ -32,5 +33,6 @@ pub mod server;
 pub mod stats;
 pub mod structured;
 pub mod template;
+mod think_hint;
 pub mod timing;
 pub mod tokenizer;

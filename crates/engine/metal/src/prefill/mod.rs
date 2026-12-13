@@ -106,6 +106,7 @@ pub struct QW<'a> {
     pub k: usize,
     pub n: usize,
     pub c8: Option<usize>,
+    pub bits: usize,
     pub one_x: bool,
 }
 /// An fp16 linear [N, K].
@@ -685,7 +686,9 @@ impl Prefill {
         for &(k, n) in &Q8_SHAPES {
             // the fused pairs (qkv + z, shared gate + up) split at their first tensor's rows
             for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
-                insts.push(PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64]));
+                for bits in 4..=8 {
+                    insts.push(PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64, bits]));
+                }
             }
             insts.push(self.gemm.instance_f16(k, n));
             for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
@@ -724,7 +727,8 @@ impl Prefill {
         enc.barrier();
         // rotations of the chunk's rows: 1 for one tensor or a pair with shared signs, else 2
         let nt = if n0 < w.n && !w.one_x { 2 } else { 1 };
-        let native = c8_nax_fits(w.k, w.n, n0)
+        let native = w.bits == 8
+            && c8_nax_fits(w.k, w.n, n0)
             && s * nt * w.k * 2 <= scratch.len()
             && match self.c8_route {
                 C8Route::Deq => false,
@@ -752,7 +756,7 @@ impl Prefill {
             }
             return Ok(());
         }
-        let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64]);
+        let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64, w.bits as i64]);
         enc.dispatch(p, &[w.w[0], w.w[1], w.w[2], Arg::from(scratch)], [w.n * 256, 1, 1], [256, 1, 1])?;
         enc.barrier();
         let ws = Arg::from(scratch);

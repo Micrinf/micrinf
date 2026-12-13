@@ -117,6 +117,11 @@
     <section class="sec" id="sec-server">
       <h3 id="s-sec-server">Server</h3>
       <div id="s-stats" class="card status-card"></div>
+      <div class="row" data-field="idle_unlock_minutes" data-kw="pause idle memory mlock 유휴 일시 정지 메모리 잠금">
+        <label for="s-idle"><span id="s-idle-label">Release memory locks when idle</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><select id="s-idle"></select></div>
+        <div class="hint" id="s-idle-hint"></div>
+      </div>
       <div class="row" data-field="speculate" data-kw="speculative decoding dflash2 mtp draft 추측 디코딩 드래프트 속도 speed">
         <label for="s-spec"><span id="s-spec-label">Speculative decoding</span> <span class="rtag">restart</span></label>
         <div class="ctl"><select id="s-spec"><option value="auto">auto</option><option value="mtp">mtp</option><option value="off">off</option></select>
@@ -146,6 +151,19 @@
 
     <section class="sec" id="sec-replies">
       <h3 id="s-sec-replies">Replies</h3>
+      <div class="row" data-field="sampling.mode" data-kw="generation sampling manual greedy temperature 그리디 샘플링 생성 방식 사용자 지정">
+        <label id="s-samp-label" for="s-samp">Generation</label>
+        <div class="ctl"><select id="s-samp">
+          <option value="auto">Automatic</option>
+          <option value="greedy">Greedy</option>
+          <option value="manual">Custom</option>
+        </select></div>
+        <div class="hint" id="s-samp-hint"></div>
+      </div>
+      <div class="row hidden" id="s-force-row" data-field="sampling.force_greedy" data-kw="greedy api external 그리디 외부 요청">
+        <label for="s-force"><span id="s-force-label">External API</span> <span class="rtag">restart</span></label>
+        <div class="ctl"><label class="check"><input id="s-force" type="checkbox"> <span id="s-force-text">Override client sampling settings and force greedy decoding</span></label></div>
+      </div>
       <div class="row" data-field="effort" data-kw="effort thinking reasoning 추론 강도 생각">
         <label for="s-effort" id="s-effort-label">Default effort</label>
         <div class="ctl"><select id="s-effort"><option value="off">off (recommended)</option><option value="low">low (2K)</option><option value="high">high (16K)</option><option value="xhigh">xhigh (32K)</option><option value="max">max (∞)</option></select></div>
@@ -186,12 +204,9 @@
         <label for="s-key"><span id="s-key-label">API key</span> <span class="rtag">restart</span></label>
         <div class="ctl"><input id="s-key" type="password" spellcheck="false" autocomplete="off" placeholder="none (no authentication)"></div>
       </div>
-      <div class="row" data-field="sampling.mode" data-kw="sampling manual temperature top_p top_k presence penalty 샘플링 직접 지정 온도">
-        <label id="s-samp-label">Sampling</label>
-        <div class="ctl">
-          <label class="check"><input type="radio" name="s-samp" value="auto"> <span id="s-samp-auto">auto (the model's defaults for the effort)</span></label>
-          <label class="check"><input type="radio" name="s-samp" value="manual"> <span id="s-samp-manual">manual</span></label>
-        </div>
+      <div class="row" data-kw="sampling manual temperature top_p top_k presence penalty 샘플링 직접 지정 사용자 지정 온도">
+        <label id="s-custom-label">Custom sampling</label>
+        <div class="ctl" id="s-custom-help">Choose Custom under Replies to edit these values.</div>
       </div>
       <div class="row sub" id="s-manual">
         <div class="grid4">

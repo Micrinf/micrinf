@@ -507,7 +507,9 @@ impl DraftModel {
             insts.push(sp("kC8MvN").instance(&c8_mvn_args(H, v, v, rows, 1).0, &[]));
         }
         for rows in 1..=r {
-            insts.push(sp("kC8RowsM").instance(&t_c8rows_m(rows * mpr, mpr, H).0, &[]));
+            for bits in 4..=8 {
+                insts.push(sp("kC8RowsM").instance(&t_c8rows_m(rows * mpr, mpr, H, bits).0, &[]));
+            }
         }
         lm.c8 = Some((C8Kernels::build(gpu, insts)?, gpu.buffer(2 * r * H * 2)?));
         Ok(())
@@ -861,7 +863,7 @@ impl DraftModel {
         match head.c8 {
             Some(c8) => {
                 let x2 = if head.s1.is_some() && head.share { a(xr) } else { x2 };
-                let (t, g) = t_c8rows_m(m, mpr, H);
+                let (t, g) = t_c8rows_m(m, mpr, H, head.rescore_bits);
                 d("kC8RowsM", &t, &[c8[0], c8[1], x2, a(&lm.cand), a(&lm.exact)], g)
             }
             None => {

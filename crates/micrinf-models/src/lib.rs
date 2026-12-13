@@ -2,7 +2,7 @@
 //!
 //! Without `--model` or `$MICRINF_MODEL`, the model to start is ([`start_dir`]):
 //!   1. the folder remembered as the default (`model_dir` in the app's settings file, [`settings_path`]: the app's
-//!      model choice and the CLI's first-run choice both write it), while that folder exists;
+//!      model choice and the CLI's first-run choice both write it), while the folder exists and any managed download is complete;
 //!   2. else a published model fully downloaded in [`models_dir`] (the app's models folder; the default model
 //!      first), which is then remembered;
 //!   3. else none: the caller asks which model to download (the app's first-run panel, the CLI in a terminal) or
@@ -120,13 +120,33 @@ pub const DRAFT_DIR: &str = "dflash2";
 /// file), if there is one.
 pub fn draft_in(dir: &Path) -> Option<PathBuf> {
     let d = dir.join(DRAFT_DIR);
-    let weights =
-        std::fs::read_dir(&d).ok()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "safetensors"));
+    let weights = std::fs::read_dir(&d)
+        .ok()?
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "safetensors") && e.path().is_file());
     (weights && d.join("config.json").is_file()).then_some(d)
 }
 
+/// Estimate INT8 draft weights from the size of the 16-bit files. Follow HF cache links.
+pub fn draft_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+        .filter_map(|p| p.metadata().ok().filter(|m| m.is_file()))
+        .map(|m| m.len())
+        .sum::<u64>()
+        / 2
+}
+
+/// Fixed Metal allocations for the default 2048-row trellis prefill, excluding the KV-dependent
+/// score matrix. The measured buffer delta is about 0.76 GB (4096 KV slots, prefill on vs off).
+pub const TRELLIS_PREFILL_BYTES: u64 = 750_000_000;
+
 /// The language modes the model in `dir` offers, from its files: `global` when `dense-remote.safetensors` holds the
-/// full-vocabulary head (`lm_head_full.c8_*` and `.s1_*`). Only the file's header is read.
+/// full-vocabulary head (C5 or C8 rescore plus S1). Only the file's header is read.
 pub fn modes_in(dir: &Path) -> &'static [LangMode] {
     if has_full_head(&dir.join("dense-remote.safetensors")) {
         BOTH_MODES
@@ -153,11 +173,11 @@ fn safetensors_header(file: &Path) -> Option<Vec<u8>> {
 fn has_full_head(file: &Path) -> bool {
     let Some(h) = safetensors_header(file) else { return false };
     let has = |key: &[u8]| h.windows(key.len()).any(|w| w == key);
-    has(b"\"lm_head_full.c8_") && has(b"\"lm_head_full.s1_")
+    (has(b"\"lm_head_full.c8_words\"") || has(b"\"lm_head_full.c5_words\"")) && has(b"\"lm_head_full.s1_words\"")
 }
 
 /// The lm heads in a model's `dense-remote.safetensors` as the Metal engine loads them in `mode` (the mode the model
-/// runs with, [`effective_mode`]): the bytes of the other head's tensors (not read: only the selected head is) and
+/// runs with, [`effective_mode`]): bytes excluded from the GPU arena (unused head and, on Mac, streamed embeddings) and
 /// whether the selected head is trellis (its stage 1 `.s1_*` is in the file: no 4-bit copy `lm_head-q4.bin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DenseHeads {
@@ -175,10 +195,10 @@ pub fn dense_heads(dir: &Path, mode: LangMode) -> Option<DenseHeads> {
     };
     let mut d = DenseHeads { unloaded: 0, trellis: false };
     for (name, t) in v.as_object()? {
-        if name.starts_with(other) {
+        if name.starts_with(other) || (cfg!(target_os = "macos") && name.starts_with("model.embed_tokens.")) {
             let off = t.get("data_offsets")?.as_array()?;
             let (a, b) = (off.first()?.as_u64()?, off.get(1)?.as_u64()?);
-            d.unloaded += b.saturating_sub(a);
+            d.unloaded = d.unloaded.checked_add(b.checked_sub(a)?)?;
         } else if name.strip_prefix(used) == Some("s1_words") {
             d.trellis = true;
         }
@@ -212,9 +232,7 @@ pub fn effective_mode(want: LangMode, dir: &Path) -> LangMode {
     }
 }
 
-/// The published models; the first is the default and the recommended one. Lists show them by bits. Mac: 0.3.0 runs
-/// the 3.8-bit model's Mac version (new trellis formats); the other sizes follow in that format later (listed as coming
-/// soon, not offered for download).
+/// The published models; the first is the default and the recommended one. Lists show them by bits.
 #[cfg(target_os = "macos")]
 pub const MODELS: &[Model] = &[
     Model {
@@ -228,44 +246,24 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac",
-        label: "3-bit",
-        memory_gb: 18.0,
-        note: ("smaller, room for long context", "더 작음, 긴 문맥에 여유"),
-        bytes: 32_260_000_000,
-        experts: 12_499_991_040,
-        available: false,
-        heads: KOREAN_ONLY,
-    },
-    Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
-        memory_gb: 15.5,
-        note: ("the smallest, faster than 3.8-bit", "가장 작고 3.8비트보다 빠름"),
-        bytes: 29_760_000_000,
-        experts: 9_999_989_248,
-        available: false,
-        heads: KOREAN_ONLY,
+        memory_gb: 15.0,
+        note: ("smallest, all languages", "가장 작은 모델 · 모든 언어"),
+        bytes: 37_802_000_000,
+        experts: 10_304_993_792,
+        available: true,
+        heads: BOTH_MODES,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
         label: "5.2-bit",
         memory_gb: 27.5,
         note: ("48 GB+ Macs, closer to the original", "48 GB 이상 Mac, 원본에 더 가까움"),
-        bytes: 47_420_000_000,
-        experts: 22_169_991_680,
-        available: false,
-        heads: KOREAN_ONLY,
-    },
-    Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
-        label: "6-bit",
-        memory_gb: 31.0,
-        note: ("48 GB+ Macs, closest to the original", "48 GB 이상 Mac, 원본에 가장 가까움"),
-        bytes: 50_600_000_000,
-        experts: 25_352_681_984,
-        available: false,
-        heads: KOREAN_ONLY,
+        bytes: 50_460_000_000,
+        experts: 22_169_958_912,
+        available: true,
+        heads: BOTH_MODES,
     },
 ];
 /// Linux (the CUDA engine): the published models packaged for the CUDA engine (the first is the default).
@@ -523,10 +521,61 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, p)
 }
 
+/// Files that distinguish the current Mac editions from older downloads in the same repositories.
+#[cfg(target_os = "macos")]
+pub fn edition_files(model: &Model) -> &'static [&'static str] {
+    match model.label {
+        "2.5-bit" => &[
+            "ngram-c8b/format.json",
+            "dflash2/config.json",
+            "dflash2/model.safetensors",
+            "embed-c8b/format.json",
+            "embed-c8b/embed-c8b.bin",
+        ],
+        "5.2-bit" => &["ngram-c8b/format.json", "dflash2/config.json", "dflash2/model.safetensors"],
+        _ => &[],
+    }
+}
+
+/// Retired Mac packages must not be rediscovered as custom models.
+pub fn retired(dir: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && dir
+            .file_name()
+            .is_some_and(|n| n == "Qwen4-35B-A3B-Trellis-3bit-Mac" || n == "Qwen4-35B-A3B-Trellis-6bit-Mac")
+}
+
+/// A full download is committed only after the CLI has verified all files.
+pub const INSTALL_PENDING: &str = ".micrinf-download.pending";
+
+/// Legacy Mac packages share their repository name with the current edition.
+/// A completed update can still have the old files alongside the new ones.
+pub fn needs_update(dir: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && known(dir).is_some_and(|m| m.available)
+        && !dir.join("ngram-c8b/format.json").is_file()
+        && ["ngram-trellis/format.json", "ngram-fp8/format.json", "lm_head-q4.bin"]
+            .iter()
+            .any(|f| dir.join(f).is_file())
+}
+
+pub fn pending(dir: &Path) -> bool {
+    dir.join(INSTALL_PENDING).is_file() || has_part_files(dir)
+}
+
 /// A complete model folder: the main files are there and no download is half done (`.part` files).
 pub fn is_complete(dir: &Path) -> bool {
+    if retired(dir) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(m) = known(dir) {
+        if !edition_files(m).iter().all(|p| dir.join(p).is_file()) {
+            return false;
+        }
+    }
     let files = ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"];
-    files.iter().all(|f| dir.join(f).is_file()) && !has_part_files(dir)
+    files.iter().all(|f| dir.join(f).is_file()) && !needs_update(dir) && !pending(dir)
 }
 
 fn has_part_files(dir: &Path) -> bool {
@@ -542,6 +591,22 @@ fn has_part_files(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// The local folder size is not a reliable progress counter during a repository upgrade.
+/// Only the downloader knows the hashes and resumable ranges for the current remote revision.
+pub fn download_state(dir: &Path) -> &'static str {
+    if is_complete(dir) {
+        "ready"
+    } else if pending(dir) {
+        "partial"
+    } else if needs_update(dir) {
+        "legacy"
+    } else if dir.join("dense-remote.safetensors").exists() || dir.join("d4p-rows4/experts.bin").exists() {
+        "partial"
+    } else {
+        "missing"
+    }
 }
 
 /// Bytes already in `dir` (a partial download to resume). A `.part` downloaded in ranges has its full length from
@@ -570,7 +635,13 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 /// The model to start, found in `models` (the models directory) with `remembered` as the default: see the module
 /// documentation. The bool says the folder is not the remembered one (remember it).
 pub fn choose_in(models: &Path, remembered: Option<&Path>) -> Option<(PathBuf, bool)> {
-    if let Some(r) = remembered.filter(|r| r.is_dir()) {
+    if let Some(r) = remembered.filter(|r| r.is_dir() && !retired(r)) {
+        // Keep a custom folder selectable, but never auto-start a mixed or incomplete managed package.
+        if r.join(INSTALL_PENDING).exists()
+            || (cfg!(target_os = "macos") && known(r).is_some_and(|m| m.available) && !is_complete(r))
+        {
+            return None;
+        }
         return Some((r.to_path_buf(), false));
     }
     // the default first, then the others in the table's order (one that is not offered yet runs too)
@@ -613,13 +684,54 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upgrade_and_resume_before_autostart() {
+        let root = tmp("upgrade");
+        for m in MODELS.iter().filter(|m| m.available) {
+            let d = root.join(m.name());
+            fake_model(&d);
+            std::fs::write(d.join("lm_head-q4.bin"), b"legacy").unwrap();
+            assert_eq!(download_state(&d), "legacy");
+            assert!(choose_in(&root, Some(&d)).is_none());
+            std::fs::write(d.join(INSTALL_PENDING), b"").unwrap();
+            for f in edition_files(m).iter().copied().chain(["ngram-c8b/format.json"]) {
+                let file = d.join(f);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"current").unwrap();
+            }
+            assert_eq!(download_state(&d), "partial");
+            assert!(choose_in(&root, Some(&d)).is_none());
+            std::fs::remove_file(d.join(INSTALL_PENDING)).unwrap();
+            assert_eq!(download_state(&d), "ready");
+            assert_eq!(choose_in(&root, Some(&d)), Some((d.clone(), false)));
+            assert!(d.join("lm_head-q4.bin").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_draft_has_the_same_cost() {
+        let root = tmp("linked-draft");
+        let d = root.join(DRAFT_DIR);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("blob"), [0u8; 256]).unwrap();
+        std::os::unix::fs::symlink(root.join("blob"), d.join("model.safetensors")).unwrap();
+        assert_eq!(draft_bytes(&draft_in(&root).unwrap()), 128);
+        std::fs::remove_file(root.join("blob")).unwrap();
+        assert!(draft_in(&root).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn table() {
         assert!(DEFAULT.available && DEFAULT.is_default());
         assert_eq!(by_repo(DEFAULT.repo), Some(DEFAULT));
         let labels: Vec<&str> = by_bits().iter().map(|m| m.label).collect();
         #[cfg(target_os = "macos")]
-        assert_eq!(labels, ["2.5-bit", "3-bit", "3.8-bit", "5.2-bit", "6-bit"]);
+        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit"]);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit", "6-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
@@ -628,9 +740,11 @@ mod tests {
         {
             assert!(MODELS[0].about().starts_with("3.8-bit: about 45 GB on disk, about 22 GB of memory at 64K"));
             assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
-            // 0.3.0: only the 3.8-bit model is offered; the other sizes follow later
-            assert!(MODELS.iter().all(|m| m.available == m.is_default()));
-            assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").unwrap().about().ends_with("(coming soon)"));
+            assert_eq!(
+                by_bits().into_iter().filter(|m| m.available).map(|m| m.label).collect::<Vec<_>>(),
+                ["2.5-bit", "3.8-bit", "5.2-bit"]
+            );
+            assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").is_none());
         }
     }
 
@@ -648,8 +762,21 @@ mod tests {
         // the remembered folder, as it is (the start-up checks judge it)
         assert_eq!(choose_in(&models, Some(&hand)), Some((hand.clone(), false)));
         // a half-done download is not used
+        #[cfg(target_os = "macos")]
+        for bits in [3, 6] {
+            let old = models.join(format!("Qwen4-35B-A3B-Trellis-{bits}bit-Mac"));
+            fake_model(&old);
+            assert!(!is_complete(&old));
+            assert_eq!(choose_in(&models, Some(&old)), None);
+        }
         let last = MODELS.last().unwrap();
         fake_model(&models.join(last.name()));
+        #[cfg(target_os = "macos")]
+        for file in edition_files(last) {
+            let path = models.join(last.name()).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
         std::fs::write(models.join(last.name()).join("d4p-rows4/experts.bin.part"), b"x").unwrap();
         assert_eq!(choose_in(&models, None), None);
         // complete: used when the remembered folder is gone
@@ -661,7 +788,6 @@ mod tests {
         assert_eq!(choose_in(&models, Some(&hand)), Some((hand.clone(), false)));
         // offered first when nothing is installed: a remembered published model that can be downloaded
         assert_eq!(suggested(None), DEFAULT);
-        // (Mac 0.3.0: the last model is not offered for download yet, so the default is)
         let want = if last.available { last } else { DEFAULT };
         assert_eq!(suggested(Some(&models.join(last.name()))), want);
         assert_eq!(suggested(Some(&hand)), DEFAULT);
@@ -735,7 +861,7 @@ mod tests {
         {
             assert_eq!(DEFAULT.heads, BOTH_MODES);
             let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
-            assert_eq!(both, ["3.8-bit"]);
+            assert_eq!(both, ["3.8-bit", "2.5-bit", "5.2-bit"]);
         }
         #[cfg(not(target_os = "macos"))]
         assert!(MODELS.iter().all(|m| m.heads == KOREAN_ONLY));
@@ -769,6 +895,8 @@ mod tests {
         write(&["lm_head.weight", "lm_head_full.c8_words"]); // half a head is no head
         assert_eq!(modes_in(&d), KOREAN_ONLY);
         assert_eq!(effective_mode(LangMode::Global, &d), LangMode::Korean);
+        write(&["lm_head.c5_words", "lm_head_full.c5_words", "lm_head_full.s1_words"]);
+        assert_eq!(modes_in(&d), BOTH_MODES);
         write(&["lm_head.c8_words", "lm_head_full.c8_words", "lm_head_full.s1_words"]);
         assert_eq!(modes_in(&d), BOTH_MODES);
         assert_eq!(effective_mode(LangMode::Global, &d), LangMode::Global);
@@ -791,7 +919,7 @@ mod tests {
     fn fake_dense(dir: &Path) {
         let t = |a: u64, b: u64| serde_json::json!({"dtype": "U8", "shape": [b - a], "data_offsets": [a, b]});
         let h = serde_json::json!({
-            "model.norm.weight": t(0, 100),
+            "model.norm.weight": t(0, 40), "model.embed_tokens.c8_words": t(40,100),
             "lm_head.c8_words": t(100, 300), "lm_head.s1_words": t(300, 400),
             "lm_head_full.c8_words": t(400, 800), "lm_head_full.s1_words": t(800, 900),
         });
@@ -808,8 +936,9 @@ mod tests {
         assert_eq!(dense_heads(&d, LangMode::Korean), None);
         fake_dense(&d);
         assert_eq!(modes_in(&d), BOTH_MODES);
-        assert_eq!(dense_heads(&d, LangMode::Korean), Some(DenseHeads { unloaded: 500, trellis: true }));
-        assert_eq!(dense_heads(&d, LangMode::Global), Some(DenseHeads { unloaded: 300, trellis: true }));
+        let embed = if cfg!(target_os = "macos") { 60 } else { 0 };
+        assert_eq!(dense_heads(&d, LangMode::Korean), Some(DenseHeads { unloaded: 500 + embed, trellis: true }));
+        assert_eq!(dense_heads(&d, LangMode::Global), Some(DenseHeads { unloaded: 300 + embed, trellis: true }));
         assert_eq!(c8_ngram_resident(&d), None);
         std::fs::create_dir_all(d.join("ngram-c8b")).unwrap();
         std::fs::create_dir_all(d.join("ngram-c8b-tiers")).unwrap();

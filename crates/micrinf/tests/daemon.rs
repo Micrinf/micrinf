@@ -245,12 +245,18 @@ fn start_uses_the_app_model_choice() {
 #[test]
 fn start_falls_back_to_an_installed_model() {
     let e = Env::new("installed");
-    // an "installed" 6-bit model: the fixture's tokenizer and placeholders for the weights (the fake engine)
-    let m = micrinf_models::MODELS.iter().find(|m| m.label == "6-bit").unwrap_or(micrinf_models::DEFAULT);
+    // an "installed" 5.2-bit model: the fixture's tokenizer and placeholders for the weights (the fake engine)
+    let m = micrinf_models::MODELS.iter().find(|m| m.label == "5.2-bit").unwrap_or(micrinf_models::DEFAULT);
     let dir = e.state.join("models").join(m.name());
     std::fs::create_dir_all(dir.join("d4p-rows4")).unwrap();
     for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin"] {
         std::fs::write(dir.join(f), b"x").unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    for file in micrinf_models::edition_files(m) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
     }
     copy_dir(&common::model_dir().join("tokenizer"), &dir.join("tokenizer"));
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model", "port": 9999}"#).unwrap();

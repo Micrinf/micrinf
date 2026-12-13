@@ -1,9 +1,8 @@
-//! Trellis-coded dense tensors ("C8 tensors"): the tensors a model stores as INT8 (MLX affine 8-bit g128) may instead
-//! be stored as tail-biting trellis streams of 8 bits per weight (1024 bits per 128-value segment, the 3INST codebook
-//! with the C8 constants), one f32 scale per row and one random-sign vector per tensor; the lm_head may also carry a
-//! 4-bit copy (C5 constants, 512 bits per segment) for its approximate first stage.
+//! Trellis dense tensors. Version 2 uses C8 projections and a C5 first-stage head. Version 3 selects the
+//! codec per tensor (C5 at 4, 5 or 6 bits and C8 at 7 or 8 bits). The embedding words may be stored in
+//! a separate row-addressable file. Scales and signs remain in the dense file.
 //!
-//! Keys of a tensor `<base>` with tag `<tag>` (`c8`: the tensor itself; `s1`: the lm_head stage-1 copy):
+//! Keys of a tensor `<base>` with tag `<tag>` (`c5` or `c8`: the tensor itself; `s1`: the lm_head stage-1 copy):
 //! * `<base>.<tag>_words` U32, rows4 [rows / 4, NW, 4, cols / 128] (the expert part layout: word w of segment g of
 //!   row r at `((r / 4 * NW + w) * 4 + r % 4) * segs + g`) or rows1 [rows, cols / 128, NW] (row-contiguous);
 //! * `<base>.<tag>_scales` F32 [rows];
@@ -25,7 +24,7 @@ use crate::gpu::{Error, Result};
 use crate::npy::{f16_to_f32, f32_to_f16};
 use crate::safetensors::{parse_json, Json, SafeTensors};
 
-/// The version of the `fmt2_c8` table this engine reads.
+/// Original table version. The mixed-rate extension is version 3.
 pub const VERSION: u64 = 2;
 
 /// Word order of a tensor's streams.
@@ -40,8 +39,10 @@ pub enum Layout {
 /// What a trellis tensor of the file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tag {
-    /// the 8-bit tensor that replaces the INT8 one (C8 constants, 1024 bits per segment)
+    /// C8 projection or lookup (896 or 1024 bits per segment)
     C8,
+    /// Mixed-rate v3 projections and rescoring rows.
+    C5,
     /// the lm_head stage-1 copy (C5 constants, 512 bits per segment, rows4)
     S1,
 }
@@ -50,13 +51,15 @@ impl Tag {
     pub fn name(self) -> &'static str {
         match self {
             Tag::C8 => "c8",
+            Tag::C5 => "c5",
             Tag::S1 => "s1",
         }
     }
-    /// The codec of the tag (the only one the v2 table allows).
+    /// Default codec for the tag. Mixed-rate tensors use their validated per-entry codec.
     pub const fn codec(self) -> Codec {
         match self {
             Tag::C8 => Codec::tail(9, Codebook::Inst3(Inst3Consts::C8)),
+            Tag::C5 => Codec::tail(6, Codebook::Inst3(Inst3Consts::C5)),
             Tag::S1 => Codec::tail(5, Codebook::Inst3(Inst3Consts::C5)),
         }
     }
@@ -137,6 +140,7 @@ impl TTensor {
 /// `<base>.<tag>`.
 #[derive(Clone, Debug, Default)]
 pub struct C8Table {
+    pub ssd_embed: bool,
     pub tensors: BTreeMap<String, TTensor>,
     /// `signs_shared_with` hints: follower key -> owner key (checked: same columns, byte-identical signs; one x'
     /// serves both)
@@ -147,8 +151,11 @@ impl C8Table {
     /// The table of `st` (None: the file has no trellis tensors). Errors: a table this engine does not implement, a
     /// listed tensor missing or of the wrong shape, a trellis tensor the table does not list.
     pub fn parse(st: &SafeTensors) -> Result<Option<C8Table>> {
-        let words: Vec<&String> =
-            st.tensors.keys().filter(|k| k.ends_with(".c8_words") || k.ends_with(".s1_words")).collect();
+        let words: Vec<&String> = st
+            .tensors
+            .keys()
+            .filter(|k| k.ends_with(".c8_words") || k.ends_with(".c5_words") || k.ends_with(".s1_words"))
+            .collect();
         let Some(text) = st.metadata.get("fmt2_c8") else {
             if let Some(k) = words.first() {
                 return Err(Error(format!("{k}: trellis tensors without the fmt2_c8 table (metadata)")));
@@ -157,8 +164,9 @@ impl C8Table {
         };
         let bad = |m: String| Err(Error(format!("fmt2_c8: {m}")));
         let j = parse_json(text.as_bytes(), "fmt2_c8")?;
+        let mixed = matches!(j.get("version"), Some(Json::Num(3)));
         match j.get("version") {
-            Some(Json::Num(VERSION)) => {}
+            Some(Json::Num(VERSION | 3)) => {}
             Some(Json::Num(v)) => return bad(format!("version {v} is not supported by this engine (update Micrinf)")),
             _ => return bad("no version".into()),
         }
@@ -175,14 +183,18 @@ impl C8Table {
         for (key, e) in ts {
             let (base, tag) = match key.rsplit_once('.') {
                 Some((b, "c8")) => (b, Tag::C8),
+                Some((b, "c5")) if mixed => (b, Tag::C5),
                 Some((b, "s1")) => (b, Tag::S1),
-                _ => return bad(format!("tensor {key:?}: expected <base>.c8 or <base>.s1")),
+                _ => return bad(format!("tensor {key:?}: unsupported trellis tag")),
             };
-            let codec = tag.codec();
-            let k = consts(e.get("consts"))?.or(top);
+            let k = consts(e.get("consts"))?.or(if mixed { None } else { top });
             let rate = match e.get("rate_bits") {
                 Some(Json::Num(n)) => *n as usize,
                 _ => 0,
+            };
+            let codec = match (tag, rate) {
+                (Tag::C5, 512 | 640 | 768) | (Tag::C8, 896) if mixed => Codec::tail(rate / 128 + 1, tag.codec().cb),
+                _ => tag.codec(),
             };
             if rate != codec.nb || k.map(Codebook::Inst3) != Some(codec.cb) {
                 return bad(format!(
@@ -195,12 +207,30 @@ impl C8Table {
             }
             let layout = match e.get("layout") {
                 Some(Json::Str(s)) if s == "rows4" => Layout::Rows4,
-                Some(Json::Str(s)) if s == "rows1" && tag == Tag::C8 => Layout::Rows1,
-                _ => return bad(format!("{key}: layout must be rows4 (or rows1 for a c8 tensor)")),
+                Some(Json::Str(s)) if s == "rows1" && tag != Tag::S1 => Layout::Rows1,
+                _ => return bad(format!("{key}: layout must be rows4 (or rows1 for a c5 or c8 tensor)")),
             };
             let mut t = TTensor { base: base.to_string(), tag, rows: 0, cols: 0, layout, codec };
             let info = |what: &str| st.info(&t.key(what)).map_err(|e| Error(format!("fmt2_c8: {key}: {}", e.0)));
-            let (wi, si, gi) = (info("words")?, info("scales")?, info("signs")?);
+            let (si, gi) = (info("scales")?, info("signs")?);
+            let external = match e.get("storage") {
+                None => false,
+                Some(Json::Str(v))
+                    if v == "ssd"
+                        && mixed
+                        && key == "model.embed_tokens.c8"
+                        && rate == 1024
+                        && layout == Layout::Rows1
+                        && matches!(e.get("file"),Some(Json::Str(p)) if p=="embed-c8b/embed-c8b.bin")
+                        && matches!(e.get("data_offset"), Some(Json::Num(4096)))
+                        && matches!(e.get("row_bytes"), Some(Json::Num(n)) if Some(&(*n as usize))==gi.shape.first())
+                        && !st.tensors.contains_key(&t.key("words")) =>
+                {
+                    true
+                }
+                _ => return bad(format!("{key}: invalid storage descriptor")),
+            };
+            let wi = if external { None } else { Some(info("words")?) };
             let (rows, cols) = (si.shape.first().copied().unwrap_or(0), gi.shape.first().copied().unwrap_or(0));
             (t.rows, t.cols) = (rows, cols);
             let nw = codec.nw;
@@ -212,8 +242,10 @@ impl C8Table {
                 && cols.is_power_of_two()
                 && cols >= 128
                 && (layout == Layout::Rows1 || rows.is_multiple_of(4))
-                && (wi.dtype.as_str(), &wi.shape) == ("U32", &wshape)
-                && wi.end - wi.begin == t.word_bytes() as u64
+                && match wi {
+                    Some(wi) => wi.dtype == "U32" && wi.shape == wshape && wi.end - wi.begin == t.word_bytes() as u64,
+                    None => external,
+                }
                 && (si.dtype.as_str(), &si.shape[..]) == ("F32", &[rows][..])
                 && si.end - si.begin == rows as u64 * 4
                 && (gi.dtype.as_str(), &gi.shape[..]) == ("I8", &[cols][..])
@@ -222,8 +254,17 @@ impl C8Table {
                 return bad(format!(
                     "{key}: expected words U32 {wshape:?}, scales F32 [rows], signs I8 [cols] (cols a power of two \
                      >= 128, rows4: rows % 4 == 0); got words {} {:?}, scales {} {:?}, signs {} {:?}",
-                    wi.dtype, wi.shape, si.dtype, si.shape, gi.dtype, gi.shape
+                    wi.map_or("ssd", |w| w.dtype.as_str()),
+                    wi.map(|w| &w.shape),
+                    si.dtype,
+                    si.shape,
+                    gi.dtype,
+                    gi.shape
                 ));
+            }
+            table.ssd_embed |= external;
+            if tag != Tag::S1 && table.projection(base).is_some() {
+                return bad(format!("{base}: duplicate projection"));
             }
             if let Some(o) = e.get("signs_shared_with") {
                 let Json::Str(o) = o else { return bad(format!("{key}: signs_shared_with must be a string")) };
@@ -258,6 +299,9 @@ impl C8Table {
     pub fn get(&self, base: &str, tag: Tag) -> Option<&TTensor> {
         self.tensors.get(&format!("{base}.{}", tag.name()))
     }
+    pub fn projection(&self, base: &str) -> Option<&TTensor> {
+        self.get(base, Tag::C8).or_else(|| self.get(base, Tag::C5))
+    }
     /// Whether tensors `a` and `b` (bases) of kind `tag` share their signs (a `signs_shared_with` hint either way):
     /// one x' serves both.
     pub fn signs_shared(&self, a: &str, b: &str, tag: Tag) -> bool {
@@ -279,9 +323,23 @@ pub fn header() -> &'static str {
 pub fn header_prefill() -> &'static str {
     static H: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "// ---- trellis dense tensors (src/c8.rs)\nusing C8C = {};\nusing S1C = {};\n{}",
+            r#"using C8C = {};
+using S1C = {};
+using Dense5 = {};
+using Dense6 = {};
+using Dense7 = {};
+// Older callers select C8 with 0 and S1 with 1. New callers pass bits per weight.
+template<uint B> using DenseCodec =
+    metal::conditional_t<B == 5, Dense5,
+    metal::conditional_t<B == 6, Dense6,
+    metal::conditional_t<B == 7, Dense7,
+    metal::conditional_t<B == 1 || B == 4, S1C, C8C>>>>;
+{}"#,
             Tag::C8.codec().metal_type(),
             Tag::S1.codec().metal_type(),
+            Tag::C5.codec().metal_type(),
+            Codec::tail(7, Tag::C5.codec().cb).metal_type(),
+            Codec::tail(8, Tag::C8.codec().cb).metal_type(),
             crate::kernels::own::kC8Header
         )
     });

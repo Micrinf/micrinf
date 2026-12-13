@@ -13,6 +13,7 @@ pub struct TensorInfo {
 }
 
 pub struct SafeTensors {
+    pub(crate) dir: std::path::PathBuf,
     pub file: File,
     pub tensors: BTreeMap<String, TensorInfo>,
     /// absolute offset of the data section (8 + header length)
@@ -67,7 +68,14 @@ impl SafeTensors {
             tensors
                 .insert(name, TensorInfo { dtype: dtype.clone(), shape, begin: data_start + a, end: data_start + b });
         }
-        Ok(SafeTensors { file, tensors, data_start, metadata, embed: std::sync::OnceLock::new() })
+        Ok(SafeTensors {
+            dir: path.parent().unwrap_or(Path::new(".")).to_owned(),
+            file,
+            tensors,
+            data_start,
+            metadata,
+            embed: std::sync::OnceLock::new(),
+        })
     }
 
     pub fn info(&self, name: &str) -> Result<&TensorInfo> {

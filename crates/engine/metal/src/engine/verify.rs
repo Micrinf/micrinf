@@ -1319,7 +1319,7 @@ impl Engine {
         let l8 = self.lm8;
         if l8.c8.is_some() {
             let x2 = Arg { buf: &vf.c8x, offset: if self.lm_share { 0 } else { TMAX * H * 2 } };
-            let (t, g) = t_c8rows_m(m, vf.mpr, H);
+            let (t, g) = t_c8rows_m(m, vf.mpr, H, l8.bits);
             let args = [self.wa(l8.w), self.wa(l8.s), x2, Arg::from(&vf.cand), Arg::from(&vf.exact)];
             return self.d(enc, "kC8RowsM", &t, &args, g, [256, 1, 1]);
         }
@@ -1798,8 +1798,15 @@ impl Engine {
         }
         let w = &head.w;
         let q = |l: &crate::mtp::weights::QLin| match l.c8 {
-            Some(c) => PQW { w: [w.arg(l.w), w.arg(l.s), w.arg(c.sg)], k: l.k, n: l.n, c8: Some(c.n0), one_x: c.one_x },
-            None => PQW { w: [w.arg(l.w), w.arg(l.s), w.arg(l.b)], k: l.k, n: l.n, c8: None, one_x: false },
+            Some(c) => PQW {
+                w: [w.arg(l.w), w.arg(l.s), w.arg(c.sg)],
+                k: l.k,
+                n: l.n,
+                bits: 8,
+                c8: Some(c.n0),
+                one_x: c.one_x,
+            },
+            None => PQW { w: [w.arg(l.w), w.arg(l.s), w.arg(l.b)], k: l.k, n: l.n, bits: 8, c8: None, one_x: false },
         };
         let pa = |i: usize| Arg { buf: &c.prm, offset: 4 * i };
         let rms = |enc: &crate::gpu::Encoder, axis: usize, x: &Buffer, wo: usize, y: &Buffer| -> Result<()> {
@@ -1868,6 +1875,7 @@ impl SharedHead {
         crate::mtp::LmHead {
             s1: self.lm_s1.as_ref().and_then(tr),
             c8: tr(&self.lm8),
+            rescore_bits: self.lm8.bits,
             share: self.lm_share,
             w8: a(self.lm8.w),
             s8: a(self.lm8.s),

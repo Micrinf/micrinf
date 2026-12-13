@@ -694,7 +694,9 @@ mod tests {
         assert!(e.contains("download --repo") && e.contains("--model") && e.contains(MODEL_ENV), "{e}");
         assert!(e.contains(&format!("{} ", micrinf_models::DEFAULT.repo)) && e.contains("(recommended)"), "{e}");
         #[cfg(target_os = "macos")]
-        assert!(!e.contains("-3bit-Mac ") && !e.contains("2.5bit-Mac "), "only 3.8-bit offered: {e}");
+        for m in micrinf_models::MODELS {
+            assert_eq!(e.contains(&format!("download --repo {} ", m.repo)), m.available, "{e}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

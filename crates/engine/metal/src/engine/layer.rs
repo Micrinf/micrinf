@@ -23,8 +23,7 @@ pub(super) struct C8Lin {
     pub(super) sg: usize,
     /// rows of the first tensor (fused pairs: rows n0.. read the second tensor's x'); n for one tensor
     pub(super) n0: usize,
-    /// the lm_head stage-1 codec (4 bits, C5) instead of C8
-    pub(super) s1: bool,
+
     /// a fused pair whose tensors share their signs (`signs_shared_with`): one x' serves both
     pub(super) one_x: bool,
 }

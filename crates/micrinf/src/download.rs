@@ -535,7 +535,16 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
     let wanted = |p: &str| {
         a.include.is_empty() || a.include.iter().any(|i| p == i || (i.ends_with('/') && p.starts_with(i.as_str())))
     };
-    let files: Vec<RemoteFile> = hf.list().await?.into_iter().filter(|f| wanted(&f.path)).collect();
+    let listing = hf.list().await?;
+    #[cfg(target_os = "macos")]
+    if let Some(m) = micrinf_models::by_repo(&a.repo) {
+        for path in micrinf_models::edition_files(m) {
+            if !listing.iter().any(|f| f.path == *path && f.size > 0) {
+                bail!("{} is missing {path}. This repository does not yet contain the current Mac edition.", a.repo);
+            }
+        }
+    }
+    let files: Vec<RemoteFile> = listing.into_iter().filter(|f| wanted(&f.path)).collect();
     let todo_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     if files.is_empty() {
         bail!("no files to download");
@@ -582,6 +591,13 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
             );
         }
     }
+    // Never let the app auto-start a folder half way through a full upgrade.
+    let marker = dir.join(micrinf_models::INSTALL_PENDING);
+    let managed = a.include.is_empty() && cfg!(target_os = "macos") && micrinf_models::known(dir).is_some();
+    if managed && !todo.is_empty() && !marker.is_file() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::File::create_new(&marker)?;
+    }
     let n_files = todo.len();
     prog.done.store(have, Ordering::Relaxed);
     prog.event(json!({"event": "start", "dir": dir, "files": n_files, "total": total, "have": have}));
@@ -624,10 +640,7 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
     if let Some(e) = results.into_iter().find_map(|r| r.err()) {
         return Err(e);
     }
-    prog.event(json!({"event": "done", "dir": dir, "total": total}));
-    if !prog.json {
-        println!("done: {} ({:.1} GB)", dir.display(), gb(total));
-    }
+
     if a.include.is_empty() {
         let listed: std::collections::HashSet<&str> = todo_paths.iter().map(String::as_str).collect();
         let (extra, bytes) = extra_files(dir, &listed);
@@ -652,6 +665,13 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
         if !report.errors.is_empty() {
             bail!("the downloaded model does not pass the checks:\n  {}", report.errors.join("\n  "));
         }
+        if managed && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
+            std::fs::remove_file(marker)?;
+        }
+    }
+    prog.event(json!({"event": "done", "dir": dir, "total": total}));
+    if !prog.json {
+        println!("done: {} ({:.1} GB)", dir.display(), gb(total));
     }
     Ok(())
 }
@@ -674,7 +694,11 @@ fn extra_files(dir: &Path, listed: &std::collections::HashSet<&str>) -> (Vec<Str
                 continue;
             }
             let Some(rel) = p.strip_prefix(dir).ok().and_then(|r| r.to_str()).map(str::to_string) else { continue };
-            if rel == VERIFIED || rel.ends_with(".part") || rel.ends_with(".part.ranges") || rel.ends_with(".DS_Store")
+            if rel == micrinf_models::INSTALL_PENDING
+                || rel == VERIFIED
+                || rel.ends_with(".part")
+                || rel.ends_with(".part.ranges")
+                || rel.ends_with(".DS_Store")
             {
                 continue;
             }
@@ -782,20 +806,12 @@ mod tests {
         assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
         #[cfg(target_os = "macos")]
         {
-            let three = "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac";
-            assert_eq!(T::parse_from(["t", "--repo", three]).a.repo, three);
-            assert_eq!(default_dir(three).file_name().unwrap(), "Qwen4-35B-A3B-Trellis-3bit-Mac");
-            // coming soon: accepted by --repo, refused with a message instead of a download
-            let msg = not_published(three).unwrap();
-            assert!(msg.contains("not available for this version yet") && msg.contains(brand::MODEL_REPO), "{msg}");
-            // 2.5-bit, 5.2-bit and 6-bit: accepted by --repo, not offered until their Mac version is out
-            for r in [
-                "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
-                "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
-                "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
-            ] {
+            assert!(T::try_parse_from(["t", "--repo", "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac"]).is_err());
+            assert!(T::try_parse_from(["t", "--repo", "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac"]).is_err());
+            // All known names parse. Only released sizes can be downloaded.
+            for r in ["Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac", "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac"] {
                 assert_eq!(T::parse_from(["t", "--repo", r]).a.repo, r);
-                assert!(not_published(r).is_some());
+                assert_eq!(not_published(r), None);
             }
         }
     }

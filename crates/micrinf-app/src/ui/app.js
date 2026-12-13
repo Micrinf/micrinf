@@ -77,7 +77,7 @@ function statsLine(m) {
 function liveStatsLine(m, elapsed) {
   const parts = [secs(elapsed)];
   if (m.thinking_s != null) parts.push(`Thinking ${m.thinking_s.toFixed(1)} s`);
-  parts.push(m.prefill_tokens > 0 && m.prefill_tok_s > 0 ? prefillField(m) : 'Prefill …');
+  parts.push(m.prefilling && !(m.prefill_tokens > 0 && m.prefill_tok_s > 0) ? 'Prefill …' : prefillField(m));
   if (m.gen_tokens > 0) parts.push(m.decode_s >= LIVE_MIN_S ? genField(m) : 'Gen …');
   return parts.join(' | ');
 }
@@ -332,7 +332,9 @@ function renderTurn(t) {
 
 // ---------------------------------------------------------------- status line
 
-// the running turn's figures so far: the client's arrival times, the prompt from the server's status (polled)
+// the running turn's figures so far. Prefill: the server's prefill clock of this request (status, polled every 2 s:
+// tokens and seconds measured in the server, so no queue or poll time is in the rate); the last measured figures are
+// kept, so the line keeps them while the answer streams. Decode: the client's arrival times.
 function liveFigures(t) {
   const tn = now(), g = t.seg;
   const m = { prefill_tokens: 0, cached_tokens: 0, prefill_tok_s: 0, prefill_tok_s_max: 0, gen_tokens: t.nThink + t.nText, decode_s: 0,
@@ -340,23 +342,25 @@ function liveFigures(t) {
   // this turn's request: the app's job (x-micrinf-job) once known, not another app request (e.g. the last turn's)
   const st = (S.conn && S.conn.status) || {}, list = st.active || [];
   const req = st.own_job != null ? list.find((r) => r.req_id === st.own_job) : list.find((r) => r.client === 'app');
-  if (req && req !== t.req) { t.req = req; t.reqAt = tn; }
+  // the status objects are new at every poll: keep the request's latest one (same id) rather than comparing objects
+  if (req) t.req = req;
   const r = t.req;
   if (r) m.cached_tokens = r.cached_tokens || 0;
+  const pc = r && r.prefill;
+  if (pc && pc.prefill_tok_s > 0) t.prefillLast = { tokens: pc.prefill_tokens, rate: pc.prefill_tok_s, max: pc.prefill_tok_s_max };
+  if (t.prefillLast) {
+    m.prefill_tokens = t.prefillLast.tokens; m.prefill_tok_s = t.prefillLast.rate; m.prefill_tok_s_max = t.prefillLast.max;
+  } else if (t.tFirst && r) {
+    // decoding, no measured rate (a short or cached prompt): the prompt's count with a dash, not "…"
+    m.prefill_tokens = r.prefill_tokens || 0;
+  }
+  m.prefilling = !t.tFirst;
   if (t.tFirst) {
-    const n = r ? r.prefill_tokens : 0;
-    const pf = t.tFirst - t.t0;
-    m.prefill_tokens = n; m.prefill_tok_s = pf > 0 ? n / pf : 0; m.prefill_tok_s_max = m.prefill_tok_s;
     const last = t.stamps.length ? t.stamps[t.stamps.length - 1] : t.tFirst;
     m.decode_s = last - t.tFirst;
     m.gen_tok_s = m.decode_s > 0 ? m.gen_tokens / m.decode_s : 0;
     m.gen_tok_s_max = m.decode_s >= 1 ? Math.max(windowMax(t.stamps, t.tFirst), m.gen_tok_s) : m.gen_tok_s;
     if (t.nThink) m.thinking_s = (t.tAnswer || tn) - t.tFirst;
-  } else if (r && r.state === 'prefill' && r.prefilled_tokens > 0) {
-    // tokens done so far (the server's status, every 2 s), over the time since the request
-    const pf = (t.reqAt || tn) - t.t0;
-    m.prefill_tokens = r.prefilled_tokens; m.prefill_tok_s = pf > 0 ? r.prefilled_tokens / pf : 0;
-    m.prefill_tok_s_max = m.prefill_tok_s;
   }
   return m;
 }
@@ -431,7 +435,7 @@ function modeAbout(m) { return MODE_ABOUT[m] ? tr(MODE_ABOUT[m][0], MODE_ABOUT[m
 function pillState() {
   const c = S.conn;
   if (!c) return ['wait', tr('connecting', '연결 중')];
-  if (c.state === 'ready') return S.busy || (c.status && c.status.busy) ? ['busy', tr('generating', '생성 중')] : ['ok', tr('ready', '준비됨')];
+  if (c.state === 'ready') return S.busy || (c.status && c.status.busy) ? ['busy', tr('generating', '생성 중')] : c.status?.memory_paused ? ['ok', tr('paused', '일시 정지')] : ['ok', tr('ready', '준비됨')];
   if (c.state === 'loading') return ['wait', `${tr('loading', '로딩')} ${secs(c.elapsed || 0)}`];
   if (c.state === 'starting' || c.state === 'checking') return ['wait', tr('starting', '시작 중')];
   if (c.state === 'stopping') return ['wait', tr('stopping', '정지 중')];
@@ -854,12 +858,12 @@ function confirmBox(title, text, buttons) {
 
 const FIELD_LABEL = {
   models_dir: ['models folder', '모델 폴더'], model_dir: ['model', '모델'], max_context: ['context size', '문맥 크기'],
-  kv_cache: ['KV cache', 'KV 캐시'], lang_mode: ['language mode', '언어 모드'], speculate: ['speculative decoding', '추측 디코딩'],
+  idle_unlock_minutes: ["idle timeout", "유휴 시간"], kv_cache: ['KV cache', 'KV 캐시'], lang_mode: ['language mode', '언어 모드'], speculate: ['speculative decoding', '추측 디코딩'],
   port: ['port', '포트'], api_key: ['API key', 'API 키'], max_concurrency: ['requests at once', '동시 요청'],
   kv_tier: ['beyond memory (SSD)', '메모리 초과 (SSD)'],
   on_quit: ['when quitting', '앱 종료 시'], menubar_with_cli: ['menu bar', '메뉴 막대'], check_updates: ['updates', '업데이트'],
   effort: ['default effort', '기본 추론 강도'], max_tokens: ['max reply tokens', '최대 답변 토큰'], auto_compact: ['auto-summarize', '자동 요약'],
-  'sampling.mode': ['sampling', '샘플링'], 'sampling.temperature': ['temperature', 'temperature'], 'sampling.top_p': ['top_p', 'top_p'],
+  'sampling.mode': ['generation', '생성 방식'], 'sampling.force_greedy': ['API greedy override', '외부 API 그리디 강제'], 'sampling.temperature': ['temperature', 'temperature'], 'sampling.top_p': ['top_p', 'top_p'],
   'sampling.top_k': ['top_k', 'top_k'], 'sampling.presence_penalty': ['presence_penalty', 'presence_penalty'],
 };
 function fieldLabel(f) { return FIELD_LABEL[f] ? tr(FIELD_LABEL[f][0], FIELD_LABEL[f][1]) : f; }
@@ -904,10 +908,6 @@ function setHint(id, short, long) {
   b.onclick = () => { const hid = more.classList.toggle('hidden'); b.textContent = hid ? tr('more', '자세히') : tr('less', '접기'); };
   h.append(b, more);
 }
-function radio(name) {
-  const r = document.querySelector(`input[name=${name}]:checked`);
-  return r ? r.value : null;
-}
 function showSettings(d) {
   SET.data = d;
   SET.saved = d.settings;
@@ -924,6 +924,11 @@ function showSettings(d) {
   $('s-ctx-label').textContent = tr('Context size', '문맥 크기');
   if (!S.ctxChanging) ctxStatus('');
   renderCtxOptions(d.plan, 'open');
+  $('s-idle-label').textContent = tr('Release memory locks when idle', '유휴 시 메모리 잠금 해제');
+  $('s-idle-hint').textContent = tr('The next request resumes automatically. It may take longer if macOS swapped out memory.', '다음 요청에 자동으로 복귀합니다. 메모리가 스왑되면 첫 응답이 늦어질 수 있습니다.');
+  const minutes = s.idle_unlock_minutes ?? 10;
+  $('s-idle').replaceChildren(...[...new Set([0,5,10,30,60,minutes])].map(n => new Option(n ? tr(n+' min', n+'분') : tr('Never','사용 안 함'), String(n))));
+  $('s-idle').value = String(minutes);
   $('s-kv').value = s.kv_cache;
   renderModeRow(s.lang_mode, d.model_modes);
   renderSpecRow(s.speculate);
@@ -952,7 +957,8 @@ function showSettings(d) {
     tr('No window, no Dock icon. <code>micrinf start --no-menubar</code> skips it once.', '창과 Dock 아이콘이 없습니다. <code>micrinf start --no-menubar</code>로 한 번 건너뛸 수 있습니다.'));
   setHint('s-updates-hint', tr('One request a day to api.github.com (the version only); nothing is installed.', '하루 한 번 api.github.com에 버전 정보만 보냅니다. 설치는 하지 않습니다.'),
     tr('A notice shows how to upgrade. <code>MICRINF_NO_UPDATE_CHECK=1</code> also turns it off.', '새 버전이 있으면 업그레이드 방법을 알려 줍니다. <code>MICRINF_NO_UPDATE_CHECK=1</code>로도 끌 수 있습니다.'));
-  document.querySelectorAll('input[name=s-samp]').forEach((r) => { r.checked = r.value === s.sampling.mode; });
+  $('s-samp').value = s.sampling.mode;
+  $('s-force').checked = !!s.sampling.force_greedy;
   $('s-temp').value = s.sampling.temperature;
   $('s-topp').value = s.sampling.top_p;
   $('s-topk').value = s.sampling.top_k;
@@ -1083,6 +1089,7 @@ function buildSettings() {
   };
   s.models_dir = $('s-modelsdir').value.trim() || null;
   // max_context is not part of the form: a choice applies at once (setContext)
+  s.idle_unlock_minutes = Number($('s-idle').value);
   s.kv_cache = $('s-kv').value;
   // disabled: the model has one head; the saved choice stays for a model with both
   if (!$('s-mode').disabled) s.lang_mode = $('s-mode').value;
@@ -1094,7 +1101,8 @@ function buildSettings() {
   s.on_quit = $('s-quit').value;
   s.menubar_with_cli = $('s-menubar').checked;
   s.effort = $('s-effort').value;
-  s.sampling.mode = radio('s-samp') || 'auto';
+  s.sampling.mode = $('s-samp').value || 'auto';
+  s.sampling.force_greedy = s.sampling.mode === 'greedy' && $('s-force').checked;
   if (s.sampling.mode === 'manual') {
     s.sampling.temperature = n('s-temp', 'sampling.temperature', false);
     s.sampling.top_p = n('s-topp', 'sampling.top_p', false);
@@ -1150,7 +1158,13 @@ function rebase(field) {
   if (SET.base) SET.base[field] = buildSettings().s[field];
 }
 function settingsChanged() {
-  const manual = radio('s-samp') === 'manual';
+  const mode = $('s-samp').value;
+  const manual = mode === 'manual';
+  $('s-force-row').classList.toggle('hidden', mode !== 'greedy');
+  $('s-samp-hint').textContent = mode === 'greedy'
+    ? tr('Select the most likely token at each step (temperature 0).', '매번 확률이 가장 높은 토큰을 선택합니다. 온도는 0입니다.')
+    : manual ? tr('Edit sampling values under Advanced.', '고급 탭에서 샘플링 값을 조절하세요.')
+      : tr('Use the model defaults for the current effort.', '추론 강도에 맞는 기본값을 사용합니다.');
   $('s-manual').classList.toggle('disabled', !manual);
   $('s-manual').querySelectorAll('input').forEach((i) => { i.disabled = !manual; });
   if (!SET.saved) return;
@@ -1438,7 +1452,8 @@ function renderModels(box, models, opts) {
     const inUse = loaded === m.label;
     const state = inUse ? tr('in use', '사용 중')
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
-        : m.partial_bytes > 1e8 ? tr(`${gbs(m.partial_bytes)} downloaded`, `${gbs(m.partial_bytes)} 받음`) : tr('not downloaded', '받지 않음');
+        : m.install_state === 'legacy' ? tr('update required', '업데이트 필요')
+        : m.install_state === 'partial' ? tr('incomplete', '이어받기') : tr('not downloaded', '받지 않음');
     const name = el('span', 'model-name');
     name.append(el('b', null, m.label));
     if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
@@ -1480,14 +1495,15 @@ function chooseModel(m) {
   const running = !!d.can_restart && (st === 'ready' || st === 'loading');
   const loaded = running && S.conn.model_label;
   if (!m.downloaded) {
-    const partial = m.partial_bytes > 1e8;
+    const partial = m.install_state === 'partial';
+    const legacy = m.install_state === 'legacy';
     let text = tr(`About ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir}`, `약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir}`);
     if (m.free_bytes != null) text += tr(` · ${gbs(m.free_bytes)} free`, ` · 남은 공간 ${gbs(m.free_bytes)}`);
-    if (partial) text += '\n' + tr(`${gbs(m.partial_bytes)} already downloaded: the download continues from there.`, `${gbs(m.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
+    if (partial || legacy) text += '\n' + tr('Existing files are checked before the download. Older files no longer needed are kept.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 그대로 둡니다.');
     if (running) text += '\n' + tr('The current model keeps running while it downloads.', '받는 동안 지금 모델은 그대로 씁니다.');
     confirmBox(tr(`Download the ${m.label} model?`, `${m.label} 모델을 다운로드할까요?`), text, [
       [tr('Cancel', '취소')],
-      [partial ? tr('Resume download', '이어서 다운로드') : tr('Download', '다운로드'), () => {
+      [legacy ? tr('Update model', '모델 업데이트') : partial ? tr('Resume download', '이어서 다운로드') : tr('Download', '다운로드'), () => {
         S.dl = { state: 'running', t0: now(), b0: null, first_run: false };
         post({ cmd: 'download', repo: m.repo });
         closeSettings();
@@ -1726,21 +1742,21 @@ function setupDownload() {
 }
 function setupPanel(extra) {
   const c = S.setup || {};
-  const m = setupModel() || { label: '', size_bytes: 42e9, partial_bytes: 0 };
-  const partial = m.partial_bytes > 1e8;
+  const m = setupModel() || { label: '', size_bytes: 42e9 };
+  const partial = m.install_state === 'partial';
+  const legacy = m.install_state === 'legacy';
   const free = m.free_bytes != null ? gbs(m.free_bytes) : '?';
-  const need = Math.max(0, m.size_bytes - (m.partial_bytes || 0));
+  const need = m.size_bytes;
   let text = tr('Choose the model to download. Fewer bits need less memory; more bits stay closer to the original. You can switch later in Settings.',
     '다운로드할 모델을 고르세요. 비트가 적을수록 메모리를 덜 쓰고, 많을수록 원본에 가깝습니다. 나중에 설정에서 바꿀 수 있습니다.');
   text += '\n\n' + tr(`${m.label}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
     `${m.label}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
-  if (partial) text += '\n' + tr(`${gbs(m.partial_bytes)} already downloaded: the download continues from there.`,
-    `${gbs(m.partial_bytes)}는 이미 받았습니다. 이어서 받습니다.`);
-  if (m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
+  if (partial || legacy) text += '\n' + tr('Existing files are checked before the download. Older files no longer needed are kept.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 그대로 둡니다.');
+  if (!partial && !legacy && m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
   extra = extra || (S.dl && S.dl.note);
   if (extra) text += '\n\n' + extra;
   panel(tr('Choose a model', '모델 선택'), text, S.dl && S.dl.log,
-    [[partial ? tr(`Resume ${m.label} download`, `${m.label} 이어서 다운로드`) : tr(`Download ${m.label}`, `${m.label} 다운로드`), setupDownload, 'primary'],
+    [[legacy ? tr(`Update ${m.label}`, `${m.label} 업데이트`) : partial ? tr(`Resume ${m.label} download`, `${m.label} 이어서 다운로드`) : tr(`Download ${m.label}`, `${m.label} 다운로드`), setupDownload, 'primary'],
       BTN_CHOOSE(), BTN_QUIT()]);
   const box = $('panel-models');
   const mode = (S.settings && S.settings.lang_mode) || (KO ? 'korean' : 'global');
@@ -1784,7 +1800,7 @@ function onDownload(e) {
 // a stopped first-run download: its model's row shows what is there (the app sends the whole table again too)
 function setupPartial(e) {
   const m = S.setup && (S.setup.models || []).find((x) => x.repo === e.repo);
-  if (m && e.done) m.partial_bytes = e.done;
+  if (m && e.done) m.install_state = 'partial';
 }
 
 // the download of a model chosen in Settings (the server, if any, keeps running meanwhile)
@@ -2490,9 +2506,14 @@ function applyLocale() {
   loc($('s-sec-replies'), 'textContent', '답변');
   loc($('s-effort-label'), 'textContent', '기본 추론 강도');
   loc(opt('s-effort', 'off'), 'textContent', 'off (추천)');
-  loc($('s-samp-label'), 'textContent', '샘플링');
-  loc($('s-samp-auto'), 'textContent', '자동 (추론 강도에 맞는 모델 기본값)');
-  loc($('s-samp-manual'), 'textContent', '직접 지정');
+  loc($('s-samp-label'), 'textContent', '생성 방식');
+  loc(opt('s-samp', 'auto'), 'textContent', '자동');
+  loc(opt('s-samp', 'greedy'), 'textContent', '그리디');
+  loc(opt('s-samp', 'manual'), 'textContent', '사용자 지정');
+  loc($('s-force-label'), 'textContent', '외부 API');
+  loc($('s-force-text'), 'textContent', '요청의 샘플링 설정을 무시하고 그리디로 생성');
+  loc($('s-custom-label'), 'textContent', '사용자 지정 샘플링');
+  loc($('s-custom-help'), 'textContent', '답변 탭에서 사용자 지정을 선택하면 아래 값을 조절할 수 있습니다.');
   loc($('s-maxtok-label'), 'textContent', '최대 답변 토큰');
   loc($('s-connect-h'), 'textContent', '다른 앱 연결');
   loc($('s-cancel'), 'textContent', '닫기');

@@ -42,7 +42,7 @@ pub(crate) fn c8_nax_min() -> usize {
 fn c8_nax(s: usize) -> bool {
     c8_fa() == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
 }
-/// kC8Can of a K-column tensor of N rows (split at N0; `ck` 1: the stage-1 codec), EPI 0 plain / 1 inject, for `s`
+/// kC8Can of a K-column tensor of N rows (split at N0; `ck`: bits per weight, 0 and 1 are the legacy 8- and 4-bit selectors), EPI 0 plain / 1 inject, for `s`
 /// rows: template arguments, grid, threadgroup
 pub(crate) fn t_c8can(
     k: usize,
@@ -81,20 +81,26 @@ pub(super) fn t_c8mv(l: &QLin, xf: usize) -> (TArgs, [usize; 3]) {
     let c = l.c8.unwrap();
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, c.n0);
-    let t = ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("FA", c8_fa())]);
+    let t = ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]);
     (t, [l.n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 /// kC8MvInject of `l`
 pub(super) fn t_c8inj(l: &QLin) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, l.n);
-    (ta(&[("K", l.k), ("N", l.n), ("NS", 4), ("RP", rp), ("FA", c8_fa())]), [l.n.div_ceil(8 * rp * rps) * 256, 1, 1])
+    (
+        ta(&[("K", l.k), ("N", l.n), ("NS", 4), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]),
+        [l.n.div_ceil(8 * rp * rps) * 256, 1, 1],
+    )
 }
 /// kC8HyperDown (or kC8HyperDownZ) of `l`
 pub(super) fn t_c8hdown(l: &QLin) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, l.n);
-    (ta(&[("K", l.k), ("N", l.n), ("RP", rp), ("FA", c8_fa())]), [l.n.div_ceil(8 * rp * rps) * 256, 1, 1])
+    (
+        ta(&[("K", l.k), ("N", l.n), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]),
+        [l.n.div_ceil(8 * rp * rps) * 256, 1, 1],
+    )
 }
 /// Whether a trellis hyper down of K columns runs in two steps (kC8HyperZ: the rms and the per-stream FWHT once,
 /// kC8HyperDownZ: the cross-stream spans and the rows; ~0.3 ms faster per token over 40 layers than every
@@ -113,6 +119,7 @@ pub(super) fn t_c8hup(l: &QLin, comb: bool) -> (TArgs, [usize; 3]) {
         ("NS", i(4)),
         ("COMB", b(comb)),
         ("RP", i(rp as i64)),
+        ("CK", i(l.bits as i64)),
         ("FA", i(c8_fa() as i64)),
     ];
     (t, [H.div_ceil(8 * rp * cps) * 256, 1, 1])
@@ -124,9 +131,9 @@ pub(crate) fn t_c8rot(k: usize, nt: usize, xf: usize) -> TArgs {
 /// kC8MvN of `l` for `r` rows of x'
 pub(super) fn t_c8mvn(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
     let c = l.c8.unwrap();
-    c8_mvn_args(l.k, l.n, c.n0, r, c.s1 as usize)
+    c8_mvn_args(l.k, l.n, c.n0, r, l.bits)
 }
-/// kC8MvN of a K-column tensor of N rows (fused pair: split at N0; `ck` 1: the stage-1 codec) for `r` rows of x'
+/// kC8MvN of a K-column tensor of N rows (fused pair: split at N0; `ck`: bits per weight, 0 and 1 are the legacy 8- and 4-bit selectors) for `r` rows of x'
 pub(crate) fn c8_mvn_args(k: usize, n: usize, n0: usize, r: usize, ck: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(k);
     let rp = c8_rp(n, rps, n0);
@@ -134,29 +141,32 @@ pub(crate) fn c8_mvn_args(k: usize, n: usize, n0: usize, r: usize, ck: usize) ->
     (t, [n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 /// kC8Rows of `m` candidate rows (K = H)
-pub(super) fn t_c8rows(m: usize) -> (TArgs, [usize; 3]) {
+pub(super) fn t_c8rows(m: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(H);
-    (ta(&[("K", H), ("M", m), ("FA", c8_fa())]), [m.div_ceil(8 * rps) * 256, 1, 1])
+    (ta(&[("K", H), ("M", m), ("CK", bits), ("FA", c8_fa())]), [m.div_ceil(8 * rps) * 256, 1, 1])
 }
 
 /// kC8MvNInject of `l` for `r` rows
 pub(super) fn t_c8mvn_inj(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
-    c8_mvn_inj_args(l.k, l.n, r)
+    c8_mvn_inj_args(l.k, l.n, r, l.bits)
 }
 /// kC8MvNInject of a K-column tensor of N rows for `r` rows of x'
-pub(crate) fn c8_mvn_inj_args(k: usize, n: usize, r: usize) -> (TArgs, [usize; 3]) {
+pub(crate) fn c8_mvn_inj_args(k: usize, n: usize, r: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(k);
     let rp = c8_rp(n, rps, n);
-    let t = ta(&[("K", k), ("N", n), ("NS", 4), ("R", r), ("RP", rp), ("FA", c8_fa())]);
+    let t = ta(&[("K", k), ("N", n), ("NS", 4), ("R", r), ("RP", rp), ("CK", bits), ("FA", c8_fa())]);
     (t, [n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 pub(crate) fn t_c8mix(comb: bool) -> TArgs {
     vec![("H", i(H as i64)), ("NS", i(4)), ("COMB", b(comb))]
 }
 /// kC8RowsM of `m` candidates, `mpr` per row, x' rows `xs` halves apart
-pub(crate) fn t_c8rows_m(m: usize, mpr: usize, xs: usize) -> (TArgs, [usize; 3]) {
+pub(crate) fn t_c8rows_m(m: usize, mpr: usize, xs: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(H);
-    (ta(&[("K", H), ("M", m), ("MPR", mpr), ("XS", xs), ("FA", c8_fa())]), [m.div_ceil(8 * rps) * 256, 1, 1])
+    (
+        ta(&[("K", H), ("M", m), ("MPR", mpr), ("XS", xs), ("CK", bits), ("FA", c8_fa())]),
+        [m.div_ceil(8 * rps) * 256, 1, 1],
+    )
 }
 /// tensors of a trellis [`QLin`] (2: a fused pair)
 fn nt(l: &QLin) -> usize {
@@ -235,7 +245,7 @@ impl Reg {
         self.add("kC8Rot", t_c8rot(l.k, nt(l), xf), &[]);
         if c8_fa() == 2 && c8_nax_min() > 0 {
             let c = l.c8.unwrap();
-            self.add("kC8Can", t_c8can(l.k, l.n, c.n0, c.s1 as usize, inject as usize, 1).0, &[]);
+            self.add("kC8Can", t_c8can(l.k, l.n, c.n0, l.bits, inject as usize, 1).0, &[]);
         }
         for r in 1..=c8_chunk() {
             match inject {
@@ -252,14 +262,14 @@ impl Reg {
     /// the multi-row trellis lm_head kernels for up to `rows` rows (`mpr` candidates per row; x' rows `xs` apart)
     pub(super) fn add_multi_lm(&mut self, s1: &QLin, lm8: &QLin, rows: usize, mpr: usize, xs: usize) {
         if c8_fa() == 2 && c8_nax_min() > 0 {
-            self.add("kC8Can", t_c8can(s1.k, s1.n, s1.n, 1, 0, 1).0, &[]);
+            self.add("kC8Can", t_c8can(s1.k, s1.n, s1.n, s1.bits, 0, 1).0, &[]);
         }
         for r in 1..=c8_chunk() {
             self.add("kC8MvN", t_c8mvn(s1, r).0, &[]);
         }
         if lm8.c8.is_some() {
             for s in 1..=rows {
-                self.add("kC8RowsM", t_c8rows_m(s * mpr, mpr, xs).0, &[]);
+                self.add("kC8RowsM", t_c8rows_m(s * mpr, mpr, xs, lm8.bits).0, &[]);
             }
         }
     }
@@ -268,7 +278,7 @@ impl Reg {
         self.add("kC8Rot", t_c8rot(H, 1, 0), &[]);
         self.add("kC8MvN", t_c8mvn(s1, 1).0, &[]);
         match lm8.c8 {
-            Some(_) => self.add("kC8Rows", t_c8rows(m).0, &[]),
+            Some(_) => self.add("kC8Rows", t_c8rows(m, lm8.bits).0, &[]),
             None => self.add("kQ8RowsScatter", vec![("K", i(H as i64)), ("M", i(m as i64))], &[]),
         }
     }
@@ -303,8 +313,7 @@ impl Engine {
     /// y [s][N] = W x'_r for the `s` rows of x' in `xr` (kC8Rot output), in dispatches of up to [`c8_chunk`] rows
     pub(super) fn c8_mv_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, y: Arg, s: usize) -> Result<()> {
         if c8_nax(s) {
-            let c = l.c8.unwrap();
-            let (t, g, tg) = t_c8can(l.k, l.n, c.n0, c.s1 as usize, 0, s);
+            let (t, g, tg) = t_c8can(l.k, l.n, l.c8.unwrap().n0, l.bits, 0, s);
             let dm = self.vrows(0);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), dm, dm, y], g, tg);
         }
@@ -320,7 +329,7 @@ impl Engine {
     /// out_proj / o_proj of `s` rows of x' + inject into the bus rows hx [s][4 N] with inj [s][4]
     pub(super) fn c8_inject_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, hx: Arg, inj: Arg, s: usize) -> Result<()> {
         if c8_nax(s) {
-            let (t, g, tg) = t_c8can(l.k, l.n, l.n, 0, 1, s);
+            let (t, g, tg) = t_c8can(l.k, l.n, l.n, l.bits, 1, s);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), hx, inj, hx], g, tg);
         }
         for (c0, r) in c8_chunks(s) {
@@ -440,7 +449,7 @@ impl Engine {
         let l8 = &self.lm8;
         match l8.c8 {
             Some(_) => {
-                let (t, g) = t_c8rows(m);
+                let (t, g) = t_c8rows(m, l8.bits);
                 let x2 = xr(second.is_some() as usize);
                 self.d(enc, "kC8Rows", &t, &[self.wa(l8.w), self.wa(l8.s), x2, cand, logits], g, [256, 1, 1])?
             }
