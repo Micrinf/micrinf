@@ -297,7 +297,7 @@ fn toy_generate(s: &Sampling, k: usize, prompt: &[u32], n: usize, rng: &mut Rng)
         }
     }
     let mut dr = ToyDrafter { last: None };
-    let mut pol = Pick { s, rng, rev: &rev, greedy };
+    let mut pol = Pick { s, rng, rev: &rev, greedy, probe: None };
     let (g0, mut d) =
         crate::mtp::cycle::prefill(&mut base, &mut dr, prompt, &mut pol, &mut |_, _| {}, &|| false).unwrap().unwrap();
     base.add(g0);

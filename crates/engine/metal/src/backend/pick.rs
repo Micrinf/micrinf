@@ -13,6 +13,9 @@ pub(super) struct Pick<'a> {
     pub(super) rng: &'a mut Rng,
     pub(super) rev: &'a [i32],
     pub(super) greedy: bool,
+    /// the loop stop ahead of the engine (DFlash2 cycles: they emit exactly plain decoding's tokens; None for MTP
+    /// cycles, which end after the cycle's tokens)
+    pub(super) probe: Option<LoopProbe>,
 }
 
 /// One row of speculative sampling over the distribution (cand, p) (from [`dist`]): with a draft index `d`, accept
@@ -74,6 +77,12 @@ impl<B: RowLogits> Policy<B> for Pick<'_> {
         }
         let (cand, p) = dist(&base.row_logits(row), self.s);
         self.row_dist(&cand, &p, draft, |i| base.token(i))
+    }
+    fn ends(&mut self, _base: &B, emitted: &[u32]) -> bool {
+        match (self.probe.as_mut(), emitted.last()) {
+            (Some(p), Some(&t)) => p.push(t),
+            _ => false,
+        }
     }
 }
 

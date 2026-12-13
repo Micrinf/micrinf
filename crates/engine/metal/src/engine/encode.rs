@@ -17,8 +17,50 @@ impl Engine {
     }
 
     pub(super) fn qmv(&self, enc: &Recorder, l: &QLin, x: &Buffer, y: Arg) -> Result<()> {
+        if l.c8.is_some() {
+            return self.c8_mv(enc, l, 0, Arg::from(x), y);
+        }
+        if a1q8_fits(l) {
+            return self.a1q8(enc, l, 0, 0, Arg::from(x), Arg::from(x), Arg::from(x), y);
+        }
         let a = [self.wa(l.w), self.wa(l.s), self.wa(l.b), Arg::from(x), y];
         self.d(enc, "kQmv", &t_qmv(l.k, l.n, l.bits), &a, [32, l.n / 4, 1], [32, 2, 1])
+    }
+
+    /// kA1Q8 for the one row of a decode step (XM / EPI: kMtpQmv's)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn a1q8(
+        &self,
+        enc: &Recorder,
+        l: &QLin,
+        xm: usize,
+        epi: usize,
+        x: Arg,
+        a0: Arg,
+        a1: Arg,
+        y: Arg,
+    ) -> Result<()> {
+        let a = [self.wa(l.w), self.wa(l.s), self.wa(l.b), x, a0, a1, Arg::from(&self.act.one), y];
+        if a1q8_use_alu(l, 1) {
+            let (g, tg) = a1q8a_grid(l);
+            return self.d(enc, "kA1Q8A", &t_a1q8a(l, xm, epi, 1), &a, g, tg);
+        }
+        let (g, tg) = a1q8_grid(l, 1, 1);
+        self.d(enc, "kA1Q8", &t_a1q8(l, xm, epi, 1), &a, g, tg)
+    }
+
+    /// out_proj / o_proj of a decode step from `x` with the hyper-connection inject into act.hx
+    pub(super) fn qmv_inject(&self, enc: &Recorder, o: &QLin, x: Arg) -> Result<()> {
+        let a = &self.act;
+        if o.c8.is_some() {
+            let [hx, inj] = [&a.hx, &a.inj].map(Arg::from);
+            return self.c8_inject(enc, o, x, hx, inj, hx);
+        }
+        if a1q8_fits(o) {
+            return self.a1q8(enc, o, 0, 1, x, Arg::from(&a.hx), Arg::from(&a.inj), Arg::from(&a.hx));
+        }
+        let args = [self.wa(o.w), self.wa(o.s), self.wa(o.b), x, Arg::from(&a.hx), Arg::from(&a.inj), Arg::from(&a.hx)];
+        self.d(enc, "kQmvInject", &t_inject(o.k, o.n), &args, [32, o.n / 4, 1], [32, 2, 1])
     }
 
     fn gemv(
@@ -44,6 +86,18 @@ impl Engine {
     }
 
     pub(super) fn hl(&self, enc: &Recorder, l: &HLin, x: &Buffer, y: &Buffer) -> Result<()> {
+        if a1f16_fits(l.k, l.n) {
+            // A1: the fp16 linear in the canonical order (verify / merged / tree passes run the same kernel)
+            let w = self.wa(l.w);
+            let (x, y) = (Arg::from(x), Arg::from(y));
+            let a = [w, w, w, x, x, x, Arg::from(&self.act.one), y];
+            if a1f16_alu(1) {
+                let (g, tg) = a1q8a_grid_kn(l.k, l.n);
+                return self.d(enc, "kA1Q8A", &t_a1q8a_kn(l.k, l.n, 0, 0, 1, true), &a, g, tg);
+            }
+            let (g, tg) = a1q8_grid_kn(l.k, l.n, 1, 1);
+            return self.d(enc, "kA1Q8", &t_a1q8_kn(l.k, l.n, 0, 0, 1, true), &a, g, tg);
+        }
         self.gemv(enc, self.wa(l.w), l.n, l.k, x, y, None)
     }
 
@@ -64,25 +118,87 @@ impl Engine {
     /// down / inject kernels (bit-identical, one stage less)
     fn enc_hyper(&self, enc: &Recorder, h: &HyperW) -> Result<()> {
         let a = &self.act;
+        if a1h_fits(h) {
+            // A1: the down projection with hn formed on the fly (+ the inject GEMV), then up + mix (the verify passes'
+            // kernels and arithmetic; their kVHnRows stage folded in)
+            let d = &h.down;
+            let (one, nw, inv) = (Arg::from(&a.one), self.wa(h.norm), Arg::from(&a.inv));
+            let args = [self.wa(d.w), self.wa(d.s), self.wa(d.b), Arg::from(&a.hx), nw, one, Arg::from(&a.dn), inv];
+            let tg = [32 * A1_HSPLIT, 1, 1];
+            if a1h_alu() {
+                let g = [32 * A1_HSPLIT, d.n / A1_HSPLIT, 1];
+                self.d(enc, "kA1HDownA", &t_a1hdowna(h), &args, g, tg)?;
+            } else {
+                self.d(enc, "kA1HDown", &t_a1hdown(h, true, 1), &args, [32 * A1_HSPLIT, d.n / 16, 1], tg)?;
+            }
+            if let Some(inj) = &h.inject {
+                let c = gemv_cfg(inj.n, inj.k);
+                let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
+                let args = [self.wa(inj.w), Arg::from(&a.hx), self.wa(h.norm), Arg::from(&a.bi)];
+                self.d(
+                    enc,
+                    "kGemvHn",
+                    &t_gemv_hn(inj.n, inj.k, false),
+                    &args,
+                    [ntg * 32, c[1], c[0]],
+                    [32, c[1], c[0]],
+                )?;
+            }
+            enc.barrier();
+            let comb = h.inject.is_some();
+            let args = [
+                self.wa(h.up.w),
+                self.wa(h.up.s),
+                self.wa(h.up.b),
+                Arg::from(&a.dn),
+                Arg::from(&a.hx),
+                Arg::from(if comb { &a.bi } else { &a.dh }),
+                nw,
+                inv,
+                one,
+                Arg::from(&a.mixed),
+                Arg::from(if comb { &a.inj } else { &a.dh }),
+            ];
+            self.d(enc, "kA1HUp", &t_a1hup(comb, true, 1), &args, [128, H / 16, 1], [128, 1, 1])?;
+            enc.barrier();
+            return Ok(());
+        }
         let d = &h.down;
-        let args = [
-            self.wa(d.w),
-            self.wa(d.s),
-            self.wa(d.b),
-            Arg::from(&a.hx),
-            self.wa(h.norm),
-            Arg::from(&a.dn),
-            Arg::from(&a.inv),
-        ];
-        self.d(enc, "kQmvHyperDown", &t_hdown(d.k, d.n), &args, [32 * HSPLIT, d.n / 4, 1], [32 * HSPLIT, 1, 1])?;
-        if let Some(inj) = &h.inject {
-            let c = gemv_cfg(inj.n, inj.k);
-            let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
-            let args = [self.wa(inj.w), Arg::from(&a.hx), self.wa(h.norm), Arg::from(&a.bi)];
-            self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k), &args, [ntg * 32, c[1], c[0]], [32, c[1], c[0]])?;
+        let inject = |enc: &Recorder| -> Result<()> {
+            if let Some(inj) = &h.inject {
+                let c = gemv_cfg(inj.n, inj.k);
+                let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
+                let args = [self.wa(inj.w), Arg::from(&a.hx), self.wa(h.norm), Arg::from(&a.bi)];
+                let (g, t) = ([ntg * 32, c[1], c[0]], [32, c[1], c[0]]);
+                self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k, false), &args, g, t)?;
+            }
+            Ok(())
+        };
+        if d.c8.is_some() {
+            let io = [&a.hx, &a.dn, &a.inv].map(Arg::from);
+            self.c8_hdown(enc, d, io[0], self.wa(h.norm), io[1], io[2], inject)?;
+        } else {
+            let args = [
+                self.wa(d.w),
+                self.wa(d.s),
+                self.wa(d.b),
+                Arg::from(&a.hx),
+                self.wa(h.norm),
+                Arg::from(&a.dn),
+                Arg::from(&a.inv),
+            ];
+            self.d(enc, "kQmvHyperDown", &t_hdown(d.k, d.n), &args, [32 * HSPLIT, d.n / 4, 1], [32 * HSPLIT, 1, 1])?;
+            inject(enc)?;
         }
         enc.barrier();
         let comb = h.inject.is_some();
+        if h.up.c8.is_some() {
+            let io = [&a.dn, &a.hx].map(Arg::from);
+            let io = [io[0], io[1], self.wa(h.norm), Arg::from(&a.inv), Arg::from(if comb { &a.bi } else { &a.dh })];
+            self.c8_hup(enc, &h.up, comb, io, Arg::from(&a.mixed), Arg::from(if comb { &a.inj } else { &a.dh }))?;
+            enc.barrier();
+            return Ok(());
+        }
         let args = [
             self.wa(h.up.w),
             self.wa(h.up.s),
@@ -151,17 +267,7 @@ impl Engine {
         ];
         self.d(enc, "kDeltaStep", &t_delta(), &args, [32 * 1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
-        let o = &w.out;
-        let args = [
-            self.wa(o.w),
-            self.wa(o.s),
-            self.wa(o.b),
-            Arg::from(&a.hout),
-            Arg::from(&a.hx),
-            Arg::from(&a.inj),
-            Arg::from(&a.hx),
-        ];
-        self.d(enc, "kQmvInject", &t_inject(o.k, o.n), &args, [32, o.n / 4, 1], [32, 2, 1])?;
+        self.qmv_inject(enc, &w.out, Arg::from(&a.hout))?;
         enc.barrier();
         Ok(())
     }
@@ -233,17 +339,7 @@ impl Engine {
         ];
         self.d(enc, "kSdpa", &tsd, &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
-        let o = &w.o;
-        let args = [
-            self.wa(o.w),
-            self.wa(o.s),
-            self.wa(o.b),
-            Arg::from(&a.og),
-            Arg::from(&a.hx),
-            Arg::from(&a.inj),
-            Arg::from(&a.hx),
-        ];
-        self.d(enc, "kQmvInject", &t_inject(o.k, o.n), &args, [32, o.n / 4, 1], [32, 2, 1])?;
+        self.qmv_inject(enc, &w.o, Arg::from(&a.og))?;
         enc.barrier();
         Ok(())
     }
@@ -257,7 +353,7 @@ impl Engine {
         self.d(
             enc,
             "kDot",
-            &[("K", i(H as i64)), ("OUT_SIG", b(true))],
+            &t_dot(0),
             &[Arg::from(&a.mixed), self.wa(m.sgate), Arg::from(&a.sg)],
             [512, 1, 1],
             [512, 1, 1],
@@ -265,7 +361,7 @@ impl Engine {
         self.d(
             enc,
             "kHadamardSin",
-            &[],
+            &[("RZ", b(false))],
             &[Arg::from(&a.mixed), Arg::from(&bk.sin), Arg::from(&a.xh)],
             [128, 1, 1],
             [128, 1, 1],
@@ -273,17 +369,28 @@ impl Engine {
         enc.barrier();
         self.d(enc, "kRouterTopK", &t_router(), &[Arg::from(&a.rl), ix, Arg::from(&a.w)], [256, 1, 1], [256, 1, 1])?;
         let sd = &m.sdown;
-        self.d(
-            enc,
-            "kQmvSwiglu",
-            &t_swiglu_qmv(),
-            &[self.wa(sd.w), self.wa(sd.s), self.wa(sd.b), Arg::from(&a.sgu), Arg::from(&a.sh)],
-            [32, sd.n / 4, 1],
-            [32, 2, 1],
-        )?;
+        if sd.c8.is_some() {
+            self.c8_mv(enc, sd, 1, Arg::from(&a.sgu), Arg::from(&a.sh))?;
+        } else if a1q8_fits(sd) {
+            self.a1q8(enc, sd, 1, 0, Arg::from(&a.sgu), Arg::from(&a.sgu), Arg::from(&a.sgu), Arg::from(&a.sh))?;
+        } else {
+            self.d(
+                enc,
+                "kQmvSwiglu",
+                &t_swiglu_qmv(),
+                &[self.wa(sd.w), self.wa(sd.s), self.wa(sd.b), Arg::from(&a.sgu), Arg::from(&a.sh)],
+                [32, sd.n / 4, 1],
+                [32, 2, 1],
+            )?;
+        }
         enc.barrier();
         let args = [Arg::from(&a.xh), ix, Arg::from(&bk.emap), Arg::from(&bk.gv), Arg::from(&bk.gs), Arg::from(&a.h)];
-        self.d(enc, "kExpA", &t_exp_a(), &args, exp_a_grid(8), [256, 1, 1])?;
+        if exp_mw() > 1 {
+            let g = [(512 / (8 * exp_mw())) * 256, 8, 1];
+            self.d(enc, "kExpAW", &t_exp_aw(), &args, g, [256, 1, 1])?;
+        } else {
+            self.d(enc, "kExpA", &t_exp_a(), &args, exp_a_grid(8), [256, 1, 1])?;
+        }
         if let Some(sp) = &m.special {
             self.gemv(enc, Arg::from(&sp.gu), 1024, H, &a.mixed, &a.spgu, Some(li))?;
         }
@@ -297,7 +404,12 @@ impl Engine {
             Arg::from(&bk.ds),
             Arg::from(&a.y),
         ];
-        self.d(enc, "kExpB", &t_exp_b(), &args, exp_b_grid(8), [256, 1, 1])?;
+        if exp_mwb() > 1 {
+            let g = [(2048 * 4 / (256 * exp_mwb())) * 256, 8, 1];
+            self.d(enc, "kExpBW", &[("MW", i(exp_mwb() as i64))], &args, g, [256, 1, 1])?;
+        } else {
+            self.d(enc, "kExpB", &t_exp_b(), &args, exp_b_grid(8), [256, 1, 1])?;
+        }
         if let Some(sp) = &m.special {
             let sprm = Arg { buf: &a.spprm, offset: li * 8 };
             self.d(
@@ -346,6 +458,21 @@ impl Engine {
     pub(super) fn enc_lm(&self, enc: &Recorder) -> Result<()> {
         let a = &self.act;
         let v = self.vocab_a;
+        let nb = v.div_ceil(BLOCK);
+        if self.lm_s1.is_some() {
+            let tb: TArgs = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
+            let select = |enc: &Recorder| -> Result<()> {
+                let args = [Arg::from(&a.logits), Arg::from(&self.pen.buf), Arg::from(&a.cand)];
+                self.d(enc, "kPenTopk", &tb, &args, [nb * 256, 1, 1], [256, 1, 1])?;
+                enc.barrier();
+                Ok(())
+            };
+            let [x, lg, cd] = [&a.mixed, &a.logits, &a.cand].map(Arg::from);
+            self.c8_lm(enc, x, lg, cd, nb * TOPK, select)?;
+            let ta: TArgs = vec![("V", i(v as i64)), ("VP", i(v as i64))];
+            let args = [Arg::from(&a.vmap), Arg::from(&self.pen.buf), Arg::from(&a.logits), Arg::from(&a.out)];
+            return self.d(enc, "kPenArgmax", &ta, &args, [1024, 1, 1], [1024, 1, 1]);
+        }
         let args = [
             Arg::from(&self.lm4[0]),
             Arg::from(&self.lm4[1]),
@@ -353,9 +480,17 @@ impl Engine {
             Arg::from(&a.mixed),
             Arg::from(&a.logits),
         ];
-        self.d(enc, "kQmv", &t_qmv(H, v, 4), &args, [32, v / 4, 1], [32, 2, 1])?;
+        if a1lm_on() {
+            let a4 = [args[0], args[1], args[2], args[3], Arg::from(&a.one), args[4]];
+            if a1lm_alu() {
+                self.d(enc, "kDfLm4A", &t_a1lma(v), &a4, [128, v.div_ceil(8), 1], [128, 1, 1])?;
+            } else {
+                self.d(enc, "kDfLm4N", &t_a1lm(v, 1), &a4, [128, v.div_ceil(64), 1], [128, 1, 1])?;
+            }
+        } else {
+            self.d(enc, "kQmv", &t_qmv(H, v, 4), &args, [32, v / 4, 1], [32, 2, 1])?;
+        }
         enc.barrier();
-        let nb = v.div_ceil(BLOCK);
         let tb: TArgs = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
         self.d(
             enc,

@@ -305,7 +305,7 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
 // ===== kPfMoeTiles
   // GPU-side grouping of the S x TOPK (token, expert) pairs of the trellis experts (reference routed_prefill_banks without
   // the host sync): pairs counted per expert, rows assigned expert by expert (ascending id; inside an expert in any
-  // order: rows are independent in the GEMM), tiles of <= TS rows (expert, first row, rows, 0), the rest of the NT
+  // order: rows are independent in the GEMM), tiles of <= TS rows (expert, first row, rows, the expert's rows), the rest of the NT
   // worst-case tiles get 0 rows (kGroupedNax threadgroups exit). Pairs of non-trellis experts get src = -1. idx int
   // [S TOPK]; emap int [256, 4] (the layer's per-expert map, store::LayerBank); tiles int [NT, 4]; tok int [S TOPK]
   // (token of a row), pw int [S TOPK] (pair of a row), src int [S TOPK] (row of a pair), cnt int [4] = {rows, tiles}.
@@ -348,7 +348,7 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
       tiles[ti * 4 + 0] = e;
       tiles[ti * 4 + 1] = roff[e] + j * TS;
       tiles[ti * 4 + 2] = min(TS, n - j * TS);
-      tiles[ti * 4 + 3] = 0;
+      tiles[ti * 4 + 3] = n;
     }
     atomic_store_explicit(&cntx[e], 0, memory_order_relaxed);
   }

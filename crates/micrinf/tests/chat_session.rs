@@ -152,7 +152,7 @@ fn three_turns_reuse_the_prefix() {
     else {
         panic!()
     };
-    assert!(stats.contains("all 3 turns"), "{stats}");
+    assert!(stats.contains("\nall: 3 turns | "), "{stats}");
     let md_path = std::env::temp_dir().join(format!("micrinf-{}-export.md", std::process::id()));
     let cmd = command::parse(&format!("/save {}", md_path.display())).unwrap().unwrap();
     assert!(matches!(command::execute(&mut f.session, cmd, None), Outcome::Notice(_)));
@@ -255,14 +255,16 @@ fn phases_are_timed_and_counted() {
     }
     let order: Vec<Phase> = phases.iter().map(|(p, _)| *p).filter(|p| *p != Phase::Queued).collect();
     assert_eq!(order, vec![Phase::Prefill, Phase::Thinking, Phase::Answering], "{phases:?}");
+    // the finished line's fields as they become known
     for (p, line) in &phases {
-        let prefix = match p {
-            Phase::Queued => "⏳ waiting for the model · ",
-            Phase::Prefill => "⏳ reading prompt · ",
-            Phase::Thinking => "💭 thinking · ",
-            Phase::Answering => "✍ answering · ",
+        let ok = match p {
+            Phase::Queued | Phase::Prefill => line.ends_with("s | Prefill …"),
+            Phase::Thinking => {
+                line.contains("s | Thinking ") && line.contains(" | Prefill ") && line.contains(" | Gen ")
+            }
+            Phase::Answering => line.contains(" | Gen "),
         };
-        assert!(line.starts_with(prefix), "{line}");
+        assert!(ok, "{p:?}: {line}");
     }
     // ~100 tok/s at 10 ms per token (well below with scheduling noise; shared CI runners can be 5x slower)
     let tps = last_tps.expect("answer rate");
@@ -282,25 +284,30 @@ fn phases_are_timed_and_counted() {
     assert!(tt > 5.0 && tt < 130.0 && ta > 5.0 && ta < 130.0, "{tt} {ta}");
     let m = &f.session.messages[1];
     assert_eq!((m.thinking_tokens, m.thinking_s), (st.thinking_tokens, st.thinking_s));
+    // the engine's figures (the in-process worker measured them)
+    assert!(st.server_timing && st.timing.gen_tokens == st.gen_tokens, "{st:?}");
+    let ts = st.timing.thinking_s.expect("thinking time");
+    assert!((ts - st.thinking_s).abs() < 0.05, "{ts} {st:?}");
+    assert!(st.timing.gen_tok_s > 5.0 && st.timing.gen_tok_s <= st.timing.gen_tok_s_max, "{st:?}");
     let line = done_line(&st);
-    assert!(line.starts_with("✓ "), "{line}");
-    assert!(line.contains(&format!(" · thinking {n_think} tok (")), "{line}");
-    assert!(line.contains(&format!(" + answer {n_answer} tok (")), "{line}");
-    assert!(line.contains(" · prefill 0.") && line.ends_with(" tok/s"), "{line}");
+    assert!(line.contains(&format!("s | Thinking {ts:.1} s | Prefill ")), "{line}");
+    assert!(line.contains(&format!(" T/s ({} toks/ {} cached) | Gen ", st.sent, st.reused)), "{line}");
+    assert!(line.ends_with(&format!(" T/s ({} toks)", st.gen_tokens)), "{line}");
+    println!("{line}");
 
     // effort off: no thinking part
     f.session.set_effort("off").unwrap();
     let (s2, _) = f.turn("FAKE_REPLY<<no reasoning</think>Just this.>>");
     assert_eq!((s2.thinking_tokens, s2.thinking_s), (0, 0.0));
     let line = done_line(&s2);
-    assert!(!line.contains("thinking") && line.contains(&format!(" · answer {} tok (", s2.gen_tokens)), "{line}");
+    assert!(!line.contains("Thinking") && line.ends_with(&format!(" T/s ({} toks)", s2.gen_tokens)), "{line}");
 
     // /stats: one row per turn with the thinking / answer split
     let Outcome::Notice(stats) = command::execute(&mut f.session, command::Command::Stats, None) else { panic!() };
-    assert!(stats.contains(&format!("#1   thinking {n_think} tok ")), "{stats}");
-    assert!(stats.contains(&format!("answer {n_answer} tok ")), "{stats}");
-    assert!(stats.contains(&format!("#2   thinking 0 tok 0.0s (– tok/s) · answer {} tok ", s2.gen_tokens)), "{stats}");
-    assert!(stats.contains(&format!("of which thinking {n_think} tok in ")), "{stats}");
+    assert!(stats.contains(&format!("#1   {} | reused ", done_line(&st))), "{stats}");
+    assert!(stats.contains(&format!("#2   {} | reused ", done_line(&s2))), "{stats}");
+    assert!(stats.contains("\nall: 2 turns | ") && stats.contains(" | Thinking "), "{stats}");
+    println!("{stats}");
 }
 
 #[test]
@@ -462,4 +469,69 @@ fn sampling_defaults_follow_effort() {
     run(&mut f, "/effort off");
     f.turn("five FAKE_REPLY<<a>>");
     assert!(has(&opts(&f), &["temp=0.7", "presence=0"]), "{:?}", opts(&f));
+}
+
+/// `/mode`: shown, checked against the modes the model offers, and switched by loading a new backend while the
+/// conversation stays (the next turn sends it in full); the choice is remembered.
+#[test]
+fn mode_switch_keeps_the_conversation() {
+    use micrinf::chat::prefs;
+    use micrinf::chat::session::ModeInfo;
+    use micrinf_models::{LangMode, BOTH_MODES, KOREAN_ONLY};
+
+    let mut f = Fake::start("mode", &[], thinking());
+    f.session.wait_ready().unwrap();
+    let dir = std::env::temp_dir().join(format!("micrinf-mode-{}", std::process::id()));
+    let prefs_path = prefs::path(&dir);
+    f.session.prefs = Some(prefs_path.clone());
+    let run = |s: &mut Session, text: &str| command::execute(s, command::parse(text).unwrap().unwrap(), None);
+
+    // one head: korean only
+    f.session.mode = Some(ModeInfo { active: LangMode::Korean, modes: KOREAN_ONLY });
+    assert!(
+        matches!(run(&mut f.session, "/mode"), Outcome::Notice(n) if n.contains("global (all languages) is not available"))
+    );
+    assert!(
+        matches!(run(&mut f.session, "/mode global"), Outcome::Error(e) if e.contains("not available for this model"))
+    );
+
+    // both heads, no way to restart (a server started elsewhere)
+    f.session.mode = Some(ModeInfo { active: LangMode::Korean, modes: BOTH_MODES });
+    assert!(
+        matches!(run(&mut f.session, "/mode"), Outcome::Notice(n) if n.starts_with("mode: korean (") && n.contains("also: global"))
+    );
+    assert!(matches!(run(&mut f.session, "/mode global"), Outcome::Error(e) if e.contains("--mode global")));
+    assert!(matches!(run(&mut f.session, "/mode korean"), Outcome::Notice(n) if n == "mode: already korean"));
+    assert_eq!(prefs::load(&prefs_path).mode, Some(LangMode::Korean));
+
+    let (s1, _) = f.turn("hello");
+    let msgs = f.session.messages.len();
+    // the reload builds a new (fake) backend in the asked mode
+    let asked = Arc::new(std::sync::Mutex::new(vec![]));
+    let a2 = asked.clone();
+    f.session.reload = Some(Box::new(move |m| {
+        a2.lock().unwrap().push(m);
+        let tok = Arc::new(Tok::load(&common::tokenizer_json()).unwrap());
+        let tpl = Arc::new(ChatTemplate::load(&common::chat_template()).unwrap());
+        let mut s = Session::spawn_fake(tok, tpl, FakeConfig::from_pairs(&[]), thinking(), 0);
+        s.mode = Some(ModeInfo { active: m, modes: BOTH_MODES });
+        Ok(s)
+    }));
+    assert_eq!(run(&mut f.session, "/mode global"), Outcome::SwitchMode(LangMode::Global));
+    f.session.switch_mode(LangMode::Global).unwrap();
+    assert_eq!(*asked.lock().unwrap(), [LangMode::Global]);
+    assert_eq!(f.session.mode.as_ref().map(|m| m.active), Some(LangMode::Global));
+    assert_eq!(f.session.messages.len(), msgs, "the conversation stays");
+    assert_eq!(prefs::load(&prefs_path).mode, Some(LangMode::Global));
+    f.session.wait_ready().unwrap();
+    let (s2, _) = f.turn("again");
+    assert_eq!((s2.reused, s2.sent), (0, s2.prompt_tokens), "a new engine: the whole conversation is sent");
+    assert!(s2.prompt_tokens > s1.context);
+    assert_eq!(f.session.history_stats.len(), 2);
+    // a failed reload of an in-process engine leaves no engine
+    f.session.reload = Some(Box::new(|_| anyhow::bail!("no memory")));
+    assert_eq!(f.session.switch_mode(LangMode::Korean), Err("no memory".into()));
+    assert_eq!(f.session.runner_state(), micrinf::chat::session::RunnerState::Failed);
+    assert_eq!(prefs::load(&prefs_path).mode, Some(LangMode::Global));
+    let _ = std::fs::remove_dir_all(&dir);
 }

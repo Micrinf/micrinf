@@ -165,7 +165,8 @@ inline void q4_gemv(const device half* w, XF xf, device half* y, threadgroup flo
     int bm = (simdM + thrM) * TM;
     int bn = (simdN + thrN) * TN;
     int out_row = tgx * blockM + bm;
-    if (out_row >= N) return;
+    // rows past N compute on the last TM rows and write nothing: no thread leaves before the threadgroup barrier below
+    const bool live = out_row < N;
     out_row = out_row + TM <= N ? out_row : N - TM;
     const device half* mat = w + size_t(out_row) * K;
     constexpr int n_iter = K / blockN;
@@ -192,18 +193,20 @@ inline void q4_gemv(const device half* w, XF xf, device half* y, threadgroup flo
       for (ushort sn = (SN / 2); sn >= 1; sn >>= 1) result[tm] += simd_shuffle_down(result[tm], sn);
     }
     if (BN > 1) {
+      // (MLX's gemv has this barrier inside `if (thrN == 0)` with mem_none: here every thread of the threadgroup
+      // reaches it and the partials are fenced; the sums and their order are unchanged)
       threadgroup float* tgp_results = tgp_memory + sgN * (blockM + TM) + bm;
       if (thrN == 0) {
         for (int tm = 0; tm < TM; tm++) tgp_results[tm] = result[tm];
-        threadgroup_barrier(mem_flags::mem_none);
-        if (sgN == 0) {
-          for (int sgn = 1; sgn < BN; sgn++) {
-            for (int tm = 0; tm < TM; tm++) result[tm] += tgp_results[sgn * (blockM + TM) + tm];
-          }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (thrN == 0 && sgN == 0) {
+        for (int sgn = 1; sgn < BN; sgn++) {
+          for (int tm = 0; tm < TM; tm++) result[tm] += tgp_results[sgn * (blockM + TM) + tm];
         }
       }
     }
-    if (simdN == 0 && thrN == 0) {
+    if (live && simdN == 0 && thrN == 0) {
       for (int tm = 0; tm < TM; tm++) y[out_row + tm] = static_cast<half>(result[tm]);
     }
 }

@@ -1,6 +1,6 @@
 //! `serve`: the resident API server (loads the model once): the `micrinf-server` binary and `micrinf serve`.
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +43,23 @@ pub struct ServeArgs {
     /// MTP speculative decoding: draft tokens per cycle (0 = off; greedy output is identical either way)
     #[arg(long, default_value_t = micrinf_engine::engine::DEFAULT_MTP)]
     pub mtp: usize,
+    /// Speculative decoding: auto (dflash2 when a draft is found: --draft or the model's dflash2/ folder, Mac; else
+    /// mtp), dflash2 (a DFlash2 block draft; an error without one), mtp (the model's MTP head, --mtp drafts per
+    /// cycle) or off. The output is the model's either way.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "dflash2", "mtp", "off"])]
+    pub speculate: String,
+    /// DFlash2 draft directory for --speculate dflash2 [default: the model's dflash2/ folder]: config.json + one
+    /// .safetensors file with the 81 draft tensors in BF16 / F16 / F32 (incoai/Qwen4-35B-A3B-DFlash2 or a retrained
+    /// checkpoint of the same architecture; quantized to INT8 at load)
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// DFlash2 drafts verified per cycle (0 = adaptive: chosen per cycle from the measured acceptance, 0..=7)
+    #[arg(long, default_value_t = 0)]
+    pub draft_tokens: usize,
+    /// DFlash2: verify a tree of up to N draft nodes per cycle (greedy and sampled requests; 2..=16 rows incl. the
+    /// root, larger values are capped; 0 = a chain of drafts)
+    #[arg(long, default_value_t = 16)]
+    pub draft_tree: usize,
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
     /// 0 = pick a free port (printed on stderr and written to the state file)
@@ -54,14 +71,14 @@ pub struct ServeArgs {
     /// Require this key in x-api-key or Authorization: Bearer (default: no auth)
     #[arg(long)]
     pub api_key: Option<String>,
-    /// Effort when the request does not set one (xhigh|high|low|off)
+    /// Effort when the request does not set one (max|xhigh|high|low|off)
     #[arg(long, default_value = "off")]
     pub default_effort: String,
-    /// Effort of every request, whatever it asks (xhigh|high|low|off; over the x-micrinf-effort header and
+    /// Effort of every request, whatever it asks (max|xhigh|high|low|off; over the x-micrinf-effort header and
     /// --anthropic-effort). The effort is the first line of the prompt: a change re-prefills the whole conversation
     #[arg(long, value_parser = parse_effort_arg)]
     pub force_effort: Option<String>,
-    /// Effort of every /v1/messages request (xhigh|high|low|off), or "client" for the request's own. A request's
+    /// Effort of every /v1/messages request (max|xhigh|high|low|off), or "client" for the request's own. A request's
     /// x-micrinf-effort header takes precedence
     #[arg(long, default_value = "client", value_parser = parse_client_effort)]
     pub anthropic_effort: String,
@@ -84,7 +101,7 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub repeat: RepeatArgs,
     /// Do not add the built-in hint to the system prompt of chat requests (no Hanja/kana in the output vocabulary;
-    /// natural Korean words in Korean answers)
+    /// natural Korean words in Korean answers; in the global mode only the latter)
     #[arg(long)]
     pub no_system_hint: bool,
     /// Ignore temperature/top_p/top_k/presence_penalty from requests (Claude Code sends temperature 1)
@@ -100,6 +117,12 @@ pub struct ServeArgs {
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
+    /// Language mode of a model with two output heads (Mac): korean (vocabulary tuned for Korean, English and code,
+    /// slightly faster) or global (all languages, ~3-5 % slower; models with both heads only). Only that head is
+    /// loaded. Also --lm-head a|full
+    #[cfg(target_os = "macos")]
+    #[arg(long = "mode", alias = "lm-head", default_value = "korean")]
+    pub mode: micrinf_models::LangMode,
     /// Deprecated: an alias of --max-concurrency ("auto" = 32), which now serves many requests together (merged
     /// decode passes, with the prefix cache, priorities and MTP for a request alone)
     #[cfg(not(target_os = "macos"))]
@@ -204,8 +227,36 @@ fn init_tracing() {
         .try_init();
 }
 
+/// The built-in system hint: [`crate::template::SYSTEM_HINTS`] for the head `a` (korean mode), whose vocabulary has
+/// no Hanja/Kanji or kana; the global head outputs them, so its hint keeps only the sentence on English words in
+/// Korean answers ([`crate::template::GLOBAL_HINTS`]).
+fn system_hints(a: &ServeArgs) -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    if a.mode == micrinf_models::LangMode::Global {
+        return &crate::template::GLOBAL_HINTS;
+    }
+    let _ = a;
+    &crate::template::SYSTEM_HINTS
+}
+
 /// `--max-concurrency` default.
 pub const DEFAULT_CONCURRENCY: u16 = 4;
+
+/// The `serve` options of this process, kept in the state file so that a client can restart the server with the same
+/// options (`daemon::restart_args`): [`serve_options`] of its arguments.
+fn serve_argv() -> Vec<String> {
+    serve_options(std::env::args().skip(1))
+}
+
+/// The `serve` options in the arguments of `micrinf serve <options>` (the subcommand comes first: `micrinf` takes no
+/// options of its own with a subcommand) or `micrinf-server <options>` (all of them; an option value "serve" is kept).
+fn serve_options(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut v: Vec<String> = args.into_iter().collect();
+    if v.first().is_some_and(|a| a == "serve") {
+        v.remove(0);
+    }
+    v
+}
 
 /// The requests at once a per-request context's KV pool is sized for (`memory::pool_for`): --max-concurrency on
 /// macOS and with the fake backend; 1 with the CUDA engine (each of its sequences has --max-context tokens of its own).
@@ -282,6 +333,55 @@ fn metal_pool(
 
 type MakeBackend = Box<dyn FnOnce() -> Result<Box<dyn Backend>> + Send>;
 
+/// The speculative decoding the server runs (`dflash2`, `mtp` or `off`) from `--speculate`, `--draft` and the model
+/// directory; sets `a.draft` (the draft found) and `a.mtp` (0 when not MTP). `auto`: DFlash2 with `--draft` or the
+/// draft inside the model (`<model>/dflash2/`, Metal engine), else MTP with a notice.
+fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'static str> {
+    let found = || a.draft.clone().or_else(|| micrinf_models::draft_in(model_dir));
+    let dflash = match a.speculate.as_str() {
+        "dflash2" => match found() {
+            Some(d) => Some(d),
+            None => bail!(
+                "--speculate dflash2 needs a draft model: {} has no {}/ folder; pass --draft <draft directory>",
+                model_dir.display(),
+                micrinf_models::DRAFT_DIR
+            ),
+        },
+        "auto" if metal && cfg!(target_os = "macos") => {
+            let d = found();
+            if d.is_none() && a.mtp > 0 {
+                eprintln!(
+                    "no DFlash2 draft in {} ({}/): speculative decoding with the MTP head",
+                    model_dir.display(),
+                    micrinf_models::DRAFT_DIR
+                );
+            }
+            d
+        }
+        _ => None,
+    };
+    if a.speculate == "off" {
+        a.mtp = 0;
+    }
+    Ok(match dflash {
+        Some(d) => {
+            tracing::info!("DFlash2 draft: {}", d.display());
+            a.draft = Some(d);
+            // the draft replaces the MTP head (which is then not loaded)
+            a.mtp = 0;
+            "dflash2"
+        }
+        None => {
+            a.draft = None;
+            if a.mtp > 0 {
+                "mtp"
+            } else {
+                "off"
+            }
+        }
+    })
+}
+
 pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     init_tracing();
     #[cfg(not(target_os = "macos"))]
@@ -315,9 +415,20 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     if a.mtp > 3 {
         bail!("--mtp must be 0 (off) to 3");
     }
+    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) {
+        bail!("--speculate dflash2 is only implemented in the Metal engine");
+    }
     let paths = model::resolve(a.model.as_deref())?;
+    let speculate = speculation(&mut a, &paths.model_dir, kind == "metal")?;
+    let dflash = speculate == "dflash2";
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;
+    }
+    #[cfg(target_os = "macos")]
+    if kind == "metal" {
+        model::check_mode(a.mode, &paths.model_dir)?;
+        // the memory estimates count the lm head of this mode and the draft
+        crate::memory::configure(a.mode, a.draft.as_deref().filter(|_| dflash));
     }
     let max_context = model::resolve_context(
         a.max_context,
@@ -390,6 +501,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         _ => {
             let mut opts = model::engine_opts(&paths, pool, a.mtp, &state_dir);
             opts.kv_cache = a.kv_cache;
+            #[cfg(target_os = "macos")]
+            {
+                opts.lm_head = model::lm_head(a.mode);
+            }
             opts.token_bytes = Some(tok.token_bytes());
             #[cfg(not(target_os = "macos"))]
             let spawn = {
@@ -401,6 +516,11 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             #[cfg(target_os = "macos")]
             let spawn = {
                 opts.seqs = a.max_concurrency as usize;
+                if dflash {
+                    let dir = a.draft.clone().unwrap_or_default();
+                    opts.dflash =
+                        Some(micrinf_engine::engine::DraftOpts { dir, drafts: a.draft_tokens, tree: a.draft_tree });
+                }
                 if long_pool.is_some() {
                     let dir = if a.no_state_file { std::env::temp_dir() } else { state_dir.join("longctx") };
                     opts.long = Some(micrinf_engine::engine::LongCfg { dir, max_tokens: max_context });
@@ -435,7 +555,11 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         interleave_rows: a.interleave_rows,
         alone_rows: std::env::var("MICRINF_ALONE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         slice_units: std::env::var("MICRINF_SLICE_UNITS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
-        persist: if a.no_state_file { None } else { crate::engine::PersistConfig::from_env(&state_dir) },
+        persist: if a.no_state_file {
+            None
+        } else {
+            crate::engine::PersistConfig::from_env(&state_dir).map(|p| p.for_model(&paths.model_dir))
+        },
     };
     let (engine, _worker) = Engine::start_sched(make, cache, sched, move |r| match r {
         Ok(()) => tracing::info!("model ready"),
@@ -468,7 +592,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         script_penalty: a.script_penalty,
         repeat: a.repeat.get(),
         think_budgets: a.repeat.think_budget,
-        system_hint: !a.no_system_hint,
+        system_hint: if a.no_system_hint { &[] } else { system_hints(&a) },
         max_context,
         default_max_tokens: a.default_max_tokens,
         usage_full_input: a.usage_input == "full",
@@ -485,6 +609,12 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         skip_checks: a.skip_checks,
         state_dir: (!a.no_state_file).then(|| state_dir.clone()),
         max_concurrency: concurrency(&a, kind),
+        #[cfg(target_os = "macos")]
+        lang_mode: Some(a.mode),
+        #[cfg(not(target_os = "macos"))]
+        lang_mode: None,
+        lang_modes: micrinf_models::modes_in(&paths.model_dir),
+        speculate,
     };
     let state = Arc::new(AppState::new(cfg, tok, tpl, engine, info));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -509,6 +639,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
                     started_unix: daemon::now_unix(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     api_key: a.api_key.clone(),
+                    args: Some(serve_argv()),
                 },
             )?;
         }
@@ -559,11 +690,11 @@ async fn save_stats(dir: PathBuf) {
     }
 }
 
-/// `--force-effort`: xhigh|high|low|off (API aliases medium, max, none accepted)
+/// `--force-effort`: max|xhigh|high|low|off (API aliases medium, none accepted)
 pub fn parse_effort_arg(s: &str) -> std::result::Result<String, String> {
     crate::server::parse_effort(s)
         .map(str::to_string)
-        .ok_or_else(|| format!("expected xhigh, high, low or off, got {s:?}"))
+        .ok_or_else(|| format!("expected max, xhigh, high, low or off, got {s:?}"))
 }
 
 /// `--anthropic-effort`: an effort or `client`
@@ -664,4 +795,65 @@ pub fn parse_max_batch(s: &str) -> std::result::Result<usize, String> {
 pub fn parse_presence(s: &str) -> std::result::Result<f32, String> {
     let p: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
     crate::sampling::check_presence_penalty(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    #[test]
+    fn serve_options_of_both_binaries() {
+        let v = |a: &[&str]| serve_options(a.iter().map(|s| s.to_string()));
+        assert_eq!(v(&["serve", "--port", "8484"]), ["--port", "8484"]);
+        assert_eq!(v(&["serve"]), Vec::<String>::new());
+        // micrinf-server: every argument is a serve option, also a value "serve"
+        assert_eq!(v(&["--api-key", "k", "--model-id", "serve"]), ["--api-key", "k", "--model-id", "serve"]);
+        assert_eq!(v(&[]), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_hint_by_mode() {
+        use crate::template::{GLOBAL_HINTS, SYSTEM_HINTS};
+        let a = |m: &[&str]| Cli::parse_from(std::iter::once("micrinf-server").chain(m.iter().copied())).serve;
+        assert_eq!(system_hints(&a(&[])), &SYSTEM_HINTS);
+        assert_eq!(system_hints(&a(&["--mode", "korean"])), &SYSTEM_HINTS);
+        assert_eq!(system_hints(&a(&["--mode", "global"])), &GLOBAL_HINTS);
+        assert_eq!(system_hints(&a(&["--lm-head", "full"])), &GLOBAL_HINTS);
+    }
+
+    /// auto: DFlash2 with the draft inside the model (or --draft), else MTP; mtp / off as asked; dflash2 needs a draft.
+    #[test]
+    fn speculation_by_draft() {
+        let a = |m: &[&str]| Cli::parse_from(std::iter::once("micrinf-server").chain(m.iter().copied())).serve;
+        let dir = std::env::temp_dir().join(format!("micrinf-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |m: &[&str]| {
+            let mut x = a(m);
+            speculation(&mut x, &dir, true).map(|s| (s, x.mtp, x.draft.is_some()))
+        };
+        assert_eq!(run(&[]).unwrap(), ("mtp", 1, false));
+        assert_eq!(run(&["--speculate", "off"]).unwrap(), ("off", 0, false));
+        assert_eq!(run(&["--mtp", "0"]).unwrap(), ("off", 0, false));
+        assert!(run(&["--speculate", "dflash2"]).is_err());
+        let d = dir.join(micrinf_models::DRAFT_DIR);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), b"{}").unwrap();
+        std::fs::write(d.join("model.safetensors"), b"x").unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(run(&[]).unwrap(), ("dflash2", 0, true));
+        assert_eq!(run(&["--speculate", "mtp"]).unwrap(), ("mtp", 1, false));
+        assert_eq!(run(&["--speculate", "off"]).unwrap(), ("off", 0, false));
+        assert_eq!(run(&["--speculate", "dflash2"]).unwrap(), ("dflash2", 0, true));
+        assert_eq!(a(&[]).draft_tree, 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

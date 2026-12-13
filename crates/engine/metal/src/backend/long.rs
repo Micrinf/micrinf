@@ -76,8 +76,11 @@ pub(super) fn long_switch(e: &mut Engine, m: &mut Option<Mtp>, sq: &mut Seqs, ne
 }
 
 pub(super) fn reserve(e: &mut Engine, m: &mut Option<Mtp>, tokens: usize) -> Result<bool> {
-    if let Some(l) = e.long() {
-        return Ok(tokens <= l.o.lcap);
+    if e.long().is_some() {
+        // nothing to map (the rows go to the SSD tier); asks past the limit are capped, as reserve_region caps them
+        // at the pool: start_task admits only generations that fit, and the long-sequence calls refuse any row
+        // past it. (Refusing them blocked the last UNIT_MARGIN tokens of a long sequence: "context full".)
+        return Ok(true);
     }
     let mut ok = e.reserve(tokens)?;
     if ok {

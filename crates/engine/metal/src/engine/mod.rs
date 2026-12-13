@@ -23,11 +23,21 @@ pub mod seq;
 mod state;
 mod swap;
 pub mod tiered;
+mod trellis_dense;
 mod verify;
 pub mod weights;
 
 pub use prefill::{PrefillStats, READ_AHEAD};
-pub use verify::{EmbTable, SharedHead, MMAX as MERGED_MAX_ROWS, SMAX as VERIFY_MAX_ROWS};
+pub(crate) use trellis_dense::c8_fa;
+pub use trellis_dense::set_c8_fa;
+pub(crate) use trellis_dense::{
+    c8_chunk, c8_chunks, c8_mvn_args, c8_mvn_inj_args, t_c8mix, t_c8rot, t_c8rows_m, C8_ROWS,
+};
+pub use verify::tree::TreeShape;
+pub use verify::{
+    EmbTable, SharedHead, MMAX as MERGED_MAX_ROWS, SMAX as VERIFY_MAX_ROWS, TMAX as TREE_MAX_ROWS,
+    VMAX as VERIFY_BLOCK_ROWS,
+};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,6 +59,7 @@ use weights::Arena;
 use layer::*;
 pub(crate) use lmhead::check_vocab_a;
 use lmhead::*;
+pub use penalty::LoopProbe;
 use pipes::*;
 pub use state::Snapshot;
 
@@ -66,6 +77,8 @@ pub struct EngineOpts {
     pub prefill_rows: usize,
     /// speculative decoding in `backend::MetalBackend`: drafts per cycle of the MTP head (0 = off, 1..=3)
     pub mtp: usize,
+    /// speculative decoding with a DFlash2 draft instead (src/dflash; None: off, the default). Needs `mtp` = 0.
+    pub dflash: Option<DraftOpts>,
     /// KV cache format of the attention layers and the MTP layer (default INT8; f16: bit-identical to the reference)
     pub kv_cache: KvCache,
     /// text bytes of every token id (from the tokenizer), for the script-switch penalty (engine/script.rs; None: off)
@@ -76,6 +89,50 @@ pub struct EngineOpts {
     /// sequence turns long only while no other one holds KV pages (it then maps the whole pool), and no other sequence
     /// can be selected until it ends ([`Engine::select`]).
     pub long: Option<LongCfg>,
+    /// which lm_head of the model to use (models with trellis heads may carry two; default `a`)
+    pub lm_head: LmHeadChoice,
+}
+
+/// The lm_head an engine uses ([`EngineOpts::lm_head`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LmHeadChoice {
+    /// `lm_head` (+ `.s1`): the rows of vocabulary A in `vocab_map` order
+    #[default]
+    A,
+    /// `lm_head_full` (trellis `.c8` + `.s1`): every token id, in id order (no `vocab_map`)
+    Full,
+}
+
+impl std::str::FromStr for LmHeadChoice {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "a" => Ok(LmHeadChoice::A),
+            "full" => Ok(LmHeadChoice::Full),
+            _ => Err(format!("lm head {s:?}: expected a or full")),
+        }
+    }
+}
+
+impl std::fmt::Display for LmHeadChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LmHeadChoice::A => "a",
+            LmHeadChoice::Full => "full",
+        })
+    }
+}
+
+/// A DFlash2 draft for [`EngineOpts::dflash`].
+#[derive(Clone, Debug)]
+pub struct DraftOpts {
+    /// the draft's directory (config.json, model.safetensors)
+    pub dir: PathBuf,
+    /// drafts verified per cycle (0: chosen per cycle from the measured acceptance, up to block_size - 1)
+    pub drafts: usize,
+    /// generations verify a tree of up to `tree` rows per cycle (engine/tree.rs, crate::dflash::tree; sampled ones
+    /// with speculative sampling over the tree; 0: a chain of `drafts`)
+    pub tree: usize,
 }
 
 /// Opt-in beyond-RAM contexts ([`EngineOpts::long`]): requests that do not fit the KV pool (`capacity`) run as a long
@@ -105,10 +162,12 @@ impl EngineOpts {
             capacity: 131072,
             prefill_rows: 2048,
             mtp: DEFAULT_MTP,
+            dflash: None,
             kv_cache: KvCache::default(),
             token_bytes: None,
             seqs: 1,
             long: None,
+            lm_head: LmHeadChoice::A,
         }
     }
 
@@ -148,6 +207,10 @@ pub struct Engine {
     arena: Arena,
     lm8: QLin,
     lm4: [Buffer; 3],
+    /// the trellis lm_head stage 1 (`lm_head.s1`; replaces lm4)
+    lm_s1: Option<QLin>,
+    /// lm_head.s1 and lm_head.c8 rotate with the same signs: one x' for both stages
+    lm_share: bool,
     mixer: HyperW,
     layers: Vec<LayerW>,
     /// the part codecs of the expert store's trellis records: the expert kernels decode these (store::codecs_of)
@@ -177,16 +240,30 @@ pub struct Engine {
     vf: Option<verify::Verify>,
     /// where the bus rows of the last prefill / verify call live
     bus_src: verify::BusSrc,
+    /// position of the first of those rows
+    bus_pos: usize,
+    /// rows a verify pass may have ([`Engine::set_verify_rows`]; default `SMAX`)
+    verify_rows: usize,
+    /// smallest verify pass on the merged multi-row kernels ([`Engine::set_block_min`])
+    block_min: usize,
+    /// smallest verify pass whose routed experts run grouped by expert ([`Engine::set_grouped_min`])
+    grouped_min: usize,
+    /// DFlash2 target-feature capture ([`Engine::set_capture`]; None: off)
+    capture: Option<Capture>,
     /// commit copy still running on the GPU (see `Engine::settle`)
     ///
     /// CPU access to the shared buffers (the invariant behind the engine's `as_slice` / `as_mut_slice` calls, "GPU
     /// idle"): every compute command buffer is waited for before the engine call that submitted it returns (the
     /// prefill's two overlapping ones and the tiered step's included, on error paths too), so between calls the GPU
-    /// runs at most this blit, which writes the DeltaNet / conv / PLE state buffers only: code that reads or writes
-    /// those, or reallocates buffers, calls `settle` first.
-    pending_copy: std::cell::RefCell<Option<crate::gpu::Pending>>,
+    /// runs at most these commit command buffers, which write the DeltaNet / conv / PLE state buffers and (a tree
+    /// commit, engine/tree.rs) the KV / indexer key / group key rows, the verify pass's feature and bus rows and the
+    /// tree buffers: code that reads or writes those, or reallocates buffers, calls `settle` first.
+    pending_copy: std::cell::RefCell<Vec<crate::gpu::Pending>>,
     /// MTP head weights read with the engine (`Engine::open` with_mtp), until taken
     mtp_w: Option<MtpWeights>,
+    /// the MTP head file has trellis-coded projections (the MTP cache prefill runs them through the prefill's
+    /// trellis path: [`Engine::new_prefill`] enables it)
+    mtp_c8: bool,
     /// presence penalty of the current response (engine/penalty.rs)
     pen: penalty::Penalty,
     /// bytes between the router top-k slots of consecutive layers in act.idx (and the verify pass's idx): 0 = one
@@ -211,6 +288,13 @@ pub struct Engine {
     long_pf: Option<longseq::Window>,
 }
 
+/// DFlash2 target-feature capture: the attention-input mix (hyper-connection `mixed` rows) of `layers` is copied into
+/// a [rows][5][H] fp16 buffer by verify passes (`Verify::feat`) and prefill chunks (`prefill`).
+pub(crate) struct Capture {
+    pub(crate) layers: Vec<usize>,
+    pub(crate) prefill: Option<Buffer>,
+}
+
 const H: usize = 2048;
 const HC: usize = 8192;
 const BLOCK: usize = 2048;
@@ -229,6 +313,43 @@ impl Engine {
 
     fn wa(&self, off: usize) -> Arg<'_> {
         Arg { buf: &self.arena.buf, offset: off }
+    }
+
+    /// Lets verify passes take up to `rows` rows (`VERIFY_MAX_ROWS` ..= `VERIFY_BLOCK_ROWS`: block verification of
+    /// a DFlash2 draft); allocates max(4, rows - 1) DeltaNet scratch slots (~60 MB each). Before the first verify pass.
+    /// Verify passes of at least `rows` rows run on the merged multi-row kernels (default: more than
+    /// `VERIFY_MAX_ROWS`).
+    pub fn set_block_min(&mut self, rows: usize) {
+        self.block_min = rows;
+    }
+
+    pub fn set_verify_rows(&mut self, rows: usize) -> Result<()> {
+        if !(1..=VERIFY_BLOCK_ROWS).contains(&rows) {
+            return Err(Error(format!("verify rows {rows} (1..={VERIFY_BLOCK_ROWS})")));
+        }
+        if self.vf.is_some() {
+            return Err(Error("set_verify_rows after the verify pass was built".into()));
+        }
+        self.verify_rows = rows.max(VERIFY_MAX_ROWS);
+        Ok(())
+    }
+
+    /// Captures the attention input (the attention hyper-connection's mixed rows) of `layers` (5, in feature order)
+    /// in verify passes and prefill chunks, for a DFlash2 draft ([`Engine::spec_features`]). Before the first verify
+    /// pass; does not change any output.
+    pub fn set_capture(&mut self, layers: &[usize]) -> Result<()> {
+        if layers.len() != crate::dflash::NF || layers.iter().any(|&l| l >= self.layers.len()) {
+            return Err(Error(format!("capture layers {layers:?}")));
+        }
+        if self.vf.is_some() {
+            return Err(Error("set_capture after the verify pass was built".into()));
+        }
+        let prefill = match self.pf.as_ref() {
+            Some(pf) => Some(self.gpu.buffer(pf.c.rows * crate::dflash::FEAT * 2)?),
+            None => None,
+        };
+        self.capture = Some(Capture { layers: layers.to_vec(), prefill });
+        Ok(())
     }
 
     /// The MTP head weights read with the engine (`Engine::open` with MTP), once.

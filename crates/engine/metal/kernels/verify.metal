@@ -199,13 +199,16 @@
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   // the 1/rms of every row (computed in buf before buf holds partial sums), then kept in registers
   static_assert(SPLIT * MR * 4 * 32 >= 64 + MR * 4, "buf holds part and inv");
-  for (int m = 0; m < MR; m++) q4_hyper_inv<SPLIT>(hx + size_t(m) * K, buf, buf + 64 + m * 4, sg, lane);
+  // HNB: hx holds the rows' hn and inv_out their 1/rms already (kVHnRows): nothing to recompute
   float inv[MR * 4];
-  for (int i = 0; i < MR * 4; i++) inv[i] = buf[64 + i];
-  if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) {
-    for (int m = 0; m < MR; m++) inv_out[m * 4 + lane] = inv[m * 4 + lane];
+  if (!HNB) {
+    for (int m = 0; m < MR; m++) q4_hyper_inv<SPLIT>(hx + size_t(m) * K, buf, buf + 64 + m * 4, sg, lane);
+    for (int i = 0; i < MR * 4; i++) inv[i] = buf[64 + i];
+    if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) {
+      for (int m = 0; m < MR; m++) inv_out[m * 4 + lane] = inv[m * 4 + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   uint row0 = threadgroup_position_in_grid.y * 4;
   const device uint8_t* ws = (const device uint8_t*)w + lane * 2 * 4;
   const int soff = lane / scale_step_per_thread;
@@ -219,8 +222,11 @@
       float sum = 0;
       for (int i = 0; i < values_per_thread; i++) {
         int c = k + lane * values_per_thread + i;
-        float n = float(xr[c]) * inv[m * 4 + c / 2048];
-        half xi = static_cast<half>(n * (1.0f + float(nw[c])));
+        half xi = xr[c];
+        if (!HNB) {
+          float n = float(xr[c]) * inv[m * 4 + c / 2048];
+          xi = static_cast<half>(n * (1.0f + float(nw[c])));
+        }
         sum += xi;
         x_thread[i] = xi;
       }
@@ -490,16 +496,19 @@
   uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   // the 1/rms of every row (computed in buf before buf holds partial sums), then kept in registers
   static_assert(SPLIT * MR * 4 * 32 >= 64 + MR * 4, "buf holds part and inv");
-  _Pragma("clang loop unroll(full)")
-  for (int m = 0; m < MR; m++) q4_hyper_inv<SPLIT>(hx + size_t(m) * K, buf, buf + 64 + m * 4, sg, lane);
+  // HNB: hx holds the rows' hn and inv_out their 1/rms already (kVHnRows): nothing to recompute
   float inv[MR * 4];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < MR * 4; i++) inv[i] = buf[64 + i];
-  if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) {
+  if (!HNB) {
     _Pragma("clang loop unroll(full)")
-    for (int m = 0; m < MR; m++) inv_out[m * 4 + lane] = inv[m * 4 + lane];
+    for (int m = 0; m < MR; m++) q4_hyper_inv<SPLIT>(hx + size_t(m) * K, buf, buf + 64 + m * 4, sg, lane);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < MR * 4; i++) inv[i] = buf[64 + i];
+    if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) {
+      _Pragma("clang loop unroll(full)")
+      for (int m = 0; m < MR; m++) inv_out[m * 4 + lane] = inv[m * 4 + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   uint row0 = threadgroup_position_in_grid.y * 4;
   const device uint8_t* ws = (const device uint8_t*)w + lane * 2 * 4;
   const int soff = lane / scale_step_per_thread;
@@ -519,8 +528,11 @@
       _Pragma("clang loop unroll(full)")
       for (int i = 0; i < values_per_thread; i++) {
         int c = c0 + i;
-        float n = float(xv[i]) * inv[m * 4 + c / 2048];
-        half xi = static_cast<half>(n * (1.0f + float(nw[c])));
+        half xi = xv[i];
+        if (!HNB) {
+          float n = float(xv[i]) * inv[m * 4 + c / 2048];
+          xi = static_cast<half>(n * (1.0f + float(nw[c])));
+        }
         sum += xi;
         xm[m * values_per_thread + i] = xi;
       }
@@ -567,6 +579,25 @@
       }
     }
   }
+// ===== kVHnRows
+  // The hyper-connection RMS of bus row m = threadgroup y (NS streams of 2048, K = NS 2048): inv_out[m NS + s] = 1/rms
+  // (q4_hyper_inv, MLX's order) and hn[m K + i] = fp16(hx / rms * (1 + nw)) (as q4_x_hn): exactly the values
+  // kVQmvSplitHn / kMQmvSplitHn otherwise form in every threadgroup (their HNB variant reads them).
+  // Grid (256, R, 1), threadgroup (256, 1, 1).
+  threadgroup float part[64];
+  threadgroup float inv[4];
+  const uint m = threadgroup_position_in_grid.y, tid = thread_position_in_threadgroup.x;
+  const device half* x = hx + size_t(m) * K;
+  q4_hyper_inv<8>(x, part, inv, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+  if (tid < 4) inv_out[m * 4 + tid] = inv[tid];
+  for (uint i = tid; i < uint(K); i += 256) {
+    float n = float(x[i]) * inv[i / 2048];
+    hn[size_t(m) * K + i] = static_cast<half>(n * (1.0f + float(nw[i])));
+  }
+// ===== kRowsCopy
+  // out[m V + i] = in[m VIN + i] for i < V (rows of a wider matrix into a packed one). Grid (V, R, 1).
+  const uint i = thread_position_in_grid.x, m = thread_position_in_grid.y;
+  if (i < uint(V)) out[size_t(m) * V + i] = in[size_t(m) * VIN + i];
 // ===== kMQmvInjS
   // kVQmvInjS with the weights of a K block loaded and converted once for the MR rows (merged decode passes; same
   // per-row arithmetic).
@@ -756,3 +787,611 @@
       for (int tm = 0; tm < TM; tm++) y[size_t(m0 + m) * N + out_row + tm] = static_cast<half>(result[m][tm]);
     }
   }
+// ===== kA1Q8
+  // A1 canonical dense linear on the neural accelerators: y = W x for R = nr[0] input rows (MLX affine 8-bit g128 W:
+  // u32 [N, K / 4], s / b half [N, K / 128]), every (row, output) in the same order whatever R is (1-row decode steps
+  // included): weights dequantized to fp16(fma(q, s, b)), inputs fp16, matmul2d 16x16x32 (fp32 destination from 0) over
+  // K in steps of 8 values per quarter (lane (fm, j) supplies bytes 128 g + 32 j + 8 t .. + 7 of its weight rows fm,
+  // fm + 8 and the same inputs of tokens fm, fm + 8; tokens past R read the block's first row, their outputs are not
+  // stored). SPLIT > 1 (a function of the matrix shape only): the K range in SPLIT chunks, one simdgroup each from 0,
+  // the chunk partials added in chunk order from 0. ORD 1 (SPLIT 1): every 128-group's 4 ops from 0, the group partials
+  // added in group order from 0 (kA1Q8A's order: its ALU twin for 1-2 rows). A threadgroup holds T = max(1, 4 / SPLIT) tiles of 16 outputs and
+  // MB blocks of 16 input rows (one weight decode for all of them; MB changes no bits).
+  // Input transform XM and epilogue EPI as kMtpQmv (yv = fp16(result)):
+  //   XM 0  x[m K + i];  XM 1  silu(gu[m 2K + i]) * gu[m 2K + K + i]   (fp16 ops)
+  //   EPI 0 y[m N + r] = yv;  1  y[m 4N + s N + r] = a0[m 4N + s N + r] + fp16(yv * a1[m 4 + s]), s < 4 (y may alias
+  //   a0);  2  y[m N + r] = yv + a0[(m / 4) N + r]
+  // W16: W is an fp16 matrix [N, K] (row-major; s, b unused), its values taken as they are.
+  // Grid (32 SPLIT T, ceil(N / (16 T)), ceil(R / (16 MB))), threadgroup (32 SPLIT T, 1, 1); K % (128 SPLIT) == 0,
+  // N % 16 == 0, MB 1 / 2 / 4.
+  constexpr uint T = SPLIT >= 4 ? 1 : 4 / SPLIT;
+  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
+  const uint tile = sg / SPLIT, chunk = sg % SPLIT;
+  const uint n0 = (threadgroup_position_in_grid.y * T + tile) * 16;
+  const bool live = n0 < uint(N);
+  if (SPLIT == 1 && !live) return;
+  const uint mt = threadgroup_position_in_grid.z * 16 * MB;
+  const uint nb = uint(min(int(MB), (nr[0] - int(mt) + 15) / 16));
+  const uint ra = live ? n0 + fm : 0, rb = live ? n0 + fm + 8 : 0;
+  constexpr uint G = K / 128, XS = XM == 1 ? 2 * K : K, GC = G / SPLIT;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 16, 32, false, true, true,
+                                                             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  using CT = decltype(op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(op.template get_left_input_cooperative_tensor<half, half, float>())>,
+      metal::remove_addrspace_t<decltype(op.template get_right_input_cooperative_tensor<half, half, float>())>, float>());
+  static_assert(ORD == 0 || SPLIT == 1, "group partials without a K split");
+  CT c0, c1, c2, c3;
+  for (short i = 0; i < 8; i++) {
+    c0[i] = 0.0f;
+    if (MB > 1) c1[i] = 0.0f;
+    if (MB > 2) {
+      c2[i] = 0.0f;
+      c3[i] = 0.0f;
+    }
+  }
+  float run[ORD ? MB : 1][8];
+  for (uint bk = 0; bk < (ORD ? MB : 1); bk++)
+    for (short i = 0; i < 8; i++) run[bk][i] = 0.0f;
+  // input rows of block bk: tokens fm / fm + 8 (past R: the block's first row)
+  const device half* xa[MB];
+  const device half* xb[MB];
+  for (uint bk = 0; bk < MB; bk++) {
+    const uint m0 = mt + 16 * bk;
+    const uint nm = uint(max(0, min(16, nr[0] - int(m0))));
+    xa[bk] = x + size_t(m0 + (fm < nm ? fm : 0)) * XS + 32 * j;
+    xb[bk] = x + size_t(m0 + (fm + 8 < nm ? fm + 8 : 0)) * XS + 32 * j;
+  }
+  const device uchar* wa = (const device uchar*)w + size_t(ra) * K * (W16 ? 2 : 1) + 32 * j * (W16 ? 2 : 1);
+  const device uchar* wb = (const device uchar*)w + size_t(rb) * K * (W16 ? 2 : 1) + 32 * j * (W16 ? 2 : 1);
+  for (uint g = chunk * GC; g < (chunk + 1) * GC; g++) {
+    uint4 qa0 = 0, qa1 = 0, qb0 = 0, qb1 = 0;
+    float sa = 0.0f, ba = 0.0f, sb = 0.0f, bb = 0.0f;
+    if (!W16) {
+      qa0 = *(const device uint4*)(wa + 128 * g), qa1 = *(const device uint4*)(wa + 128 * g + 16);
+      qb0 = *(const device uint4*)(wb + 128 * g), qb1 = *(const device uint4*)(wb + 128 * g + 16);
+      sa = s[ra * G + g], ba = b[ra * G + g], sb = s[rb * G + g], bb = b[rb * G + g];
+    }
+    for (short t = 0; t < 4; t++) {
+      auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+      if (W16) {
+        // fp16 weights: values 128 g + 32 j + 8 t .. + 7 of rows ra / rb as they are
+        const uint4 ua = *(const device uint4*)(wa + 2 * (128 * g + 8 * t));
+        const uint4 ub = *(const device uint4*)(wb + 2 * (128 * g + 8 * t));
+        const half4 a0 = as_type<half4>(ua.xy), a1 = as_type<half4>(ua.zw);
+        const half4 b0 = as_type<half4>(ub.xy), b1 = as_type<half4>(ub.zw);
+        for (short i = 0; i < 4; i++) {
+          ca[i] = a0[i];
+          ca[8 + i] = a1[i];
+          ca[4 + i] = b0[i];
+          ca[12 + i] = b1[i];
+        }
+      } else {
+        const uint a0w = t == 0 ? qa0.x : t == 1 ? qa0.z : t == 2 ? qa1.x : qa1.z;
+        const uint a1w = t == 0 ? qa0.y : t == 1 ? qa0.w : t == 2 ? qa1.y : qa1.w;
+        const uint b0w = t == 0 ? qb0.x : t == 1 ? qb0.z : t == 2 ? qb1.x : qb1.z;
+        const uint b1w = t == 0 ? qb0.y : t == 1 ? qb0.w : t == 2 ? qb1.y : qb1.w;
+        for (short i = 0; i < 4; i++) {
+          ca[i] = half(fma(float((a0w >> (8 * i)) & 255u), sa, ba));
+          ca[8 + i] = half(fma(float((a1w >> (8 * i)) & 255u), sa, ba));
+          ca[4 + i] = half(fma(float((b0w >> (8 * i)) & 255u), sb, bb));
+          ca[12 + i] = half(fma(float((b1w >> (8 * i)) & 255u), sb, bb));
+        }
+      }
+      const uint k = 128 * g + 8 * t;
+      for (uint bk = 0; bk < MB; bk++) {
+        if (bk >= nb) break;
+        auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+        const device half* pa = xa[bk];
+        const device half* pb = xb[bk];
+        // tokens fm + 8 exist only in blocks of 9+ rows (uniform): else they repeat tokens fm (outputs not stored)
+        const bool hb = int(mt + 16 * bk + 8) < nr[0];
+        half xv[16];
+        if (XM == 1) {
+          for (short i = 0; i < 8; i++) xv[i] = mq_silu(pa[k + i]) * pa[K + k + i];
+          if (hb) {
+            for (short i = 0; i < 8; i++) xv[8 + i] = mq_silu(pb[k + i]) * pb[K + k + i];
+          } else {
+            for (short i = 0; i < 8; i++) xv[8 + i] = xv[i];
+          }
+        } else {
+          const half4 p0 = *(const device half4*)(pa + k), p1 = *(const device half4*)(pa + k + 4);
+          const half4 q0 = hb ? *(const device half4*)(pb + k) : p0, q1 = hb ? *(const device half4*)(pb + k + 4) : p1;
+          for (short i = 0; i < 4; i++) {
+            xv[i] = p0[i];
+            xv[4 + i] = p1[i];
+            xv[8 + i] = q0[i];
+            xv[12 + i] = q1[i];
+          }
+        }
+        for (short i = 0; i < 4; i++) {
+          cb[i] = xv[i];
+          cb[8 + i] = xv[4 + i];
+          cb[4 + i] = xv[8 + i];
+          cb[12 + i] = xv[12 + i];
+        }
+        if (bk == 0) op.run(ca, cb, c0);
+        else if (bk == 1) op.run(ca, cb, c1);
+        else if (bk == 2) op.run(ca, cb, c2);
+        else op.run(ca, cb, c3);
+      }
+    }
+    if (ORD) {
+      // the group's partial (from 0) added to the running sum in group order
+      for (short i = 0; i < 8; i++) {
+        run[0][i] = run[0][i] + c0[i];
+        c0[i] = 0.0f;
+        if (MB > 1) {
+          run[MB > 1 ? 1 : 0][i] = run[MB > 1 ? 1 : 0][i] + c1[i];
+          c1[i] = 0.0f;
+        }
+        if (MB > 2) {
+          run[MB > 2 ? 2 : 0][i] = run[MB > 2 ? 2 : 0][i] + c2[i];
+          run[MB > 2 ? 3 : 0][i] = run[MB > 2 ? 3 : 0][i] + c3[i];
+          c2[i] = 0.0f;
+          c3[i] = 0.0f;
+        }
+      }
+    }
+  }
+  if (SPLIT == 1) {
+    // destination: outputs fm (elements 0..3), fm + 8 (4..7) x tokens 4 j .. 4 j + 3
+    for (uint bk = 0; bk < MB; bk++) {
+      if (bk >= nb) break;
+      const uint m0 = mt + 16 * bk;
+      const uint nm = uint(min(16, nr[0] - int(m0)));
+      for (short i = 0; i < 2; i++) {
+        const uint r = n0 + fm + 8 * i;
+        for (short t = 0; t < 4; t++) {
+          const uint m = 4 * j + t;
+          if (m >= nm) continue;
+          float acc = bk == 0 ? c0[i * 4 + t] : bk == 1 ? c1[i * 4 + t] : bk == 2 ? c2[i * 4 + t] : c3[i * 4 + t];
+          if (ORD) acc = run[ORD ? bk : 0][i * 4 + t];
+          a1q8_epi<N, EPI>(static_cast<half>(acc), m0 + m, r, a0, a1, y);
+        }
+      }
+    }
+    return;
+  }
+  // SPLIT > 1: chunk partials [tile][block][chunk][16 outputs][16 tokens], then added in chunk order from 0
+  threadgroup float part[T * MB * SPLIT * 256];
+  for (uint bk = 0; bk < MB; bk++) {
+    if (bk >= nb) break;
+    threadgroup float* p = part + ((tile * MB + bk) * SPLIT + chunk) * 256;
+    for (short i = 0; i < 2; i++)
+      for (short t = 0; t < 4; t++)
+        p[(fm + 8 * i) * 16 + 4 * j + t] =
+            bk == 0 ? c0[i * 4 + t] : bk == 1 ? c1[i * 4 + t] : bk == 2 ? c2[i * 4 + t] : c3[i * 4 + t];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tid = thread_position_in_threadgroup.x;
+  for (uint e = tid; e < T * 256 * nb; e += 32 * SPLIT * T) {
+    const uint tl = e / (256 * nb), bk = (e / 256) % nb, r = (e % 256) / 16, m = e % 16;
+    const uint m0 = mt + 16 * bk, n = (threadgroup_position_in_grid.y * T + tl) * 16 + r;
+    if (int(m0 + m) >= nr[0] || n >= uint(N)) continue;
+    const threadgroup float* p = part + (tl * MB + bk) * SPLIT * 256 + r * 16 + m;
+    float v = 0.0f;
+    for (uint c = 0; c < SPLIT; ++c) v = v + p[c * 256];
+    a1q8_epi<N, EPI>(static_cast<half>(v), m0 + m, n, a0, a1, y);
+  }
+// ===== kA1Q8A
+  // ALU twin of kA1Q8 (ORD 1) for NR = 1 / 2 input rows (decode steps, 2-row passes), bit for bit: per output row and
+  // input row, every 128-group's sum in the NAX order (seg_canon's: quarter q = bytes 32 q .., step t, the 8 groups
+  // (h, jj, qq), products fp32-exact, fl(fl(p0 + p1) + fl(p2 + p3)) added one by one from 0) with weights fp16(fma(q, s,
+  // b)), then the group partials added in group order from 0. Lane = 128-group (L = min(G, 32) lanes per output row,
+  // GL = G / L groups per lane at g = lane + q L), RS = 32 / L output rows per simdgroup; XM / EPI / W16 as kA1Q8.
+  // Grid (128, ceil(N / (4 RS)), 1), threadgroup (128, 1, 1); K % 128 == 0.
+  constexpr uint G = K / 128, L = G < 32 ? G : 32, GL = G / L, RS = 32 / L, XS = XM == 1 ? 2 * K : K;
+  static_assert(G % L == 0, "whole groups per lane");
+  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const uint r = (threadgroup_position_in_grid.y * 4 + sg) * RS + lane / L, gl = lane % L;
+  const bool live = r < uint(N);
+  const uint rr = live ? r : 0;
+  const uint nrow = uint(min(int(NR), nr[0]));
+  float p[GL][NR];
+  for (uint q = 0; q < GL; ++q) {
+    const uint g = gl + q * L;
+    const device uint4* wp = (const device uint4*)((const device uchar*)w + (size_t(rr) * K + 128 * g) * (W16 ? 2 : 1));
+    uint wq[W16 ? 64 : 32];
+    for (uint i = 0; i < (W16 ? 16u : 8u); ++i) {
+      const uint4 v = wp[i];
+      wq[4 * i] = v.x;
+      wq[4 * i + 1] = v.y;
+      wq[4 * i + 2] = v.z;
+      wq[4 * i + 3] = v.w;
+    }
+    const float sa = W16 ? 0.0f : float(s[rr * G + g]), ba = W16 ? 0.0f : float(b[rr * G + g]);
+    float acc[NR];
+    for (uint m = 0; m < NR; ++m) acc[m] = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint t = 0; t < 4; ++t) {
+      half2 v[4][4];
+      _Pragma("clang loop unroll(full)")
+      for (uint qu = 0; qu < 4; ++qu)
+        _Pragma("clang loop unroll(full)")
+        for (uint c = 0; c < 4; ++c) {
+          if (W16) {
+            v[qu][c] = as_type<half2>(wq[16 * qu + 4 * t + c]);
+          } else {
+            const uint wd = wq[8 * qu + 2 * t + (c >> 1)], sh = (c & 1) * 16;
+            v[qu][c] = half2(half(fma(float((wd >> sh) & 255u), sa, ba)), half(fma(float((wd >> (sh + 8)) & 255u), sa, ba)));
+          }
+        }
+      _Pragma("clang loop unroll(full)")
+      for (uint m = 0; m < NR; ++m) {
+        const device half* xr = x + size_t(m < nrow ? m : 0) * XS + 128 * g + 8 * t;
+        half2 xv[4][4];
+        _Pragma("clang loop unroll(full)")
+        for (uint qu = 0; qu < 4; ++qu) {
+          if (XM == 1) {
+            _Pragma("clang loop unroll(full)")
+            for (uint c = 0; c < 4; ++c) {
+              const uint k = 32 * qu + 2 * c;
+              xv[qu][c] = half2(mq_silu(xr[k]) * xr[K + k], mq_silu(xr[k + 1]) * xr[K + k + 1]);
+            }
+          } else {
+            const uint4 u = *(const device uint4*)(xr + 32 * qu);
+            xv[qu][0] = as_type<half2>(u.x);
+            xv[qu][1] = as_type<half2>(u.y);
+            xv[qu][2] = as_type<half2>(u.z);
+            xv[qu][3] = as_type<half2>(u.w);
+          }
+        }
+        float a = acc[m];
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2; ++h)
+          _Pragma("clang loop unroll(full)")
+          for (uint jj = 0; jj < 2; ++jj)
+            _Pragma("clang loop unroll(full)")
+            for (uint qq = 0; qq < 2; ++qq) {
+              const uint c = 2 * h + qq;
+              const half2 wa = v[jj][c], wb = v[jj + 2][c], xa = xv[jj][c], xc = xv[jj + 2][c];
+              const float pa = fma(float(wa.y), float(xa.y), float(wa.x) * float(xa.x));
+              const float pb = fma(float(wb.y), float(xc.y), float(wb.x) * float(xc.x));
+              a = a + (pa + pb);
+            }
+        acc[m] = a;
+      }
+    }
+    for (uint m = 0; m < NR; ++m) p[q][m] = acc[m];
+  }
+  // the row's group partials in group order from 0
+  const uint base = (lane / L) * L;
+  for (uint m = 0; m < NR; ++m) {
+    float vsum = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint g = 0; g < G; ++g) vsum = vsum + simd_shuffle(p[g / L][m], ushort(base + g % L));
+    if (live && gl == 0 && m < nrow) a1q8_epi<N, EPI>(static_cast<half>(vsum), m, r, a0, a1, y);
+  }
+// ===== kA1HDown
+  // A1 hyper-connection down projection on the neural accelerators: dn = W_down hn for R = nr[0] bus rows (hn rows
+  // [R][K] from kVHnRows), every row in the same order whatever R is: the K range split into SPLIT chunks (one
+  // simdgroup each, kA1Q8's arithmetic from 0, a1q8_partm), the chunk partials added in chunk order from 0; then the up
+  // projection's input act = t * sigmoid(t), t = fp16(dn) / 4 (fp16 ops, as kVQmvSplitHn). 16 outputs n0 .. per
+  // threadgroup, MB blocks of 16 rows (one weight decode for all; no change in bits). ORD 1: inside a chunk every
+  // 128-group's ops from 0, the group partials added in group order from 0 (kA1HDownA's order, its ALU twin).
+  // Grid (32 SPLIT, N / 16, ceil(R / (16 MB))), threadgroup (32 SPLIT, 1, 1).
+  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
+  const uint n0 = threadgroup_position_in_grid.y * 16, mt = threadgroup_position_in_grid.z * 16 * MB;
+  const uint nb = uint(min(int(MB), (nr[0] - int(mt) + 15) / 16));
+  threadgroup float part[MB * SPLIT * 256];
+  threadgroup float psum[64], inv[4];
+  constexpr uint KC = K / SPLIT;
+  static_assert(KC % 128 == 0, "K chunks of whole groups");
+  if (HNF) {
+    // one row (decode step): hn = fp16(hx / rms * (1 + nw)) on the fly, 1/rms in MLX's order (q4_hyper_inv's loop)
+    for (uint p = sg; p < 64; p += SPLIT) {
+      const device half* xr = hn + (p / 16) * 2048 + (32 * (p % 16) + lane) * 4;
+      float acc = 0;
+      for (int i = 0; i < 4; i++) {
+        float xi = xr[i];
+        acc += xi * xi;
+      }
+      acc = simd_sum(acc);
+      if (lane == 0) psum[p] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      for (int q = 0; q < 4; q++) {
+        float a = simd_sum(lane < 16 ? psum[q * 16 + lane] : 0.0f);
+        if (lane == 0) inv[q] = metal::precise::rsqrt(a / 2048 + 1e-6f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) inv_out[lane] = inv[lane];
+    const A1XHn x[1] = {{hn, nw, inv}};
+    a1q8_partm<K, 1, A1XHn, ORD>((const device uchar*)w, s, b, n0 + fm, n0 + fm + 8, j, x, x, 1, sg * KC, (sg + 1) * KC,
+                     part + sg * 256, SPLIT * 256, fm, 1);
+  } else {
+    A1XPlain xa[MB], xb[MB];
+    for (uint bk = 0; bk < MB; bk++) {
+      const uint m0 = mt + 16 * bk;
+      const uint nm = uint(max(0, min(16, nr[0] - int(m0))));
+      xa[bk].x = hn + size_t(m0 + (fm < nm ? fm : 0)) * K;
+      xb[bk].x = hn + size_t(m0 + (fm + 8 < nm ? fm + 8 : 0)) * K;
+    }
+    a1q8_partm<K, MB, A1XPlain, ORD>((const device uchar*)w, s, b, n0 + fm, n0 + fm + 8, j, xa, xb, nb, sg * KC, (sg + 1) * KC,
+                      part + sg * 256, SPLIT * 256, fm, nr[0] - int(mt));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tid = thread_position_in_threadgroup.x;
+  for (uint e = tid; e < 256 * nb; e += 32 * SPLIT) {
+    const uint bk = e / 256, r = e % 16, m = (e % 256) / 16;
+    const uint m0 = mt + 16 * bk;
+    if (int(m0 + m) >= nr[0]) continue;
+    float v = 0.0f;
+    for (uint c = 0; c < SPLIT; ++c) v = v + part[bk * SPLIT * 256 + c * 256 + r * 16 + m];
+    const half yv = static_cast<half>(v);
+    const half t = yv / half(4);
+    act[size_t(m0 + m) * N + n0 + r] = t * mq_sigmoid(t);
+  }
+// ===== kA1HDownA
+  // ALU twin of kA1HDown (ORD 1, one row, hn formed on the fly as HNF), bit for bit: 1/rms per threadgroup in
+  // kA1HDown's order; per output row every 128-group's sum in the NAX order (kA1Q8A's), the group partials added in
+  // group order from 0 inside each of the SPLIT chunks, the chunk sums added in chunk order from 0; then act = t
+  // sigmoid(t), t = fp16(dn) / 4. Lane = 128-group (G = K / 128 = 64: L = 32 lanes per output row, 2 groups per lane),
+  // one output row per simdgroup. Grid (32 SPLIT, N / SPLIT, 1), threadgroup (32 SPLIT, 1, 1).
+  constexpr uint G = K / 128, L = 32, GL = G / L, GC = G / SPLIT;
+  static_assert(G % L == 0 && G % SPLIT == 0, "whole groups");
+  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  threadgroup float psum[64], inv[4];
+  for (uint p = sg; p < 64; p += SPLIT) {
+    const device half* xr = hn + (p / 16) * 2048 + (32 * (p % 16) + lane) * 4;
+    float acc = 0;
+    for (int i = 0; i < 4; i++) {
+      float xi = xr[i];
+      acc += xi * xi;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) psum[p] = acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    for (int q = 0; q < 4; q++) {
+      float a = simd_sum(lane < 16 ? psum[q * 16 + lane] : 0.0f);
+      if (lane == 0) inv[q] = metal::precise::rsqrt(a / 2048 + 1e-6f);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (threadgroup_position_in_grid.y == 0 && sg == 0 && lane < 4) inv_out[lane] = inv[lane];
+  const A1XHn xh{hn, nw, inv};
+  const uint r = threadgroup_position_in_grid.y * SPLIT + sg;
+  float p[GL];
+  for (uint q = 0; q < GL; ++q) {
+    const uint g = lane + q * L;
+    const device uint4* wp = (const device uint4*)((const device uchar*)w + size_t(r) * K + 128 * g);
+    uint wq[32];
+    for (uint i = 0; i < 8; ++i) {
+      const uint4 v = wp[i];
+      wq[4 * i] = v.x;
+      wq[4 * i + 1] = v.y;
+      wq[4 * i + 2] = v.z;
+      wq[4 * i + 3] = v.w;
+    }
+    const float sa = s[r * G + g], ba = b[r * G + g];
+    float acc = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint t = 0; t < 4; ++t) {
+      half2 v[4][4], xv[4][4];
+      _Pragma("clang loop unroll(full)")
+      for (uint qu = 0; qu < 4; ++qu) {
+        _Pragma("clang loop unroll(full)")
+        for (uint c = 0; c < 4; ++c) {
+          const uint wd = wq[8 * qu + 2 * t + (c >> 1)], sh = (c & 1) * 16;
+          v[qu][c] = half2(half(fma(float((wd >> sh) & 255u), sa, ba)), half(fma(float((wd >> (sh + 8)) & 255u), sa, ba)));
+        }
+        const uint k = 128 * g + 32 * qu + 8 * t;
+        const half4 x0 = xh.at(k), x1 = xh.at(k + 4);
+        xv[qu][0] = half2(x0.x, x0.y);
+        xv[qu][1] = half2(x0.z, x0.w);
+        xv[qu][2] = half2(x1.x, x1.y);
+        xv[qu][3] = half2(x1.z, x1.w);
+      }
+      _Pragma("clang loop unroll(full)")
+      for (uint h = 0; h < 2; ++h)
+        _Pragma("clang loop unroll(full)")
+        for (uint jj = 0; jj < 2; ++jj)
+          _Pragma("clang loop unroll(full)")
+          for (uint qq = 0; qq < 2; ++qq) {
+            const uint c = 2 * h + qq;
+            const half2 wa = v[jj][c], wb = v[jj + 2][c], xa = xv[jj][c], xc = xv[jj + 2][c];
+            const float pa = fma(float(wa.y), float(xa.y), float(wa.x) * float(xa.x));
+            const float pb = fma(float(wb.y), float(xc.y), float(wb.x) * float(xc.x));
+            acc = acc + (pa + pb);
+          }
+    }
+    p[q] = acc;
+  }
+  float vsum = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (uint c = 0; c < SPLIT; ++c) {
+    float cs = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint g = c * GC; g < (c + 1) * GC; ++g) cs = cs + simd_shuffle(p[g / L], ushort(g % L));
+    vsum = vsum + cs;
+  }
+  if (lane == 0) {
+    const half yv = static_cast<half>(vsum);
+    const half t = yv / half(4);
+    act[r] = t * mq_sigmoid(t);
+  }
+// ===== kA1HUp
+  // A1 hyper-connection up projection + mix on the neural accelerators for R = nr[0] bus rows: up = W_up act (K = 256,
+  // kA1Q8's arithmetic, a1q8_partm), simdgroup = 4 channels c0 .. c0 + 3 x the NS = 4 streams (fragment row f = W row
+  // (f / 4) H + c0 + f % 4); then as kVHyperUpW: mixed[m][c] = fp16 sum from 0 in stream order of
+  // fp16(sigmoid(fp16(up)) * hn) times fp16(1 / NS), hn rows from kVHnRows; COMB: inj[m][s] = 2 sigmoid(bi[m][s] / NS).
+  // MB blocks of 16 rows per threadgroup (one weight decode; no change in bits).
+  // Grid (128, H / 16, ceil(R / (16 MB))), threadgroup (128, 1, 1).
+  constexpr uint NS = 4;
+  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
+  const uint c0 = (threadgroup_position_in_grid.y * 4 + sg) * 4, mt = threadgroup_position_in_grid.z * 16 * MB;
+  const uint nmt = uint(min(16 * int(MB), nr[0] - int(mt)));
+  const uint nb = (nmt + 15) / 16;
+  const uint tid = thread_position_in_threadgroup.x;
+  if (COMB && threadgroup_position_in_grid.y == 0) {
+    for (uint e = tid; e < NS * nmt; e += 128) {
+      const uint m = mt + e / NS, st = e % NS;
+      half t = bi[m * NS + st] / half(NS);
+      inj[m * NS + st] = half(2) * mq_sigmoid(t);
+    }
+  }
+  threadgroup float part[MB * 4 * 256];
+  A1XPlain xa[MB], xb[MB];
+  for (uint bk = 0; bk < MB; bk++) {
+    const uint m0 = mt + 16 * bk;
+    const uint nm = uint(max(0, min(16, nr[0] - int(m0))));
+    xa[bk].x = act + size_t(m0 + (fm < nm ? fm : 0)) * K;
+    xb[bk].x = act + size_t(m0 + (fm + 8 < nm ? fm + 8 : 0)) * K;
+  }
+  const uint ra = (fm / 4) * H + c0 + fm % 4, rb = (fm / 4 + 2) * H + c0 + fm % 4;
+  a1q8_partm<K, MB>((const device uchar*)uw, us, ub, ra, rb, j, xa, xb, nb, 0, K, part + sg * 256, 4 * 256, fm,
+                    nr[0] - int(mt));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = tid; e < 256 * nb; e += 128) {   // (row block, simdgroup block, channel, row)
+    const uint bk = e / 256, el = e % 256;
+    const uint m0 = mt + 16 * bk;
+    const uint nm = uint(min(16, nr[0] - int(m0)));
+    if (el >= 16 * nm) continue;
+    const uint b = el / (4 * nm), cc = (el / nm) % 4, m = el % nm;
+    const uint c = (threadgroup_position_in_grid.y * 4 + b) * 4 + cc;
+    const device half* hr = hn + size_t(m0 + m) * NS * H;
+    half acc = 0;
+    for (uint st = 0; st < NS; ++st) {
+      // HNF (one row): hn formed from the bus row hn = hx and kA1HDown's 1/rms (kVHnRows' values)
+      const half hv = HNF ? static_cast<half>(float(hr[st * H + c]) * inv[st] * (1.0f + float(nw[st * H + c])))
+                          : hr[st * H + c];
+      half p = mq_sigmoid(static_cast<half>(part[bk * 4 * 256 + b * 256 + (st * 4 + cc) * 16 + m])) * hv;
+      acc = p + acc;
+    }
+    mixed[size_t(m0 + m) * H + c] = acc * half(1.0f / NS);
+  }
+// ===== kA1Lib
+// kA1Q8's arithmetic as a function (the A1 hyper-connection kernels): weight rows ra (fragment row fm) and rb (fm + 8)
+// of an INT8 g128 matrix (row length K) times the input rows of nb <= MB blocks of 16 (block bk: xa[bk] = token fm,
+// xb[bk] = token fm + 8) over the K range [k0, k1) (whole groups), matmul2d 16x16x32 from 0, one weight decode for all
+// blocks; block bk's destination (rows fm, fm + 8 x tokens 4 j ..) to part[bk pstride + row * 16 + token].
+// input rows as plain fp16 (A1XPlain) or as hn formed on the fly (A1XHn: fp16(x / rms * (1 + nw)), kVHnRows' values)
+// kA1Q8's epilogue for output r of input row m (EPI: kMtpQmv's)
+template <int N, int EPI>
+inline void a1q8_epi(half yv, uint m, uint r, const device half* a0, const device half* a1, device half* y) {
+  if (EPI == 1) {
+    const size_t base = size_t(m) * 4 * N;
+    for (int st = 0; st < 4; st++) {
+      half p = yv * a1[m * 4 + st];  // separate statements: no fma contraction (MLX rounds the product)
+      y[base + st * N + r] = a0[base + st * N + r] + p;
+    }
+  } else if (EPI == 2) {
+    y[size_t(m) * N + r] = yv + a0[size_t(m / 4) * N + r];
+  } else {
+    y[size_t(m) * N + r] = yv;
+  }
+}
+struct A1XPlain {
+  const device half* x;
+  half4 at(uint k) const { return *(const device half4*)(x + k); }
+};
+struct A1XHn {
+  const device half* x;
+  const device half* nw;
+  const threadgroup float* inv;
+  half4 at(uint k) const {
+    half4 r;
+    for (short i = 0; i < 4; i++) {
+      float n = float(x[k + i]) * inv[(k + i) / 2048];
+      r[i] = static_cast<half>(n * (1.0f + float(nw[k + i])));
+    }
+    return r;
+  }
+};
+template <uint K, uint MB, typename XA, uint ORD = 0>
+inline void a1q8_partm(const device uchar* w, const device half* s, const device half* b, uint ra, uint rb, uint j,
+                       const thread XA* xa, const thread XA* xb, uint nb, uint k0, uint k1, threadgroup float* part,
+                       uint pstride, uint fm, int nrows) {
+  constexpr uint G = K / 128;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 16, 32, false, true, true,
+                                                             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  using CT = decltype(op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(op.template get_left_input_cooperative_tensor<half, half, float>())>,
+      metal::remove_addrspace_t<decltype(op.template get_right_input_cooperative_tensor<half, half, float>())>, float>());
+  CT c0, c1, c2, c3;
+  for (short i = 0; i < 8; i++) {
+    c0[i] = 0.0f;
+    if (MB > 1) c1[i] = 0.0f;
+    if (MB > 2) {
+      c2[i] = 0.0f;
+      c3[i] = 0.0f;
+    }
+  }
+  float run[ORD ? MB : 1][8];
+  for (uint bk = 0; bk < (ORD ? MB : 1); bk++)
+    for (short i = 0; i < 8; i++) run[bk][i] = 0.0f;
+  const device uchar* wa = w + size_t(ra) * K + 32 * j;
+  const device uchar* wb = w + size_t(rb) * K + 32 * j;
+  for (uint g = k0 / 128; g < k1 / 128; g++) {
+    const uint4 qa0 = *(const device uint4*)(wa + 128 * g), qa1 = *(const device uint4*)(wa + 128 * g + 16);
+    const uint4 qb0 = *(const device uint4*)(wb + 128 * g), qb1 = *(const device uint4*)(wb + 128 * g + 16);
+    const float sa = s[ra * G + g], ba = b[ra * G + g], sb = s[rb * G + g], bb = b[rb * G + g];
+    for (short t = 0; t < 4; t++) {
+      const uint a0w = t == 0 ? qa0.x : t == 1 ? qa0.z : t == 2 ? qa1.x : qa1.z;
+      const uint a1w = t == 0 ? qa0.y : t == 1 ? qa0.w : t == 2 ? qa1.y : qa1.w;
+      const uint b0w = t == 0 ? qb0.x : t == 1 ? qb0.z : t == 2 ? qb1.x : qb1.z;
+      const uint b1w = t == 0 ? qb0.y : t == 1 ? qb0.w : t == 2 ? qb1.y : qb1.w;
+      auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+      for (short i = 0; i < 4; i++) {
+        ca[i] = half(fma(float((a0w >> (8 * i)) & 255u), sa, ba));
+        ca[8 + i] = half(fma(float((a1w >> (8 * i)) & 255u), sa, ba));
+        ca[4 + i] = half(fma(float((b0w >> (8 * i)) & 255u), sb, bb));
+        ca[12 + i] = half(fma(float((b1w >> (8 * i)) & 255u), sb, bb));
+      }
+      const uint kj = 128 * g + 8 * t + 32 * j;
+      for (uint bk = 0; bk < MB; bk++) {
+        if (bk >= nb) break;
+        auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+        // tokens fm + 8 exist only in blocks of 9+ rows (uniform): else they repeat tokens fm (outputs not stored)
+        const bool hb = int(16 * bk + 8) < nrows;
+        const half4 p0 = xa[bk].at(kj), p1 = xa[bk].at(kj + 4);
+        const half4 q0 = hb ? xb[bk].at(kj) : p0, q1 = hb ? xb[bk].at(kj + 4) : p1;
+        for (short i = 0; i < 4; i++) {
+          cb[i] = p0[i];
+          cb[8 + i] = p1[i];
+          cb[4 + i] = q0[i];
+          cb[12 + i] = q1[i];
+        }
+        if (bk == 0) op.run(ca, cb, c0);
+        else if (bk == 1) op.run(ca, cb, c1);
+        else if (bk == 2) op.run(ca, cb, c2);
+        else op.run(ca, cb, c3);
+      }
+    }
+    if (ORD) {
+      // the group's partial (from 0) added to the running sum in group order
+      for (short i = 0; i < 8; i++) {
+        run[0][i] = run[0][i] + c0[i];
+        c0[i] = 0.0f;
+        if (MB > 1) {
+          run[MB > 1 ? 1 : 0][i] = run[MB > 1 ? 1 : 0][i] + c1[i];
+          c1[i] = 0.0f;
+        }
+        if (MB > 2) {
+          run[MB > 2 ? 2 : 0][i] = run[MB > 2 ? 2 : 0][i] + c2[i];
+          run[MB > 2 ? 3 : 0][i] = run[MB > 2 ? 3 : 0][i] + c3[i];
+          c2[i] = 0.0f;
+          c3[i] = 0.0f;
+        }
+      }
+    }
+  }
+  for (uint bk = 0; bk < MB; bk++) {
+    if (bk >= nb) break;
+    for (short i = 0; i < 2; i++)
+      for (short t = 0; t < 4; t++) {
+        float v = bk == 0 ? c0[i * 4 + t] : bk == 1 ? c1[i * 4 + t] : bk == 2 ? c2[i * 4 + t] : c3[i * 4 + t];
+        if (ORD) v = run[ORD ? bk : 0][i * 4 + t];
+        part[bk * pstride + (fm + 8 * i) * 16 + 4 * j + t] = v;
+      }
+  }
+}

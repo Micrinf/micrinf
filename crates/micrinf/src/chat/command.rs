@@ -1,6 +1,9 @@
 //! Slash commands of the TUI.
 use std::path::PathBuf;
 
+use micrinf_models::LangMode;
+
+use super::prefs::{self, ThinkingMode};
 use super::session::{Session, EFFORTS};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +18,10 @@ pub enum Command {
     Reset,
     /// None = show the current effort
     Effort(Option<String>),
+    /// thinking display; None = show the current one
+    Thinking(Option<ThinkingMode>),
+    /// language mode (korean / global); None = show the current one
+    Mode(Option<LangMode>),
     System(SystemArg),
     /// None = show the current sampling
     /// None: show; Some(None): back to the effort's default; Some(Some(t)): set
@@ -32,7 +39,14 @@ pub enum Command {
 pub const HELP: &str = "\
 Commands:
   /reset                    new conversation (settings are kept)
-  /effort xhigh|high|low|off  reasoning effort for the next turns (no argument: show)
+  /effort off|low|high|xhigh|max  reasoning effort for the next turns (no argument: show the choices and their
+                            thinking budgets; max: no budget). Remembered for the next chat
+  /thinking auto|show|hide  thinking blocks: expanded while thinking, always, or only their header (no argument:
+                            show). Remembered for the next chat; Ctrl+T expands every block meanwhile
+  /mode korean|global       language mode of a model with two output heads: korean (vocabulary tuned for Korean,
+                            English and code, slightly faster) or global (all languages, ~3-5 % slower). Switching
+                            reloads the model with only that head (the conversation is kept); no argument: show.
+                            Remembered for the next chat
   /system <text>            set the system prompt (/system: show, /system -: clear)
   /temp <f>|auto            sampling temperature, 0 = greedy; auto = the effort's default (no argument: show)
   /penalty <f>|auto         presence penalty 0..2; auto = the effort's default (0)
@@ -88,7 +102,6 @@ pub fn parse(input: &str) -> Option<Result<Command, String>> {
             } else {
                 let e = arg.to_ascii_lowercase();
                 let e = match e.as_str() {
-                    "max" => "xhigh".to_string(),
                     "medium" => "high".to_string(),
                     "none" | "0" => "off".to_string(),
                     _ => e,
@@ -100,6 +113,20 @@ pub fn parse(input: &str) -> Option<Result<Command, String>> {
                 }
             }
         }
+        "mode" | "lang" | "language" => match arg {
+            "" => Ok(Command::Mode(None)),
+            _ => match arg.to_ascii_lowercase().as_str() {
+                "korean" | "ko" => Ok(Command::Mode(Some(LangMode::Korean))),
+                "global" | "all" => Ok(Command::Mode(Some(LangMode::Global))),
+                _ => Err(format!("/mode: expected korean or global, got {arg:?}")),
+            },
+        },
+        "thinking" | "think" => match arg {
+            "" => Ok(Command::Thinking(None)),
+            _ => ThinkingMode::parse(arg)
+                .map(|m| Command::Thinking(Some(m)))
+                .ok_or_else(|| format!("/thinking: expected auto, show or hide, got {arg:?}")),
+        },
         "system" => Ok(Command::System(match arg {
             "" => SystemArg::Show,
             "-" => SystemArg::Clear,
@@ -167,6 +194,11 @@ pub enum Outcome {
     Reset,
     /// a model turn started (e.g. /compact): the frontend streams it like a reply
     TurnStarted,
+    /// `/thinking`: show (None) or set the thinking display (the frontend owns it)
+    Thinking(Option<ThinkingMode>),
+    /// `/mode`: switch to this language mode (checked: the model offers it, it is not the active one). The frontend
+    /// says so, then calls [`Session::switch_mode`] (it blocks while a server restarts)
+    SwitchMode(LangMode),
     Quit,
 }
 
@@ -177,14 +209,51 @@ pub fn execute(session: &mut Session, cmd: Command, extra_help: Option<&str>) ->
             Ok(()) => Outcome::Reset,
             Err(e) => Outcome::Error(e),
         },
-        Command::Effort(None) => Outcome::Notice(format!("effort: {}", session.cfg.effort)),
+        Command::Effort(None) => Outcome::Notice(effort_choices(session)),
         Command::Effort(Some(e)) => match session.set_effort(&e) {
-            Ok(()) => Outcome::Notice(format!(
-                "effort set to {e} (applies from the next turn) · {}",
-                session.cfg.sampling_text()
-            )),
+            Ok(()) => {
+                if let Some(p) = &session.prefs {
+                    prefs::update(p, |x| x.effort = Some(e.clone()));
+                }
+                Outcome::Notice(format!(
+                    "effort set to {} (applies from the next turn) · {}",
+                    session.cfg.think_budgets.label(&e),
+                    session.cfg.sampling_text()
+                ))
+            }
             Err(e) => Outcome::Error(e),
         },
+        Command::Thinking(m) => {
+            if let (Some(m), Some(p)) = (m, &session.prefs) {
+                prefs::update(p, |x| x.thinking = Some(m));
+            }
+            Outcome::Thinking(m)
+        }
+        Command::Mode(None) => Outcome::Notice(mode_text(session)),
+        Command::Mode(Some(m)) => {
+            let Some(cur) = &session.mode else {
+                return Outcome::Error("/mode: this engine has one vocabulary (korean only)".into());
+            };
+            if !cur.modes.contains(&m) {
+                return Outcome::Error(format!(
+                    "/mode {m}: not available for this model. It has only the korean vocabulary (one output head); \
+                     the global mode needs a model with both heads"
+                ));
+            }
+            if cur.active == m {
+                if let Some(p) = &session.prefs {
+                    prefs::update(p, |x| x.mode = Some(m));
+                }
+                return Outcome::Notice(format!("mode: already {m}"));
+            }
+            if session.reload.is_none() {
+                return Outcome::Error(format!(
+                    "/mode {m}: this chat cannot restart the server it is attached to (started elsewhere): restart \
+                     it with --mode {m}"
+                ));
+            }
+            Outcome::SwitchMode(m)
+        }
         Command::System(SystemArg::Show) => Outcome::Notice(match session.cfg.system.as_deref() {
             Some(s) if !s.is_empty() => format!("system prompt:\n{s}"),
             _ => "no system prompt (set one with /system <text>)".into(),
@@ -230,6 +299,35 @@ pub fn execute(session: &mut Session, cmd: Command, extra_help: Option<&str>) ->
     }
 }
 
+/// `/effort`: `effort: high (16K) · choices: off, low (2K), high (16K), xhigh (32K), max (∞)` (thinking budgets in
+/// tokens, K = 1024; max: no budget).
+pub fn effort_choices(session: &Session) -> String {
+    let b = &session.cfg.think_budgets;
+    let choices: Vec<String> = ["off", "low", "high", "xhigh", "max"].iter().map(|e| b.label(e)).collect();
+    format!("effort: {} · choices: {}", b.label(&session.cfg.effort), choices.join(", "))
+}
+
+/// `/mode` without an argument: `mode: korean (vocabulary tuned for Korean, English and code, slightly faster) ·
+/// choices: korean, global (all languages, ~3-5 % slower)`.
+pub fn mode_text(session: &Session) -> String {
+    let Some(m) = &session.mode else { return "mode: korean (this engine has one vocabulary)".into() };
+    let mut s = format!("mode: {} ({})", m.active, m.active.about().0);
+    if m.choice() {
+        let other: Vec<String> =
+            m.modes.iter().filter(|x| **x != m.active).map(|x| format!("{x} ({})", x.about().0)).collect();
+        s += &format!(" · also: {} (/mode <name> reloads the model with that head)", other.join(", "));
+    } else {
+        s += " · global (all languages) is not available for this model: it has one output head";
+    }
+    s
+}
+
+/// `/thinking` without an argument.
+pub fn thinking_text(m: ThinkingMode) -> String {
+    let all: Vec<&str> = ThinkingMode::ALL.iter().map(|m| m.as_str()).collect();
+    format!("thinking: {} · choices: {} (Ctrl+T expands every block meanwhile)", m.as_str(), all.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,7 +342,14 @@ mod tests {
         assert_eq!(parse("  /RESET  "), Some(Ok(Command::Reset)));
         assert_eq!(parse("/effort"), Some(Ok(Command::Effort(None))));
         assert_eq!(parse("/effort XHIGH"), Some(Ok(Command::Effort(Some("xhigh".into())))));
-        assert_eq!(parse("/effort max"), Some(Ok(Command::Effort(Some("xhigh".into())))));
+        assert_eq!(parse("/effort max"), Some(Ok(Command::Effort(Some("max".into())))));
+        assert_eq!(parse("/thinking"), Some(Ok(Command::Thinking(None))));
+        assert_eq!(parse("/thinking Show"), Some(Ok(Command::Thinking(Some(ThinkingMode::Show)))));
+        assert!(matches!(parse("/thinking maybe"), Some(Err(_))));
+        assert_eq!(parse("/mode"), Some(Ok(Command::Mode(None))));
+        assert_eq!(parse("/mode Global"), Some(Ok(Command::Mode(Some(LangMode::Global)))));
+        assert_eq!(parse("/mode korean"), Some(Ok(Command::Mode(Some(LangMode::Korean)))));
+        assert!(matches!(parse("/mode english"), Some(Err(e)) if e.contains("korean or global")));
         assert_eq!(parse("/effort off"), Some(Ok(Command::Effort(Some("off".into())))));
         assert!(matches!(parse("/effort medium-ish"), Some(Err(_))));
         assert_eq!(parse("/system"), Some(Ok(Command::System(SystemArg::Show))));

@@ -4,6 +4,8 @@
 use super::*;
 
 // ------------------------------------------------------------------ weights
+/// A quantized linear in the arena: INT8 / INT4 (MLX affine g128: `w` weight, `s` scales, `b` biases) or a trellis
+/// tensor (`c8`: `w` words (rows4 or rows1), `s` f32 row scales, the signs in [`C8Lin`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct QLin {
     pub(super) w: usize,
@@ -12,6 +14,25 @@ pub(super) struct QLin {
     pub(super) n: usize,
     pub(super) k: usize,
     pub(super) bits: usize,
+    pub(super) c8: Option<C8Lin>,
+}
+/// The trellis part of a [`QLin`] (src/c8.rs).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct C8Lin {
+    /// i8 signs of the input rotation (a second tensor's right after, K further on)
+    pub(super) sg: usize,
+    /// rows of the first tensor (fused pairs: rows n0.. read the second tensor's x'); n for one tensor
+    pub(super) n0: usize,
+    /// the lm_head stage-1 codec (4 bits, C5) instead of C8
+    pub(super) s1: bool,
+    /// a fused pair whose tensors share their signs (`signs_shared_with`): one x' serves both
+    pub(super) one_x: bool,
+}
+impl QLin {
+    /// the 4-bit lm_head copy's view (lm4 buffers bound separately)
+    pub(super) fn lm4(n: usize) -> QLin {
+        QLin { w: 0, s: 0, b: 0, n, k: H, bits: 4, c8: None }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HLin {
@@ -131,6 +152,10 @@ pub(super) struct Act {
     pub(super) gvn: Buffer,
     pub(super) ple: [Buffer; 2],
     pub(super) logits: Buffer,
+    /// x' of the final hidden state for a trellis lm_head (stage 1, then stage 2 when its signs differ) [2][H]
+    pub(super) xlm: Buffer,
+    /// the per-stream FWHT of a trellis hyper down's input (kC8HyperZ) [4][2048] f32
+    pub(super) c8z: Buffer,
     pub(super) cand: Buffer,
     pub(super) out: Buffer,
     /// per-token int params: [pos, attention keys, group to finish, groups, T, 0, 0, 0]
@@ -142,6 +167,8 @@ pub(super) struct Act {
     /// per layer [special expert id or -1, 0]
     pub(super) spprm: Buffer,
     pub(super) dh: Buffer,
+    /// the row count 1 (kA1Q8's nr in decode steps)
+    pub(super) one: Buffer,
     pub(super) vmap: Buffer,
 }
 

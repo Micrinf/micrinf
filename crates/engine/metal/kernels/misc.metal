@@ -279,23 +279,25 @@
     }
   }
 // ===== kPenTopk
-  // Presence penalty, stage 1: kBlockTopkR over penalized keys. P = as_type<float>(pen[0]); entry i of row m is
-  // penalized when bit i of the bitmap pen[8 ...] is set (vocabulary-A indices generated so far in this response) or
-  // i == pen[1 + e] for some e < m (the verify inputs of rows 1..m: the drafts row m is conditioned on; decode: m = 0).
-  // A penalized entry is ranked by fp16(float(approx) - P), the value kPenArgmax writes for it, so the candidates are
-  // the per-block top TOPK of the penalized approximate logits. P == 0: exactly kBlockTopkR. approx is not written.
-  // Allowed-token mask (constrained decoding): when pen[8 + W] != 0, entry i is allowed iff bit i of pen[9 + W ...]
-  // is set; a disallowed entry gets the key 0xFFFF - i (below every allowed key, still unique), so a block's
-  // candidates are its top TOPK allowed entries (then disallowed fillers). Mask off: unchanged.
-  // Script-switch penalty: B = as_type<float>(pen[9 + 2W]); when B != 0 and row m < 8 has pen[10 + 2W + m] != 0,
-  // every entry i with bit i of the Latin bitmap pen[18 + 2W ...] set is also penalized: the shift is s = P (presence
-  // hit) + B (Latin), applied as fp16(float(approx) - s). B == 0: unchanged.
-  // Banned tokens: when pen[18 + 3W] != 0, entry i is banned iff bit i of the ban bitmap pen[28 + 3W ...] is set, or
-  // i == pen[19 + 3W] (the once token) and row m < 8 has pen[20 + 3W + m] != 0; a banned entry is ranked like a
-  // disallowed one (key 0xFFFF - i). Ban off: unchanged.
-  // DRY penalty (engine/repeat.rs): when pen[28 + 4W] != 0, row m < 8 has n = pen[29 + 4W + m] (<= 16) entries
-  // (index, amount f32 bits) at pen[37 + 4W + 32 m ...]; an entry's index is also shifted by its amount D:
-  // s = P (presence hit) + B (Latin) + D. DRY off or no entries: unchanged.
+  // Presence penalty, stage 1: kBlockTopkR over penalized keys. Word layout (engine/penalty.rs, PH = 16 header
+  // words, FL = 16 flagged rows, W = ceil(V / 32)): P = as_type<float>(pen[0]); entry i of row m is penalized when
+  // bit i of the bitmap pen[PH ...] is set (vocabulary-A indices generated so far in this response) or i == pen[1 + e]
+  // for a bit e of row m's path mask AM (the verify inputs of the rows on row m's path: rows 1..m of a chain, the
+  // ancestors of a tree row; decode: none). A penalized entry is ranked by fp16(float(approx) - P), the value
+  // kPenArgmax writes for it, so the candidates are the per-block top TOPK of the penalized approximate logits.
+  // P == 0: exactly kBlockTopkR. approx is not written.
+  // Allowed-token mask (constrained decoding): when pen[PH + W] != 0, entry i is allowed iff bit i of
+  // pen[PH + 1 + W ...] is set; a disallowed entry gets the key 0xFFFF - i (below every allowed key, still unique), so
+  // a block's candidates are its top TOPK allowed entries (then disallowed fillers). Mask off: unchanged.
+  // Script-switch penalty: B = as_type<float>(pen[PH + 1 + 2W]); when B != 0 and row m < FL has a flag
+  // pen[PH + 2 + 2W + m] != 0, every entry i with bit i of the Latin bitmap pen[PH + 2 + FL + 2W ...] set is also
+  // penalized: the shift is s = P (presence hit) + B (Latin), applied as fp16(float(approx) - s). B == 0: unchanged.
+  // Banned tokens: when pen[PH + 2 + FL + 3W] != 0, entry i is banned iff bit i of the ban bitmap
+  // pen[PH + 4 + 2FL + 3W ...] is set, or i == pen[PH + 3 + FL + 3W] (the once token) and row m < FL has its flag
+  // pen[PH + 4 + FL + 3W + m] != 0; a banned entry is ranked like a disallowed one (key 0xFFFF - i). Ban off: unchanged.
+  // DRY penalty (engine/repeat.rs): when pen[DW] != 0 (DW = PH + 4 + 2FL + 4W), row m < FL has n = pen[DW + 1 + m]
+  // (<= 16) entries (index, amount f32 bits) at pen[DW + 1 + FL + 32 m ...]; an entry's index is also shifted by its
+  // amount D: s = P (presence hit) + B (Latin) + D. DRY off or no entries: unchanged. Path masks: pen[DW + 1 + 33 FL + m].
   // Grid (NB * TPG, R, 1), threadgroup (TPG, 1, 1), BLOCK % TPG == 0.
   constexpr uint NB = (V + BLOCK - 1) / BLOCK;
   constexpr uint TPG = 256;
@@ -308,13 +310,15 @@
   const device half* ap = approx + size_t(m) * V;
   const float P = as_type<float>(pen[0]);
   constexpr uint W = (V + 31) / 32;
-  const bool MK = pen[8 + W] != 0u;
-  const float B = as_type<float>(pen[9 + 2 * W]);
-  const bool SL = B != 0.0f && m < 8u && pen[10 + 2 * W + m] != 0u;
-  const bool BN = pen[18 + 3 * W] != 0u;
-  const uint BO = BN && m < 8u && pen[20 + 3 * W + m] != 0u ? pen[19 + 3 * W] : 0xFFFFFFFFu;
-  const uint DW = 28 + 4 * W, DL = DW + 9 + 32 * m;
-  const uint DN = pen[DW] != 0u && m < 8u ? min(pen[DW + 1 + m], 16u) : 0u;
+  constexpr uint PH = 16, FL = 16;  // header words (P + 15 drafts), rows with flags (engine/penalty.rs)
+  const bool MK = pen[PH + W] != 0u;
+  const float B = as_type<float>(pen[PH + 1 + 2 * W]);
+  const bool SL = B != 0.0f && m < FL && pen[PH + 2 + 2 * W + m] != 0u;
+  const bool BN = pen[PH + 2 + FL + 3 * W] != 0u;
+  const uint BO = BN && m < FL && pen[PH + 4 + FL + 3 * W + m] != 0u ? pen[PH + 3 + FL + 3 * W] : 0xFFFFFFFFu;
+  const uint DW = PH + 4 + 2 * FL + 4 * W, DL = DW + 1 + FL + 32 * m;
+  const uint DN = pen[DW] != 0u && m < FL ? min(pen[DW + 1 + m], 16u) : 0u;
+  const uint AM = m < FL ? pen[DW + 1 + FL + 32 * FL + m] : 0u;  // the draft rows on row m's path (bit e: row e + 1)
   uint mine = 0;  // the DRY entries in this thread's slots of the block
   for (uint e = 0; e < DN; ++e) {
     uint di = pen[DL + 2 * e];
@@ -325,18 +329,18 @@
     uint i = j * TPG + tid;
     uint gi = b * BLOCK + i;
     uint k = 0;
-    if (gi < V && ((MK && ((pen[9 + W + (gi >> 5)] >> (gi & 31u)) & 1u) == 0u) ||
-                   (BN && (((pen[28 + 3 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u || gi == BO)))) {
+    if (gi < V && ((MK && ((pen[PH + 1 + W + (gi >> 5)] >> (gi & 31u)) & 1u) == 0u) ||
+                   (BN && (((pen[PH + 4 + 2 * FL + 3 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u || gi == BO)))) {
       k = 0xFFFFu - i;
     } else if (gi < V) {
       half x = ap[gi];
       float s = 0.0f;
       if (P != 0.0f) {
-        bool hit = ((pen[8 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u;
-        for (uint e = 0; e < m; ++e) hit = hit || pen[1 + e] == gi;
+        bool hit = ((pen[PH + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u;
+        for (uint q = AM; q != 0u; q &= q - 1u) hit = hit || pen[1 + ctz(q)] == gi;
         if (hit) s = P;
       }
-      if (SL && ((pen[18 + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
+      if (SL && ((pen[PH + 2 + FL + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
       for (uint q = mine; q != 0u; q &= q - 1u) {
         uint e = ctz(q);
         if (pen[DL + 2 * e] == gi) s += as_type<float>(pen[DL + 2 * e + 1]);
@@ -400,13 +404,15 @@
   device half* lg = logits + size_t(m) * VP;
   const float P = as_type<float>(pen[0]);
   constexpr uint W = (V + 31) / 32;
-  const bool MK = pen[8 + W] != 0u;
-  const float B = as_type<float>(pen[9 + 2 * W]);
-  const bool SL = B != 0.0f && m < 8u && pen[10 + 2 * W + m] != 0u;
-  const bool BN = pen[18 + 3 * W] != 0u;
-  const uint BO = BN && m < 8u && pen[20 + 3 * W + m] != 0u ? pen[19 + 3 * W] : 0xFFFFFFFFu;
-  const uint DW = 28 + 4 * W, DL = DW + 9 + 32 * m;
-  const uint DN = pen[DW] != 0u && m < 8u ? min(pen[DW + 1 + m], 16u) : 0u;
+  constexpr uint PH = 16, FL = 16;  // header words (P + 15 drafts), rows with flags (engine/penalty.rs)
+  const bool MK = pen[PH + W] != 0u;
+  const float B = as_type<float>(pen[PH + 1 + 2 * W]);
+  const bool SL = B != 0.0f && m < FL && pen[PH + 2 + 2 * W + m] != 0u;
+  const bool BN = pen[PH + 2 + FL + 3 * W] != 0u;
+  const uint BO = BN && m < FL && pen[PH + 4 + FL + 3 * W + m] != 0u ? pen[PH + 3 + FL + 3 * W] : 0xFFFFFFFFu;
+  const uint DW = PH + 4 + 2 * FL + 4 * W, DL = DW + 1 + FL + 32 * m;
+  const uint DN = pen[DW] != 0u && m < FL ? min(pen[DW + 1 + m], 16u) : 0u;
+  const uint AM = m < FL ? pen[DW + 1 + FL + 32 * FL + m] : 0u;  // the draft rows on row m's path (bit e: row e + 1)
   uint mine = 0;  // the DRY entries among this thread's indices
   for (uint e = 0; e < DN; ++e) {
     if (pen[DL + 2 * e] % 1024u == tid) mine |= 1u << e;
@@ -416,18 +422,18 @@
   for (int i = tid; i < V; i += 1024) {
     half c = lg[i];
     uint gi = uint(i);
-    if ((MK && ((pen[9 + W + (gi >> 5)] >> (gi & 31u)) & 1u) == 0u) ||
-        (BN && (((pen[28 + 3 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u || gi == BO))) {
+    if ((MK && ((pen[PH + 1 + W + (gi >> 5)] >> (gi & 31u)) & 1u) == 0u) ||
+        (BN && (((pen[PH + 4 + 2 * FL + 3 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u || gi == BO))) {
       c = -INFINITY;
       lg[i] = c;
     } else if (P != 0.0f || SL || mine != 0u) {
       float s = 0.0f;
       if (P != 0.0f) {
-        bool hit = ((pen[8 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u;
-        for (uint e = 0; e < m; ++e) hit = hit || pen[1 + e] == gi;
+        bool hit = ((pen[PH + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u;
+        for (uint q = AM; q != 0u; q &= q - 1u) hit = hit || pen[1 + ctz(q)] == gi;
         if (hit) s = P;
       }
-      if (SL && ((pen[18 + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
+      if (SL && ((pen[PH + 2 + FL + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
       for (uint q = mine; q != 0u; q &= q - 1u) {
         uint e = ctz(q);
         if (pen[DL + 2 * e] == gi) s += as_type<float>(pen[DL + 2 * e + 1]);

@@ -158,7 +158,7 @@ pub(super) fn merged_unit(
         let x = &ids[j];
         let g = &greedy[j];
         let rev: &[i32] = m.as_ref().map_or(&[], |m| &m.rev);
-        let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy: t.s.temperature <= 0.0 };
+        let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy: t.s.temperature <= 0.0, probe: None };
         let mut em = Vec::with_capacity(x.len());
         let mut accepted = 0;
         for (i, &gt) in g.iter().enumerate() {
@@ -274,6 +274,9 @@ pub(super) fn merged_unit(
             let _ = ev.send(Ev::Seq(q, GenEvent::Token(tok)));
         }
         let t = sq.tasks[q].as_mut().unwrap();
+        if let Some(l) = &mut t.lookup {
+            ems[j].iter().for_each(|&tok| l.push(tok));
+        }
         let tok = *ems[j].last().unwrap();
         t.end.n_gen += ems[j].len();
         t.phase = Phase::Decode { cur: tok, dlast: next[j] };

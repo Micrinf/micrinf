@@ -280,17 +280,7 @@ impl Engine {
         ];
         self.d(enc, "kSdpa", &t_sdpa(cap, true, self.kv), &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
-        let o = &w.o;
-        let args = [
-            self.wa(o.w),
-            self.wa(o.s),
-            self.wa(o.b),
-            Arg::from(&a.og),
-            Arg::from(&a.hx),
-            Arg::from(&a.inj),
-            Arg::from(&a.hx),
-        ];
-        self.d(enc, "kQmvInject", &t_inject(o.k, o.n), &args, [32, o.n / 4, 1], [32, 2, 1])?;
+        self.qmv_inject(enc, &w.o, Arg::from(&a.og))?;
         enc.barrier();
         Ok(())
     }

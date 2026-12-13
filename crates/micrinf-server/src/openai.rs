@@ -55,6 +55,8 @@ struct Oa {
     after_tool: bool,
     stopped: bool,
     finished: bool,
+    /// the server's speed figures, once the generation ended (`usage.micrinf`)
+    timing: Option<crate::timing::Timing>,
 }
 
 impl Oa {
@@ -65,8 +67,12 @@ impl Oa {
     }
 
     fn usage(&self) -> Value {
-        json!({"prompt_tokens": self.n_prompt, "completion_tokens": self.n_gen,
-               "total_tokens": self.n_prompt + self.n_gen, "prompt_tokens_details": {"cached_tokens": self.reused}})
+        let mut u = json!({"prompt_tokens": self.n_prompt, "completion_tokens": self.n_gen,
+               "total_tokens": self.n_prompt + self.n_gen, "prompt_tokens_details": {"cached_tokens": self.reused}});
+        if let Some(t) = &self.timing {
+            u["micrinf"] = json!(t);
+        }
+        u
     }
 
     fn on_parse(&mut self, evs: Vec<ParseEvent>, out: &mut Vec<Value>) {
@@ -131,6 +137,7 @@ impl Oa {
         if self.finished {
             return;
         }
+        self.timing = end.and_then(|e| e.timing.clone());
         if !self.parser.is_done() {
             let tail = self.decoder.flush(&self.tok);
             let mut evs = self.parser.push(&tail);
@@ -204,10 +211,11 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
             ),
         );
     }
+    // (a field sent as null counts as absent: {"max_completion_tokens": null, "max_tokens": 512} is 512)
     let max_tokens = v
         .get("max_completion_tokens")
-        .or_else(|| v.get("max_tokens"))
         .and_then(|m| m.as_u64())
+        .or_else(|| v.get("max_tokens").and_then(|m| m.as_u64()))
         .unwrap_or(cfg.default_max_tokens as u64);
     if max_tokens == 0 {
         return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", "max_tokens: must be at least 1");
@@ -261,6 +269,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         sampling,
         mask,
         think,
+        reasoning_end: crate::server::reasoning_end(&st.tok, prepared.in_thinking),
         events: tx,
         enqueued: Instant::now(),
     };
@@ -286,6 +295,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         after_tool: false,
         stopped: false,
         finished: false,
+        timing: None,
     };
     if stream {
         let registered = Registered::new(&st, req_id, cancel);

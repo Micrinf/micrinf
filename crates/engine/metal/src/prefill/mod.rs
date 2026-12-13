@@ -97,12 +97,16 @@ pub mod dims {
 }
 use dims::*;
 
-/// An INT8 g128 linear in the engine's weight arena: (w, scales, biases), K inputs, N outputs.
+/// An INT8 g128 linear in the engine's weight arena: (w, scales, biases), K inputs, N outputs; or (`c8`: the rows of
+/// the first tensor) a trellis tensor (src/c8.rs): (words rows4, f32 row scales, i8 signs; a fused pair's second
+/// tensor from row c8 on, its signs K further on; `one_x`: the pair shares its signs, one x' serves both).
 #[derive(Clone, Copy)]
 pub struct QW<'a> {
     pub w: [Arg<'a>; 3],
     pub k: usize,
     pub n: usize,
+    pub c8: Option<usize>,
+    pub one_x: bool,
 }
 /// An fp16 linear [N, K].
 #[derive(Clone, Copy)]
@@ -294,6 +298,21 @@ pub struct ChunkBuffers {
 /// Routed-expert tile rows of kGroupedNax2.
 pub const TILE_ROWS: usize = 64;
 /// Worst-case number of routed-expert tiles for `rows` rows.
+/// Routed experts with fewer rows than this in a chunk run as column tiles on the ALU (kPfColA / kPfColB: one weight
+/// decode per 8 rows) instead of kGroupedNax2's 16-row fragments; MICRINF_PF_COLMIN (default 5, 0: off; 2-bit prefill
+/// of 38 / 119 / 410 tokens 98 / 172 / 404 -> 81 / 154 / 385 ms, 2048 the same; 3: 83 / 156, 8: 86 / 163)
+pub fn col_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MICRINF_PF_COLMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
+}
+
+/// kPfColA / kPfColB arithmetic: fp16 pair products per 8 values (1) or the A1 canonical order (0);
+/// MICRINF_PF_COLFAST (default 1)
+pub fn col_fast() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MICRINF_PF_COLFAST").map(|v| v != "0").unwrap_or(true))
+}
+
 pub fn max_tiles(rows: usize) -> usize {
     (rows * TOPK).div_ceil(TILE_ROWS) + E
 }
@@ -408,11 +427,47 @@ pub struct Prefill {
     pub rows: usize,
     pipes: HashMap<String, Pipeline>,
     gemm: GemmCfg,
+    /// fp16 scratch of the trellis projections ([`Prefill::enable_c8`])
+    c8: Option<Buffer>,
+    /// which trellis projections run natively (kPfC8Rot + kC8Nax) instead of kC8Deq + an fp16 GEMM
+    c8_route: C8Route,
+}
+
+/// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as kC8Deq + an fp16 GEMM,
+/// `nax` every one that fits kC8Nax natively, `auto` (default) natively when it fits and rotating the chunk's rows
+/// costs less than dequantizing the weights (rows x rotations < N; the GEMMs take about the same time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum C8Route {
+    Deq,
+    Nax,
+    Auto,
+}
+impl C8Route {
+    pub fn from_env() -> C8Route {
+        match std::env::var("MICRINF_C8_PREFILL").as_deref() {
+            Ok("deq") => C8Route::Deq,
+            Ok("nax") => C8Route::Nax,
+            _ => C8Route::Auto,
+        }
+    }
 }
 
 /// (H, H): the MTP head's fc_embedding / fc_hidden (prefill rows of the draft cache, engine/verify.rs)
 const Q8_SHAPES: [(usize, usize); 8] =
     [(H, QZ), (NV * DV, H), (H, NH * 2 * HD), (HC, HL), (HL, HC), (H, 2 * SI), (SI, H), (H, H)];
+/// Whether a trellis projection (K, N, first tensor's rows N0) fits kC8Nax: K a multiple of 512 (whole 64-column
+/// blocks of 16 segments x 4 states down to 4 segments x 16 states), every tensor's rows a multiple of the 64-row tile.
+fn c8_nax_fits(k: usize, n: usize, n0: usize) -> bool {
+    k.is_multiple_of(512) && n0.is_multiple_of(C8_NAX[1]) && (n - n0).is_multiple_of(C8_NAX[1])
+}
+/// kC8Nax tile: BM tokens, BN rows, NSG simdgroups (MLX's staged qmm tile; larger token tiles and 8 simdgroups were
+/// slower on the M5)
+const C8_NAX: [usize; 3] = [64, 64, 4];
+/// kC8Nax template arguments: K, the tensor's rows, the output row stride, the x' row stride, the tile
+fn c8_nax_targs(k: usize, rows: usize, ys: usize, xs: usize) -> Vec<i64> {
+    let [bm, bn, nsg] = C8_NAX;
+    [k, rows, ys, xs, bm, bn, nsg].map(|v| v as i64).to_vec()
+}
 /// fp16 projections (K, N) with N > 64 (regular NAX GEMM for M > 64, thin kernel for M <= 64)
 const F16_SHAPES: [(usize, usize); 6] = [(H, 2 * NKV * HD), (H, (IH + 1) * ID), (H, E), (H, HC), (H, H), (I, H)];
 /// fp16 projections with N <= 64 (always the thin kernel): in_proj_ba, block_inject
@@ -488,6 +543,10 @@ impl Prefill {
         insts.push(PF_MOE_TILES.instance(&[TOPK as i64, max_tiles(rows) as i64, TILE_ROWS as i64]));
         insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS)));
         insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(I, H, TILE_ROWS)));
+        if col_min() > 1 {
+            insts.push(PF_COL_A.instance(&[col_min() as i64, col_fast() as i64]));
+            insts.push(PF_COL_B.instance(&[col_min() as i64, col_fast() as i64]));
+        }
         insts.push(PF_MOE_HAD.instance(&[]));
         insts.push(PF_MOE_ACT.instance(&[I as i64]));
         insts.push(PF_SWIGLU.instance(&[I as i64]));
@@ -506,7 +565,15 @@ impl Prefill {
         insts.retain(|i| seen.insert(i.host_name.clone()));
         let names: Vec<String> = insts.iter().map(|i| i.host_name.clone()).collect();
         let pipes = build_for(gpu, &insts, codecs)?;
-        Ok(Prefill { cap, kv, rows, pipes: names.into_iter().zip(pipes).collect(), gemm })
+        Ok(Prefill {
+            cap,
+            kv,
+            rows,
+            pipes: names.into_iter().zip(pipes).collect(),
+            gemm,
+            c8: None,
+            c8_route: C8Route::Deq,
+        })
     }
 
     /// The kernels compiled for a KV capacity (`CAP` template argument): attention prep and causal attention.
@@ -539,7 +606,7 @@ impl Prefill {
     }
     fn gemv_targs(n: usize, k: usize) -> Vec<i64> {
         let c = gemv_cfg(n, k);
-        vec![k as i64, n as i64, c[0] as i64, c[1] as i64, c[2] as i64, c[3] as i64, c[4] as i64, c[5] as i64, 0]
+        vec![k as i64, n as i64, c[0] as i64, c[1] as i64, c[2] as i64, c[3] as i64, c[4] as i64, c[5] as i64, 0, 0]
     }
 
     /// kLcPfGatherAttn template arguments: KG, NSG, KQ, KVS = 1 (K and V of a tile staged one after the other in one
@@ -552,7 +619,7 @@ impl Prefill {
 
     /// kGroupedNax2 template arguments (BM = tile rows, BN 128, XK 64, NSW 8, NSTK 1); XIND: X rows through c.tok
     fn nax2_targs(c: usize, r: usize, bm: usize) -> Vec<i64> {
-        vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64]
+        vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64, col_min() as i64]
     }
 
     /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2), with the gate_up
@@ -575,7 +642,26 @@ impl Prefill {
         let args = [x, a(m), a(v), a(sc), tiles, xi, y];
         let (ts, nt) = self.tile_cfg(s);
         let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts));
-        enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])
+        enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])?;
+        if col_min() > 1 {
+            // the experts with fewer than col_min() rows: column tiles on the ALU beside the NAX tiles
+            if gate {
+                enc.dispatch(
+                    self.pipe(&PF_COL_A, &[col_min() as i64, col_fast() as i64]),
+                    &args,
+                    [64 * 256, nt, 1],
+                    [256, 1, 1],
+                )?;
+            } else {
+                enc.dispatch(
+                    self.pipe(&PF_COL_B, &[col_min() as i64, col_fast() as i64]),
+                    &args,
+                    [32 * 256, nt, 1],
+                    [256, 1, 1],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// (tile rows, worst-case tile count of a chunk of `s` rows = grid) of the routed experts (kPfMoeTiles clears the
@@ -589,15 +675,113 @@ impl Prefill {
         self.pipes.get(&n).unwrap_or_else(|| panic!("prefill pipeline {n} not built"))
     }
 
-    /// y[m, n] = x[m, k] W^T (INT8 g128) with the row count read from `prm` (one i32).
+    /// Compiles the trellis projections' kernels (dequantization of each shape, fp16 GEMMs) and allocates their fp16
+    /// scratch (the largest projection). Idempotent.
+    pub fn enable_c8(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.c8.is_some() {
+            return Ok(());
+        }
+        let mut insts = Vec::new();
+        for &(k, n) in &Q8_SHAPES {
+            // the fused pairs (qkv + z, shared gate + up) split at their first tensor's rows
+            for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
+                insts.push(PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64]));
+            }
+            insts.push(self.gemm.instance_f16(k, n));
+            for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
+                if c8_nax_fits(k, n, n0) {
+                    // a pair rotates once (shared signs, x' row stride K) or per tensor (stride 2 K)
+                    for nt in 1..=1 + (n0 < n) as usize {
+                        insts.push(PF_C8_ROT.instance(&[k as i64, nt as i64]));
+                        for part in [n0, n - n0].into_iter().filter(|&p| p > 0) {
+                            insts.push(PF_C8_NAX.instance(&c8_nax_targs(k, part, n, nt * k)));
+                        }
+                    }
+                }
+            }
+            for (sn, ks) in [(1, 4), (2, 2)] {
+                insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        insts.retain(|i| !self.pipes.contains_key(&i.host_name) && seen.insert(i.host_name.clone()));
+        let pipes = build(gpu, &insts)?;
+        self.pipes.extend(insts.into_iter().map(|i| i.host_name).zip(pipes));
+        // the fp16 copy of the largest projection (x' of a chunk runs natively only when it fits too)
+        let max = Q8_SHAPES.iter().map(|&(k, n)| k * n * 2).max().unwrap();
+        self.c8 = Some(gpu.buffer(max)?);
+        self.c8_route = C8Route::from_env();
+        Ok(())
+    }
+
+    /// y = x W^T of a trellis projection (route [`C8Route`]): natively x' of the rows (kPfC8Rot into the scratch)
+    /// and kC8Nax per tensor, or its fp16 copy (kC8Deq into the scratch) and the fp16 GEMM of [`Self::linear_f16`]'s
+    /// choice; between barriers (the scratch is free once the barrier before it passed). `prm_m`: the row count (one
+    /// i32) for the GEMM.
+    fn linear_c8(&self, enc: &dyn Enc, s: usize, prm_m: Arg, x: Arg, w: QW, y: Arg) -> Result<()> {
+        let scratch = self.c8.as_ref().expect("Prefill::enable_c8");
+        let n0 = w.c8.unwrap();
+        enc.barrier();
+        // rotations of the chunk's rows: 1 for one tensor or a pair with shared signs, else 2
+        let nt = if n0 < w.n && !w.one_x { 2 } else { 1 };
+        let native = c8_nax_fits(w.k, w.n, n0)
+            && s * nt * w.k * 2 <= scratch.len()
+            && match self.c8_route {
+                C8Route::Deq => false,
+                C8Route::Nax => true,
+                C8Route::Auto => s * nt < w.n,
+            };
+        if native {
+            // x' of the rows (once, or per tensor of a pair) into the scratch, then one NAX GEMM per tensor
+            let xr = Arg::from(scratch);
+            let p = self.pipe(&PF_C8_ROT, &[w.k as i64, nt as i64]);
+            enc.dispatch(p, &[x, w.w[2], prm_m, xr], [nt * 256, s, 1], [256, 1, 1])?;
+            enc.barrier();
+            let mut r0 = 0;
+            for (t, part) in [n0, w.n - n0].into_iter().filter(|&p| p > 0).enumerate() {
+                let p = self.pipe(&PF_C8_NAX, &c8_nax_targs(w.k, part, w.n, nt * w.k));
+                // rows4 words of rows r0.. (r0 % 4 == 0): r0 K bytes on; scales r0 4 bytes on
+                let wa = Arg { buf: w.w[0].buf, offset: w.w[0].offset + r0 * w.k };
+                let sa = Arg { buf: w.w[1].buf, offset: w.w[1].offset + r0 * 4 };
+                let xa = Arg { buf: scratch, offset: (t % nt) * w.k * 2 };
+                let ya = Arg { buf: y.buf, offset: y.offset + r0 * 2 };
+                let [bm, bn, nsg] = C8_NAX;
+                let tg = 32 * nsg;
+                enc.dispatch(p, &[xa, wa, sa, prm_m, ya], [(part / bn) * tg, s.div_ceil(bm), 1], [tg, 1, 1])?;
+                r0 += part;
+            }
+            return Ok(());
+        }
+        let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64]);
+        enc.dispatch(p, &[w.w[0], w.w[1], w.w[2], Arg::from(scratch)], [w.n * 256, 1, 1], [256, 1, 1])?;
+        enc.barrier();
+        let ws = Arg::from(scratch);
+        if w.n <= 64 || s <= 64 {
+            let (sn, ks) = thin_split(s);
+            let p = self.pipe(&PF_THIN_GEMM, &[w.k as i64, w.n as i64, sn as i64, ks as i64]);
+            let tiles = s.div_ceil(32) * w.n.div_ceil(32 * sn);
+            let t = 32 * sn * ks;
+            return enc.dispatch(p, &[x, ws, prm_m, y], [tiles * t, 1, 1], [t, 1, 1]);
+        }
+        let p = self.pipe(&PF_F16_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
+        f16_gemm(enc, p, self.gemm, s, w.n, x, ws, prm_m, y)
+    }
+
+    /// y[m, n] = x[m, k] W^T (INT8 g128 or trellis) with the row count read from `prm` (one i32), for the shapes of
+    /// Q8_SHAPES.
     pub fn linear_q8_rows(&self, enc: &dyn Enc, m: usize, prm_m: Arg, x: Arg, w: QW, y: Arg) -> Result<()> {
-        assert!(Q8_SHAPES.contains(&(w.k, w.n)), "no q8 GEMM for {}x{}", w.k, w.n);
+        if w.c8.is_some() {
+            return self.linear_c8(enc, m, prm_m, x, w, y);
+        }
         let p = self.pipe(&PF_Q8_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
         q8_gemm(enc, p, self.gemm, m, w.n, x, w.w, prm_m, y)
     }
 
     /// y[s, n] = x[s, k] W^T (INT8 g128).
     pub fn linear_q8(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, x: Arg, w: QW, y: Arg) -> Result<()> {
+        if w.c8.is_some() {
+            return self.linear_c8(enc, s, prm(c, slot::S), x, w, y);
+        }
         assert!(Q8_SHAPES.contains(&(w.k, w.n)), "no q8 GEMM for {}x{}", w.k, w.n);
         let p = self.pipe(&PF_Q8_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
         q8_gemm(enc, p, self.gemm, s, w.n, x, w.w, prm(c, slot::S), y)
@@ -606,15 +790,51 @@ impl Prefill {
     /// y[s, n] = x[s, k] W^T (fp16 W), with MLX's kernel choice: thin for N <= 64 or M <= 64, else the regular GEMM.
     pub fn linear_f16(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, x: Arg, w: FW, y: Arg) -> Result<()> {
         if w.n <= 64 || s <= 64 {
-            let (sn, ks) = thin_split(s);
-            let p = self.pipe(&PF_THIN_GEMM, &[w.k as i64, w.n as i64, sn as i64, ks as i64]);
-            let tiles = s.div_ceil(32) * w.n.div_ceil(32 * sn);
-            let t = 32 * sn * ks;
-            return enc.dispatch(p, &[x, w.w, prm(c, slot::S), y], [tiles * t, 1, 1], [t, 1, 1]);
+            return self.linear_f16_thin(enc, s, prm(c, slot::S), x, w, y);
         }
         assert!(F16_SHAPES.contains(&(w.k, w.n)), "no fp16 GEMM for {}x{}", w.k, w.n);
         let p = self.pipe(&PF_F16_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
         f16_gemm(enc, p, self.gemm, s, w.n, x, w.w, prm(c, slot::S), y)
+    }
+
+    /// y[m, n] = x[m, k] W^T (fp16 W) through the thin NAX kernel, the row count read from `prm_m` (one i32).
+    pub fn linear_f16_thin(&self, enc: &dyn Enc, m: usize, prm_m: Arg, x: Arg, w: FW, y: Arg) -> Result<()> {
+        let (sn, ks) = thin_split(m);
+        let p = self.pipe(&PF_THIN_GEMM, &[w.k as i64, w.n as i64, sn as i64, ks as i64]);
+        let tiles = m.div_ceil(32) * w.n.div_ceil(32 * sn);
+        let t = 32 * sn * ks;
+        enc.dispatch(p, &[x, w.w, prm_m, y], [tiles * t, 1, 1], [t, 1, 1])
+    }
+
+    /// a[m, i] = silu(gu[m, i]) * gu[m, I + i] for rows 0..m (I = `i`: the shared expert's or an FP16 expert's).
+    pub fn swiglu_rows(&self, enc: &dyn Enc, m: usize, i: usize, gu: Arg, a: Arg) -> Result<()> {
+        enc.dispatch(self.pipe(&PF_SWIGLU, &[i as i64]), &[gu, a], [i, m, 1], [256, 1, 1])
+    }
+
+    /// The hyper-connection's up-projection input of rows 0..m: a = silu(dn / NS) (kPfHyperAct).
+    pub fn hyper_act_rows(&self, enc: &dyn Enc, m: usize, dn: Arg, a: Arg) -> Result<()> {
+        enc.dispatch(self.pipe(&PF_HYPER_ACT, &[HL as i64, NS as i64]), &[dn, a], [HL, m, 1], [HL, 1, 1])
+    }
+
+    /// The hyper-connection's mix of rows 0..m (kPfHyperMix): mixed from up and hn; `bi_inj`: (bi, inj) with an
+    /// inject weight.
+    pub fn hyper_mix_rows(
+        &self,
+        enc: &dyn Enc,
+        m: usize,
+        up: Arg,
+        hn: Arg,
+        mixed: Arg,
+        bi_inj: Option<(Arg, Arg)>,
+    ) -> Result<()> {
+        let p = self.pipe(&PF_HYPER_MIX, &[H as i64, NS as i64, bi_inj.is_some() as i64]);
+        let (bi, inj) = bi_inj.unwrap_or((up, up));
+        enc.dispatch(p, &[up, hn, bi, mixed, inj], [H, m, 1], [256, 1, 1])
+    }
+
+    /// hx += y * inj for rows 0..m (kPfInject).
+    pub fn inject_rows(&self, enc: &dyn Enc, m: usize, y: Arg, inj: Arg, hx: Arg) -> Result<()> {
+        enc.dispatch(self.pipe(&PF_INJECT, &[H as i64, NS as i64]), &[y, inj, hx], [H, m, 1], [256, 1, 1])
     }
 
     /// y[r] = mat[r, :H] . vec for rows r < s (MLX gemv with the activations as the matrix: `mx::matmul(x, W^T)`, W
@@ -661,13 +881,12 @@ impl Prefill {
             self.linear_f16(enc, c, s, a(&c.hn), inj, a(&c.bi))?;
         }
         enc.barrier();
-        enc.dispatch(self.pipe(&PF_HYPER_ACT, &[HL as i64, NS as i64]), &[a(&c.dn), a(&c.wa)], [HL, s, 1], [HL, 1, 1])?;
+        self.hyper_act_rows(enc, s, a(&c.dn), a(&c.wa))?;
         enc.barrier();
         self.linear_q8(enc, c, s, a(&c.wa), h.up, a(&c.up))?;
         enc.barrier();
-        let comb = h.inject.is_some() as i64;
-        let p = self.pipe(&PF_HYPER_MIX, &[H as i64, NS as i64, comb]);
-        enc.dispatch(p, &[a(&c.up), a(&c.hn), a(&c.bi), out, a(&c.inj)], [H, s, 1], [256, 1, 1])?;
+        let bi_inj = h.inject.map(|_| (a(&c.bi), a(&c.inj)));
+        self.hyper_mix_rows(enc, s, a(&c.up), a(&c.hn), out, bi_inj)?;
         enc.barrier();
         Ok(())
     }
@@ -682,12 +901,7 @@ impl Prefill {
     }
 
     pub fn inject(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize) -> Result<()> {
-        enc.dispatch(
-            self.pipe(&PF_INJECT, &[H as i64, NS as i64]),
-            &[a(&c.y), a(&c.inj), a(&c.hx)],
-            [H, s, 1],
-            [256, 1, 1],
-        )?;
+        self.inject_rows(enc, s, a(&c.y), a(&c.inj), a(&c.hx))?;
         enc.barrier();
         Ok(())
     }
@@ -752,10 +966,9 @@ impl Prefill {
             [64, s, 1],
             [64, 1, 1],
         )?;
-        let sw = self.pipe(&PF_SWIGLU, &[SI as i64]);
-        enc.dispatch(sw, &[a(&c.sgu), a(&c.sa)], [SI, s, 1], [256, 1, 1])?;
+        self.swiglu_rows(enc, s, SI, a(&c.sgu), a(&c.sa))?;
         if m.special.is_some() {
-            enc.dispatch(self.pipe(&PF_SWIGLU, &[I as i64]), &[a(&c.spgu), a(&c.spa)], [I, s, 1], [256, 1, 1])?;
+            self.swiglu_rows(enc, s, I, a(&c.spgu), a(&c.spa))?;
         }
         enc.barrier();
         let (ts, _) = self.tile_cfg(s);

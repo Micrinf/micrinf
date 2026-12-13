@@ -30,6 +30,16 @@ pub struct BusView<'a> {
     pub rows: usize,
 }
 
+/// Target features of the rows of the base's last prefill / verify call, for a DFlash2 draft (src/dflash): fp16
+/// [rows][5 x 2048] at `buf` + `offset`; row r is position `pos0 + r`.
+#[derive(Clone, Copy)]
+pub struct Features<'a> {
+    pub buf: &'a Buffer,
+    pub offset: usize,
+    pub rows: usize,
+    pub pos0: usize,
+}
+
 /// What speculative decoding needs from the base decode engine.
 pub trait SpecBase {
     fn is_eos(&self, token: u32) -> bool;
@@ -48,6 +58,10 @@ pub trait SpecBase {
     fn commit(&mut self, ids: &[u32], keep: usize) -> Result<()>;
     /// Bus rows of the last prefill / verify call (None: mock without GPU state).
     fn bus(&self) -> Option<BusView<'_>>;
+    /// Captured target features of the last prefill / verify call's rows (None: not captured, e.g. MTP mode).
+    fn features(&self) -> Option<Features<'_>> {
+        None
+    }
     /// Optional fast path for K/V-only MTP rows of a prefill chunk (GEMMs instead of multi-row GEMVs): appends the
     /// MTP cache rows of bus rows 0..ids.len() (approximately: not bit-exact with [`MtpHead::step`]) and returns true,
     /// or returns false when not supported (the drafter then runs [`MtpHead::step`]).
@@ -69,6 +83,21 @@ pub trait Drafter<B: SpecBase + ?Sized> {
     fn offset(&self) -> usize;
     /// Drops cache rows >= `offset`.
     fn rewind(&mut self, offset: usize);
+    /// The drafts of one cycle: `first` (returned by the last [`Drafter::update`]) followed by up to `k - 1` more.
+    /// Default (MTP): chained steps from `first`, whose cache rows are dropped again. A block drafter returns (a
+    /// prefix of) the block its last update proposed.
+    fn drafts(&mut self, first: u32, k: usize) -> Result<Vec<u32>> {
+        let mut d = vec![first];
+        if k > 1 {
+            let off0 = self.offset();
+            for _ in 1..k {
+                let nd = self.chain(*d.last().unwrap())?;
+                d.push(nd);
+            }
+            self.rewind(off0);
+        }
+        Ok(d)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +133,12 @@ pub trait Policy<B: ?Sized> {
     /// Row `row` of the last verify pass (`greedy` = base's greedy token after it, `draft` = the draft that the next
     /// row consumed, None for the last row): `None` accepts the draft, `Some(t)` emits `t` and ends the cycle.
     fn row(&mut self, base: &B, row: usize, greedy: u32, draft: Option<u32>) -> Option<u32>;
+    /// Whether the generation ends after `emitted`'s last token although it is not EOS (a stop that plain decoding
+    /// would make right after that token, e.g. the loop stop): the cycle then commits and emits nothing after it.
+    /// Default: never.
+    fn ends(&mut self, _base: &B, _emitted: &[u32]) -> bool {
+        false
+    }
 }
 
 /// Greedy decoding: accept a draft iff it equals the base's greedy token.
@@ -216,16 +251,12 @@ pub fn cycle<B: SpecBase, D: Drafter<B>, P: Policy<B>>(
     }
     // no more drafts than tokens may still be emitted (the verify rows then stay inside the context budget)
     let k = k.min(max_emit);
-    // drafts: d1 from the last MTP pass, then chained MTP steps whose cache rows are dropped again
-    let mut d = vec![d1];
-    if k > 1 {
-        let off0 = drafter.offset();
-        for _ in 1..k {
-            let nd = drafter.chain(*d.last().unwrap())?;
-            d.push(nd);
-        }
-        drafter.rewind(off0);
+    // drafts: d1 from the last draft pass, then the rest (chained MTP steps, or the rest of a DFlash2 block)
+    let d = drafter.drafts(d1, k)?;
+    if d.is_empty() || d.len() > k || d[0] != d1 {
+        return Err(Error(format!("drafter returned {} drafts for k = {k}", d.len())));
     }
+    let k = d.len();
     let mut v = Vec::with_capacity(k + 1);
     v.push(cur);
     v.extend_from_slice(&d);
@@ -236,6 +267,7 @@ pub fn cycle<B: SpecBase, D: Drafter<B>, P: Policy<B>>(
     let mut emitted = Vec::with_capacity(k + 1);
     let mut accepted = 0;
     let mut stop = false;
+    let mut ended = false;
     for (i, &ti) in t.iter().enumerate() {
         let draft = d.get(i).copied();
         let tok = match policy.row(base, i, ti, draft) {
@@ -253,6 +285,10 @@ pub fn cycle<B: SpecBase, D: Drafter<B>, P: Policy<B>>(
         if base.is_eos(tok) || emitted.len() >= max_emit {
             break;
         }
+        if policy.ends(base, &emitted) {
+            ended = true;
+            break;
+        }
         if stop {
             break;
         }
@@ -267,7 +303,7 @@ pub fn cycle<B: SpecBase, D: Drafter<B>, P: Policy<B>>(
     }
     st.accept_hist[accepted.min(k)] += 1;
     let last = *emitted.last().unwrap();
-    let more = !base.is_eos(last) && emitted.len() < max_emit;
+    let more = !base.is_eos(last) && emitted.len() < max_emit && !ended;
     // MTP rows of the consumed positions: bus row i of the verify pass + the token that followed it
     let nd = drafter.update(base, &emitted, more)?;
     Ok(CycleOut { emitted, next_draft: if more { nd } else { None } })
@@ -362,6 +398,9 @@ impl<B: SpecBase + ?Sized, C: BorrowMut<MtpCache>> Drafter<B> for MtpDrafter<'_,
     fn update(&mut self, base: &B, next: &[u32], draft: bool) -> Result<Option<u32>> {
         let bus = base.bus().ok_or_else(|| Error("MtpDrafter: the base exposes no bus".into()))?;
         let rows = next.len();
+        if rows == 0 {
+            return Err(Error("MTP update over no rows".into()));
+        }
         if rows > bus.rows {
             return Err(Error(format!("MTP update over {rows} rows, base bus has {}", bus.rows)));
         }

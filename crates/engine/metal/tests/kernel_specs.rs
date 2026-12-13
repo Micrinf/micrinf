@@ -16,6 +16,8 @@ fn used() -> Vec<Instance> {
     vec![
         spec("kExpA").instance(&[("RP", i(4)), ("XDIV", i(8))], &[]),
         spec("kExpB").instance(&[("RB", i(4))], &[]),
+        spec("kExpAW").instance(&[("MW", i(2)), ("XDIV", i(8))], &[]),
+        spec("kExpBW").instance(&[("MW", i(2))], &[]),
         spec("kVExpA").instance(&[("RP", i(1))], &[]),
         spec("kVExpB").instance(&[("RB", i(1))], &[]),
         spec("kRouterTopK").instance(&[("E", i(256)), ("K", i(8)), ("OutT", t(F16))], &[]),
@@ -27,6 +29,50 @@ fn used() -> Vec<Instance> {
 fn others() -> Vec<Instance> {
     vec![
         spec("kQmv").instance(&[("K", i(2048)), ("N", i(12288)), ("BITS", i(8))], &[]),
+        spec("kA1Q8").instance(
+            &[
+                ("K", i(2048)),
+                ("N", i(12288)),
+                ("XM", i(0)),
+                ("EPI", i(1)),
+                ("MB", i(2)),
+                ("SPLIT", i(1)),
+                ("ORD", i(1)),
+                ("W16", b(false)),
+            ],
+            &[],
+        ),
+        spec("kA1Q8").instance(
+            &[
+                ("K", i(2048)),
+                ("N", i(1024)),
+                ("XM", i(0)),
+                ("EPI", i(0)),
+                ("MB", i(4)),
+                ("SPLIT", i(1)),
+                ("ORD", i(1)),
+                ("W16", b(true)),
+            ],
+            &[],
+        ),
+        spec("kA1Q8A").instance(
+            &[("K", i(4096)), ("N", i(2048)), ("XM", i(1)), ("EPI", i(1)), ("NR", i(2)), ("W16", b(false))],
+            &[],
+        ),
+        spec("kA1Q8A").instance(
+            &[("K", i(2048)), ("N", i(640)), ("XM", i(0)), ("EPI", i(0)), ("NR", i(1)), ("W16", b(true))],
+            &[],
+        ),
+        spec("kA1HDown").instance(
+            &[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8)), ("HNF", b(true)), ("MB", i(1)), ("ORD", i(1))],
+            &[],
+        ),
+        spec("kA1HDownA").instance(&[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8))], &[]),
+        spec("kA1HUp")
+            .instance(&[("K", i(256)), ("H", i(2048)), ("COMB", b(true)), ("HNF", b(true)), ("MB", i(2))], &[]),
+        spec("kVHnRows").instance(&[("K", i(8192))], &[]),
+        spec("kDfLm4N").instance(&[("K", i(2048)), ("N", i(148104)), ("MB", i(2)), ("ORD", i(1))], &[]),
+        spec("kDfLm4A").instance(&[("K", i(2048)), ("N", i(148104))], &[]),
         spec("kQmvInject").instance(&[("K", i(4096)), ("N", i(2048)), ("NS", i(4))], &[]),
         spec("kQmvHyperUp").instance(&[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true))], &[]),
         spec("kQmvHyperDown").instance(&[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8))], &[]),
@@ -40,6 +86,7 @@ fn others() -> Vec<Instance> {
                 ("SN", i(32)),
                 ("TM", i(4)),
                 ("TN", i(4)),
+                ("RZ", b(true)),
             ],
             &[],
         ),
@@ -55,10 +102,11 @@ fn others() -> Vec<Instance> {
                 ("TM", i(4)),
                 ("TN", i(4)),
                 ("GATE", b(false)),
+                ("RZ", b(true)),
             ],
             &[],
         ),
-        spec("kDot").instance(&[("K", i(2048)), ("OUT_SIG", b(true))], &[]),
+        spec("kDot").instance(&[("K", i(2048)), ("OUT_SIG", b(true)), ("YS", i(8))], &[]),
         spec("kRms").instance(&[("AXIS", i(2048)), ("XS", i(2048)), ("YS", i(2048)), ("WR", i(4))], &[]),
         spec("kAttnPrep").instance(
             &[
@@ -114,10 +162,20 @@ fn others() -> Vec<Instance> {
             ],
             &[],
         ),
-        spec("kHadamardSin").instance(&[], &[]),
+        spec("kHadamardSin").instance(&[("RZ", b(true))], &[]),
         // merged passes of 3-4 rows (not built at load; tests/trellis_experts.rs)
         spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
         spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
+        spec("kVExpAG").instance(&[("RP", i(1)), ("R", i(8))], &[]),
+        spec("kVHad").instance(&[], &[]),
+        spec("kVExpBG").instance(&[("RB", i(1)), ("R", i(8))], &[]),
+        // expert tiles of verify passes
+        spec("kXGroup").instance(&[("R", i(16)), ("SMIN", i(5)), ("CAP", i(16))], &[]),
+        spec("kXGather").instance(&[("W", i(2048)), ("DIV", i(8))], &[]),
+        spec("kXColA").instance(&[("RP", i(1))], &[]),
+        spec("kXColB").instance(&[("RB", i(1))], &[]),
+        spec("kXCanA").instance(&[], &[]),
+        spec("kXCanB").instance(&[], &[]),
         spec("kIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64)), ("LP", i(4))], &[]),
         spec("kIdxQ").instance(&[("ID", i(128)), ("RD", i(64))], &[]),
         spec("kIdxScore").instance(&[("ID", i(128)), ("IH", i(4)), ("LP", i(6))], &[]),
@@ -136,7 +194,33 @@ fn others() -> Vec<Instance> {
         spec("kQuant4").instance(&[], &[]),
         spec("kPageMap").instance(&[("P", i(64)), ("SR", i(256))], &[]),
         spec("kIdxScoreRes").instance(&[("ID", i(128)), ("IH", i(4)), ("P", i(16))], &[]),
+        // trellis dense tensors (src/c8.rs, kernels/c8.metal)
+        spec("kC8Mv").instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("XF", 0), ("RP", 4), ("FA", 1)]), &[]),
+        spec("kC8MvInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("RP", 2), ("FA", 1)]), &[]),
+        spec("kC8HyperDown").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("FA", 1)]), &[]),
+        spec("kC8HyperZ").instance(&[], &[]),
+        spec("kC8HyperDownZ").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("FA", 1)]), &[]),
+        spec("kC8HyperUp").instance(
+            &[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true)), ("RP", i(1)), ("FA", i(1))],
+            &[],
+        ),
+        spec("kC8Rot").instance(&ia(&[("K", 8192), ("NT", 1), ("XF", 2)]), &[]),
+        spec("kC8MvN").instance(
+            &ia(&[("K", 2048), ("N", 148104), ("N0", 148104), ("R", 2), ("RP", 4), ("CK", 1), ("FA", 1)]),
+            &[],
+        ),
+        spec("kC8MvNInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("R", 3), ("RP", 2), ("FA", 1)]), &[]),
+        spec("kC8HyperMix").instance(&[("H", i(2048)), ("NS", i(4)), ("COMB", b(false))], &[]),
+        spec("kC8Rows").instance(&ia(&[("K", 2048), ("M", 73 * 64), ("FA", 1)]), &[]),
+        spec("kC8RowsM")
+            .instance(&ia(&[("K", 2048), ("M", 2 * 73 * 64), ("MPR", 73 * 64), ("XS", 2048), ("FA", 1)]), &[]),
+        spec("kC8Can").instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("CK", 0), ("EPI", 0), ("NS", 4)]), &[]),
     ]
+}
+
+/// integer template arguments
+fn ia(v: &[(&'static str, i64)]) -> Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> {
+    v.iter().map(|&(n, x)| (n, i(x))).collect()
 }
 
 #[test]

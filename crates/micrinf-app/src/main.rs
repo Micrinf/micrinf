@@ -88,6 +88,9 @@ struct App {
     applied_files: Mutex<HashMap<String, apply::Applied>>,
     /// a newer release found by the update check and not dismissed (`micrinf update-check`'s answer)
     update: Mutex<Option<Value>>,
+    /// a server restart runs (`restart_server`); asked again meanwhile: one more after it
+    restarting: AtomicBool,
+    restart_again: AtomicBool,
 }
 
 impl App {
@@ -126,6 +129,9 @@ impl App {
         let mut model = st.get("model_id").and_then(|m| m.as_str()).unwrap_or("").to_string();
         if let Some(l) = daemon::model_label(st.get("model_dir").and_then(|m| m.as_str())) {
             model = format!("{model} {l}"); // which model is loaded: qwen4-35b-a3b 3.8-bit / 4-bit
+        }
+        if let Some(m) = daemon::mode_label(&st) {
+            model = format!("{model} · {m}"); // korean / global, for a model with both
         }
         let fake = if st.get("engine").and_then(|e| e.as_str()) == Some("fake") { " (fake engine)" } else { "" };
         let gbs = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
@@ -245,7 +251,7 @@ impl App {
                         std::thread::sleep(Duration::from_millis(400));
                     }
                 });
-                let r = daemon::start(&cli, &model, &settings::serve_args(&set));
+                let r = daemon::start(&cli, &model, &settings::serve_args(&set, &model));
                 done.store(true, Ordering::SeqCst);
                 let _ = watcher.join(); // no stale "starting" after the result
                 if let Err(e) = r {
@@ -300,6 +306,8 @@ impl App {
                             let own = self.active.lock().unwrap().job_id();
                             let reqs = daemon::active_requests(&st, own, &mut rates, t0.elapsed().as_secs_f64());
                             st["active"] = json!(reqs);
+                            // this app's running request (the page's live figures read its entry)
+                            st["own_job"] = json!(own);
                             {
                                 let mut g = self.state.lock().unwrap();
                                 if g.applied.is_none() {
@@ -341,7 +349,7 @@ impl App {
             "init" => {
                 let s = settings::load();
                 let levels = json!({"notice": chat::NOTICE_AT, "compact": chat::COMPACT_AT});
-                self.emit(json!({"ev": "settings", "effort": s.effort, "settings": s, "levels": levels}));
+                self.emit(json!({"ev": "settings", "effort": s.chat_effort(), "settings": s, "levels": levels}));
                 let may_start = !self.menubar_only.load(Ordering::SeqCst);
                 let update = self.update.lock().unwrap().clone();
                 self.emit(json!({"ev": "update", "update": update}));
@@ -350,8 +358,7 @@ impl App {
             "get_settings" => self.send_settings(),
             "estimate" => {
                 if let Ok(s) = serde_json::from_value::<Settings>(v["settings"].clone()) {
-                    let model =
-                        s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
+                    let model = current_model(&s);
                     let custom = v["custom"].as_str().unwrap_or("").to_string();
                     std::thread::spawn(move || {
                         let plan = me.context_plan(&s, model.as_deref(), &custom);
@@ -372,13 +379,24 @@ impl App {
                 }
             }
             "save_settings" => self.save_settings(&v),
-            "restart_server" => {
-                std::thread::spawn(move || {
-                    me.stop_server();
-                    me.state.lock().unwrap().applied = None;
-                    me.connect(true);
-                });
+            // the chat's effort and thinking display, remembered for the next chat and start
+            "set_effort" => {
+                if let Some(e) = v["effort"].as_str().filter(|e| settings::EFFORTS.contains(e)) {
+                    settings::update(|s| s.last_effort = e.to_string());
+                }
             }
+            "set_thinking_view" => {
+                if let Some(m) = v["view"].as_str().filter(|m| settings::THINKING_VIEWS.contains(m)) {
+                    settings::update(|s| s.thinking_view = m.to_string());
+                }
+            }
+            // the display language (Settings, top right): applies at once, no Save needed
+            "set_ui_lang" => {
+                if let Some(l) = v["lang"].as_str().filter(|l| settings::UI_LANGS.contains(l)) {
+                    settings::update(|s| s.ui_lang = l.to_string());
+                }
+            }
+            "restart_server" => me.restart_server(),
             "pick_folder" => {
                 let field = v["field"].as_str().unwrap_or("").to_string();
                 let prompt = v["prompt"].as_str().unwrap_or("Choose a folder").to_string();
@@ -400,6 +418,9 @@ impl App {
                 }
             }
             "select_model" => self.select_model(v["repo"].as_str().unwrap_or(""), v["restart"].as_bool() == Some(true)),
+            "set_lang_mode" => {
+                self.set_lang_mode(v["mode"].as_str().unwrap_or(""), v["restart"].as_bool() == Some(true))
+            }
             "cancel_download" => {
                 if let Some(c) = self.download.lock().unwrap().as_mut() {
                     let _ = c.kill();
@@ -461,10 +482,10 @@ impl App {
             "pick_model" => {
                 std::thread::spawn(move || {
                     if let Some(dir) = daemon::choose_folder(&format!(
-                        "Choose the Micrinf model folder ({})",
+                        "Choose the Micrinf models folder, or a model folder ({})",
                         daemon::MODELS[0].name()
                     )) {
-                        settings::update(|s| s.model_dir = Some(dir.display().to_string()));
+                        settings::update(|s| adopt_folder(s, &dir));
                         me.connect(true);
                     }
                 });
@@ -658,8 +679,8 @@ impl App {
             }
         }
         let s = settings::load();
-        let model = s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
-        let files = settings::Files::read(model.as_deref());
+        let model = current_model(&s);
+        let files = settings::Files::for_settings(&s, model.as_deref());
         if let Some((message, fits)) =
             settings::context_refusal_tier(n, &s.kv_cache, &files, settings::working_set(), s.kv_tier)
         {
@@ -671,6 +692,27 @@ impl App {
         drop(st);
         let kind = if server.is_some() { "restart" } else { "saved" };
         emit(json!({"ok": false, "kind": kind, "can_restart": can, "started_by_app": ours}));
+    }
+
+    /// Stops the server (the page shows "stopping" meanwhile) and connects again, starting it with the saved
+    /// settings. One restart at a time: one asked for while another runs follows it (with the settings saved by then).
+    fn restart_server(self: &Arc<Self>) {
+        if self.restarting.swap(true, Ordering::SeqCst) {
+            self.restart_again.store(true, Ordering::SeqCst);
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || loop {
+            me.restart_again.store(false, Ordering::SeqCst);
+            me.conn("stopping", json!({}));
+            me.stop_server();
+            me.state.lock().unwrap().applied = None;
+            me.connect(true);
+            me.restarting.store(false, Ordering::SeqCst);
+            if !me.restart_again.load(Ordering::SeqCst) || me.restarting.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        });
     }
 
     fn stop_server(&self) {
@@ -715,7 +757,7 @@ impl App {
         if let (Some(p), None) = (server_port, settings::explicit_port()) {
             s.port = p;
         }
-        let model = s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
+        let model = current_model(&s);
         let snippets = self.snippets(); // before taking the state lock (snippets() takes it too)
         let plan = local_context_plan(&s, model.as_deref(), None);
         let st = self.state.lock().unwrap();
@@ -724,7 +766,14 @@ impl App {
             "ev": "settings_data",
             "settings": s,
             "model_dir_effective": model,
+            "models_dir_effective": settings::models_dir(&s),
+            "models_dir_default": micrinf_models::default_models_dir(),
+            // the speculative decoding a server started now gets (auto: DFlash2 when the model has a draft)
+            "has_draft": model.as_deref().and_then(micrinf_models::draft_in).is_some(),
+            "spec_effective": settings::effective_speculate(&s, model.as_deref()),
             "models": daemon::model_choices(model.as_deref()),
+            // the language modes the model in use offers (korean; global too with both output heads)
+            "model_modes": model.as_deref().map(|m| micrinf_models::modes_in(m).iter().map(|x| x.as_str()).collect::<Vec<_>>()),
             "estimate": settings::estimate(&s, model.as_deref()),
             "plan": plan,
             "restart_fields": settings::RESTART_FIELDS,
@@ -785,28 +834,53 @@ impl App {
     }
 
     /// Settings > Model: use a downloaded model (saved in the settings; `restart`: restart the running server with it,
-    /// after the page asked).
+    /// after the page asked). `repo`: a published model, or "dir:<path>" for another model folder of the table.
     fn select_model(self: &Arc<Self>, repo: &str, restart: bool) {
-        let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
-        // where it is: the folder in use when it is this model (e.g. one picked by hand), else ~/.micrinf/models
-        let current =
-            settings::load().model_dir.filter(|d| !d.is_empty()).map(PathBuf::from).or_else(daemon::model_dir);
-        let dir =
-            current.filter(|c| daemon::known_model(c).is_some_and(|k| k.repo == m.repo)).unwrap_or_else(|| m.dir());
+        let (dir, label) = match repo.strip_prefix("dir:") {
+            Some(p) => {
+                let d = PathBuf::from(p);
+                let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                (d, name)
+            }
+            None => {
+                let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
+                // where it is: the folder in use when it is this model (e.g. one picked by hand), else the models
+                // folder
+                let current = current_model(&settings::load());
+                let dir = current
+                    .filter(|c| daemon::known_model(c).is_some_and(|k| k.repo == m.repo))
+                    .unwrap_or_else(|| m.dir());
+                (dir, m.label.to_string())
+            }
+        };
         if !daemon::has_model(&dir) {
-            return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["", format!("{} is not downloaded", m.label)]]}));
+            return self.emit(
+                json!({"ev": "settings_saved", "ok": false, "errors": [["", format!("{label} is not downloaded")]]}),
+            );
         }
         settings::update(|s| s.model_dir = Some(dir.display().to_string()));
         if restart {
-            let me = self.clone();
-            std::thread::spawn(move || {
-                me.stop_server();
-                me.state.lock().unwrap().applied = None;
-                me.connect(true);
-            });
+            self.restart_server();
         } else {
-            self.emit(json!({"ev": "model_selected", "model_dir": dir, "label": m.label,
+            self.emit(json!({"ev": "model_selected", "model_dir": dir, "label": label,
+                             "has_draft": micrinf_models::draft_in(&dir).is_some(),
                              "models": daemon::model_choices(Some(&dir))}));
+        }
+    }
+
+    /// The language mode (Settings, the model table): saved; `restart`: restart the running server with it, after the
+    /// page asked (the conversation stays).
+    fn set_lang_mode(self: &Arc<Self>, mode: &str, restart: bool) {
+        if !settings::LANG_MODES.contains(&mode) {
+            return;
+        }
+        settings::update(|s| s.lang_mode = mode.to_string());
+        let model = current_model(&settings::load());
+        self.emit(
+            json!({"ev": "lang_mode_saved", "lang_mode": mode, "models": daemon::model_choices(model.as_deref())}),
+        );
+        if restart {
+            self.restart_server();
         }
     }
 
@@ -966,9 +1040,22 @@ impl App {
                 ),
             };
         s.model_dir = s.model_dir.filter(|d| !d.trim().is_empty());
+        s.models_dir = s.models_dir.map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty());
+        // the chat's last effort is kept (the form's copy may be older), unless the default changes: then it is the
+        // new default
+        let prev = settings::load();
+        s.last_effort = if s.effort != prev.effort { s.effort.clone() } else { prev.last_effort.clone() };
+        // the display language is set on its own (`set_ui_lang`, at once): the form's copy may be older
+        s.ui_lang = prev.ui_lang.clone();
         let errors = settings::validate(&s);
         if !errors.is_empty() {
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": errors}));
+        }
+        // another models folder: the model of the same name there, else one installed there, else none yet (the next
+        // start offers a download into it)
+        let models = settings::models_dir(&s);
+        if models != settings::models_dir(&prev) {
+            s.model_dir = settings::model_in(&models, current_model(&s).as_deref()).map(|d| d.display().to_string());
         }
         if let Err(e) = settings::save(&s) {
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["", format!("cannot write {}: {e}", settings::path().display())]]}));
@@ -985,6 +1072,24 @@ impl App {
     }
 }
 
+/// The model the server starts with: the settings' choice, else `$MICRINF_MODEL` / an installed model (micrinf-models
+/// `start_dir`).
+fn current_model(s: &Settings) -> Option<PathBuf> {
+    s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir)
+}
+
+/// "Choose existing folder…": a model folder (its parent becomes the models folder) or a models folder (the model
+/// in it, as [`settings::model_in`]).
+fn adopt_folder(s: &mut Settings, dir: &std::path::Path) {
+    if daemon::has_model(dir) {
+        s.models_dir = dir.parent().map(|p| p.display().to_string());
+        s.model_dir = Some(dir.display().to_string());
+    } else {
+        s.models_dir = Some(dir.display().to_string());
+        s.model_dir = settings::model_in(dir, None).map(|d| d.display().to_string());
+    }
+}
+
 /// The first-run panel: the model choice (sizes, free space, what is already there to resume) and the model offered
 /// first (the recommended one, or a remembered one whose download is to resume). Nothing downloads before a click.
 fn setup_info() -> Value {
@@ -998,7 +1103,7 @@ fn local_context_plan(s: &Settings, model: Option<&std::path::Path>, custom: Opt
     settings::context_plan_tier(
         &s.kv_cache,
         s.max_concurrency,
-        &settings::Files::read(model),
+        &settings::Files::for_settings(s, model),
         settings::Mac::this(),
         custom,
         s.kv_tier,
@@ -1011,6 +1116,8 @@ fn applied_from_status(server: &Server, st: &Value) -> Applied {
         model_dir: st.get("model_dir").and_then(|m| m.as_str()).map(String::from),
         max_context: st.get("max_context").and_then(|m| m.as_u64()).map(|m| m as usize),
         kv_cache: st.get("kv_cache").and_then(|m| m.as_str()).map(String::from),
+        lang_mode: st.get("lang_mode").and_then(|m| m.as_str()).map(String::from),
+        speculate: st.get("speculate").and_then(|m| m.as_str()).map(String::from),
         port: http::host_port(&server.url).ok().map(|(_, p)| p),
         api_key: Some(server.api_key.clone().unwrap_or_default()),
         max_concurrency: daemon::concurrency(st),
@@ -1071,6 +1178,8 @@ fn main() {
         menubar_only: AtomicBool::new(menubar_only),
         applied_files: Mutex::new(HashMap::new()),
         update: Mutex::new(None),
+        restarting: AtomicBool::new(false),
+        restart_again: AtomicBool::new(false),
     });
     let window = WindowBuilder::new()
         .with_title("Micrinf")

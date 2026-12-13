@@ -4,26 +4,28 @@
 //!
 //! State: one GPU buffer of u32 words, written by the host between steps (the GPU is idle then):
 //!
-//! | words      | content                                                                                     |
-//! |------------|---------------------------------------------------------------------------------------------|
-//! | 0          | `P` (f32 bits); 0 = off: the kernels are then exactly the unpenalized ones                  |
-//! | 1 .. 8     | verify drafts: vocabulary-A index of the input of verify row 1 + e (u32::MAX = none)        |
-//! | 8 ..       | bitmap over vocabulary A (V bits = W = ceil(V / 32) words): tokens generated in this response |
-//! | 8 + W      | allowed-token mask on (constrained decoding, [`Engine::mask_set`]); 0 = off                 |
-//! | 9 + W ..   | bitmap over vocabulary A (W words): the tokens allowed at the next step                     |
-//! | 9 + 2W     | script-switch penalty `B` (f32 bits); 0 = off                                               |
-//! | 10 + 2W .. | 8 row flags: row m penalizes the Latin-initial tokens (engine/script.rs)                    |
-//! | 18 + 2W .. | bitmap over vocabulary A (W words): the Latin-initial tokens (static, from the tokenizer)    |
-//! | 18 + 3W    | banned tokens on ([`Engine::ban_set`]); 0 = off                                             |
-//! | 19 + 3W    | the once token: vocabulary-A index (u32::MAX = none)                                        |
-//! | 20 + 3W .. | 8 row flags: row m also bans the once token                                                 |
-//! | 28 + 3W .. | bitmap over vocabulary A (W words): the tokens banned in this response                      |
-//! | 28 + 4W    | DRY penalty on ([`Engine::repeat_reset`]); 0 = off                                          |
-//! | 29 + 4W .. | 8 row counts: DRY entries of row m (at most 16)                                             |
-//! | 37 + 4W .. | 8 rows x 16 entries (vocabulary-A index, amount as f32 bits): subtracted in row m (repeat.rs) |
+//! | words       | content                                                                                    |
+//! |-------------|--------------------------------------------------------------------------------------------|
+//! | 0           | `P` (f32 bits); 0 = off: the kernels are then exactly the unpenalized ones                 |
+//! | 1 .. 16     | verify drafts: vocabulary-A index of the input of verify row 1 + e (u32::MAX = none)       |
+//! | 16 ..       | bitmap over vocabulary A (V bits = W = ceil(V / 32) words): tokens generated in this response |
+//! | 16 + W      | allowed-token mask on (constrained decoding, [`Engine::mask_set`]); 0 = off                |
+//! | 17 + W ..   | bitmap over vocabulary A (W words): the tokens allowed at the next step                    |
+//! | 17 + 2W     | script-switch penalty `B` (f32 bits); 0 = off                                              |
+//! | 18 + 2W ..  | 16 row flags: row m penalizes the Latin-initial tokens (engine/script.rs)                  |
+//! | 34 + 2W ..  | bitmap over vocabulary A (W words): the Latin-initial tokens (static, from the tokenizer)   |
+//! | 34 + 3W     | banned tokens on ([`Engine::ban_set`]); 0 = off                                            |
+//! | 35 + 3W     | the once token: vocabulary-A index (u32::MAX = none)                                       |
+//! | 36 + 3W ..  | 16 row flags: row m also bans the once token                                               |
+//! | 52 + 3W ..  | bitmap over vocabulary A (W words): the tokens banned in this response                     |
+//! | 52 + 4W     | DRY penalty on ([`Engine::repeat_reset`]); 0 = off                                         |
+//! | 53 + 4W ..  | 16 row counts: DRY entries of row m (at most 16)                                           |
+//! | 69 + 4W ..  | 16 rows x 16 entries (vocabulary-A index, amount as f32 bits): subtracted in row m (repeat.rs) |
+//! | 581 + 4W .. | 16 row path masks: row m penalizes the drafts e (words 1 + e) whose bit e is set           |
 //!
-//! Row m of a pass sees the bitmap plus drafts 1..=m (a decode step is row 0: the bitmap only). The bitmap holds the
-//! emitted tokens only, so rejected drafts are never recorded.
+//! Row m of a chain pass sees the bitmap plus drafts 1..=m (a decode step is row 0: the bitmap only); a row of a tree
+//! pass (engine/tree.rs) the drafts on its path. The bitmap holds the emitted tokens only, so rejected drafts are never
+//! recorded.
 //!
 //! Where it applies (the two-stage lm_head, see `Engine::enc_lm` / `vlm`): `kPenTopk` ranks the 4-bit stage-1 scores
 //! after the penalty (approx - P for penalized entries), the exact INT8 rows are scattered over the candidates
@@ -61,11 +63,14 @@ use super::script::{latin_initial, Script};
 use super::*;
 
 /// words before the bitmap
-pub(crate) const HEAD: usize = 8;
+pub(crate) const HEAD: usize = 16;
 /// verify drafts that fit in the header
 pub(crate) const MAX_DRAFTS: usize = HEAD - 1;
-/// rows with a script-switch / once-token flag (rows past it: never penalized, never ban the once token)
-const FLAGS: usize = 8;
+/// rows with a script-switch / once-token flag, DRY entries and a path mask (rows past it: never penalized, never
+/// ban the once token); the kernels' FL. Verify passes stay within it: chains have at most MAX_DRAFTS + 1 rows, trees
+/// at most TREE_MAX_ROWS.
+const FLAGS: usize = 16;
+const _: () = assert!(crate::engine::TREE_MAX_ROWS <= FLAGS && crate::engine::VERIFY_BLOCK_ROWS <= FLAGS);
 
 pub(crate) struct Penalty {
     pub(crate) buf: Buffer,
@@ -101,7 +106,7 @@ impl Penalty {
         text: Option<TokenBytes>,
     ) -> Result<Penalty> {
         let words = vocab_map.len().div_ceil(32);
-        let mut init = vec![0u32; HEAD + 4 * words + 5 + 3 * FLAGS + 2 * FLAGS * MAX_ENTRIES];
+        let mut init = vec![0u32; HEAD + 4 * words + 5 + 4 * FLAGS + 2 * FLAGS * MAX_ENTRIES];
         init[1..HEAD].fill(u32::MAX);
         if let Some(tb) = &text {
             let lat = &mut init[HEAD + 2 * words + 2 + FLAGS..];
@@ -144,6 +149,38 @@ impl Penalty {
     /// word of the DRY flag (then the row counts and the row entries)
     fn dry_word(&self) -> usize {
         self.ban_word() + 2 + FLAGS + self.words
+    }
+
+    /// word of the row path masks (after the DRY entries)
+    fn mask_word(&self) -> usize {
+        self.dry_word() + 1 + FLAGS + 2 * MAX_ENTRIES * FLAGS
+    }
+
+    /// vocabulary-A index of `token` (u32::MAX: outside vocabulary A)
+    fn vidx(&self, token: u32) -> u32 {
+        match self.rev.get(token as usize) {
+            Some(&i) if i >= 0 => i as u32,
+            _ => u32::MAX,
+        }
+    }
+
+    /// DRY entries of row `m` of a pass when the row follows `drafts` (the response so far, then these).
+    fn set_dry_row(&self, m: usize, drafts: &[u32]) {
+        let Some(h) = self.history.as_ref().filter(|_| self.repeat.dry()) else { return };
+        let dw = self.dry_word();
+        let w = self.words();
+        let d: Vec<(u32, &[u8])> = drafts.iter().map(|&t| (t, self.bytes(t))).collect();
+        let list = h.penalties(&self.repeat, &d);
+        let e0 = dw + 1 + FLAGS + 2 * MAX_ENTRIES * m;
+        let mut n = 0;
+        for &(t, a) in &list {
+            if let Some(&i) = self.rev.get(t as usize).filter(|&&i| i >= 0) {
+                w[e0 + 2 * n] = i as u32;
+                w[e0 + 2 * n + 1] = a.to_bits();
+                n += 1;
+            }
+        }
+        w[dw + 1 + m] = n as u32;
     }
 
     /// DRY entries of a pass whose row m follows `drafts[..m]` (row 0: the response so far).
@@ -216,6 +253,21 @@ impl Penalty {
     }
 }
 
+/// See [`Engine::loop_probe`].
+pub struct LoopProbe {
+    history: History,
+    reps: u32,
+    text: Option<TokenBytes>,
+}
+
+impl LoopProbe {
+    /// Records `token` as emitted; true when the response now ends in a loop ([`Engine::looped`] after it).
+    pub fn push(&mut self, token: u32) -> bool {
+        self.history.push(token, bytes(&self.text, token));
+        self.history.looped(self.reps).is_some()
+    }
+}
+
 fn bytes(text: &Option<TokenBytes>, token: u32) -> &[u8] {
     text.as_ref().and_then(|t| t.0.get(token as usize)).map(|b| &b[..]).unwrap_or(&[])
 }
@@ -284,6 +336,14 @@ impl Engine {
         let w = pen.words();
         w[dw] = (on && r.dry()) as u32;
         w[dw + 1..dw + 1 + FLAGS].fill(0);
+    }
+
+    /// A copy of the loop stop's state ([`Engine::looped`]) that tokens can be pushed to ahead of the engine: a
+    /// speculative cycle stops emitting at the token plain decoding would stop at (None: loop stop off).
+    pub fn loop_probe(&self) -> Option<LoopProbe> {
+        let pen = &self.pen;
+        let h = pen.history.as_ref().filter(|_| pen.repeat.loop_stop > 0)?;
+        Some(LoopProbe { history: h.clone(), reps: pen.repeat.loop_stop, text: pen.text.clone() })
     }
 
     /// The loop stop: Some(description: the pattern's length and repeats, not its text, which is the user's) when the
@@ -364,14 +424,53 @@ impl Engine {
         pen.set_dry(drafts);
         let w = pen.words();
         w[1..HEAD].fill(u32::MAX);
+        let am = pen.mask_word();
+        for (m, x) in w[am..am + FLAGS].iter_mut().enumerate() {
+            *x = (1u32 << m.min(MAX_DRAFTS)) - 1;
+        }
         if !pen.on {
             return;
         }
         for (e, &d) in drafts.iter().take(MAX_DRAFTS).enumerate() {
-            w[1 + e] = match pen.rev.get(d as usize) {
-                Some(&i) if i >= 0 => i as u32,
-                _ => u32::MAX,
-            };
+            w[1 + e] = pen.vidx(d);
+        }
+    }
+
+    /// Tree verify pass (engine/tree.rs): `ids[r]` is the input of row r, `paths[m]` the rows >= 1 on row m's path
+    /// in order (its ancestors below the root, then m itself unless m is the root). Row m penalizes the inputs of
+    /// those rows, and its script-switch flag, once-token flag and DRY entries are the ones after their texts.
+    pub(crate) fn penalty_tree(&mut self, ids: &[u32], paths: &[Vec<usize>]) {
+        let pen = &self.pen;
+        let toks: Vec<Vec<u32>> = paths.iter().take(FLAGS).map(|p| p.iter().map(|&r| ids[r]).collect()).collect();
+        if let Some(s) = &pen.script {
+            let f0 = pen.script_word() + 1;
+            let w = pen.words();
+            for (m, t) in toks.iter().enumerate() {
+                w[f0 + m] = s.flag_after(t.iter().map(|&d| pen.bytes(d))) as u32;
+            }
+        }
+        if let Some(o) = pen.once {
+            let f0 = pen.ban_word() + 2;
+            let w = pen.words();
+            for (m, t) in toks.iter().enumerate() {
+                w[f0 + m] = (pen.once_done || t.contains(&o)) as u32;
+            }
+        }
+        for (m, t) in toks.iter().enumerate() {
+            pen.set_dry_row(m, t);
+        }
+        let w = pen.words();
+        w[1..HEAD].fill(u32::MAX);
+        let am = pen.mask_word();
+        w[am..am + FLAGS].fill(0);
+        for (m, p) in paths.iter().take(FLAGS).enumerate() {
+            w[am + m] = p.iter().filter(|&&r| (1..=MAX_DRAFTS).contains(&r)).fold(0u32, |a, &r| a | 1 << (r - 1));
+        }
+        if !pen.on {
+            return;
+        }
+        for (e, &d) in ids.iter().skip(1).take(MAX_DRAFTS).enumerate() {
+            w[1 + e] = pen.vidx(d);
         }
     }
 }

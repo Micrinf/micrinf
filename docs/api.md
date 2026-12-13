@@ -90,9 +90,10 @@ claude
 | `busy`, `queued` | a request is being answered; requests waiting for their turn |
 | `max_context`, `live_tokens` | context size; tokens of the current conversation |
 | `memory_bytes`, `thermal_state` | the server's memory; the Mac's thermal state (`nominal`, `fair`, `serious`, `critical`) |
-| `last` | the last finished reply: `gen_tokens`, `decode_tok_s`, `prefill_tokens`, `prefill_tok_s`, `reused_tokens`, `end` |
+| `last` | the last finished reply: `gen_tokens`, `decode_tok_s`, `prefill_tokens`, `prefill_tok_s`, `reused_tokens`, `end`, and `timing` (below) |
 | `sequences` | one entry per request slot (`--max-concurrency`), below |
 | `kv_pool` | `capacity` and `reserved`: context tokens shared by the slots |
+| `lang_mode`, `lang_modes` | the language mode (`korean` or `global`; null on Linux) and the modes the model offers (`["korean"]`, or both for a model with two output heads) |
 | `one_at_a_time` | null, or `state` (`running` / `waiting`) and `note` while a conversation beyond memory (`--kv-tier ssd`) makes the requests run one at a time |
 
 Each entry of `sequences`:
@@ -106,6 +107,24 @@ Each entry of `sequences`:
 | `prompt_tokens`, `reused_tokens`, `prefilled_tokens` | prompt size; tokens reused from the cache; tokens read so far |
 | `gen_tokens`, `elapsed_s` | tokens generated; seconds since the request started |
 
+## Speed figures
+
+Every reply's speed is measured by the server, where the tokens are made, and sent with the usage: `usage.micrinf`
+of OpenAI chat completions (non-streamed, and the last streamed chunk with `stream_options.include_usage`) and of
+Anthropic messages (`message_delta`), `end.timing` of `/engine/v1/generate`, `last.timing` of the status. Clients
+show it as one line, the app and the `micrinf` chat under each reply (live while it is written):
+
+```
+15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/ 2048 cached) | Gen 34.6(~44.3) T/s (240 toks)
+```
+
+| Field | |
+|---|---|
+| `duration_s` | request -> last token (the first field) |
+| `thinking_s` | first token -> `</think>` (absent without thinking) |
+| `prefill_tokens`, `cached_tokens`, `prefill_s`, `prefill_tok_s`, `prefill_tok_s_max` | prompt tokens read, prompt tokens reused from cache, prefill seconds, the average and the fastest prefill chunk (`Prefill avg(~max) T/s (N toks/ C cached)`) |
+| `gen_tokens`, `decode_s`, `gen_tok_s`, `gen_tok_s_max` | tokens generated (thinking + answer), first token -> last, the average and the most tokens within one second (`Gen avg(~max) T/s (N toks)`; MTP tokens count when committed) |
+
 ## Sampling defaults
 
 Thinking is off unless the request asks for it (`reasoning_effort`, Anthropic `thinking`, or `/effort high` in the
@@ -113,7 +132,7 @@ chat). `serve --default-effort high` changes the default.
 
 | mode | temperature | top_p | top_k | presence_penalty |
 |---|---|---|---|---|
-| thinking (`low`, `high`, `xhigh`) | 0.6 | 0.95 | 20 | 0 |
+| thinking (`low`, `high`, `xhigh`, `max`) | 0.6 | 0.95 | 20 | 0 |
 | thinking off | 0.7 | 0.8 | 20 | 0 |
 
 Values in the request win; `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` set the server's own
@@ -121,7 +140,8 @@ defaults, and `--force-sampling` ignores the request's values. Text completions 
 
 ### Thinking budget
 
-Each effort has a budget of thinking tokens: `low` 2048, `high` 16384, `xhigh` 32768. When the thinking reaches it,
+Each effort has a budget of thinking tokens: `low` 2048, `high` 16384, `xhigh` 32768; `max` has none (the thinking
+may use the rest of the context; the prompt is xhigh's). When the thinking reaches it,
 the server ends it with Qwen's own early-stop sentence ("Considering the limited time, I have to give the solution
 based on the thinking directly now.", shown as part of the thinking) and the model writes its answer. The answer ends
 as usual (no special stop reason); the server log has a `thinking budget reached` line.
@@ -130,8 +150,8 @@ as usual (no special stop reason); the server log has a `thinking budget reached
   `chat_template_kwargs`) in OpenAI requests; 0 means no limit. An effort pinned by the server (`x-micrinf-effort`,
   `--force-effort`, `--anthropic-effort`) brings its own budget instead.
 - The budget leaves 256 tokens of `max_tokens` for the answer (at least 128 tokens of thinking).
-- `serve --think-budget low=4096,high=0` changes the budgets (`0` alone: no limit for any effort); `micrinf chat`
-  takes the same option.
+- `serve --think-budget low=4096,high=0` changes the budgets (`0` alone: no limit for any effort); the `micrinf`
+  chat takes the same option.
 - Requests with structured outputs (`response_format` / `output_format`) have no budget.
 
 ## Built-in guards (chat requests)

@@ -16,8 +16,12 @@
 //! Every kernel reproduces the single-row MLX op it replaces bit for bit (checked against MLX), so a
 //! one-row step equals the reference's `mtp_step` with S = 1 (chained drafts); several rows equal S separate
 //! one-row computations (the reference batches S rows through MLX's multi-row kernels, which may differ by 1 ulp).
+//! Trellis-coded projections (src/c8.rs) and a trellis base lm_head run on the engine's multi-row trellis kernels
+//! (kernels/c8.metal: kC8Rot + kC8MvN / kC8MvNInject, kC8HyperMix, kC8RowsM), each preceded by a barrier (the x'
+//! scratch is shared); their drafts are exact up to the C8 kernels' accumulation order (verify decides anyway).
 //! Not implemented: the QSA indexer of the MTP attention (reference: sparse selection beyond 2051 keys; here dense over
 //! the whole MTP cache, like the MLX reference).
+use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::gpu::{Arg, Buffer, Enc, Error, Gpu, Pipeline, Result};
@@ -27,6 +31,7 @@ use crate::store::LayerBank;
 
 use super::specs::{self, b, i, mr_for, rms_tg, t, t_gemv, Instance, Kernels};
 use super::weights::{Embeddings, HyperW, LmHead, MtpExperts, MtpWeights, QLin};
+use crate::engine::{c8_mvn_args, c8_mvn_inj_args, t_c8mix, t_c8rot, t_c8rows_m, C8_ROWS};
 
 pub const H: usize = 2048;
 pub const HC: usize = 8192;
@@ -59,7 +64,7 @@ impl TrellisMoe {
     pub fn build(gpu: &Gpu, codecs: &[crate::codec::Codec]) -> Result<TrellisMoe> {
         use crate::specs::{i, spec};
         let insts = [
-            spec("kHadamardSin").instance(&[], &[]),
+            spec("kHadamardSin").instance(&[("RZ", crate::specs::b(false))], &[]),
             spec("kExpA").instance(&[("RP", i(EXP_RP as i64)), ("XDIV", i(KE as i64))], &[]),
             spec("kExpB").instance(&[("RB", i(EXP_RB as i64))], &[]),
         ];
@@ -103,6 +108,45 @@ impl TrellisMoe {
         ];
         enc.dispatch(&self.b, &args, [(H * 4 / (256 * EXP_RB)) * 256, p, 1], [256, 1, 1])
     }
+}
+
+/// The trellis dense kernels of the head (kernels/c8.metal, crate::specs), by host name (also the DFlash2 draft's
+/// trellis lm_head stage).
+pub(crate) struct C8Kernels {
+    pipes: HashMap<String, Pipeline>,
+}
+
+impl C8Kernels {
+    pub(crate) fn build(gpu: &Gpu, insts: Vec<crate::specs::Instance>) -> Result<C8Kernels> {
+        let mut seen = std::collections::HashSet::new();
+        let insts: Vec<_> = insts.into_iter().filter(|i| seen.insert(i.host_name.clone())).collect();
+        // (the expert-codec switch of the trellis header needs one codec: the C8 tensors' own)
+        let pipes = crate::specs::build_for(gpu, &insts, &[crate::c8::Tag::C8.codec()])?;
+        Ok(C8Kernels { pipes: insts.into_iter().map(|i| i.host_name).zip(pipes).collect() })
+    }
+    pub(crate) fn get(&self, src: &str, targs: &[(&'static str, TArg)]) -> Result<&Pipeline> {
+        let h = crate::specs::spec(src).instance(targs, &[]).host_name;
+        self.pipes.get(&h).ok_or_else(|| Error(format!("trellis pipeline {h} not built")))
+    }
+}
+
+/// tensors of a trellis projection (2: a fused pair)
+fn c8_nt(l: &QLin) -> usize {
+    1 + (l.c8.unwrap().n0 < l.n) as usize
+}
+
+/// The trellis kernels of projection `l` read with input transform `xf` (kC8Rot), plain or with the inject epilogue.
+fn c8_lin_instances(l: &QLin, xf: usize, inject: bool) -> Vec<crate::specs::Instance> {
+    let Some(c) = l.c8 else { return Vec::new() };
+    let sp = crate::specs::spec;
+    let mut v = vec![sp("kC8Rot").instance(&t_c8rot(l.k, c8_nt(l), xf), &[])];
+    for r in 1..=C8_ROWS {
+        v.push(match inject {
+            true => sp("kC8MvNInject").instance(&c8_mvn_inj_args(l.k, l.n, r).0, &[]),
+            false => sp("kC8MvN").instance(&c8_mvn_args(l.k, l.n, c.n0, r, 0).0, &[]),
+        });
+    }
+    v
 }
 
 /// K/V of the MTP layer, [NKV][cap][row] each (rows of `kv.row_bytes()`: HD fp16 or INT8 + scales, crate::kv); row
@@ -231,6 +275,8 @@ pub struct HeadOpts {
     pub vocab_a: usize,
     /// format of the MTP KV cache ([`MtpCache::kv`] must match)
     pub kv: KvCache,
+    /// the lm_head passed to the steps has trellis stages ([`LmHead::s1`] / [`LmHead::c8`]): their kernels are built
+    pub lm_c8: bool,
 }
 
 /// Result of one step.
@@ -275,6 +321,12 @@ struct Act {
     dummy: Buffer,
     /// rotated MoE inputs of the expert store's kernels [MAXR][H]
     xh: Buffer,
+    /// trellis projections: x' rows (kC8Rot; at most NS MAXR rows of H or MAXR of HC), the hyper up output
+    /// [MAXR][HC], 1/rms per stream [MAXR][NS] f32, the lm_head's x' rows [2][MAXR][H]
+    c8x: Buffer,
+    c8up: Buffer,
+    c8inv: Buffer,
+    c8l: Buffer,
 }
 
 pub struct MtpHead {
@@ -282,6 +334,8 @@ pub struct MtpHead {
     k: Kernels,
     /// with the expert store mtp/experts/: its kernels (compiled for the store's part codecs)
     tmoe: Option<TrellisMoe>,
+    /// with trellis projections or a trellis lm_head: their kernels
+    c8k: Option<C8Kernels>,
     act: Act,
     bus: [Buffer; 2],
     /// which bus buffer holds the last step's output rows
@@ -402,8 +456,37 @@ impl MtpHead {
                 ("OutT", t(Dtype::F16)),
             ]));
         }
+        // trellis projections / lm_head
+        let mut ci = c8_lin_instances(&w.fc_embedding, 0, false);
+        ci.extend(c8_lin_instances(&w.fc_hidden, 0, false));
+        if w.fc_hidden.c8.is_some() {
+            insts.push(sp("kVAddTile").instance(&[("H", i(H)), ("NS", i(NS))]));
+        }
+        ci.extend(c8_lin_instances(&w.q_proj, 0, false));
+        ci.extend(c8_lin_instances(&w.kv_proj, 0, false));
+        ci.extend(c8_lin_instances(&w.o_proj, 0, true));
+        ci.extend(c8_lin_instances(&w.shared_gate_up, 0, false));
+        ci.extend(c8_lin_instances(&w.shared_down, 1, false));
+        for h in [&w.attn_hc, &w.mlp_hc, &w.mixer] {
+            ci.extend(c8_lin_instances(&h.down, 2, false));
+            ci.extend(c8_lin_instances(&h.up, 3, false));
+            if h.down.c8.is_some() {
+                ci.push(crate::specs::spec("kC8HyperMix").instance(&t_c8mix(h.inject.is_some()), &[]));
+            }
+        }
+        if opts.lm_c8 {
+            let sp8 = crate::specs::spec;
+            ci.push(sp8("kC8Rot").instance(&t_c8rot(H, 1, 0), &[]));
+            for r in 1..=C8_ROWS {
+                ci.push(sp8("kC8MvN").instance(&c8_mvn_args(H, v, v, r, 1).0, &[]));
+            }
+            for nl in 1..=MAXR {
+                ci.push(sp8("kC8RowsM").instance(&t_c8rows_m(nl * mpr, mpr, H).0, &[]));
+            }
+        }
         let tk = Instant::now();
         let k = Kernels::build(gpu, &insts)?;
+        let c8k = if ci.is_empty() { None } else { Some(C8Kernels::build(gpu, ci)?) };
         let tmoe = match &w.experts {
             MtpExperts::Store(s) => Some(TrellisMoe::build(gpu, &s.codecs)?),
             MtpExperts::Int8 { .. } => None,
@@ -416,7 +499,7 @@ impl MtpHead {
             "MTP head: weights {:.2} GB {tw}{}, {} pipelines in {:.1} s",
             w.bytes() as f64 / 1e9,
             if tmoe.is_some() { " (experts: mtp/experts/)" } else { "" },
-            k.len() + if tmoe.is_some() { 3 } else { 0 },
+            k.len() + if tmoe.is_some() { 3 } else { 0 } + c8k.as_ref().map_or(0, |c| c.pipes.len()),
             tk.elapsed().as_secs_f64()
         );
         let mr = opts.max_rows.max(1);
@@ -452,9 +535,13 @@ impl MtpHead {
             ntab: gpu.buffer_from(&ntab)?,
             dummy: gpu.buffer(256)?,
             xh: f16b(gpu, MAXR * H)?,
+            c8x: f16b(gpu, MAXR * HC)?,
+            c8up: f16b(gpu, MAXR * HC)?,
+            c8inv: gpu.buffer(MAXR * NS * 4)?,
+            c8l: f16b(gpu, 2 * MAXR * H)?,
         };
         let bus = [f16b(gpu, mr * HC)?, f16b(gpu, mr * HC)?];
-        Ok(MtpHead { w, k, tmoe, act, bus, out: 1, opts, mpr, stats: crate::stats::on() })
+        Ok(MtpHead { w, k, tmoe, c8k, act, bus, out: 1, opts, mpr, stats: crate::stats::on() })
     }
 
     /// Switches to MTP cache capacity `cap` (live context resizing): compiles the capacity's attention kernels (kept
@@ -516,6 +603,87 @@ impl MtpHead {
         [self.wa(l.w), self.wa(l.s), self.wa(l.b)]
     }
 
+    fn c8d(
+        &self,
+        enc: &dyn Enc,
+        src: &str,
+        targs: &[(&'static str, TArg)],
+        args: &[Arg],
+        grid: [usize; 3],
+    ) -> Result<()> {
+        let k = self.c8k.as_ref().ok_or_else(|| Error("MTP: trellis kernels not built".into()))?;
+        enc.dispatch(k.get(src, targs)?, args, grid, [256, 1, 1])
+    }
+
+    /// x' of `rows` rows of `x` for the trellis projection `l` (kC8Rot, input transform `xf`; `nw` / `inv`: the hyper
+    /// norm and the 1/rms output of xf 2) into act.c8x, between barriers.
+    #[allow(clippy::too_many_arguments)]
+    fn c8_rot(&self, enc: &dyn Enc, l: &QLin, xf: usize, x: Arg, nw: Arg, inv: Arg, rows: usize) -> Result<()> {
+        let nt = c8_nt(l);
+        let args = [x, self.wa(l.c8.unwrap().sg), nw, Arg::from(&self.act.c8x), inv];
+        enc.barrier();
+        self.c8d(enc, "kC8Rot", &t_c8rot(l.k, nt, xf), &args, [nt * 256, rows, 1])?;
+        enc.barrier();
+        Ok(())
+    }
+
+    /// y [rows][N] = W x' of the x' rows in act.c8x (kC8MvN in dispatches of up to C8_ROWS rows; `y` row stride N).
+    fn c8_mv(&self, enc: &dyn Enc, l: &QLin, y: Arg, rows: usize) -> Result<()> {
+        let c = l.c8.unwrap();
+        for c0 in (0..rows).step_by(C8_ROWS) {
+            let r = C8_ROWS.min(rows - c0);
+            let (t, g) = c8_mvn_args(l.k, l.n, c.n0, r, 0);
+            let xo = at(&self.act.c8x, c0 * c8_nt(l) * l.k * 2);
+            let yo = Arg { buf: y.buf, offset: y.offset + c0 * l.n * 2 };
+            self.c8d(enc, "kC8MvN", &t, &[self.wa(l.w), self.wa(l.s), xo, yo], g)?;
+        }
+        Ok(())
+    }
+
+    /// y = W x of `rows` input rows with kMtpQmv's input transform `xm` and epilogue `epi` (a0 / a1 its inputs): INT8
+    /// kMtpQmv, or the trellis kernels (EPI 1: kC8MvNInject; EPI 2: kC8MvN, then the tile add kVAddTile).
+    #[allow(clippy::too_many_arguments)]
+    fn lin(
+        &self,
+        enc: &dyn Enc,
+        l: &QLin,
+        xm: usize,
+        epi: usize,
+        x: Arg,
+        a0: Option<Arg>,
+        a1: Option<Arg>,
+        y: Arg,
+        rows: usize,
+    ) -> Result<()> {
+        if l.c8.is_none() {
+            return self.qmv(enc, self.ql(l), l.k, l.n, 8, xm, epi, x, a0, a1, y, rows);
+        }
+        let dm = Arg::from(&self.act.dummy);
+        self.c8_rot(enc, l, xm, x, dm, dm, rows)?;
+        match epi {
+            1 => {
+                let (h0, inj) = (a0.unwrap(), a1.unwrap());
+                for c0 in (0..rows).step_by(C8_ROWS) {
+                    let r = C8_ROWS.min(rows - c0);
+                    let (t, g) = c8_mvn_inj_args(l.k, l.n, r);
+                    let xo = at(&self.act.c8x, c0 * l.k * 2);
+                    let ho = Arg { buf: h0.buf, offset: h0.offset + c0 * NS * l.n * 2 };
+                    let io = Arg { buf: inj.buf, offset: inj.offset + c0 * NS * 2 };
+                    let yo = Arg { buf: y.buf, offset: y.offset + c0 * NS * l.n * 2 };
+                    self.c8d(enc, "kC8MvNInject", &t, &[self.wa(l.w), self.wa(l.s), xo, ho, io, yo], g)?;
+                }
+                Ok(())
+            }
+            2 => {
+                self.c8_mv(enc, l, y, rows)?;
+                enc.barrier();
+                let ta: TArgs = vec![("H", i(H)), ("NS", i(NS))];
+                self.d(enc, "kVAddTile", &ta, &[a0.unwrap(), y], [H, rows, 1], [256, 1, 1])
+            }
+            _ => self.c8_mv(enc, l, y, rows),
+        }
+    }
+
     fn rms(&self, enc: &dyn Enc, x: Arg, w: usize, y: Arg, axis: usize, rows: usize, wr: usize) -> Result<()> {
         let tg = rms_tg(axis);
         self.d(enc, "kMtpRms", &t_rms(axis, axis, axis, wr), &[x, self.wa(w), y], [tg * rows, 1, 1], [tg, 1, 1])
@@ -531,6 +699,9 @@ impl MtpHead {
     /// (+ act.inj when combine). Ends with a barrier.
     fn hyper(&self, enc: &dyn Enc, hw: &HyperW, hx: Arg, rows: usize) -> Result<()> {
         let a = &self.act;
+        if hw.down.c8.is_some() {
+            return self.hyper_c8(enc, hw, hx, rows);
+        }
         self.rms(enc, hx, hw.norm, Arg::from(&a.hn), H, NS * rows, NS)?;
         enc.barrier();
         self.qmv(enc, self.ql(&hw.down), HC, 256, 8, 0, 0, Arg::from(&a.hn), None, None, Arg::from(&a.dn), rows)?;
@@ -555,6 +726,81 @@ impl MtpHead {
         self.d(enc, "kMtpHyperUp", &t_hup(comb, mr), &args, [32, H, rows.div_ceil(mr)], [32, 2, 1])?;
         enc.barrier();
         Ok(())
+    }
+
+    /// [`MtpHead::hyper`] of a trellis down / up: x' of hn (rms per stream inside the rotation, 1/rms into act.c8inv),
+    /// down, x' of the activation, up into act.c8up, then the mix (kC8HyperMix). hn itself (kMtpRms) only feeds the
+    /// inject GEMV. Ends with a barrier.
+    fn hyper_c8(&self, enc: &dyn Enc, hw: &HyperW, hx: Arg, rows: usize) -> Result<()> {
+        let a = &self.act;
+        let dm = Arg::from(&a.dummy);
+        if hw.inject.is_some() {
+            self.rms(enc, hx, hw.norm, Arg::from(&a.hn), H, NS * rows, NS)?;
+        }
+        self.c8_rot(enc, &hw.down, 2, hx, self.wa(hw.norm), Arg::from(&a.c8inv), rows)?;
+        self.c8_mv(enc, &hw.down, Arg::from(&a.dn), rows)?;
+        if let Some(inj) = hw.inject {
+            self.gemv(enc, self.wa(inj), NS, HC, Arg::from(&a.hn), Arg::from(&a.bi), rows)?;
+        }
+        self.c8_rot(enc, &hw.up, 3, Arg::from(&a.dn), dm, dm, rows)?;
+        self.c8_mv(enc, &hw.up, Arg::from(&a.c8up), rows)?;
+        enc.barrier();
+        let comb = hw.inject.is_some();
+        let args = [
+            Arg::from(&a.c8up),
+            hx,
+            self.wa(hw.norm),
+            Arg::from(&a.c8inv),
+            Arg::from(if comb { &a.bi } else { &a.dummy }),
+            Arg::from(&a.mixed),
+            Arg::from(if comb { &a.inj } else { &a.dummy }),
+        ];
+        self.c8d(enc, "kC8HyperMix", &t_c8mix(comb), &args, [H, rows, 1])?;
+        enc.barrier();
+        Ok(())
+    }
+
+    /// lm_head stage 1 of the `nl` rows of act.mixed into act.logits: the 4-bit copy, or the trellis `s1` (x' rows
+    /// at act.c8l; the rows1 stage 2's own x' MAXR H halves further on unless both share the signs).
+    fn lm_stage1(&self, enc: &dyn Enc, lm: &LmHead, nl: usize) -> Result<()> {
+        let a = &self.act;
+        let (x, dm, v) = (Arg::from(&a.mixed), Arg::from(&a.dummy), lm.vocab_a);
+        if lm.s1.is_none() && lm.c8.is_none() {
+            return self.qmv(enc, [lm.w4, lm.s4, lm.b4], H, v, 4, 0, 0, x, None, None, Arg::from(&a.logits), nl);
+        }
+        enc.barrier();
+        if let Some(s1) = lm.s1 {
+            self.c8d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, s1[2], dm, Arg::from(&a.c8l), dm], [256, nl, 1])?;
+        }
+        if let (Some(c8), false) = (lm.c8, lm.s1.is_some() && lm.share) {
+            let x2 = at(&a.c8l, MAXR * H * 2);
+            self.c8d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, c8[2], dm, x2, dm], [256, nl, 1])?;
+        }
+        enc.barrier();
+        let Some(s1) = lm.s1 else {
+            return self.qmv(enc, [lm.w4, lm.s4, lm.b4], H, v, 4, 0, 0, x, None, None, Arg::from(&a.logits), nl);
+        };
+        for c0 in (0..nl).step_by(C8_ROWS) {
+            let r = C8_ROWS.min(nl - c0);
+            let (t, g) = c8_mvn_args(H, v, v, r, 1);
+            let args = [s1[0], s1[1], at(&a.c8l, c0 * H * 2), at(&a.logits, c0 * v * 2)];
+            self.c8d(enc, "kC8MvN", &t, &args, g)?;
+        }
+        Ok(())
+    }
+
+    /// lm_head stage 2: the exact logits of the `m` candidates act.cand of act.mixed (INT8 kQ8Rows or trellis
+    /// kC8RowsM) into act.exact.
+    fn lm_stage2(&self, enc: &dyn Enc, lm: &LmHead, m: usize) -> Result<()> {
+        let a = &self.act;
+        if let Some(c8) = lm.c8 {
+            let x2 = at(&a.c8l, if lm.s1.is_some() && lm.share { 0 } else { MAXR * H * 2 });
+            let (t, g) = t_c8rows_m(m, self.mpr, H);
+            return self.c8d(enc, "kC8RowsM", &t, &[c8[0], c8[1], x2, Arg::from(&a.cand), Arg::from(&a.exact)], g);
+        }
+        let tq: TArgs = vec![("K", i(H)), ("M", i(m)), ("MPR", i(self.mpr)), ("OutT", t(Dtype::F16))];
+        let args = [Arg::from(&a.mixed), lm.w8, lm.s8, lm.b8, Arg::from(&a.cand), Arg::from(&a.exact)];
+        self.d(enc, "kQ8Rows", &tq, &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])
     }
 
     /// Encodes one pass: rows [r0, r1) of the step (<= MAXR), full rows from `f`, logits rows from `l` (absolute).
@@ -591,32 +837,19 @@ impl MtpHead {
             }
         }
         enc.barrier();
-        self.qmv(enc, self.ql(&w.fc_embedding), H, H, 8, 0, 0, Arg::from(&a.en), None, None, Arg::from(&a.e), n)?;
+        self.lin(enc, &w.fc_embedding, 0, 0, Arg::from(&a.en), None, None, Arg::from(&a.e), n)?;
         enc.barrier();
         // h = fc_hidden(h) per stream + tile(e) -> the step's output bus rows (updated in place below)
-        self.qmv(enc, self.ql(&w.fc_hidden), H, H, 8, 0, 2, Arg::from(&a.hb), Some(Arg::from(&a.e)), None, hx, NS * n)?;
+        self.lin(enc, &w.fc_hidden, 0, 2, Arg::from(&a.hb), Some(Arg::from(&a.e)), None, hx, NS * n)?;
         enc.barrier();
         // attention: K/V of all rows, queries of the full rows
         self.hyper(enc, &w.attn_hc, hx, n)?;
         let fr = f.clamp(r0, r1) - r0;
         let nf = n - fr;
-        self.qmv(
-            enc,
-            self.ql(&w.kv_proj),
-            H,
-            2 * NKV * HD,
-            8,
-            0,
-            0,
-            Arg::from(&a.mixed),
-            None,
-            None,
-            Arg::from(&a.kv),
-            n,
-        )?;
+        self.lin(enc, &w.kv_proj, 0, 0, Arg::from(&a.mixed), None, None, Arg::from(&a.kv), n)?;
         if nf > 0 {
             let qg = at(&a.qg, fr * NH * 2 * HD * 2);
-            self.qmv(enc, self.ql(&w.q_proj), H, NH * 2 * HD, 8, 0, 0, at(&a.mixed, fr * H * 2), None, None, qg, nf)?;
+            self.lin(enc, &w.q_proj, 0, 0, at(&a.mixed, fr * H * 2), None, None, qg, nf)?;
         }
         enc.barrier();
         let cap = cache.cap;
@@ -687,38 +920,12 @@ impl MtpHead {
         }
         enc.barrier();
         let hf = at(out, (r0 + fr) * HC * 2);
-        self.qmv(
-            enc,
-            self.ql(&w.o_proj),
-            NH * HD,
-            H,
-            8,
-            0,
-            1,
-            at(&a.og, fr * NH * HD * 2),
-            Some(hf),
-            Some(at(&a.inj, fr * NS * 2)),
-            hf,
-            nf,
-        )?;
+        self.lin(enc, &w.o_proj, 0, 1, at(&a.og, fr * NH * HD * 2), Some(hf), Some(at(&a.inj, fr * NS * 2)), hf, nf)?;
         enc.barrier();
         // MoE over the full rows (relative rows 0..nf from here)
         self.hyper(enc, &w.mlp_hc, hf, nf)?;
         self.gemv(enc, self.wa(w.router), E, H, Arg::from(&a.mixed), Arg::from(&a.rl), nf)?;
-        self.qmv(
-            enc,
-            self.ql(&w.shared_gate_up),
-            H,
-            2 * I,
-            8,
-            0,
-            0,
-            Arg::from(&a.mixed),
-            None,
-            None,
-            Arg::from(&a.sgu),
-            nf,
-        )?;
+        self.lin(enc, &w.shared_gate_up, 0, 0, Arg::from(&a.mixed), None, None, Arg::from(&a.sgu), nf)?;
         self.d(
             enc,
             "kMtpDot",
@@ -736,7 +943,7 @@ impl MtpHead {
             [E * nf, 1, 1],
             [E, 1, 1],
         )?;
-        self.qmv(enc, self.ql(&w.shared_down), I, H, 8, 1, 0, Arg::from(&a.sgu), None, None, Arg::from(&a.sh), nf)?;
+        self.lin(enc, &w.shared_down, 1, 0, Arg::from(&a.sgu), None, None, Arg::from(&a.sh), nf)?;
         enc.barrier();
         let p = nf * KE;
         match (&w.experts, &self.tmoe) {
@@ -766,7 +973,7 @@ impl MtpHead {
         self.hyper(enc, &w.mixer, at(out, (r0 + lr) * HC * 2), nl)?;
         let v = lm.vocab_a;
         let toks = at(&a.toks, (r0 + lr) * 2 * 4);
-        self.qmv(enc, [lm.w4, lm.s4, lm.b4], H, v, 4, 0, 0, Arg::from(&a.mixed), None, None, Arg::from(&a.logits), nl)?;
+        self.lm_stage1(enc, lm, nl)?;
         enc.barrier();
         let nb = v.div_ceil(BLOCK);
         let tb: TArgs = vec![("V", i(v)), ("BLOCK", i(BLOCK)), ("TOPK", i(TOPK))];
@@ -774,9 +981,7 @@ impl MtpHead {
         self.d(enc, "kBlockTopkR", &tb, &[Arg::from(&a.logits), Arg::from(&a.cand)], [nb * 256, nl, 1], [256, 1, 1])?;
         enc.barrier();
         let m = nl * self.mpr;
-        let tq: TArgs = vec![("K", i(H)), ("M", i(m)), ("MPR", i(self.mpr)), ("OutT", t(Dtype::F16))];
-        let args = [Arg::from(&a.mixed), lm.w8, lm.s8, lm.b8, Arg::from(&a.cand), Arg::from(&a.exact)];
-        self.d(enc, "kQ8Rows", &tq, &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])?;
+        self.lm_stage2(enc, lm, m)?;
         enc.barrier();
         let tsc: TArgs = vec![("MPR", i(self.mpr)), ("VP", i(v))];
         self.d(
@@ -813,6 +1018,9 @@ impl MtpHead {
         cache: &MtpCache,
         groups: &[HeadGroup],
     ) -> Result<(Vec<Option<u32>>, f64)> {
+        if groups.is_empty() || groups.iter().any(|x| x.ids.is_empty()) {
+            return Err(Error("MTP step_multi: a group without rows".into()));
+        }
         // rows: the K/V-only rows of every group, then the full rows (last row of each draft group)
         let mut kvr: Vec<(usize, usize)> = Vec::new();
         let mut fullr: Vec<(usize, usize)> = Vec::new();

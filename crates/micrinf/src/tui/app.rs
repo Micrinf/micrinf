@@ -13,10 +13,11 @@ use super::input::InputBox;
 use super::markdown::{self, Seg};
 use super::LogBuffer;
 use crate::chat::command::{self, Outcome, KEYS};
+use crate::chat::prefs::ThinkingMode;
 use crate::chat::queue::{self, InputQueue};
 use crate::chat::session::{
-    done_line, fmt_tps, interrupted_line, live_line, thinking_summary, Block as MsgBlock, ChatMessage, LiveTurn, Phase,
-    Role, RunnerState, Session, SessionEvent,
+    done_line, interrupted_line, thinking_summary, Block as MsgBlock, ChatMessage, LiveTurn, Phase, Role, RunnerState,
+    Session, SessionEvent,
 };
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -35,12 +36,14 @@ pub struct App {
     pub input: InputBox,
     /// expand all thinking blocks (Ctrl+T)
     pub show_thinking: bool,
+    /// how thinking blocks are shown (`/thinking`)
+    pub thinking: ThinkingMode,
     /// first visible line of the conversation; None = follow the bottom
     scroll_top: Option<usize>,
     /// conversation viewport height at the last draw
     view_height: usize,
     total_lines: usize,
-    cache: Vec<Option<(usize, bool, Vec<Line<'static>>)>>,
+    cache: Vec<Option<(usize, ThinkingMode, Vec<Line<'static>>)>>,
     flash: Option<(String, Instant, bool)>,
     quit_armed: Option<Instant>,
     pub quit: bool,
@@ -57,6 +60,8 @@ pub struct App {
     pub queue: InputQueue,
     /// when Ctrl+C last stopped a reply (the queue waits `DOUBLE_PRESS` after it)
     last_interrupt: Option<Instant>,
+    /// `/mode`: the switch runs at the next tick, once the notice about it is on screen
+    pending_mode: Option<micrinf_models::LangMode>,
 }
 
 fn dim() -> Style {
@@ -74,11 +79,12 @@ fn fmt_k(n: usize) -> String {
 }
 
 impl App {
-    pub fn new(session: Session, show_thinking: bool, logs: Option<LogBuffer>) -> Self {
+    pub fn new(session: Session, thinking: ThinkingMode, logs: Option<LogBuffer>) -> Self {
         Self {
             session,
             input: InputBox::new(),
-            show_thinking,
+            show_thinking: false,
+            thinking,
             scroll_top: None,
             view_height: 20,
             total_lines: 0,
@@ -95,6 +101,7 @@ impl App {
             live: None,
             queue: InputQueue::new(),
             last_interrupt: None,
+            pending_mode: None,
         }
     }
 
@@ -143,6 +150,12 @@ impl App {
     /// Pull session events and send the next queued entry when the session is free; returns true if anything
     /// changed.
     pub fn tick(&mut self) -> bool {
+        // a `/mode` switch, after the frame that shows its notice (it blocks while the model or server restarts)
+        if let Some(m) = self.pending_mode.filter(|_| !self.dirty) {
+            self.pending_mode = None;
+            self.run_switch(m);
+            return true;
+        }
         let evs = self.session.poll();
         let mut changed = !evs.is_empty();
         for ev in &evs {
@@ -381,7 +394,9 @@ impl App {
             Some(Err(_)) => true,
             None => false,
         };
-        if !at_once && (self.session.is_busy() || (!self.queue.is_empty() && !self.queue.paused)) {
+        if !at_once
+            && (self.session.is_busy() || self.pending_mode.is_some() || (!self.queue.is_empty() && !self.queue.paused))
+        {
             self.queue.push(text.clone());
             self.remember(text);
             self.input.clear();
@@ -424,9 +439,39 @@ impl App {
                 self.session.notice("new conversation");
             }
             Outcome::TurnStarted => {}
+            Outcome::Thinking(None) => self.session.notice(command::thinking_text(self.thinking)),
+            Outcome::Thinking(Some(m)) => {
+                self.thinking = m;
+                self.show_thinking = false;
+                self.invalidate();
+                self.session.notice(format!("thinking: {}", m.as_str()));
+            }
+            Outcome::SwitchMode(m) => {
+                let how = if self.session.attached.is_some() { "restarting the server" } else { "reloading the model" };
+                self.session.notice(format!(
+                    "switching to the {m} mode: {how} with only that head (the conversation is kept)…"
+                ));
+                self.pending_mode = Some(m);
+                self.dirty = true;
+            }
             Outcome::Quit => self.quit = true,
         }
         Ok(())
+    }
+
+    fn run_switch(&mut self, m: micrinf_models::LangMode) {
+        match self.session.switch_mode(m) {
+            Ok(()) => {
+                self.invalidate();
+                self.session.notice(format!("mode: {m} ({}) · loading the model", m.about().0));
+            }
+            Err(e) => {
+                let e = format!("/mode {m}: {e}");
+                self.flash(e.clone(), true);
+                self.session.error(e);
+            }
+        }
+        self.dirty = true;
     }
 
     /// Run queued entries while the session is free: a message starts a turn (and ends the loop); commands that
@@ -435,6 +480,7 @@ impl App {
         let mut ran = false;
         while !self.quit
             && !self.queue.paused
+            && self.pending_mode.is_none()
             && !self.session.is_busy()
             && !self.session.has_pending_events()
             && self.hold_left().is_none()
@@ -479,7 +525,8 @@ impl App {
         let m = &self.session.messages[idx];
         let streaming = self.session.current_message() == Some(idx);
         let live = if streaming { self.live() } else { None };
-        render_message(m, width, self.show_thinking, live, self.spinner(), self.session.can_cancel())
+        let mode = if self.show_thinking { ThinkingMode::Show } else { self.thinking };
+        render_message(m, width, mode, live, self.spinner(), self.session.can_cancel())
     }
 
     /// All conversation lines for `width` (finished messages are cached).
@@ -499,13 +546,14 @@ impl App {
                 out.extend(self.message_lines(i, width));
                 continue;
             }
+            let mode = if self.show_thinking { ThinkingMode::Show } else { self.thinking };
             let fresh = match &self.cache[i] {
-                Some((w, t, _)) => *w != width || *t != self.show_thinking,
+                Some((w, t, _)) => *w != width || *t != mode,
                 None => true,
             };
             if fresh {
                 let lines = self.message_lines(i, width);
-                self.cache[i] = Some((width, self.show_thinking, lines));
+                self.cache[i] = Some((width, mode, lines));
             }
             out.extend(self.cache[i].as_ref().unwrap().2.iter().cloned());
         }
@@ -743,29 +791,27 @@ impl App {
             Some(l) => l.prompt_tokens + l.gen_tokens,
             None => s.context_used,
         };
-        let first = vec![
+        let mut first = vec![
             (state, Style::default().fg(color).add_modifier(Modifier::BOLD)),
             (s.cfg.model_id.clone(), plain),
             (format!("effort {}", s.cfg.effort), plain),
             (sampling_label(&s.cfg.params()), plain),
             (format!("ctx {}/{}", fmt_k(used), fmt_k(s.cfg.max_context)), plain),
         ];
+        // the language mode of a model that offers both
+        if let Some(m) = s.mode.as_ref().filter(|m| m.choice()) {
+            first.insert(2, (m.active.to_string(), plain));
+        }
+        // the speculative decoding the server runs (DFlash2 / MTP / off)
+        if let Some(sp) = s.speculate.as_deref().map(speculate_label) {
+            first.insert(2, (sp, plain));
+        }
+        use micrinf_server::timing::{gen_field, prefill_field, LIVE_MIN_S};
         let (prefill, decode, reuse) = match (live, &s.last) {
             (Some(l), _) => {
-                let pf = match (l.sent, l.prefill_elapsed, l.progress) {
-                    (Some(sent), Some(t), Some((d, n))) if l.gen_tokens == 0 => {
-                        format!("prefill {}/{} {:.1}s", fmt_k(d), fmt_k(n.max(sent)), t)
-                    }
-                    (Some(sent), Some(t), _) if l.gen_tokens == 0 => format!("prefill {} tok {:.1}s", fmt_k(sent), t),
-                    (Some(sent), Some(t), _) => {
-                        format!("prefill {} tok {:.2}s {} t/s", fmt_k(sent), t, fmt_tps(sent, t, 0))
-                    }
-                    _ => "prefill –".to_string(),
-                };
-                let dc = match l.decode_tps {
-                    Some(tps) => format!("decode {tps:.1} t/s · {} tok", l.gen_tokens),
-                    None => "decode –".to_string(),
-                };
+                let t = &l.timing;
+                let pf = if t.prefill_tok_s > 0.0 { prefill_field(t) } else { "Prefill …".to_string() };
+                let dc = if t.decode_s >= LIVE_MIN_S { gen_field(t) } else { "Gen …".to_string() };
                 let ru = match (l.reused, l.sent, &l.base) {
                     (Some(r), Some(se), Some(b)) => format!("reused {} ({b}) sent {}", fmt_k(r), fmt_k(se)),
                     _ => "reused –".to_string(),
@@ -773,16 +819,11 @@ impl App {
                 (pf, dc, ru)
             }
             (None, Some(st)) => (
-                format!(
-                    "prefill {} tok {:.2}s {} t/s",
-                    fmt_k(st.sent),
-                    st.prefill_s,
-                    fmt_tps(st.sent, st.prefill_s, 0)
-                ),
-                format!("decode {} t/s · {} tok", fmt_tps(st.gen_tokens, st.decode_s, 1), st.gen_tokens),
+                prefill_field(&st.timing),
+                gen_field(&st.timing),
                 format!("reused {} ({}) sent {}", fmt_k(st.reused), st.base, fmt_k(st.sent)),
             ),
-            (None, None) => ("prefill –".to_string(), "decode –".to_string(), "reused –".to_string()),
+            (None, None) => ("Prefill –".to_string(), "Gen –".to_string(), "reused –".to_string()),
         };
         (first, vec![(prefill, plain), (decode, plain), (reuse, plain)])
     }
@@ -811,11 +852,21 @@ impl App {
     }
 }
 
+/// The status bar's name of a server's speculative decoding (`speculate` of its status).
+pub fn speculate_label(s: &str) -> String {
+    match s {
+        "dflash2" => "DFlash2".into(),
+        "mtp" => "MTP".into(),
+        "off" => "speculative off".into(),
+        other => other.to_string(),
+    }
+}
+
 /// Lines for one message. `live` is set for the message being generated.
 pub fn render_message(
     m: &ChatMessage,
     width: usize,
-    show_thinking: bool,
+    thinking: ThinkingMode,
     live: Option<&LiveTurn>,
     spinner: &str,
     can_cancel: bool,
@@ -874,7 +925,11 @@ pub fn render_message(
             ]));
             let thinking_now = live.map(|l| l.phase == Phase::Thinking && !l.interrupted).unwrap_or(false);
             if !m.reasoning.trim().is_empty() || thinking_now {
-                let collapsed = !show_thinking && !thinking_now;
+                let collapsed = match thinking {
+                    ThinkingMode::Show => false,
+                    ThinkingMode::Auto => !thinking_now,
+                    ThinkingMode::Hide => true,
+                };
                 let hs = Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
                 let header = if thinking_now {
                     vec![Span::styled(format!("{spinner} thinking…"), hs)]
@@ -914,18 +969,14 @@ pub fn render_message(
             }
             let red = Style::default().fg(Color::LightRed);
             match live {
-                // the live line: phase, elapsed, tokens, tok/s
                 Some(l) if l.interrupted => out.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(interrupted_line(l.interrupted_at), red),
                     Span::styled(if can_cancel { " — stopping…" } else { " — finishing in the background…" }, dim()),
                 ])),
-                Some(l) => out.extend(markdown::wrap(
-                    &[(live_line(l), dim())],
-                    width,
-                    &[("  ".into(), dim())],
-                    &[("    ".into(), dim())],
-                )),
+                // while it is generating nothing under the reply (the status bar has the live figures); the stats
+                // line of the whole reply comes when it ends
+                Some(_) => {}
                 None => {
                     if m.interrupted {
                         out.push(Line::from(vec![

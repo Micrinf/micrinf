@@ -3,8 +3,8 @@
 //! Without `--model` or `$MICRINF_MODEL`, the model to start is ([`start_dir`]):
 //!   1. the folder remembered as the default (`model_dir` in the app's settings file, [`settings_path`]: the app's
 //!      model choice and the CLI's first-run choice both write it), while that folder exists;
-//!   2. else a published model fully downloaded in [`models_dir`] (the default model first), which is then
-//!      remembered;
+//!   2. else a published model fully downloaded in [`models_dir`] (the app's models folder; the default model
+//!      first), which is then remembered;
 //!   3. else none: the caller asks which model to download (the app's first-run panel, the CLI in a terminal) or
 //!      says how to download one. Nothing is downloaded without that choice.
 use std::path::{Path, PathBuf};
@@ -38,9 +38,183 @@ pub struct Model {
     /// public on Hugging Face: offered for download. A model that is not (yet) is listed as coming soon and cannot be
     /// chosen for download; a copy already on this machine still runs.
     pub available: bool,
+    /// the language modes its download offers ([`LangMode`]): [`KOREAN_ONLY`], or [`BOTH_MODES`] for a model with
+    /// two output heads. A copy on this machine may be older: [`modes_in`] reads its files.
+    pub heads: &'static [LangMode],
 }
 
-/// The published models; the first is the default and the recommended one. Lists show them by bits.
+/// The language mode of a model with two output heads (lm heads):
+///   * `korean` - head `a`: vocabulary A (148,104 tokens: Korean, English, code and common text); the default and a
+///     little faster;
+///   * `global` - head `full`: all 248,320 tokens (every language), ~3-5 % slower decode.
+///
+/// Only the chosen head's tensors are loaded. A model with one head has only `korean`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum LangMode {
+    #[default]
+    Korean,
+    Global,
+}
+
+/// The modes of a model with only the head `a`.
+pub const KOREAN_ONLY: &[LangMode] = &[LangMode::Korean];
+/// The modes of a model with both heads.
+pub const BOTH_MODES: &[LangMode] = &[LangMode::Korean, LangMode::Global];
+
+impl LangMode {
+    pub const ALL: [LangMode; 2] = [LangMode::Korean, LangMode::Global];
+
+    /// `korean` / `global`, and the lm head names `a` / `full` (`--lm-head`); any case.
+    pub fn parse(s: &str) -> Option<LangMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "korean" | "a" => Some(LangMode::Korean),
+            "global" | "full" => Some(LangMode::Global),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LangMode::Korean => "korean",
+            LangMode::Global => "global",
+        }
+    }
+
+    /// The engine's name of the head (`a` / `full`).
+    pub fn lm_head(self) -> &'static str {
+        match self {
+            LangMode::Korean => "a",
+            LangMode::Global => "full",
+        }
+    }
+
+    /// A few words on it (English, Korean).
+    pub fn about(self) -> (&'static str, &'static str) {
+        match self {
+            LangMode::Korean => (
+                "vocabulary tuned for Korean, English and code, slightly faster",
+                "한국어·영어·코드에 맞춘 어휘, 조금 더 빠름",
+            ),
+            LangMode::Global => ("all languages, ~3-5 % slower", "모든 언어, 약 3-5 % 느림"),
+        }
+    }
+}
+
+impl std::str::FromStr for LangMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        LangMode::parse(s).ok_or_else(|| format!("mode {s:?}: expected korean or global (lm head a or full)"))
+    }
+}
+
+impl std::fmt::Display for LangMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The folder of a model directory that holds its DFlash 2 draft model, when the download includes one.
+pub const DRAFT_DIR: &str = "dflash2";
+
+/// The DFlash 2 draft model inside the model in `dir` (`<dir>/dflash2/`: its `config.json` and a `.safetensors`
+/// file), if there is one.
+pub fn draft_in(dir: &Path) -> Option<PathBuf> {
+    let d = dir.join(DRAFT_DIR);
+    let weights =
+        std::fs::read_dir(&d).ok()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "safetensors"));
+    (weights && d.join("config.json").is_file()).then_some(d)
+}
+
+/// The language modes the model in `dir` offers, from its files: `global` when `dense-remote.safetensors` holds the
+/// full-vocabulary head (`lm_head_full.c8_*` and `.s1_*`). Only the file's header is read.
+pub fn modes_in(dir: &Path) -> &'static [LangMode] {
+    if has_full_head(&dir.join("dense-remote.safetensors")) {
+        BOTH_MODES
+    } else {
+        KOREAN_ONLY
+    }
+}
+
+/// The JSON header of a safetensors file (None: unreadable, or over 64 MB).
+fn safetensors_header(file: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(file).ok()?;
+    let mut n = [0u8; 8];
+    f.read_exact(&mut n).ok()?;
+    let n = u64::from_le_bytes(n);
+    if n > 64 << 20 {
+        return None;
+    }
+    let mut h = Vec::with_capacity(n as usize);
+    f.take(n).read_to_end(&mut h).ok()?;
+    Some(h)
+}
+
+fn has_full_head(file: &Path) -> bool {
+    let Some(h) = safetensors_header(file) else { return false };
+    let has = |key: &[u8]| h.windows(key.len()).any(|w| w == key);
+    has(b"\"lm_head_full.c8_") && has(b"\"lm_head_full.s1_")
+}
+
+/// The lm heads in a model's `dense-remote.safetensors` as the Metal engine loads them in `mode` (the mode the model
+/// runs with, [`effective_mode`]): the bytes of the other head's tensors (not read: only the selected head is) and
+/// whether the selected head is trellis (its stage 1 `.s1_*` is in the file: no 4-bit copy `lm_head-q4.bin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenseHeads {
+    pub unloaded: u64,
+    pub trellis: bool,
+}
+
+/// [`DenseHeads`] of the model in `dir` (None: no readable dense file).
+pub fn dense_heads(dir: &Path, mode: LangMode) -> Option<DenseHeads> {
+    let h = safetensors_header(&dir.join("dense-remote.safetensors"))?;
+    let v: serde_json::Value = serde_json::from_slice(&h).ok()?;
+    let (used, other) = match effective_mode(mode, dir) {
+        LangMode::Korean => ("lm_head.", "lm_head_full."),
+        LangMode::Global => ("lm_head_full.", "lm_head."),
+    };
+    let mut d = DenseHeads { unloaded: 0, trellis: false };
+    for (name, t) in v.as_object()? {
+        if name.starts_with(other) {
+            let off = t.get("data_offsets")?.as_array()?;
+            let (a, b) = (off.first()?.as_u64()?, off.get(1)?.as_u64()?);
+            d.unloaded += b.saturating_sub(a);
+        } else if name.strip_prefix(used) == Some("s1_words") {
+            d.trellis = true;
+        }
+    }
+    Some(d)
+}
+
+/// Rows of a C8 n-gram store's resident tier kept in memory (micrinf-engine `engine::ngram::C8_RESIDENT_ROWS`;
+/// `MICRINF_NGRAM_RESIDENT_ROWS` changes it).
+pub const C8_RESIDENT_ROWS: u64 = 3_030_303;
+
+/// Host memory of the resident n-gram tier of a model with a C8 n-gram store (`ngram-c8b/`): the kept rows (132-byte
+/// records) and their ids, at most `ngram-c8b-tiers/`'s rows, and the row index over the whole table (64 bytes per
+/// 448 rows). None: no C8 store.
+pub fn c8_ngram_resident(dir: &Path) -> Option<u64> {
+    let format = std::fs::read(dir.join("ngram-c8b/format.json")).ok()?;
+    let total = serde_json::from_slice::<serde_json::Value>(&format).ok()?.get("rows_total")?.as_u64()?;
+    // resident-ids.npy: int32 ids after the npy header (128 bytes in the published stores)
+    let ids =
+        std::fs::metadata(dir.join("ngram-c8b-tiers/resident-ids.npy")).map_or(0, |m| m.len().saturating_sub(128));
+    let budget = std::env::var("MICRINF_NGRAM_RESIDENT_ROWS").ok().and_then(|v| v.parse().ok());
+    Some((ids / 4).min(budget.unwrap_or(C8_RESIDENT_ROWS)) * (132 + 4) + total.div_ceil(448) * 64)
+}
+
+/// The mode a model in `dir` runs with when `want` is asked for: `want` if the model offers it, else `korean`.
+pub fn effective_mode(want: LangMode, dir: &Path) -> LangMode {
+    if modes_in(dir).contains(&want) {
+        want
+    } else {
+        LangMode::Korean
+    }
+}
+
+/// The published models; the first is the default and the recommended one. Lists show them by bits. Mac: 0.3.0 runs
+/// the 3.8-bit model's Mac version (new trellis formats); the other sizes follow in that format later (listed as coming
+/// soon, not offered for download).
 #[cfg(target_os = "macos")]
 pub const MODELS: &[Model] = &[
     Model {
@@ -48,9 +222,10 @@ pub const MODELS: &[Model] = &[
         label: "3.8-bit",
         memory_gb: 22.0,
         note: ("the default", "기본"),
-        bytes: 41_800_000_000,
-        experts: 16_545_430_016,
+        bytes: 44_840_000_000,
+        experts: 16_549_984_768,
         available: true,
+        heads: BOTH_MODES,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac",
@@ -60,6 +235,7 @@ pub const MODELS: &[Model] = &[
         bytes: 32_260_000_000,
         experts: 12_499_991_040,
         available: false,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
@@ -68,7 +244,8 @@ pub const MODELS: &[Model] = &[
         note: ("the smallest, faster than 3.8-bit", "가장 작고 3.8비트보다 빠름"),
         bytes: 29_760_000_000,
         experts: 9_999_989_248,
-        available: true,
+        available: false,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
@@ -77,7 +254,8 @@ pub const MODELS: &[Model] = &[
         note: ("48 GB+ Macs, closer to the original", "48 GB 이상 Mac, 원본에 더 가까움"),
         bytes: 47_420_000_000,
         experts: 22_169_991_680,
-        available: true,
+        available: false,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac",
@@ -86,7 +264,8 @@ pub const MODELS: &[Model] = &[
         note: ("48 GB+ Macs, closest to the original", "48 GB 이상 Mac, 원본에 가장 가까움"),
         bytes: 50_600_000_000,
         experts: 25_352_681_984,
-        available: true,
+        available: false,
+        heads: KOREAN_ONLY,
     },
 ];
 /// Linux (the CUDA engine): the published models packaged for the CUDA engine (the first is the default).
@@ -100,6 +279,7 @@ pub const MODELS: &[Model] = &[
         bytes: 43_470_000_000,
         experts: 16_545_430_016,
         available: true,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda",
@@ -109,6 +289,7 @@ pub const MODELS: &[Model] = &[
         bytes: 31_080_000_000,
         experts: 9_999_989_248,
         available: true,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda",
@@ -118,6 +299,7 @@ pub const MODELS: &[Model] = &[
         bytes: 49_100_000_000,
         experts: 22_169_991_680,
         available: true,
+        heads: KOREAN_ONLY,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Cuda",
@@ -127,6 +309,7 @@ pub const MODELS: &[Model] = &[
         bytes: 52_280_000_000,
         experts: 25_352_681_984,
         available: true,
+        heads: KOREAN_ONLY,
     },
 ];
 
@@ -156,6 +339,9 @@ impl Model {
             s += &format!(", about {} GB of memory at 64K", gb(self.memory_gb));
         }
         s += &format!(", {}", self.note.0);
+        if self.heads.len() > 1 {
+            s += ", language modes korean and global";
+        }
         if !self.available {
             s += " (coming soon)";
         }
@@ -206,14 +392,100 @@ pub fn home() -> PathBuf {
     env_dir(HOME_ENV).unwrap_or_else(|| user_home().join(".micrinf"))
 }
 
-/// The models directory (`micrinf download`): `<home>/models`. Linux: `$MICRINF_MODELS_DIR` overrides it (e.g. the
-/// model on a fast local disk, the binaries and settings in a home on a network drive).
+/// The models directory (`micrinf download`, the app's model table): the app's setting `models_dir` (Settings › Models
+/// folder) when it is set, else [`default_models_dir`]. Linux: `$MICRINF_MODELS_DIR` overrides both (e.g. the model on
+/// a fast local disk, the binaries and settings in a home on a network drive). A model folder in it may be a symbolic
+/// link to the files elsewhere.
 pub fn models_dir() -> PathBuf {
     #[cfg(not(target_os = "macos"))]
     if let Some(d) = env_dir(MODELS_DIR_ENV) {
         return d;
     }
+    settings().as_ref().and_then(models_dir_in).unwrap_or_else(default_models_dir)
+}
+
+/// `<home>/models`: the models directory unless the settings name another.
+pub fn default_models_dir() -> PathBuf {
     home().join("models")
+}
+
+/// The models directory a settings file names (`models_dir`; `~/` is the user's home), if any.
+pub fn models_dir_in(settings: &serde_json::Value) -> Option<PathBuf> {
+    let d = settings.get("models_dir")?.as_str()?.trim();
+    if d.is_empty() {
+        return None;
+    }
+    Some(match d.strip_prefix("~/") {
+        Some(rest) => user_home().join(rest),
+        None => PathBuf::from(d),
+    })
+}
+
+/// The language mode to start with when none is given (`--mode`) or remembered by the chat (`/mode`): the app's
+/// setting `lang_mode` when the settings file has one (the user's last choice), else [`system_lang_mode`].
+pub fn default_lang_mode() -> LangMode {
+    settings()
+        .and_then(|v| v.get("lang_mode").and_then(|m| m.as_str()).and_then(LangMode::parse))
+        .unwrap_or_else(system_lang_mode)
+}
+
+/// The language mode for this Mac's language and region: `korean` when they are Korean ([`korean_locale`]), else
+/// `global` (every language). Read once.
+pub fn system_lang_mode() -> LangMode {
+    static MODE: std::sync::OnceLock<LangMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let (languages, locale) = system_locale();
+        if korean_locale(&languages, &locale) {
+            LangMode::Korean
+        } else {
+            LangMode::Global
+        }
+    })
+}
+
+/// Korean: a preferred language that is Korean (`ko`, `ko-KR`, ...) or the region Korea (`en_KR`, `ko_KR`).
+pub fn korean_locale(languages: &[String], locale: &str) -> bool {
+    let ko = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        s == "ko" || s.starts_with("ko-") || s.starts_with("ko_")
+    };
+    let region_kr = |s: &str| {
+        let s = s.trim().split(['.', '@']).next().unwrap_or("").to_ascii_uppercase();
+        s.rsplit(['_', '-']).next().is_some_and(|r| r == "KR") && s.contains(['_', '-'])
+    };
+    languages.iter().any(|l| ko(l) || region_kr(l)) || ko(locale) || region_kr(locale)
+}
+
+/// The preferred languages and the locale: macOS's (`AppleLanguages`, `AppleLocale`), else `LC_ALL` / `LC_MESSAGES` /
+/// `LANG`.
+fn system_locale() -> (Vec<String>, String) {
+    #[cfg(target_os = "macos")]
+    {
+        let read = |key: &str| {
+            std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", key])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        // a plist array: ( "en-KR", "ko-KR" )
+        let languages: Vec<String> = read("AppleLanguages")
+            .split(['(', ')', ',', '\n'])
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let locale = read("AppleLocale").trim().to_string();
+        if !languages.is_empty() || !locale.is_empty() {
+            return (languages, locale);
+        }
+    }
+    let env = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|x| !x.is_empty()))
+        .unwrap_or_default();
+    (vec![], env)
 }
 
 /// The app's settings file, which also remembers the default model (`model_dir`): `$MICRINF_APP_SETTINGS`, else
@@ -354,7 +626,10 @@ mod tests {
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
         {
-            assert!(MODELS[0].about().starts_with("3.8-bit: about 42 GB on disk, about 22 GB of memory at 64K"));
+            assert!(MODELS[0].about().starts_with("3.8-bit: about 45 GB on disk, about 22 GB of memory at 64K"));
+            assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
+            // 0.3.0: only the 3.8-bit model is offered; the other sizes follow later
+            assert!(MODELS.iter().all(|m| m.available == m.is_default()));
             assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").unwrap().about().ends_with("(coming soon)"));
         }
     }
@@ -386,9 +661,119 @@ mod tests {
         assert_eq!(choose_in(&models, Some(&hand)), Some((hand.clone(), false)));
         // offered first when nothing is installed: a remembered published model that can be downloaded
         assert_eq!(suggested(None), DEFAULT);
-        assert_eq!(suggested(Some(&models.join(last.name()))), last);
+        // (Mac 0.3.0: the last model is not offered for download yet, so the default is)
+        let want = if last.available { last } else { DEFAULT };
+        assert_eq!(suggested(Some(&models.join(last.name()))), want);
         assert_eq!(suggested(Some(&hand)), DEFAULT);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A model folder in the models directory may be a symbolic link to the files elsewhere: it is complete, found,
+    /// named after its link (the published model), and its draft is found through it.
+    #[test]
+    fn symlinked_model_folder() {
+        let home = tmp("symlink");
+        let models = home.join("models");
+        let files = home.join("elsewhere/hf-download");
+        fake_model(&files);
+        std::fs::create_dir_all(files.join(DRAFT_DIR)).unwrap();
+        std::fs::write(files.join(DRAFT_DIR).join("config.json"), b"{}").unwrap();
+        std::fs::write(files.join(DRAFT_DIR).join("model.safetensors"), b"x").unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        let link = models.join(DEFAULT.name());
+        std::os::unix::fs::symlink(&files, &link).unwrap();
+        assert!(is_complete(&link));
+        assert_eq!(dir_bytes(&link), dir_bytes(&files));
+        assert_eq!(choose_in(&models, None), Some((link.clone(), true)));
+        assert_eq!(known(&link), Some(DEFAULT));
+        assert_eq!(draft_in(&link), Some(link.join(DRAFT_DIR)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The models directory a settings file names (`~/` is the home); none when unset or empty.
+    #[test]
+    fn models_dir_setting() {
+        let v = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+        assert_eq!(models_dir_in(&v(r#"{"models_dir": "/Volumes/ssd/models"}"#)), Some("/Volumes/ssd/models".into()));
+        assert_eq!(models_dir_in(&v(r#"{"models_dir": "~/m"}"#)), Some(user_home().join("m")));
+        assert_eq!(models_dir_in(&v(r#"{"models_dir": " "}"#)), None);
+        assert_eq!(models_dir_in(&v(r#"{"model_dir": "/x/y"}"#)), None);
+    }
+
+    /// Korean when a preferred language is Korean or the region is Korea; else global.
+    #[test]
+    fn language_mode_from_the_locale() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(korean_locale(&l(&["ko-KR", "en-US"]), "ko_KR"));
+        assert!(korean_locale(&l(&["en-KR", "ko-KR"]), "en_KR"), "English with the region Korea");
+        assert!(korean_locale(&l(&["en-US", "ko"]), "en_US"), "Korean among the preferred languages");
+        assert!(korean_locale(&[], "ko_KR.UTF-8"));
+        assert!(!korean_locale(&l(&["en-US"]), "en_US"));
+        assert!(!korean_locale(&l(&["ja-JP", "en-US"]), "ja_JP"));
+        assert!(!korean_locale(&[], "en_US.UTF-8"));
+        assert!(!korean_locale(&[], ""));
+        assert!(!korean_locale(&l(&["kok-IN"]), "en_US"), "Konkani is not Korean");
+    }
+
+    /// A draft model inside the model directory: `dflash2/` with its config and weights.
+    #[test]
+    fn draft_inside_the_model() {
+        let d = tmp("draft");
+        assert_eq!(draft_in(&d), None);
+        std::fs::create_dir_all(d.join(DRAFT_DIR)).unwrap();
+        std::fs::write(d.join(DRAFT_DIR).join("config.json"), b"{}").unwrap();
+        assert_eq!(draft_in(&d), None);
+        std::fs::write(d.join(DRAFT_DIR).join("model.safetensors"), b"x").unwrap();
+        assert_eq!(draft_in(&d), Some(d.join(DRAFT_DIR)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The table says which downloads offer both language modes; a folder's own files decide for a copy here.
+    #[test]
+    fn language_modes() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(DEFAULT.heads, BOTH_MODES);
+            let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
+            assert_eq!(both, ["3.8-bit"]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(MODELS.iter().all(|m| m.heads == KOREAN_ONLY));
+        assert!(MODELS.iter().all(|m| m.heads.first() == Some(&LangMode::Korean)));
+        for (s, m) in [
+            ("korean", LangMode::Korean),
+            ("A", LangMode::Korean),
+            (" Global ", LangMode::Global),
+            ("full", LangMode::Global),
+        ] {
+            assert_eq!(LangMode::parse(s), Some(m));
+            assert_eq!(s.parse::<LangMode>(), Ok(m));
+        }
+        assert!("english".parse::<LangMode>().is_err());
+        assert_eq!((LangMode::default().to_string(), LangMode::Global.lm_head()), ("korean".into(), "full"));
+
+        // the header of dense-remote.safetensors (8-byte length, then JSON) names the tensors
+        let d = tmp("modes");
+        let write = |keys: &[&str]| {
+            let h = serde_json::to_vec(
+                &keys.iter().map(|k| (k.to_string(), serde_json::json!({}))).collect::<serde_json::Map<_, _>>(),
+            )
+            .unwrap();
+            let mut b = (h.len() as u64).to_le_bytes().to_vec();
+            b.extend(h);
+            std::fs::write(d.join("dense-remote.safetensors"), b).unwrap();
+        };
+        assert_eq!(modes_in(&d), KOREAN_ONLY); // no file
+        write(&["lm_head.c8_words", "lm_head.s1_words"]);
+        assert_eq!(modes_in(&d), KOREAN_ONLY);
+        write(&["lm_head.weight", "lm_head_full.c8_words"]); // half a head is no head
+        assert_eq!(modes_in(&d), KOREAN_ONLY);
+        assert_eq!(effective_mode(LangMode::Global, &d), LangMode::Korean);
+        write(&["lm_head.c8_words", "lm_head_full.c8_words", "lm_head_full.s1_words"]);
+        assert_eq!(modes_in(&d), BOTH_MODES);
+        assert_eq!(effective_mode(LangMode::Global, &d), LangMode::Global);
+        assert_eq!(effective_mode(LangMode::Korean, &d), LangMode::Korean);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -400,6 +785,38 @@ mod tests {
         assert_eq!(dir_bytes(&d), 4);
         std::fs::write(d.join("tokenizer/x.part"), b"").unwrap();
         assert!(!is_complete(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A dense file of a model with both heads (trellis): lm_head.* 300 bytes, lm_head_full.* 500, 100 other.
+    fn fake_dense(dir: &Path) {
+        let t = |a: u64, b: u64| serde_json::json!({"dtype": "U8", "shape": [b - a], "data_offsets": [a, b]});
+        let h = serde_json::json!({
+            "model.norm.weight": t(0, 100),
+            "lm_head.c8_words": t(100, 300), "lm_head.s1_words": t(300, 400),
+            "lm_head_full.c8_words": t(400, 800), "lm_head_full.s1_words": t(800, 900),
+        });
+        let h = serde_json::to_vec(&h).unwrap();
+        let mut f = (h.len() as u64).to_le_bytes().to_vec();
+        f.extend(h);
+        f.extend(vec![0u8; 900]);
+        std::fs::write(dir.join("dense-remote.safetensors"), f).unwrap();
+    }
+
+    #[test]
+    fn dense_heads_and_c8_ngram() {
+        let d = tmp("heads");
+        assert_eq!(dense_heads(&d, LangMode::Korean), None);
+        fake_dense(&d);
+        assert_eq!(modes_in(&d), BOTH_MODES);
+        assert_eq!(dense_heads(&d, LangMode::Korean), Some(DenseHeads { unloaded: 500, trellis: true }));
+        assert_eq!(dense_heads(&d, LangMode::Global), Some(DenseHeads { unloaded: 300, trellis: true }));
+        assert_eq!(c8_ngram_resident(&d), None);
+        std::fs::create_dir_all(d.join("ngram-c8b")).unwrap();
+        std::fs::create_dir_all(d.join("ngram-c8b-tiers")).unwrap();
+        std::fs::write(d.join("ngram-c8b/format.json"), r#"{"rows_total": 4480}"#).unwrap();
+        // 1000 resident rows (all kept) and the index of 10 blocks
+        std::fs::write(d.join("ngram-c8b-tiers/resident-ids.npy"), vec![0u8; 128 + 4000]).unwrap();
+        assert_eq!(c8_ngram_resident(&d), Some(1000 * 136 + 640));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

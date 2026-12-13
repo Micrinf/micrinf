@@ -16,8 +16,18 @@ pub const SETTINGS_VERSION: u32 = 2;
 /// and Zed are answered side by side (each more slowly while several run).
 pub const DEFAULT_CONCURRENCY: u16 = 4;
 pub const MAX_CONCURRENCY: u16 = 4;
-/// effort choices (sent as reasoning_effort none / low / high / xhigh)
-pub const EFFORTS: &[&str] = &["off", "low", "high", "xhigh"];
+/// effort choices (sent as reasoning_effort none / low / high / xhigh / max; max: no thinking budget)
+pub const EFFORTS: &[&str] = &["off", "low", "high", "xhigh", "max"];
+/// how the chat shows the model's thinking: expanded while it thinks (auto), always (show), or only its header (hide)
+pub const THINKING_VIEWS: &[&str] = &["auto", "show", "hide"];
+/// language modes (`serve --mode`; micrinf_models::LangMode): korean (vocabulary A, the default) or global (all
+/// tokens; models with both output heads)
+pub const LANG_MODES: &[&str] = &["korean", "global"];
+/// Speculative decoding choices (`serve --speculate`): auto (the DFlash2 draft inside the model when it has one, else
+/// MTP), mtp, off
+pub const SPECULATE: &[&str] = &["auto", "mtp", "off"];
+/// The app's display language (Settings, top right): "" = this Mac's preferred language, "ko" or "en"
+pub const UI_LANGS: &[&str] = &["", "ko", "en"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -39,13 +49,31 @@ impl Default for Sampling {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// Settings › Models folder: where the models are (downloads go there, the model table lists it); None = the
+    /// default `<home>/models` (micrinf-models `models_dir`, which the CLI reads too). A model folder in it may be a
+    /// symbolic link to the files elsewhere.
+    pub models_dir: Option<String>,
+    /// the model the server starts with (the model table's choice, a folder in `models_dir`; the CLI's remembered
+    /// default model too)
     pub model_dir: Option<String>,
     pub max_context: usize,
+    /// the effort of the first chat (afterwards a chat starts with `last_effort`)
     pub effort: String,
+    /// the effort chosen last in the chat (empty: none yet); a new chat and the next start use it
+    pub last_effort: String,
+    /// thinking display ([`THINKING_VIEWS`]; the default hides the thinking text)
+    pub thinking_view: String,
+    /// the app's display language ([`UI_LANGS`]; empty: this Mac's preferred language)
+    pub ui_lang: String,
     pub sampling: Sampling,
     pub max_tokens: u32,
     /// "int8" or "f16"
     pub kv_cache: String,
+    /// [`LANG_MODES`]: the mode a server starts with when its model offers it (else korean). A file without it (no
+    /// choice yet) gets this Mac's: korean for a Korean language or region, else global; the last choice is kept.
+    pub lang_mode: String,
+    /// [`SPECULATE`]: the speculative decoding a server starts with
+    pub speculate: String,
     pub port: u16,
     /// empty = no key
     pub api_key: String,
@@ -70,13 +98,19 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            models_dir: None,
             model_dir: None,
             max_context: DEFAULT_CONTEXT,
             // thinking off is the recommended default (fastest); chats can switch per chat
             effort: "off".into(),
+            last_effort: String::new(),
+            thinking_view: "hide".into(),
+            ui_lang: String::new(),
             sampling: Sampling::default(),
             max_tokens: 32768,
             kv_cache: "int8".into(),
+            lang_mode: "korean".into(),
+            speculate: "auto".into(),
             port: DEFAULT_PORT,
             api_key: String::new(),
             max_concurrency: DEFAULT_CONCURRENCY,
@@ -97,7 +131,8 @@ pub fn path() -> PathBuf {
     micrinf_models::settings_path()
 }
 
-/// Unreadable or partly invalid files fall back to the defaults field by field.
+/// Unreadable or partly invalid files fall back to the defaults field by field; a missing file gives the defaults
+/// (with this Mac's language mode).
 pub fn load() -> Settings {
     let mut s = load_raw();
     if !EFFORTS.contains(&s.effort.as_str()) {
@@ -106,12 +141,23 @@ pub fn load() -> Settings {
     s
 }
 
+impl Settings {
+    /// The effort a new chat starts with: the last one chosen, else the default.
+    pub fn chat_effort(&self) -> &str {
+        if self.last_effort.is_empty() {
+            &self.effort
+        } else {
+            &self.last_effort
+        }
+    }
+}
+
 fn saved_json() -> Option<Value> {
     std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
 }
 
 fn load_raw() -> Settings {
-    saved_json().map(|v| from_json(&v)).unwrap_or_default()
+    from_json(&saved_json().unwrap_or_else(|| json!({})))
 }
 
 /// The port the settings file holds as a choice: `None` when there is no file or the file has no port. The Settings
@@ -124,13 +170,71 @@ fn explicit_port_in(v: &Value) -> Option<u16> {
     v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
 }
 
-/// The settings in a saved file, brought up to date.
+/// The settings in a saved file, brought up to date (this Mac's language mode when the file has none).
 fn from_json(v: &Value) -> Settings {
+    from_json_with(v, micrinf_models::system_lang_mode().as_str())
+}
+
+/// [`from_json`] with `system_mode` as the language mode of a file without one. An older file names the model folder
+/// only (`model_dir`): its parent becomes the models folder.
+fn from_json_with(v: &Value, system_mode: &str) -> Settings {
     let mut s = parse_lenient(v);
     s.settings_version = SETTINGS_VERSION;
     // a server would refuse to start with a value out of range
     s.max_concurrency = s.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    if !EFFORTS.contains(&s.last_effort.as_str()) {
+        s.last_effort.clear();
+    }
+    if !THINKING_VIEWS.contains(&s.thinking_view.as_str()) {
+        s.thinking_view = "hide".into();
+    }
+    if !UI_LANGS.contains(&s.ui_lang.as_str()) {
+        s.ui_lang.clear();
+    }
+    let chosen = v.get("lang_mode").and_then(|m| m.as_str()).filter(|m| LANG_MODES.contains(m));
+    s.lang_mode = chosen.unwrap_or(system_mode).to_string();
+    if !SPECULATE.contains(&s.speculate.as_str()) {
+        s.speculate = "auto".into();
+    }
+    s.models_dir = s.models_dir.filter(|d| !d.trim().is_empty());
+    s.model_dir = s.model_dir.filter(|d| !d.trim().is_empty());
+    if v.get("models_dir").is_none() {
+        if let Some(parent) = s.model_dir.as_deref().and_then(|d| Path::new(d).parent()) {
+            s.models_dir = Some(parent.display().to_string());
+        }
+    }
     s
+}
+
+/// The models folder of these settings (the default when unset).
+pub fn models_dir(s: &Settings) -> PathBuf {
+    let v = json!({ "models_dir": s.models_dir });
+    micrinf_models::models_dir_in(&v).unwrap_or_else(micrinf_models::default_models_dir)
+}
+
+/// The model to start from the models folder `models` when the one in `current` is not there: the folder of the same
+/// name in it, else an installed model in it (the default first, as micrinf-models `choose_in`), else none (the
+/// first-run choice offers a download into it). `current` itself when it is in `models`.
+pub fn model_in(models: &Path, current: Option<&Path>) -> Option<PathBuf> {
+    if let Some(c) = current.filter(|c| c.parent() == Some(models) && c.is_dir()) {
+        return Some(c.to_path_buf());
+    }
+    let same = current.and_then(|c| c.file_name()).map(|n| models.join(n)).filter(|d| micrinf_models::is_complete(d));
+    same.or_else(|| micrinf_models::choose_in(models, None).map(|(d, _)| d))
+        .or_else(|| other_models(models).into_iter().next())
+}
+
+/// Complete model folders in `models` that are not named after a published model (e.g. a folder downloaded by hand
+/// or a link to one), by name.
+pub fn other_models(models: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(models) else { return vec![] };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| micrinf_models::known(p).is_none() && micrinf_models::is_complete(p))
+        .collect();
+    v.sort();
+    v
 }
 
 fn parse_lenient(v: &Value) -> Settings {
@@ -170,6 +274,9 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
 pub fn validate(s: &Settings) -> Vec<(String, String)> {
     let mut e: Vec<(String, String)> = vec![];
     let mut err = |f: &str, m: String| e.push((f.to_string(), m));
+    if s.models_dir.as_deref().is_some_and(|d| !d.trim().is_empty()) && !models_dir(s).is_dir() {
+        err("models_dir", format!("{} is not a folder", models_dir(s).display()));
+    }
     if let Some(d) = s.model_dir.as_deref().filter(|d| !d.is_empty()) {
         if !Path::new(d).is_dir() {
             err("model_dir", format!("{d} is not a folder"));
@@ -180,7 +287,13 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
         err("max_context", format!("must be between 4096 and {MAX_CONTEXT_LIMIT} tokens"));
     }
     if !EFFORTS.contains(&s.effort.as_str()) {
-        err("effort", "must be off, low, high or xhigh".into());
+        err("effort", "must be off, low, high, xhigh or max".into());
+    }
+    if !THINKING_VIEWS.contains(&s.thinking_view.as_str()) {
+        err("thinking_view", "must be auto, show or hide".into());
+    }
+    if !UI_LANGS.contains(&s.ui_lang.as_str()) {
+        err("ui_lang", "must be ko or en".into());
     }
     let sm = &s.sampling;
     if !["auto", "manual"].contains(&sm.mode.as_str()) {
@@ -206,6 +319,12 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
     if !["int8", "f16"].contains(&s.kv_cache.as_str()) {
         err("kv_cache", "must be int8 or f16".into());
     }
+    if !LANG_MODES.contains(&s.lang_mode.as_str()) {
+        err("lang_mode", "must be korean or global".into());
+    }
+    if !SPECULATE.contains(&s.speculate.as_str()) {
+        err("speculate", "must be auto, mtp or off".into());
+    }
     if s.port < 1024 {
         err("port", "must be between 1024 and 65535".into());
     }
@@ -223,8 +342,39 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
 
 /// Settings that only take effect when the server (re)starts (the context size also changes live, see
 /// `daemon::set_context`).
-pub const RESTART_FIELDS: &[&str] =
-    &["model_dir", "max_context", "kv_cache", "port", "api_key", "max_concurrency", "kv_tier"];
+pub const RESTART_FIELDS: &[&str] = &[
+    "models_dir",
+    "model_dir",
+    "max_context",
+    "kv_cache",
+    "lang_mode",
+    "speculate",
+    "port",
+    "api_key",
+    "max_concurrency",
+    "kv_tier",
+];
+
+/// The speculative decoding a server for the model in `model` runs with (`dflash2`, `mtp` or `off`, as its status
+/// reports it): auto is dflash2 when the model has a draft (`<model>/dflash2/`), else mtp.
+pub fn effective_speculate(s: &Settings, model: Option<&Path>) -> &'static str {
+    match s.speculate.as_str() {
+        "off" => "off",
+        "mtp" => "mtp",
+        _ if model.and_then(micrinf_models::draft_in).is_some() => "dflash2",
+        _ => "mtp",
+    }
+}
+
+/// The mode a server for the model in `model` starts with: the setting when the model offers it, else korean (a model
+/// with one output head). Without a model folder: the setting.
+pub fn effective_mode(s: &Settings, model: Option<&Path>) -> &'static str {
+    let want = micrinf_models::LangMode::parse(&s.lang_mode).unwrap_or_default();
+    match model {
+        Some(m) => micrinf_models::effective_mode(want, m).as_str(),
+        None => want.as_str(),
+    }
+}
 
 /// What a running server was started with, as far as the app knows.
 #[derive(Clone, Debug, Default)]
@@ -232,6 +382,10 @@ pub struct Applied {
     pub model_dir: Option<String>,
     pub max_context: Option<usize>,
     pub kv_cache: Option<String>,
+    /// korean / global (an older server: unknown)
+    pub lang_mode: Option<String>,
+    /// dflash2 / mtp / off (an older server: unknown)
+    pub speculate: Option<String>,
     pub port: Option<u16>,
     pub api_key: Option<String>,
     pub max_concurrency: Option<u16>,
@@ -245,6 +399,8 @@ impl Applied {
             model_dir: Some(model.display().to_string()),
             max_context: Some(s.max_context),
             kv_cache: Some(s.kv_cache.clone()),
+            lang_mode: Some(effective_mode(s, Some(model)).to_string()),
+            speculate: Some(effective_speculate(s, Some(model)).to_string()),
             port: Some(s.port),
             api_key: Some(s.api_key.clone()),
             max_concurrency: Some(s.max_concurrency),
@@ -268,6 +424,14 @@ impl Applied {
         if self.kv_cache.as_ref().is_some_and(|k| *k != s.kv_cache) {
             d.push("kv_cache");
         }
+        // the mode the settings give the settings' model (else the running one)
+        let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
+        if self.lang_mode.as_ref().is_some_and(|m| m != effective_mode(s, dir)) {
+            d.push("lang_mode");
+        }
+        if self.speculate.as_ref().is_some_and(|m| m != effective_speculate(s, dir)) {
+            d.push("speculate");
+        }
         if self.port.is_some_and(|p| p != s.port) {
             d.push("port");
         }
@@ -284,9 +448,9 @@ impl Applied {
     }
 }
 
-/// `serve` options for the settings. MTP is always on from the app (the server's `--mtp 0` is left to experts);
-/// never `--skip-checks`.
-pub fn serve_args(s: &Settings) -> Vec<String> {
+/// `serve` options for the settings and the model in `model`. MTP is always on from the app (the server's `--mtp 0`
+/// is left to experts); never `--skip-checks`. `--mode global` when the model offers it (korean is the default).
+pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
     let mut a = vec![];
     let mut push = |o: &str, v: String| {
         a.push(o.to_string());
@@ -294,6 +458,12 @@ pub fn serve_args(s: &Settings) -> Vec<String> {
     };
     push("--max-context", s.max_context.to_string());
     push("--kv-cache", s.kv_cache.clone());
+    if effective_mode(s, Some(model)) == "global" {
+        push("--mode", "global".into());
+    }
+    if s.speculate != "auto" {
+        push("--speculate", s.speculate.clone());
+    }
     push("--port", s.port.to_string());
     if !s.api_key.is_empty() {
         push("--api-key", s.api_key.clone());
@@ -357,24 +527,38 @@ pub struct Files {
 }
 
 impl Files {
+    /// [`Files::read_mode`] in the korean mode.
+    #[cfg(test)]
     pub fn read(model: Option<&Path>) -> Files {
+        Files::read_mode(model, micrinf_models::LangMode::Korean)
+    }
+
+    /// [`Files::read_mode`] in the settings' language mode.
+    pub fn for_settings(s: &Settings, model: Option<&Path>) -> Files {
+        Files::read_mode(model, micrinf_models::LangMode::parse(&s.lang_mode).unwrap_or_default())
+    }
+
+    /// As the engine loads them in language mode `mode`: only that mode's lm head, no 4-bit copy of a trellis one.
+    pub fn read_mode(model: Option<&Path>, mode: micrinf_models::LangMode) -> Files {
         let size =
             |p: &str, dflt: u64| model.and_then(|m| std::fs::metadata(m.join(p)).ok()).map(|m| m.len()).unwrap_or(dflt);
         let published = model.and_then(crate::daemon::known_model).unwrap_or(&crate::daemon::MODELS[0]);
+        let heads = model.and_then(|m| micrinf_models::dense_heads(m, mode));
         Files {
             experts: size("d4p-rows4/experts.bin", published.experts),
-            dense: size("dense-remote.safetensors", 3_277_197_792),
-            lm4: size("lm_head-q4.bin", 161_141_248),
+            // defaults: the 3.8-bit Mac model's files (as micrinf-server memory::Files::PUBLISHED)
+            dense: size("dense-remote.safetensors", 3_630_542_568).saturating_sub(heads.map_or(0, |h| h.unloaded)),
+            lm4: if heads.is_some_and(|h| h.trellis) || model.is_none() { 0 } else { size("lm_head-q4.bin", 0) },
             // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
-            mtp: size("mtp/mtp-int8.safetensors", 887_341_795) + size("mtp/experts/experts.bin", 0),
-            ngram: {
+            mtp: size("mtp/mtp-int8.safetensors", 52_861_984) + size("mtp/experts/experts.bin", 406_845_952),
+            ngram: model.and_then(micrinf_models::c8_ngram_resident).unwrap_or_else(|| {
                 // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
                 let t = match model {
                     Some(m) if m.join("ngram-trellis/format.json").exists() => "ngram-trellis",
                     _ => "ngram-tiers",
                 };
                 size(&format!("{t}/resident.bin"), 400_000_000) + size(&format!("{t}/resident-ids.npy"), 12_500_128)
-            },
+            }),
         }
     }
 
@@ -641,7 +825,7 @@ pub fn working_set() -> Option<u64> {
 /// Memory estimate of the Metal engine for these settings (mirrors micrinf-server `src/memory.rs`), and the largest
 /// context that fits.
 pub fn estimate(s: &Settings, model: Option<&Path>) -> Value {
-    estimate_with(s, &Files::read(model), Mac::this())
+    estimate_with(s, &Files::for_settings(s, model), Mac::this())
 }
 
 fn estimate_with(s: &Settings, files: &Files, mac: Mac) -> Value {
@@ -677,13 +861,13 @@ mod tests {
         let s = Settings::default();
         assert!(validate(&s).is_empty(), "{:?}", validate(&s));
         assert_eq!(
-            serve_args(&s),
+            serve_args(&s, Path::new("/nonexistent/m")),
             ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--max-concurrency", "4"]
         );
         assert!(s.menubar_with_cli && s.auto_compact);
         let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
         assert_eq!(
-            serve_args(&s2),
+            serve_args(&s2, Path::new("/nonexistent/m")),
             [
                 "--max-context",
                 "65536",
@@ -706,7 +890,11 @@ mod tests {
         let s = from_json(&json!({"mtp": false, "max_context": 262144, "auto_compact": false}));
         assert_eq!(s.max_context, 262144, "the other fields are kept");
         assert!(!s.auto_compact);
-        assert!(!serve_args(&s).iter().any(|a| a.contains("mtp")), "{:?}", serve_args(&s));
+        assert!(
+            !serve_args(&s, Path::new("/nonexistent/m")).iter().any(|a| a.contains("mtp")),
+            "{:?}",
+            serve_args(&s, Path::new("/nonexistent/m"))
+        );
         assert!(serde_json::to_value(&s).unwrap().get("mtp").is_none());
         // the estimate includes the MTP head
         let f = Files::read(None);
@@ -729,6 +917,109 @@ mod tests {
         assert_eq!(explicit(r#"{"effort": "off"}"#), None);
         assert_eq!(explicit(r#"{"port": 8080}"#), Some(8080));
         assert_eq!(explicit(r#"{"port": 9000}"#), Some(9000));
+    }
+
+    /// The chat starts with the effort chosen last (the default only before any choice); max is an effort; the thinking
+    /// text is hidden unless chosen otherwise.
+    #[test]
+    fn effort_and_thinking_view() {
+        let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+        let s = read(r#"{"effort": "high"}"#);
+        assert_eq!((s.chat_effort(), s.thinking_view.as_str()), ("high", "hide"));
+        let s = read(r#"{"effort": "off", "last_effort": "max", "thinking_view": "show"}"#);
+        assert_eq!((s.chat_effort(), s.thinking_view.as_str()), ("max", "show"));
+        let s = read(r#"{"last_effort": "huge", "thinking_view": "sometimes"}"#);
+        assert_eq!((s.chat_effort(), s.thinking_view.as_str()), ("off", "hide"));
+        assert!(validate(&Settings { effort: "max".into(), ..Settings::default() }).is_empty());
+        let bad = validate(&Settings { thinking_view: "x".into(), ..Settings::default() });
+        assert_eq!(bad[0].0, "thinking_view");
+    }
+
+    /// The display language: this Mac's (empty) unless ko or en was chosen; anything else reads as empty.
+    #[test]
+    fn ui_lang() {
+        let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+        assert_eq!(read("{}").ui_lang, "");
+        assert_eq!(read(r#"{"ui_lang": "en"}"#).ui_lang, "en");
+        assert_eq!(read(r#"{"ui_lang": "ko"}"#).ui_lang, "ko");
+        assert_eq!(read(r#"{"ui_lang": "fr"}"#).ui_lang, "");
+        assert_eq!(validate(&Settings { ui_lang: "fr".into(), ..Settings::default() })[0].0, "ui_lang");
+    }
+
+    /// The language mode: korean unless chosen; global only for a model with both output heads (a server for a model
+    /// with one starts in korean, and that is no restart difference).
+    #[test]
+    fn language_mode() {
+        let read = |text: &str| from_json_with(&serde_json::from_str(text).unwrap(), "korean");
+        let read_elsewhere = |text: &str| from_json_with(&serde_json::from_str(text).unwrap(), "global");
+        assert_eq!(Settings::default().lang_mode, "korean");
+        // no choice yet (a new or older file): this Mac's language decides (Korean: korean, else global)
+        assert_eq!(read(r#"{"port": 9000}"#).lang_mode, "korean", "older files on a Korean Mac");
+        assert_eq!(read_elsewhere(r#"{"port": 9000}"#).lang_mode, "global", "older files elsewhere");
+        assert_eq!(read_elsewhere("{}").lang_mode, "global");
+        // the last choice is kept
+        assert_eq!(read(r#"{"lang_mode": "global"}"#).lang_mode, "global");
+        assert_eq!(read_elsewhere(r#"{"lang_mode": "korean"}"#).lang_mode, "korean");
+        assert_eq!(read(r#"{"lang_mode": "full", "port": 9000}"#).lang_mode, "korean");
+        assert_eq!(read_elsewhere(r#"{"lang_mode": "full"}"#).lang_mode, "global");
+        let saved = serde_json::to_value(read_elsewhere("{}")).unwrap();
+        assert_eq!(read(&saved.to_string()).lang_mode, "global", "remembered once saved");
+        assert_eq!(validate(&Settings { lang_mode: "x".into(), ..Settings::default() })[0].0, "lang_mode");
+        assert!(RESTART_FIELDS.contains(&"lang_mode"));
+        // a model folder with both heads (the header of dense-remote.safetensors names lm_head_full)
+        let both = std::env::temp_dir().join(format!("micrinf-app-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&both).unwrap();
+        let h = br#"{"lm_head.c8_words":{},"lm_head_full.c8_words":{},"lm_head_full.s1_words":{}}"#;
+        let mut f = (h.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(h);
+        std::fs::write(both.join("dense-remote.safetensors"), f).unwrap();
+        let one = Path::new("/nonexistent/m");
+        let g = Settings { lang_mode: "global".into(), ..Settings::default() };
+        assert!(serve_args(&g, &both).windows(2).any(|w| w == ["--mode", "global"]), "{:?}", serve_args(&g, &both));
+        assert!(!serve_args(&g, one).contains(&"--mode".to_string()), "one head: korean (the server's default)");
+        assert!(!serve_args(&Settings::default(), &both).contains(&"--mode".to_string()));
+        assert_eq!((effective_mode(&g, Some(&both)), effective_mode(&g, Some(one))), ("global", "korean"));
+        // a switch is a restart difference for a model with both heads only
+        let ours = |s: &Settings, m: &Path| Applied::from_settings(s, m);
+        let k = Settings { model_dir: Some(both.display().to_string()), ..Settings::default() };
+        let g2 = Settings { lang_mode: "global".into(), ..k.clone() };
+        assert!(ours(&k, &both).differs(&k).is_empty());
+        assert_eq!(ours(&k, &both).differs(&g2), ["lang_mode"]);
+        assert_eq!(ours(&g2, &both).lang_mode.as_deref(), Some("global"));
+        assert_eq!(ours(&g2, &both).differs(&k), ["lang_mode"]);
+        assert!(ours(&Settings::default(), one)
+            .differs(&Settings { lang_mode: "global".into(), ..Settings::default() })
+            .is_empty());
+        // an older server that does not report its mode: no difference
+        assert!(Applied { lang_mode: None, ..ours(&k, &both) }.differs(&g2).is_empty());
+        let _ = std::fs::remove_dir_all(&both);
+    }
+
+    /// The models folder: an older file names only the model folder (its parent becomes the models folder); a file
+    /// with the setting keeps it (null: the default); the update check is on unless turned off.
+    #[test]
+    fn models_folder_setting() {
+        let read = |text: &str| from_json_with(&serde_json::from_str(text).unwrap(), "korean");
+        let old = read(r#"{"model_dir": "/Users/x/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac"}"#);
+        assert_eq!(old.models_dir.as_deref(), Some("/Users/x/.micrinf/models"));
+        assert_eq!(old.model_dir.as_deref(), Some("/Users/x/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac"));
+        assert_eq!(models_dir(&old), PathBuf::from("/Users/x/.micrinf/models"));
+        let s = read(r#"{"models_dir": "/Volumes/ssd/m", "model_dir": "/elsewhere/model"}"#);
+        assert_eq!(s.models_dir.as_deref(), Some("/Volumes/ssd/m"));
+        let s = read(r#"{"models_dir": null, "model_dir": "/elsewhere/model"}"#);
+        assert_eq!((s.models_dir, models_dir(&read("{}"))), (None, micrinf_models::default_models_dir()));
+        assert_eq!(read(r#"{"model_dir": ""}"#).models_dir, None);
+        // saved and read again: the same
+        let back = read(&serde_json::to_string(&old).unwrap());
+        assert_eq!(back, old);
+        // a models folder that is not there is refused
+        let bad = Settings { models_dir: Some("/nonexistent/models".into()), ..Settings::default() };
+        assert_eq!(validate(&bad)[0].0, "models_dir");
+        assert!(RESTART_FIELDS.contains(&"models_dir"));
+        // the update check: on for a new file and a file without the setting
+        assert!(Settings::default().check_updates && read("{}").check_updates);
+        assert!(read(r#"{"port": 9000}"#).check_updates);
+        assert!(!read(r#"{"check_updates": false}"#).check_updates);
     }
 
     /// Requests at once: older files get the default, a bad value is kept out by the lenient reader or refused on save,
@@ -798,14 +1089,19 @@ mod tests {
         assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, true).is_none());
         assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, false).is_some());
         let s = Settings { kv_tier: true, ..Settings::default() };
-        assert!(serve_args(&s).ends_with(&["--kv-tier".to_string(), "ssd".to_string()]));
-        assert!(!serve_args(&Settings::default()).contains(&"--kv-tier".to_string()));
+        assert!(serve_args(&s, Path::new("/nonexistent/m")).ends_with(&["--kv-tier".to_string(), "ssd".to_string()]));
+        assert!(!serve_args(&Settings::default(), Path::new("/nonexistent/m")).contains(&"--kv-tier".to_string()));
+    }
+
+    /// the 0.2.x 3.8-bit model's files (the context limits of these tests were measured with them)
+    fn v02() -> Files {
+        Files { experts: 16_545_430_016, dense: 3_277_197_792, lm4: 161_141_248, mtp: 887_341_795, ngram: 412_500_128 }
     }
 
     #[test]
     fn published_model_limits() {
         // the server's limit on a 32 GB M5 with INT8 KV and MTP (memory.rs: 294912; 8192 steps there)
-        let f = Files::read(None); // the published sizes
+        let f = v02(); // the 0.2.x 3.8-bit model (the limits were measured with it)
         let with = f.max_context("int8", M5_32.working_set).unwrap();
         assert!((294_912..294_912 + 8192).contains(&with), "{with}");
         assert!(context_refusal(131072, "int8", &f, M5_32.working_set).is_none());
@@ -850,7 +1146,7 @@ mod tests {
     /// a custom size typed as text gets the same.
     #[test]
     fn context_plan_per_option() {
-        let f = Files::read(None);
+        let f = v02();
         let p = context_plan("int8", 1, &f, M5_32, Some("300K"));
         let o = p["options"].as_array().unwrap();
         let ctx: Vec<u64> = o.iter().map(|x| x["context"].as_u64().unwrap()).collect();
@@ -902,7 +1198,7 @@ mod tests {
     /// does not, though the app's start-up estimate says otherwise for 256K; "Max for this Mac" follows the server's.
     #[test]
     fn server_plan_replaces_the_estimate() {
-        let f = Files::read(None);
+        let f = v02();
         let mut p = context_plan("int8", 1, &f, M5_32, Some("300K"));
         let cand = |n: u64, total: u64, peak: u64, fits: bool| json!({"max_context": n, "total_bytes": total, "gpu_bytes": total - 900_000_000, "peak_bytes": peak, "fits": fits});
         let server = json!({

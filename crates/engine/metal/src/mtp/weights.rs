@@ -6,6 +6,10 @@
 //! (store.json, index.npy, experts.bin; layer 0, experts 0..255; fmt2 spec 6) read into a [`LayerBank`] and run on the
 //! routed-expert kernels (kExpA / kExpB); the file's INT8 expert tensors are then not needed (nor read).
 //!
+//! Dense tensors may be trellis-coded (src/c8.rs: `<base>.c8_words / c8_scales / c8_signs`, the file's `fmt2_c8`
+//! table) instead of INT8; such a tensor's INT8 keys are not read. A fused pair (k + v, shared gate + up) must be one
+//! kind, as must a hyper-connection's down and up.
+//!
 //! The safetensors data section starts at an offset = 3 mod 16, so tensors cannot be mapped in place: every tensor is
 //! read into the arena at a 256-byte aligned offset (as the engine's dense arena). Projections the reference
 //! `Model::load_mtp` fuses are placed back to back, which is exactly their row concatenation: k_proj + v_proj -> kv
@@ -22,7 +26,8 @@ use super::specs::{self, Kernels};
 
 const ALIGN: usize = 256;
 
-/// An MLX affine-quantized linear (g128) in the arena: byte offsets of weight / scales / biases, out rows, in columns.
+/// An MLX affine-quantized linear (g128) in the arena: byte offsets of weight / scales / biases, out rows, in columns;
+/// or (`c8`) a trellis tensor (src/c8.rs, rows4): `w` its words, `s` its f32 row scales (`b` unused).
 #[derive(Clone, Copy, Debug)]
 pub struct QLin {
     pub w: usize,
@@ -30,6 +35,17 @@ pub struct QLin {
     pub b: usize,
     pub n: usize,
     pub k: usize,
+    pub c8: Option<C8Lin>,
+}
+
+/// The trellis part of a [`QLin`]: byte offset of the i8 signs of the input rotation (a fused pair: the second
+/// tensor's K further on) and the rows of the first tensor (`n` for one tensor).
+#[derive(Clone, Copy, Debug)]
+pub struct C8Lin {
+    pub sg: usize,
+    pub n0: usize,
+    /// a fused pair whose tensors share their signs (`signs_shared_with`): one x' serves both
+    pub one_x: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,13 +114,13 @@ impl MtpStore {
     pub fn plan(gpu: &Gpu, dir: &Path, plan: &mut Plan) -> Result<MtpStore> {
         let bad = |m: String| Error(format!("{}: {m}", dir.display()));
         let index = read_index(&dir.join("index.npy"))?;
-        check_store_json(&std::fs::read(dir.join("store.json"))?, &index).map_err(|e| bad(e.0))?;
+        let inst3 = check_store_json(&std::fs::read(dir.join("store.json"))?, &index).map_err(|e| bad(e.0))?;
         let mut experts: Vec<i32> = index.iter().map(|e| e.expert).collect();
         experts.sort();
         if index.iter().any(|e| e.layer != 0) || experts != (0..256).collect::<Vec<i32>>() {
             return Err(bad("expected layer 0 with experts 0..255, one record each".into()));
         }
-        if let Some(e) = index.iter().find(|e| Format::of(e.format).and_then(Format::codecs).is_none()) {
+        if let Some(e) = index.iter().find(|e| Format::of_table(e.format, &inst3).and_then(Format::codecs).is_none()) {
             return Err(bad(format!(
                 "E{}: format {} records are not supported for the MTP experts (trellis only)",
                 e.expert, e.format
@@ -112,8 +128,13 @@ impl MtpStore {
         }
         let bin = dir.join("experts.bin");
         let file = plan.open(&bin)?;
-        let (bank, signs) = plan_layer_bank(gpu, &index, plan, file, 0)?;
-        Ok(MtpStore { bank, codecs: codecs_of(&index), bytes: std::fs::metadata(&bin)?.len(), signs: Some(signs) })
+        let (bank, signs) = plan_layer_bank(gpu, &index, &inst3, plan, file, 0)?;
+        Ok(MtpStore {
+            bank,
+            codecs: codecs_of(&index, &inst3),
+            bytes: std::fs::metadata(&bin)?.len(),
+            signs: Some(signs),
+        })
     }
 
     /// Checks the bank's signs once the plan ran (one sign vector per layer).
@@ -172,10 +193,18 @@ impl MtpWeights {
             Some(dir) => Some(MtpStore::plan(gpu, &dir, plan)?),
             None => None,
         };
+        let c8t = crate::c8::C8Table::parse(&st)?.unwrap_or_default();
         let file = plan.open(path)?;
         let p = "layers.0.";
-        // with the expert store, the file's INT8 expert tensors (if any) are not read
-        let skip = |n: &str| store.is_some() && n.starts_with(&format!("{p}mlp.experts."));
+        // not read: the file's INT8 expert tensors (if any) with the expert store, a trellis tensor's INT8 keys
+        let skip = |n: &str| {
+            let int8_of_c8 = ["weight", "scales", "biases"].iter().any(|f| {
+                n.strip_suffix(f)
+                    .and_then(|b| b.strip_suffix('.'))
+                    .is_some_and(|b| c8t.get(b, crate::c8::Tag::C8).is_some())
+            });
+            int8_of_c8 || (store.is_some() && n.starts_with(&format!("{p}mlp.experts.")))
+        };
         let q3 = ["weight", "scales", "biases"];
         let mut groups: Vec<Vec<String>> = Vec::new();
         let mut used = std::collections::HashSet::new();
@@ -183,7 +212,11 @@ impl MtpWeights {
             (format!("{p}self_attn.k_proj"), format!("{p}self_attn.v_proj")),
             (format!("{p}mlp.shared_expert.gate_proj"), format!("{p}mlp.shared_expert.up_proj")),
         ] {
-            for f in q3 {
+            let fields: &[&str] = match c8t.get(&a, crate::c8::Tag::C8) {
+                Some(_) => &["c8_words", "c8_scales", "c8_signs"],
+                None => &q3,
+            };
+            for f in fields {
                 let g = vec![format!("{a}.{f}"), format!("{b2}.{f}")];
                 for n in &g {
                     used.insert(n.clone());
@@ -200,24 +233,62 @@ impl MtpWeights {
         let off = |n: &str| map.get(n).copied().ok_or_else(|| Error(format!("MTP tensor {n} missing")));
         let shape = |n: &str| st.info(n).map(|t| t.shape.clone());
         let ql = |n: &str| -> Result<QLin> {
+            if let Some(t) = c8t.get(n, crate::c8::Tag::C8) {
+                if t.layout != crate::c8::Layout::Rows4 {
+                    return Err(Error(format!("MTP {n}: a trellis projection must be in the rows4 layout")));
+                }
+                return Ok(QLin {
+                    w: off(&t.key("words"))?,
+                    s: off(&t.key("scales"))?,
+                    b: 0,
+                    n: t.rows,
+                    k: t.cols,
+                    c8: Some(C8Lin { sg: off(&t.key("signs"))?, n0: t.rows, one_x: false }),
+                });
+            }
             let w = format!("{n}.weight");
             let shp = shape(&w)?;
             if st.info(&w)?.dtype != "U32" {
                 return Err(Error(format!("{w}: expected an 8-bit quantized weight")));
             }
             let (rows, cols) = (shp[shp.len() - 2], shp[shp.len() - 1] * 4);
-            Ok(QLin { w: off(&w)?, s: off(&format!("{n}.scales"))?, b: off(&format!("{n}.biases"))?, n: rows, k: cols })
+            Ok(QLin {
+                w: off(&w)?,
+                s: off(&format!("{n}.scales"))?,
+                b: off(&format!("{n}.biases"))?,
+                n: rows,
+                k: cols,
+                c8: None,
+            })
         };
+        // fused (rows concatenated): first part's offsets, summed rows; a trellis pair keeps both sign vectors
         let ql2 = |a: &str, b2: &str| -> Result<QLin> {
             let x = ql(a)?;
             let y = ql(b2)?;
-            Ok(QLin { n: x.n + y.n, ..x })
+            match (x.c8, y.c8) {
+                (None, None) => Ok(QLin { n: x.n + y.n, ..x }),
+                (Some(cx), Some(cy)) => {
+                    let together = y.w == x.w + x.n * x.k && y.s == x.s + x.n * 4 && cy.sg == cx.sg + x.k;
+                    if !together || x.k != y.k {
+                        return Err(Error(format!("MTP {a} / {b2}: trellis pair not placed back to back")));
+                    }
+                    let one_x = c8t.signs_shared(a, b2, crate::c8::Tag::C8);
+                    Ok(QLin { n: x.n + y.n, c8: Some(C8Lin { n0: x.n, one_x, ..cx }), ..x })
+                }
+                _ => Err(Error(format!(
+                    "MTP {a} / {b2}: one INT8 and one trellis tensor (a fused pair must be one kind)"
+                ))),
+            }
         };
         let hyper = |h: &str, comb: bool| -> Result<HyperW> {
+            let (down, up) = (ql(&format!("{h}input_mix_weight_down"))?, ql(&format!("{h}input_mix_weight_up"))?);
+            if down.c8.is_some() != up.c8.is_some() {
+                return Err(Error(format!("MTP {h}: down and up must both be trellis or both INT8")));
+            }
             Ok(HyperW {
                 norm: off(&format!("{h}hc_norm.weight"))?,
-                down: ql(&format!("{h}input_mix_weight_down"))?,
-                up: ql(&format!("{h}input_mix_weight_up"))?,
+                down,
+                up,
                 inject: if comb { Some(off(&format!("{h}block_inject_weight.weight"))?) } else { None },
             })
         };
@@ -281,6 +352,21 @@ impl MtpWeights {
         }
     }
 
+    /// Whether any projection is a trellis tensor.
+    pub fn has_c8(&self) -> bool {
+        self.lins().iter().any(|l| l.c8.is_some())
+    }
+
+    /// The dense projections (fc, hyper-connections, attention, shared expert).
+    pub fn lins(&self) -> Vec<QLin> {
+        let mut v = vec![self.fc_embedding, self.fc_hidden, self.q_proj, self.kv_proj, self.o_proj];
+        v.extend([self.shared_gate_up, self.shared_down]);
+        for h in [&self.attn_hc, &self.mlp_hc, &self.mixer] {
+            v.extend([h.down, h.up]);
+        }
+        v
+    }
+
     /// Bytes of the weights on the GPU (arena and expert bank).
     pub fn bytes(&self) -> u64 {
         self.arena.len() as u64 + if let MtpExperts::Store(s) = &self.experts { s.bytes } else { 0 }
@@ -292,9 +378,16 @@ impl MtpWeights {
 }
 
 /// The base model's lm_head (INT8 g128 over vocabulary A) and its 4-bit copy (two-stage decode lm_head), as buffer
-/// bindings: from the engine's arena or from a [`BaseHead`].
+/// bindings: from the engine's arena or from a [`BaseHead`]. A trellis lm_head (src/c8.rs) replaces stage 1 by its
+/// `s1` tensor and / or stage 2 by its rows1 `c8` tensor.
 #[derive(Clone, Copy)]
 pub struct LmHead<'a> {
+    /// trellis stage 1 (rows4, stage-1 codec): words, f32 scales, signs (then w4 / s4 / b4 are not used)
+    pub s1: Option<[Arg<'a>; 3]>,
+    /// trellis stage 2 (rows1, C8): words, f32 scales, signs (then w8 / s8 / b8 are not used)
+    pub c8: Option<[Arg<'a>; 3]>,
+    /// both trellis stages rotate with the same signs (one x' serves both)
+    pub share: bool,
     pub w8: Arg<'a>,
     pub s8: Arg<'a>,
     pub b8: Arg<'a>,
@@ -379,6 +472,9 @@ impl BaseHead {
 
     pub fn lm_head(&self) -> LmHead<'_> {
         LmHead {
+            s1: None,
+            c8: None,
+            share: false,
             w8: Arg::from(&self.lm8[0]),
             s8: Arg::from(&self.lm8[1]),
             b8: Arg::from(&self.lm8[2]),

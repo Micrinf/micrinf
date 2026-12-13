@@ -23,11 +23,11 @@
 ### 왜 Micrinf인가요?
 
 - **가볍고 빠름:** Rust로 만든 최소 기능 런타임 · 런타임 7~38 MB, Docker 이미지 약 1 GB (vLLM 이미지는 약 38 GB)
-  - M5 Mac 32 GB 기준 초당 약 50토큰 · 약 5초 만에 시작
-- **채팅과 에이전트를 함께:** 앱 채팅, Claude Code와 서브 에이전트 등 최대 4개를 동시에 (32 GB Mac 기준 합계 약 70 tok/s)
+  - M5 Mac 32 GB 기준 초당 약 64~75토큰 (DFlash 2 추측 디코딩, 기본) · 약 5초 만에 시작
+- **채팅과 에이전트를 함께:** 앱 채팅, Claude Code와 서브 에이전트 등 최대 4개를 동시에 (32 GB Mac 기준 합계 약 70 tok/s, 이전 3.8비트 모델; 재측정 예정)
 - **긴 문맥 64K~1M:** 재시작 없이 늘리기 · 메모리 안 최대 288K (32 GB Mac 기준) · SSD 페이지 캐시로 512K~1M (선택)
 - **한국어·영어·코드 최적화:** 이 기준으로 직접 계층형 양자화 · 한국어 답에 중국어·일본어 섞임 없음
-  - 원본(BF16)과 같은 수준: KMMLU-Pro 66.0% / MMLU-Pro 82.0% (원본 67.8 / 81.2, 생각 끔)
+  - 원본(BF16)과 같은 수준: KMMLU-Pro 66.0% / MMLU-Pro 82.0% (원본 67.8 / 81.2, 생각 끔; 이전 3.8비트 모델; 재측정 예정)
 - **채팅과 개발 도구:** 앱으로 바로 채팅하거나, 클릭 한 번으로 Claude Code·Zed의 로컬 AI로
 
 <table>
@@ -47,7 +47,7 @@
 
 #### Mac
 
-**준비물:** Apple M5 이상 · 메모리 32 GB · macOS 26 · 여유 공간 약 42 GB
+**준비물:** Apple M5 이상 · 메모리 32 GB · macOS 26 · 여유 공간 약 46 GB (모델 약 45 GB)
 
 1. **앱 설치** — 터미널에 아래 명령을 입력하거나 [Releases](https://github.com/Micrinf/micrinf/releases)에서 **Micrinf.dmg**를 받습니다.
    ```sh
@@ -67,7 +67,7 @@
 
    </details>
 
-2. **모델 받기** — 앱을 처음 열면 모델 표가 나옵니다. 추천 모델(3.8비트, 약 42 GB)이 골라져 있으니 **다운로드**를 누르거나, 다른 모델을 고른 뒤 누릅니다 (한 번만). 터미널의 `micrinf`도 처음 실행할 때 같은 목록을 보여 주고 묻습니다.
+2. **모델 받기** — 앱을 처음 열면 모델 표가 나옵니다. 모델(3.8비트, 약 45 GB)이 골라져 있으니 **다운로드**를 누릅니다 (한 번만). 터미널의 `micrinf`도 처음 실행할 때 같은 목록을 보여 주고 묻습니다.
 3. **사용 시작** — 바로 채팅하거나, 앱의 **설정 › 다른 앱 연결**에서 Claude Code·Zed를 연결합니다.
 
 #### Linux · NVIDIA (Jetson Thor, RTX 30xx 이상)
@@ -91,10 +91,10 @@
 |---|---|---|---|
 | 설치 | 앱 (brew · dmg) | Docker 서버 · 로컬 설치 | Docker 서버 · 로컬 설치 |
 | 실행 방식 | 필요한 부분만 메모리, 나머지는 SSD | 모든 expert를 통합 메모리에 | expert는 RAM, 필요한 것만 VRAM |
-| 답변 속도 (혼자) | 약 50 tok/s | 약 83 tok/s | 약 60~80 tok/s |
-| 동시 요청 | 최대 4 (합계 약 70 tok/s) | 기본 4 (합계 약 95 tok/s) · 최대 32 (합계 약 215 tok/s) | 2 (합계 약 80 tok/s) |
+| 답변 속도 (혼자) | 약 64~75 tok/s (DFlash 2) | 약 83 tok/s | 약 60~80 tok/s |
+| 동시 요청 | 최대 4 (합계 약 70 tok/s, 이전 3.8비트 모델; 재측정 예정) | 기본 4 (합계 약 95 tok/s) · 최대 32 (합계 약 215 tok/s) | 2 (합계 약 80 tok/s) |
 | 최대 문맥 | 288K (SSD로 1M) | 256K (실험적으로 1M) | 128K |
-| 메모리 | 약 24 GB | 약 59 GB (통합 메모리) | VRAM 10 GB · RAM 약 19 GB |
+| 메모리 | 약 22 GB (64K) | 약 59 GB (통합 메모리) | VRAM 10 GB · RAM 약 19 GB |
 
 Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 저장되는 대화를 씁니다. RTX 3080에서도 같은 내용으로 시작하는 요청은 그 부분을 함께 씁니다(같은 20K 프롬프트의 두 번째 요청이 0.75초 만에 시작). SSD 문맥(메모리 초과)은 Mac 전용입니다.
 
@@ -102,9 +102,9 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 
 | Mac (같은 M5 MacBook Air 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
 |---|---|---|
-| 답변 속도 | 33 tok/s (MTP 41) | **약 50 tok/s** |
-| 첫 토큰 2K / 20K | 5.5초 / 60초 | **2.0초 / 19초** |
-| 크기 (n-gram 제외, MTP 포함) | 20.5 GB | 20.9 GB |
+| 답변 속도 | 33 tok/s (MTP 41) | **약 64~75 tok/s** (DFlash 2) |
+| 첫 토큰 2K / 20K | 5.5초 / 60초 | **2.0초 / 19초** (이전 3.8비트 모델; 재측정 예정) |
+| 크기 (n-gram 제외, MTP 포함) | 20.5 GB | 20.6 GB |
 
 | RTX 3080 10 GB + RAM 32 GB | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
 |---|---|---|---|---|
@@ -120,7 +120,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 - KL은 원본(BF16)과의 다음 토큰 분포 차이로, 낮을수록 원본에 가깝습니다(한국어·영어·코드 문서 12개, 같은 문서와 같은 기준).
 
 <details>
-<summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 다른 모델 · 터미널 명령)</b></summary>
+<summary><b>설치·연결 팁 (처음 열 때 보안 경고 · Claude Code · 모델 · 터미널 명령)</b></summary>
 
 - **앱이 열리지 않을 때:** Apple 서명이 없는 앱이라 경고가 뜨면 **시스템 설정 › 개인정보 보호 및 보안 › 그래도 열기**를 누릅니다. 빌드된 앱이라 Rust 설치는 필요 없습니다.
 - **Claude Code:** 앱이 만들어 두는 설정 파일로 실행합니다. 문맥은 128K 이상이 필요합니다(앱이 이 Mac의 최대치를 추천합니다).
@@ -129,7 +129,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
   ```
   첫 질문은 Claude Code의 시스템 프롬프트(약 20K 토큰)를 읽느라 20초 안팎이 걸리고, 이후에는 2–8초 안에 답합니다.
   셸 명령은 macOS 샌드박스 안에서 묻지 않고 실행됩니다(쓰기는 프로젝트 폴더 안, 네트워크는 패키지 저장소만). 프로젝트 편집은 자동 승인되고, 샌드박스 밖이 필요한 명령은 물어봅니다. auto mode와 웹 검색은 Claude 모델이 필요해서 쓰지 않습니다.
-- **다른 모델:** 처음 실행할 때나 앱의 **설정 › 모델**에서 고릅니다. 고른 모델은 기억해 두고 다음부터 바로 씁니다(앱과 `micrinf`가 같은 설정을 씀). 64K 문맥의 메모리: 3.8비트(기본) 약 22 GB, 가장 작고 3.8비트보다 빠른 2.5비트 약 15.5 GB, 48 GB 이상 Mac용으로 원본에 더 가까운 5.2비트·6비트 약 27.5 / 31 GB. 3비트(약 18 GB)는 곧 공개합니다. 터미널에서는 `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac`처럼 받습니다(`2.5bit`, `3.8bit`, `5.2bit`, `6bit`).
+- **모델:** 0.3.0은 3.8비트 모델의 Mac 버전(64K 문맥에서 메모리 약 22 GB)을 씁니다. 0.2.x에서 받은 3.8비트 모델은 다시 받아야 합니다(같은 저장소, 앱의 **설정 › 모델** 또는 `micrinf download`). 2.5비트·3비트·5.2비트·6비트는 새 형식으로 이후 릴리스에서 공개합니다.
 - **업데이트 알림:** 앱과 `micrinf`가 하루 한 번 api.github.com에 새 버전이 있는지 묻고(버전 정보만 보냄), 있으면 업그레이드 방법(`brew upgrade --cask micrinf`)을 알려 줍니다. 자동으로 받거나 설치하지 않습니다. 끄기: **설정 › 업데이트** 또는 `MICRINF_NO_UPDATE_CHECK=1`.
 - **터미널 명령 `micrinf`:** 채팅 `micrinf`, 한 번 묻기 `micrinf -p "질문"`, 서버 `micrinf start | stop`, 모델 받기 `micrinf download`. brew로 설치하면 바로 쓸 수 있고, dmg로 설치했다면 한 번 연결합니다: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
@@ -150,9 +150,9 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 <details>
 <summary><b>성능과 상세 정보</b></summary>
 
-M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30~35), 읽기 약 1,100 tok/s, 시작 4–8초, 메모리 약 24 GB (기본 64K · 동시 요청 4).
+M5 MacBook Air 32 GB 기준(식은 상태, 그리디, 512토큰): 답변 영어 / 한국어 / 코드 약 68 / 64 / 75 tok/s (DFlash 2, 기본; MTP 헤드로는 56 / 55 / 56; 오래 쓰면 발열로 느려짐: 약 30~35, 이전 3.8비트 모델; 재측정 예정), 읽기 약 1,100 tok/s, 시작 4–8초, 메모리 약 22 GB (기본 64K · 동시 요청 4).
 
-| 정확도 (생각 끔, 같은 문항·같은 조건) | 원본 BF16 | **Micrinf** |
+| 정확도 (생각 끔, 같은 문항·같은 조건; 이전 3.8비트 모델; 재측정 예정) | 원본 BF16 | **Micrinf** |
 |---|---|---|
 | KMMLU-Pro (한국어 전문 지식, 500문항) | 67.8 % | **66.0 %** |
 | MMLU-Pro (영어 지식, 500문항) | 81.2 % | **82.0 %** |
@@ -160,7 +160,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 | CRUXEval-O (코드 실행 결과 예측, temp 0) | 61.8 % | **63.3 %** |
 
 - 같은 조건: 엔진 보조 장치(시스템 힌트, 언어 전환 패널티, 반복 방지) 끔, Qwen 공식 샘플링, 원본 BF16은 vLLM. 모든 항목이 원본과 오차 범위 안입니다.
-- 원본과의 차이(KL): 한국어 0.048 · 영어 0.028 · 코드 0.012. 한자를 유도하는 질문을 포함한 45문항에서 한자·가나 0.
+- 원본과의 차이(KL): 한국어 0.039 · 영어 0.021 · 코드 0.011. 한자를 유도하는 질문을 포함한 45문항에서 한자·가나 0(이전 3.8비트 모델; 재측정 예정).
 - 더 긴 문맥은 메모리가 큰 Mac에서 가능합니다(추정): 512K는 36 GB, 1M은 48 GB 이상.
 
 </details>
@@ -175,11 +175,11 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 ### Why Micrinf?
 
 - **Light and fast:** a minimal runtime written in Rust · 7–38 MB of runtime, a Docker image of about 1 GB (the vLLM image is about 38 GB)
-  - about 50 tokens/s on a 32 GB M5 Mac · starts in about 5 s
-- **Chat and agents at once:** the app chat, Claude Code and its subagents, up to 4 requests together (about 70 tok/s in total on a 32 GB M5 Mac)
+  - about 64–75 tokens/s on a 32 GB M5 Mac (DFlash 2 speculative decoding, the default) · starts in about 5 s
+- **Chat and agents at once:** the app chat, Claude Code and its subagents, up to 4 requests together (about 70 tok/s in total on a 32 GB M5 Mac; previous 3.8-bit model; re-measurement pending)
 - **Long context, 64K–1M:** grow it without a restart · up to 288K in memory (on a 32 GB M5 Mac) · 512K–1M with an SSD page cache (opt-in)
 - **Tuned for Korean, English and code:** our own tiered quantization on that basis · no Chinese or Japanese in Korean answers
-  - on par with the original (BF16): KMMLU-Pro 66.0% / MMLU-Pro 82.0% (original 67.8 / 81.2, thinking off)
+  - on par with the original (BF16): KMMLU-Pro 66.0% / MMLU-Pro 82.0% (original 67.8 / 81.2, thinking off; previous 3.8-bit model; re-measurement pending)
 - **Chat and dev tools:** chat in the app, or one click to use it as the local AI of Claude Code and Zed
 
 <table>
@@ -197,7 +197,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
 #### Mac
 
-**You need:** Apple M5 or later · 32 GB of memory · macOS 26 · about 42 GB of free disk
+**You need:** Apple M5 or later · 32 GB of memory · macOS 26 · about 46 GB of free disk (the model is about 45 GB)
 
 1. **Install the app** — run the commands below, or download **Micrinf.dmg** from [Releases](https://github.com/Micrinf/micrinf/releases).
    ```sh
@@ -217,7 +217,7 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 
    </details>
 
-2. **Get the model** — the first time the app opens, it shows the model table with the recommended model (3.8-bit, about 42 GB) selected: click **Download**, or pick another first (once). In the terminal, the first `micrinf` shows the same list and asks.
+2. **Get the model** — the first time the app opens, it shows the model table with the model (3.8-bit, about 45 GB) selected: click **Download** (once). In the terminal, the first `micrinf` shows the same list and asks.
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 #### Linux · NVIDIA (Jetson Thor, RTX 30xx or later)
@@ -241,10 +241,10 @@ M5 MacBook Air 32 GB 기준: 답변 약 50 tok/s (오래 쓰면 발열로 약 30
 |---|---|---|---|
 | Install | app (brew · dmg) | Docker server · local install | Docker server · local install |
 | How it runs | only what is needed in memory, the rest on the SSD | every expert in unified memory | experts in RAM, only those needed in VRAM |
-| Answer speed (alone) | about 50 tok/s | about 83 tok/s | about 60–80 tok/s |
-| Requests at once | up to 4 (about 70 tok/s in total) | 4 by default (about 95 tok/s in total) · up to 32 (about 215 tok/s) | 2 (about 80 tok/s in total) |
+| Answer speed (alone) | about 64–75 tok/s (DFlash 2) | about 83 tok/s | about 60–80 tok/s |
+| Requests at once | up to 4 (about 70 tok/s in total; previous 3.8-bit model; re-measurement pending) | 4 by default (about 95 tok/s in total) · up to 32 (about 215 tok/s) | 2 (about 80 tok/s in total) |
 | Largest context | 288K (1M with the SSD) | 256K (1M, experimental) | 128K |
-| Memory | about 24 GB | about 59 GB (unified) | 10 GB of VRAM · about 19 GB of RAM |
+| Memory | about 22 GB (64K) | about 59 GB (unified) | 10 GB of VRAM · about 19 GB of RAM |
 
 Linux has requests at once (by priority), shared prompts and conversations kept on disk too; on an RTX 3080, requests that start with the same text share that part as well (the second request with the same 20K-token prompt starts after 0.75 s). The SSD context (beyond memory) is Mac-only.
 
@@ -252,9 +252,9 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 
 | Mac (the same M5 MacBook Air, 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
 |---|---|---|
-| Answer speed | 33 tok/s (MTP 41) | **about 50 tok/s** |
-| First token at 2K / 20K | 5.5 s / 60 s | **2.0 s / 19 s** |
-| Size (without the n-gram table, with MTP) | 20.5 GB | 20.9 GB |
+| Answer speed | 33 tok/s (MTP 41) | **about 64–75 tok/s** (DFlash 2) |
+| First token at 2K / 20K | 5.5 s / 60 s | **2.0 s / 19 s** (previous 3.8-bit model; re-measurement pending) |
+| Size (without the n-gram table, with MTP) | 20.5 GB | 20.6 GB |
 
 | RTX 3080 10 GB + 32 GB of RAM | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
 |---|---|---|---|---|
@@ -270,7 +270,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 - KL is the difference from the original (BF16) next-token distribution, lower is closer (12 Korean, English and code documents, the same for all).
 
 <details>
-<summary><b>Tips (first-launch warning · Claude Code · other models · terminal command)</b></summary>
+<summary><b>Tips (first-launch warning · Claude Code · model · terminal command)</b></summary>
 
 - **If the app won't open:** it is not signed by Apple; open **System Settings › Privacy & Security › Open Anyway**. It is prebuilt, so no Rust is needed.
 - **Claude Code:** run it with the settings file the app keeps. It needs a context of 128K or more (the app recommends this Mac's maximum).
@@ -279,7 +279,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
   ```
   The first question takes about 20 s while Claude Code's system prompt (about 20K tokens) is read; later ones start in 2–8 s.
   Shell commands run in the macOS sandbox without a prompt (writes inside the project, network only to package registries); project edits are accepted, and a command that has to leave the sandbox asks. Auto mode and web search need a Claude model, so they are off.
-- **Other models:** pick one at the first run or in the app's **Settings › Model**; the choice is remembered and used from then on (the app and `micrinf` share it). Memory at a 64K context: 3.8-bit (default) about 22 GB; 2.5-bit, the smallest and faster than 3.8-bit, about 15.5 GB; 5.2-bit and 6-bit, closer to the original, about 27.5 / 31 GB (Macs with 48 GB or more). The 3-bit model (about 18 GB) is coming soon. In the terminal: `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` (or `3.8bit`, `5.2bit`, `6bit`).
+- **Model:** 0.3.0 runs the Mac version of the 3.8-bit model (about 22 GB of memory at a 64K context). A 3.8-bit model downloaded with 0.2.x must be downloaded again (same repository; the app's **Settings › Model** or `micrinf download`). The 2.5-bit, 3-bit, 5.2-bit and 6-bit models follow in the new format with later releases.
 - **Update notice:** once a day the app and `micrinf` ask api.github.com whether a newer release exists (sending only the version) and, if so, show how to upgrade (`brew upgrade --cask micrinf`). Nothing is downloaded or installed. Turn it off in **Settings › Updates** or with `MICRINF_NO_UPDATE_CHECK=1`.
 - **The `micrinf` terminal command:** chat `micrinf`, ask once `micrinf -p "question"`, server `micrinf start | stop`, get the model `micrinf download`. Ready after a brew install; after a dmg install, link it once: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
@@ -300,9 +300,9 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 <details>
 <summary><b>Performance and details</b></summary>
 
-On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessions, due to heat), reading about 1,100 tok/s, start-up 4–8 s, about 24 GB of memory (64K default, 4 requests at once).
+On an M5 MacBook Air, 32 GB (cool, greedy, 512 tokens): answers about 68 / 64 / 75 tok/s in English / Korean / code (DFlash 2, the default; 56 / 55 / 56 with the MTP head; slower in long sessions due to heat: about 30–35, previous 3.8-bit model; re-measurement pending), reading about 1,100 tok/s, start-up 4–8 s, about 22 GB of memory (64K default, 4 requests at once).
 
-| Accuracy (thinking off, same questions and conditions) | Original BF16 | **Micrinf** |
+| Accuracy (thinking off, same questions and conditions; previous 3.8-bit model; re-measurement pending) | Original BF16 | **Micrinf** |
 |---|---|---|
 | KMMLU-Pro (Korean expert knowledge, 500 questions) | 67.8 % | **66.0 %** |
 | MMLU-Pro (English knowledge, 500 questions) | 81.2 % | **82.0 %** |
@@ -310,9 +310,11 @@ On an M5 MacBook Air, 32 GB: answers about 50 tok/s (about 30–35 in long sessi
 | CRUXEval-O (predicting code output, temperature 0) | 61.8 % | **63.3 %** |
 
 - Same conditions: the engine's guards (system hints, script-switch penalty, repetition guard) off, Qwen's recommended sampling; the original BF16 with vLLM. Every row is within the margin of error of the original.
-- Difference from the original (KL): Korean 0.048 · English 0.028 · code 0.012. No Chinese characters or kana in 45 questions, including ones that invite them.
+- Difference from the original (KL): Korean 0.039 · English 0.021 · code 0.011. No Chinese characters or kana in 45 questions, including ones that invite them (previous 3.8-bit model; re-measurement pending).
 - Longer contexts need more memory (estimates): 512K needs 36 GB, 1M 48 GB or more.
 
 </details>
 
 [Server & CLI](docs/server.md) · [Linux · NVIDIA](docs/cuda.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Made by [guswns531](https://github.com/guswns531) · Model by the Qwen team · Developed with assistance from Claude (Anthropic)
+
+Speculative decoding uses the DFlash 2 draft model by Inco AI (Apache-2.0; DFlash, arXiv 2602.06036). Tree verification follows published work on token trees (SpecInfer, EAGLE-2, DDTree).

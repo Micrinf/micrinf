@@ -57,6 +57,32 @@ pub struct ServerFile {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// the server's `serve` options (None: not known, e.g. an older server; empty: none, all defaults);
+    /// [`restart_args`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+}
+
+/// The `serve` options to restart the server of `f` with: its own options with `set` applied (each `(option,
+/// aliases, value)` replaces every form of the option: `--o v` and `--o=v`). Like any restart, a context resized at
+/// run time goes back to the server's `--max-context`. None when the server's options are not known.
+pub fn restart_args(f: &ServerFile, set: &[(&str, &[&str], String)]) -> Option<Vec<String>> {
+    let mut v = f.args.clone()?;
+    for (opt, aliases, val) in set {
+        let names: Vec<&str> = std::iter::once(*opt).chain(aliases.iter().copied()).collect();
+        let mut out = Vec::with_capacity(v.len() + 2);
+        let mut it = v.into_iter();
+        while let Some(a) = it.next() {
+            if names.contains(&a.as_str()) {
+                it.next(); // its value
+            } else if !names.iter().any(|n| a.starts_with(&format!("{n}="))) {
+                out.push(a);
+            }
+        }
+        out.extend([opt.to_string(), val.clone()]);
+        v = out;
+    }
+    Some(v)
 }
 
 pub fn now_unix() -> u64 {
@@ -171,6 +197,7 @@ fn find_env(url: &str) -> Option<Running> {
         started_unix: 0,
         version: s("version").unwrap_or_default(),
         api_key: key,
+        args: None,
     };
     Some(Running { file, status })
 }
@@ -524,6 +551,13 @@ pub fn fmt_duration(s: f64) -> String {
 }
 
 /// Human-readable status; the bool says whether a server runs.
+/// The language mode of a server whose model offers both (`korean` / `global`), from its status; None for a model
+/// with one mode (or an older server).
+pub fn mode_text(status: &Value) -> Option<&str> {
+    let modes = status.get("lang_modes").and_then(|m| m.as_array()).map_or(0, |m| m.len());
+    status.get("lang_mode").and_then(|m| m.as_str()).filter(|_| modes > 1)
+}
+
 pub fn status_text(dir: &Path) -> (String, bool) {
     let (text, running) = status_lines(dir);
     #[cfg(not(target_os = "macos"))]
@@ -544,9 +578,11 @@ fn status_lines(dir: &Path) -> (String, bool) {
     let state = get("state").as_str().unwrap_or("?").to_string();
     let mut lines = vec![format!("running · pid {} · {}", r.file.pid, r.file.url)];
     lines.push(format!(
-        "model {} · engine {} · {}",
+        "model {} · engine {}{} · {}",
         get("model_id").as_str().unwrap_or("?"),
         get("engine").as_str().unwrap_or("?"),
+        mode_text(s).map(|m| format!(" · mode {m}")).unwrap_or_default()
+            + &s.get("speculate").and_then(|m| m.as_str()).map(|m| format!(" · speculative {m}")).unwrap_or_default(),
         get("model_dir").as_str().unwrap_or("-")
     ));
     let mut st = match state.as_str() {
@@ -612,7 +648,14 @@ fn status_lines(dir: &Path) -> (String, bool) {
         }
     }
     let last = get("last");
-    if let Some(g) = last.get("gen_tokens").and_then(|g| g.as_u64()) {
+    let timing = last.get("timing").and_then(|t| serde_json::from_value::<crate::timing::Timing>(t.clone()).ok());
+    if let Some(mut t) = timing {
+        let reused = last.get("reused_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        if t.cached_tokens == 0 && reused > 0 {
+            t.cached_tokens = reused as usize;
+        }
+        lines.push(format!("last reply {} | reused {reused}", crate::timing::done_line(&t)));
+    } else if let Some(g) = last.get("gen_tokens").and_then(|g| g.as_u64()) {
         let f = |k: &str| last.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         lines.push(format!(
             "last reply {g} tokens at {:.1} tok/s · prefill {:.0} tokens at {:.0} tok/s · {:.0} reused from the cache",
@@ -641,6 +684,49 @@ mod tests {
         let me = super::process_exe(std::process::id()).expect("own executable");
         assert!(me.is_absolute(), "{me:?}");
         assert!(super::process_exe(0x7fff_fff0).is_none());
+    }
+
+    /// A restart keeps the server's options and replaces the given ones in every spelling.
+    #[test]
+    fn restart_keeps_the_options() {
+        let mut f = super::ServerFile {
+            pid: 1,
+            url: "http://127.0.0.1:8484".into(),
+            model_id: "m".into(),
+            model_dir: None,
+            engine: "metal".into(),
+            max_context: 131072,
+            started_unix: 0,
+            version: "0".into(),
+            api_key: None,
+            args: None,
+        };
+        let mode = |m: &str| [("--mode", &["--lm-head"][..], m.to_string())];
+        assert_eq!(super::restart_args(&f, &mode("global")), None, "options unknown (older server)");
+        // a server started without options: known, all defaults
+        f.args = Some(vec![]);
+        assert_eq!(super::restart_args(&f, &mode("global")).unwrap(), ["--mode", "global"]);
+        let back: super::ServerFile = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(back.args, Some(vec![]));
+        f.args = Some(
+            ["--port", "8484", "--lm-head", "a", "--max-context", "65536", "--mode=korean", "--kv-tier", "ssd"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert_eq!(
+            super::restart_args(&f, &mode("global")).unwrap(),
+            ["--port", "8484", "--max-context", "65536", "--kv-tier", "ssd", "--mode", "global"]
+        );
+        // the state file round-trips the options; older files have none
+        let back: super::ServerFile = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(back, f);
+        let old = r#"{"pid":1,"url":"u","model_id":"m","model_dir":null,"engine":"metal","max_context":1,"started_unix":0,"version":"0"}"#;
+        assert!(serde_json::from_str::<super::ServerFile>(old).unwrap().args.is_none());
+        // the mode shows in `micrinf status` only for a model with both
+        let st = serde_json::json!({"lang_mode": "global", "lang_modes": ["korean", "global"]});
+        assert_eq!(super::mode_text(&st), Some("global"));
+        assert_eq!(super::mode_text(&serde_json::json!({"lang_mode": "korean", "lang_modes": ["korean"]})), None);
+        assert_eq!(super::mode_text(&serde_json::json!({})), None);
     }
 
     const GB: u64 = 1 << 30;

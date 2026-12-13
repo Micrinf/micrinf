@@ -75,7 +75,8 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
         };
     for i in 0..layers {
         let p = format!("model.layers.{i}.");
-        let q = ["weight", "scales", "biases"];
+        // INT8 (weight, scales, biases) or trellis (words, scales, signs) pairs
+        let q = ["weight", "scales", "biases", "c8_words", "c8_scales", "c8_signs"];
         fuse(&[format!("{p}linear_attn.in_proj_qkv"), format!("{p}linear_attn.in_proj_z")], &q, &mut groups, &mut used);
         fuse(
             &[format!("{p}linear_attn.in_proj_b"), format!("{p}linear_attn.in_proj_a")],
@@ -106,7 +107,9 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
 /// * INT8 (the lm_head INT8 convention, MLX affine 8-bit, group 128): `.weight` U32 [vocab, hidden / 4] (uint8 values,
 ///   4 per u32 little endian = the row's bytes in order), `.scales` and `.biases` F16 [vocab, hidden / 128]; a row is
 ///   dequantized as w = scale q + bias per 128 columns (f32, as fmt2_ref.decode_embed_int8), then rounded to fp16.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// * trellis (`model.embed_tokens.c8_*`, rows1, src/c8.rs): a row's words and scale are read and decoded, e = signs *
+///   H (value * scale) in f32 (one FWHT per token), then rounded to fp16.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbedTable {
     pub vocab: usize,
     pub hidden: usize,
@@ -114,11 +117,25 @@ pub struct EmbedTable {
     w: u64,
     /// INT8: file offsets of row 0 of the scales and of the biases
     q8: Option<(u64, u64)>,
+    /// trellis: the tensor, the file offset of the row scales, the signs
+    c8: Option<(crate::c8::TTensor, u64, Vec<i8>)>,
 }
 
 impl EmbedTable {
     /// The table of `st` for rows of `hidden` values (dtype and shapes checked).
     pub fn locate(st: &SafeTensors, hidden: usize) -> Result<EmbedTable> {
+        if let Some(t) =
+            crate::c8::C8Table::parse(st)?.and_then(|c| c.get("model.embed_tokens", crate::c8::Tag::C8).cloned())
+        {
+            if t.layout != crate::c8::Layout::Rows1 || t.cols != hidden {
+                return Err(Error(format!("model.embed_tokens.c8: expected rows1 [vocab, {hidden}]")));
+            }
+            let (w, s, g) = (st.info(&t.key("words"))?, st.info(&t.key("scales"))?, st.info(&t.key("signs"))?);
+            let mut signs = vec![0u8; hidden];
+            st.file.read_exact_at(&mut signs, g.begin)?;
+            let signs = signs.into_iter().map(|b| b as i8).collect();
+            return Ok(EmbedTable { vocab: t.rows, hidden, w: w.begin, q8: None, c8: Some((t, s.begin, signs)) });
+        }
         let t = st.info("model.embed_tokens.weight")?;
         let bad = |m: String| Err(Error(format!("model.embed_tokens: {m}")));
         let vocab = t.shape.first().copied().unwrap_or(0);
@@ -126,13 +143,13 @@ impl EmbedTable {
             t.shape == [vocab, cols] && t.end - t.begin == (vocab * cols) as u64 * el
         };
         match t.dtype.as_str() {
-            "F16" if fits(t, hidden, 2) => Ok(EmbedTable { vocab, hidden, w: t.begin, q8: None }),
+            "F16" if fits(t, hidden, 2) => Ok(EmbedTable { vocab, hidden, w: t.begin, q8: None, c8: None }),
             "U32" if hidden.is_multiple_of(128) && fits(t, hidden / 4, 4) => {
                 let (s, b) = (st.info("model.embed_tokens.scales")?, st.info("model.embed_tokens.biases")?);
                 if !(s.dtype == "F16" && b.dtype == "F16" && fits(s, hidden / 128, 2) && fits(b, hidden / 128, 2)) {
                     return bad(format!("INT8 scales / biases must be F16 [{vocab}, {}]", hidden / 128));
                 }
-                Ok(EmbedTable { vocab, hidden, w: t.begin, q8: Some((s.begin, b.begin)) })
+                Ok(EmbedTable { vocab, hidden, w: t.begin, q8: Some((s.begin, b.begin)), c8: None })
             }
             d => {
                 bad(format!("weight {d} {:?}: expected F16 [vocab, {hidden}] or U32 [vocab, {}]", t.shape, hidden / 4))
@@ -149,6 +166,15 @@ impl EmbedTable {
         // (the row's length is checked: an output shorter than `hidden` was written past its end before)
         let n = out.len();
         let out = out.get_mut(..h).ok_or_else(|| Error(format!("embedding row: output of {n} < {h}")))?;
+        if let Some((t, so, signs)) = &self.c8 {
+            let row = t.word_bytes() / t.rows;
+            let mut w = vec![0u32; row / 4];
+            file.read_exact_at(crate::gpu::bytes_of_mut(&mut w), self.w + (token * row) as u64)?;
+            let mut s = [0u8; 4];
+            file.read_exact_at(&mut s, so + token as u64 * 4)?;
+            crate::c8::embed_row(&t.row_values(&w, 0), f32::from_le_bytes(s), signs, out);
+            return Ok(());
+        }
         match self.q8 {
             None => file.read_exact_at(crate::gpu::bytes_of_mut(out), self.w + (token * h * 2) as u64)?,
             Some((so, bo)) => {
@@ -172,9 +198,104 @@ pub fn dequant_int8_row(q: &[u8], s: &[u16], b: &[u16]) -> Vec<f32> {
     q.iter().enumerate().map(|(j, &v)| v as f32 * f16_to_f32(s[j / 128]) + f16_to_f32(b[j / 128])).collect()
 }
 
-/// One row of the embedding table (fp16 bits), read from the file ([`EmbedTable`]).
+/// The embedding table of `st` for rows of `hidden` values, located once per file (another width: located again).
+fn with_table<R>(st: &SafeTensors, hidden: usize, f: impl FnOnce(&EmbedTable) -> Result<R>) -> Result<R> {
+    match st.embed.get_or_init(|| EmbedTable::locate(st, hidden).map_err(|e| e.0)) {
+        Ok(t) if t.hidden == hidden => f(t),
+        Ok(_) => f(&EmbedTable::locate(st, hidden)?),
+        Err(e) => Err(Error(e.clone())),
+    }
+}
+
+/// One row of the embedding table (fp16 bits), read from the file ([`EmbedTable`], located once per file and width).
 pub fn read_embedding(st: &SafeTensors, token: usize, hidden: usize, out: &mut [u16]) -> Result<()> {
-    EmbedTable::locate(st, hidden)?.read_row(&st.file, token, out)
+    with_table(st, hidden, |t| t.read_row(&st.file, token, out))
+}
+
+/// Embedding rows of `tokens` into `out` ([n][hidden] fp16 bits) from table `t` of `file`, read with parallel preads:
+/// the rows are uncached 4 KB reads (~75 us each, latency-bound; an INT8 row is 3 of them), so up to 32 threads keep
+/// them in flight. One row is read on the calling thread.
+pub fn read_rows(t: &EmbedTable, file: &std::fs::File, tokens: &[u32], out: &mut [u16]) -> Result<()> {
+    let hidden = t.hidden;
+    if out.len() < tokens.len() * hidden {
+        return Err(Error(format!("embedding rows: output of {} < {} rows", out.len(), tokens.len())));
+    }
+    if tokens.len() <= 1 {
+        return tokens.first().map_or(Ok(()), |&tok| t.read_row(file, tok as usize, out));
+    }
+    let per = tokens.len().div_ceil(tokens.len().min(32));
+    let errs: Vec<Result<()>> = std::thread::scope(|s| {
+        let hs: Vec<_> = out
+            .chunks_mut(per * hidden)
+            .zip(tokens.chunks(per))
+            .map(|(o, tk)| {
+                s.spawn(move || -> Result<()> {
+                    for (row, &tok) in o.chunks_mut(hidden).zip(tk) {
+                        t.read_row(file, tok as usize, row)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("embedding thread".into())))).collect()
+    });
+    errs.into_iter().collect()
+}
+
+/// [`read_rows`] from the table of `st` (located once, as [`read_embedding`]: locating a trellis table parses the
+/// file's C8 metadata and reads its signs: ~10 ms per tree pass of the 3.8-bit trellis model when done per call).
+pub fn read_embeddings(st: &SafeTensors, tokens: &[u32], hidden: usize, out: &mut [u16]) -> Result<()> {
+    with_table(st, hidden, |t| read_rows(t, &st.file, tokens, out))
+}
+
+/// Embedding rows by token kept in memory (fp16, 4 KB each at hidden 2048; cleared when full), so the rows of recent
+/// tokens (verify inputs, drafts, a stream's next token) are read from the SSD once.
+#[derive(Default)]
+pub struct EmbCache(std::sync::RwLock<std::collections::HashMap<u32, Box<[u16]>>>);
+
+impl EmbCache {
+    /// Rows kept (32 MB at hidden 2048).
+    pub const ROWS: usize = 8192;
+
+    /// Rows of `ids` (`hidden` values each) into `out`: cached ones copied, the others read in one call
+    /// `read(missing ids, their rows)` and kept.
+    pub fn rows(
+        &self,
+        ids: &[u32],
+        hidden: usize,
+        out: &mut [u16],
+        read: impl FnOnce(&[u32], &mut [u16]) -> Result<()>,
+    ) -> Result<()> {
+        if out.len() < ids.len() * hidden {
+            return Err(Error(format!("embedding rows: output of {} < {} rows", out.len(), ids.len())));
+        }
+        let mut miss = Vec::new();
+        {
+            let c = self.0.read().unwrap();
+            for (j, t) in ids.iter().enumerate() {
+                match c.get(t) {
+                    Some(r) => out[j * hidden..(j + 1) * hidden].copy_from_slice(r),
+                    None => miss.push(j),
+                }
+            }
+        }
+        if miss.is_empty() {
+            return Ok(());
+        }
+        let mid: Vec<u32> = miss.iter().map(|&j| ids[j]).collect();
+        let mut rows = vec![0u16; mid.len() * hidden];
+        read(&mid, &mut rows)?;
+        let mut c = self.0.write().unwrap();
+        if c.len() + mid.len() > Self::ROWS {
+            c.clear();
+        }
+        for (k, &j) in miss.iter().enumerate() {
+            let r = &rows[k * hidden..(k + 1) * hidden];
+            out[j * hidden..(j + 1) * hidden].copy_from_slice(r);
+            c.insert(ids[j], r.to_vec().into_boxed_slice());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

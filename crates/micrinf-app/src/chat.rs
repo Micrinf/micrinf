@@ -86,6 +86,7 @@ pub fn reasoning_effort(effort: &str) -> &'static str {
         "low" => "low",
         "medium" | "high" => "high",
         "xhigh" => "xhigh",
+        "max" => "max",
         _ => "none",
     }
 }
@@ -247,8 +248,8 @@ mod tests {
     #[test]
     fn effort_is_always_explicit() {
         let m: Vec<&str> =
-            ["off", "low", "high", "xhigh", "medium", "?"].iter().map(|e| super::reasoning_effort(e)).collect();
-        assert_eq!(m, ["none", "low", "high", "xhigh", "high", "none"]);
+            ["off", "low", "high", "xhigh", "max", "medium", "?"].iter().map(|e| super::reasoning_effort(e)).collect();
+        assert_eq!(m, ["none", "low", "high", "xhigh", "max", "high", "none"]);
     }
 
     #[test]

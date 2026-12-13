@@ -189,18 +189,25 @@ impl Session {
         match ev {
             WorkerEvent::Started { reused, base } => {
                 let t = self.turn.as_mut().unwrap();
-                t.started = Some(Instant::now());
+                let now = Instant::now();
+                t.started = Some(now);
+                t.meter.set_prefill_total(t.ids_len.saturating_sub(reused));
+                t.meter.set_cached_tokens(reused);
+                t.meter.resume(now);
                 t.reused = Some(reused);
                 t.base = Some(base.clone());
                 out.push(SessionEvent::Started { reused, sent: t.ids_len - reused, base });
             }
             WorkerEvent::Progress(d, n) => {
-                self.turn.as_mut().unwrap().progress = Some((d, n));
+                let t = self.turn.as_mut().unwrap();
+                t.meter.progress(d, Instant::now());
+                t.progress = Some((d, n));
                 out.push(SessionEvent::Progress(d, n));
             }
             WorkerEvent::Token(id) => {
                 let now = Instant::now();
                 let t = self.turn.as_mut().unwrap();
+                t.meter.token(id, now);
                 let first = *t.first_token.get_or_insert(now);
                 t.last_token = Some(now);
                 t.gen_tokens += 1;
@@ -246,6 +253,12 @@ impl Session {
         let t = self.turn.take().unwrap();
         let reused = t.reused.unwrap_or(0);
         let (thinking_s, answer_s) = t.phase_times(t.last_token.unwrap_or_else(Instant::now));
+        // the server's figures, else those measured here
+        let server = end.timing.is_some();
+        let mut timing = end.timing.clone().unwrap_or_else(|| t.meter.timing(Instant::now()));
+        if timing.cached_tokens == 0 && reused > 0 {
+            timing.cached_tokens = reused;
+        }
         let stats = TurnStats {
             prompt_tokens: t.ids_len,
             reused,
@@ -260,6 +273,8 @@ impl Session {
             context: end.context,
             end: end.reason.as_str().into(),
             wall_s: t.submitted.elapsed().as_secs_f64(),
+            timing,
+            server_timing: server,
         };
         let truncated = end.reason == EndReason::Length;
         let msg = &mut self.messages[t.msg];

@@ -4,6 +4,8 @@
 //!   MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
 //!     cargo test --release -p micrinf-engine-metal --test model -- --nocapture --test-threads=1
 //! A filter runs one module, e.g. `--test model merged::`.
+#[path = "model/block_verify.rs"]
+mod block_verify;
 #[path = "common/mod.rs"]
 mod common;
 #[path = "model/ik_ring.rs"]
@@ -20,6 +22,8 @@ mod resize;
 mod sequences;
 #[path = "model/swap.rs"]
 mod swap;
+#[path = "model/tree_verify.rs"]
+mod tree_verify;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, Once};

@@ -28,7 +28,9 @@ const BLOCK: usize = 2048;
 const TOPK: usize = 64;
 const NB: usize = V.div_ceil(BLOCK);
 const R: usize = 3;
-const HEAD: usize = 8;
+const HEAD: usize = 16;
+/// rows with flags / DRY entries / path masks (engine/penalty.rs FLAGS)
+const FL: usize = 16;
 const WORDS: usize = V.div_ceil(32);
 
 struct Rng(u64);
@@ -257,7 +259,7 @@ fn setup() -> Option<Gpus> {
 }
 
 fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
-    let mut w = vec![0u32; HEAD + 4 * WORDS + 4 + 16 + 9 + 256];
+    let mut w = vec![0u32; HEAD + 4 * WORDS + 5 + 4 * FL + 32 * FL];
     w[0] = c.p.to_bits();
     w[1..HEAD].fill(u32::MAX);
     for (e, &d) in c.drafts.iter().enumerate() {
@@ -283,10 +285,10 @@ fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
     }
     for (t, &on) in c.latin.iter().enumerate() {
         if on {
-            w[sw + 9 + t / 32] |= 1 << (t % 32);
+            w[sw + 1 + FL + t / 32] |= 1 << (t % 32);
         }
     }
-    let bw = HEAD + 3 * WORDS + 10;
+    let bw = HEAD + 3 * WORDS + 2 + FL;
     if !c.ban.is_empty() {
         w[bw] = 1;
         w[bw + 1] = c.once.map_or(u32::MAX, |t| t as u32);
@@ -295,18 +297,22 @@ fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
         }
         for (t, &on) in c.ban.iter().enumerate() {
             if on {
-                w[bw + 10 + t / 32] |= 1 << (t % 32);
+                w[bw + 2 + FL + t / 32] |= 1 << (t % 32);
             }
         }
     }
-    let dw = HEAD + 4 * WORDS + 20;
+    let dw = HEAD + 4 * WORDS + 4 + 2 * FL;
     w[dw] = c.dry_on as u32;
     for (m, list) in c.dry.iter().enumerate() {
         w[dw + 1 + m] = list.len() as u32;
         for (e, &(i, a)) in list.iter().enumerate() {
-            w[dw + 9 + 32 * m + 2 * e] = i as u32;
-            w[dw + 9 + 32 * m + 2 * e + 1] = a.to_bits();
+            w[dw + 1 + FL + 32 * m + 2 * e] = i as u32;
+            w[dw + 1 + FL + 32 * m + 2 * e + 1] = a.to_bits();
         }
+    }
+    // chain rows: row m penalizes drafts 0..m
+    for m in 0..FL {
+        w[dw + 1 + 33 * FL + m] = (1u32 << m.min(HEAD - 1)) - 1;
     }
     g.gpu.buffer_from(&w).unwrap()
 }

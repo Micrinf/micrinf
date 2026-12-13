@@ -561,6 +561,29 @@ async fn conversation_survives_a_restart() {
     assert!(!s2.state_dir.join("kvcache").exists());
 }
 
+/// A conversation saved by another model (here: the index names another model, as after the model is re-downloaded in
+/// place by a new version) is not restored, and the files are removed.
+#[tokio::test]
+async fn conversation_of_another_model_is_not_restored() {
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "2"), ("MICRINF_PERSIST_MIN_TOKENS", "100")];
+    let mut s1 = Server::start("persist-other", &["--max-concurrency", "2"], &env);
+    let t0 = Instant::now();
+    let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None, t0).await;
+    assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
+    reqwest::Client::new().post(s1.url("/engine/v1/shutdown")).send().await.unwrap();
+    assert!(s1.child.wait().unwrap().success());
+    let index = s1.state_dir.join("kvcache/index.json");
+    let mut v: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
+    assert!(v[0]["model"].is_string(), "{v:?}");
+    v[0]["model"] = json!("another model");
+    std::fs::write(&index, serde_json::to_string(&v).unwrap()).unwrap();
+    let s2 = Server::start("persist-other", &["--max-concurrency", "2"], &env);
+    let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None, t0).await;
+    assert_eq!(c.end["reason"], "eos", "{:?}", c.end);
+    assert!(!s2.log().iter().any(|c| c["cmd"] == "load_persisted"), "{:?}", s2.log());
+    assert!(!s2.state_dir.join("kvcache").exists());
+}
+
 /// A second agent session with the same system prompt + tools, while the first one's sequence is busy: it starts on
 /// another sequence from the first one's checkpoint, the KV rows copied (only the rest is prefilled).
 #[tokio::test]

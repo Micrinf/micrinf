@@ -183,6 +183,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
         sampling,
         mask: None,
         think: None,
+        reasoning_end: None,
         events: tx,
         enqueued: Instant::now(),
     };

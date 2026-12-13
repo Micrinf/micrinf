@@ -56,6 +56,13 @@ fn all_head_instances_compile() {
                     ("KQ", _) => i(32),
                     // merged-pass multi-row kernels: output rows per simdgroup
                     ("RS", _) => i(4),
+                    // A1 kernels: row blocks per threadgroup, rows of the ALU twins
+                    ("MB" | "NR", _) => i(2),
+                    // tree-row indexer kernels, draft attention window
+                    ("ID", _) => i(128),
+                    ("KG", _) => i(64),
+                    ("LP", _) => i(4),
+                    ("WIN", _) => i(2048),
                     _ => i(0),
                 };
                 (*n, v)

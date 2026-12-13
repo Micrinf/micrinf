@@ -58,6 +58,13 @@ impl Script {
         })
     }
 
+    /// The flag of a row that follows the texts `drafts` (all of them): as the last of [`Script::row_flags`].
+    pub(crate) fn flag_after<'a>(&self, drafts: impl IntoIterator<Item = &'a [u8]>) -> bool {
+        let mut s = self.clone();
+        drafts.into_iter().for_each(|b| s.push(b));
+        s.penalize()
+    }
+
     /// Appends the text of an emitted token.
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         if bytes == b"</think>" {

@@ -165,7 +165,7 @@ fn mtp_expert_store() {
 
     // reference: the base decode MoE's kernels (built for every codec), one row at a time
     let insts = [
-        spec("kHadamardSin").instance(&[], &[]),
+        spec("kHadamardSin").instance(&[("RZ", specs::b(false))], &[]),
         spec("kExpA").instance(&[("RP", i(1)), ("XDIV", i(8))], &[]),
         spec("kExpB").instance(&[("RB", i(1))], &[]),
     ];

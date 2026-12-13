@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! gpu(cap)   = gpu_fixed + per_token x cap          (every engine buffer is GPU memory, mlocked: micrinf_engine::mlock)
-//! gpu_fixed  = experts.bin + dense-remote.safetensors + lm_head-q4.bin (+ mtp-int8.safetensors and the MTP expert
-//!              store mtp/experts/experts.bin, when the model has one, with MTP)
+//! gpu_fixed  = experts.bin + dense-remote.safetensors (without the lm head the language mode does not load) +
+//!              lm_head-q4.bin (none for a trellis lm head) (+ mtp-int8.safetensors and the MTP expert store
+//!              mtp/experts/experts.bin, when the model has one, with MTP) (+ the DFlash2 draft's INT8 weights)
 //!              + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
 //! per_token  = K + V of the 10 attention layers + pooled indexer group keys (+ MTP layer K + V)
 //!              (micrinf_engine::kv::kv_bytes_per_token) + the prefill chunk's long-context score matrix
 //!              (PREFILL_ROWS x cap / 4 f32 = 2,048 bytes per token) + indexer score rows (decode 1, verify 4)
-//! total(cap) = gpu(cap) + n-gram tiers resident on the CPU (0.4 GB) + CPU_OVERHEAD
+//! total(cap) = gpu(cap) + n-gram tiers resident on the CPU (0.4 GB; C8 store: the kept rows of ngram-c8b-tiers/ and
+//!              the row index) + CPU_OVERHEAD
 //! ```
 //!
 //! The limit that matters is the GPU working set: Metal command buffers fail with "Insufficient Memory" once the
@@ -62,32 +64,84 @@ pub struct Files {
     pub lm4: u64,
     pub mtp: u64,
     pub ngram_resident: u64,
+    /// the DFlash2 draft's weights on the GPU (`--speculate dflash2`; [`configure`])
+    pub draft: u64,
+}
+
+/// What this server loads beyond what the model folder says (set once at start by `serve`, [`configure`]).
+static FULL_HEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRAFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The language mode's lm head (`global`: the full-vocabulary one) and the DFlash2 draft directory, for every
+/// [`Files::read`] of this process.
+pub fn configure(mode: micrinf_models::LangMode, draft: Option<&Path>) {
+    use std::sync::atomic::Ordering;
+    FULL_HEAD.store(mode == micrinf_models::LangMode::Global, Ordering::Relaxed);
+    DRAFT.store(draft.map_or(0, draft_bytes), Ordering::Relaxed);
+}
+
+/// GPU bytes of a DFlash2 draft (`dir`: config.json + one .safetensors file in BF16 / F16 / F32): its matrices are
+/// quantized to INT8 at load, about half of a 16-bit file (an F32 file is counted the same: an over-estimate).
+pub fn draft_bytes(dir: &Path) -> u64 {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let st: u64 = files
+        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    st / 2
 }
 
 impl Files {
+    #[cfg(target_os = "macos")]
+    pub const PUBLISHED: Files = Files {
+        experts: 16_549_984_768,
+        dense: 3_630_542_568,
+        // a trellis lm head: no 4-bit copy
+        lm4: 0,
+        // mtp-int8.safetensors 52,861,984 + mtp/experts/experts.bin 406,845,952
+        mtp: 459_707_936,
+        ngram_resident: 412_500_128,
+        draft: 0,
+    };
+    #[cfg(not(target_os = "macos"))]
     pub const PUBLISHED: Files = Files {
         experts: 16_545_430_016,
         dense: 3_277_197_792,
         lm4: 161_141_248,
         mtp: 887_341_795,
         ngram_resident: 412_500_128,
+        draft: 0,
     };
 
     pub fn read(model_dir: &Path) -> Files {
+        use std::sync::atomic::Ordering;
+        let mode = match FULL_HEAD.load(Ordering::Relaxed) {
+            true => micrinf_models::LangMode::Global,
+            false => micrinf_models::LangMode::Korean,
+        };
+        Files { draft: DRAFT.load(Ordering::Relaxed), ..Files::read_mode(model_dir, mode) }
+    }
+
+    /// The weight files of the model in `model_dir` as the engine loads them in language mode `mode` (only that
+    /// mode's lm head; a trellis lm head has no 4-bit copy), without a draft.
+    pub fn read_mode(model_dir: &Path, mode: micrinf_models::LangMode) -> Files {
         let size = |p: &str, dflt: u64| std::fs::metadata(model_dir.join(p)).map(|m| m.len()).unwrap_or(dflt);
         let d = Files::PUBLISHED;
+        let heads = micrinf_models::dense_heads(model_dir, mode);
         Files {
             experts: size("d4p-rows4/experts.bin", d.experts),
-            dense: size("dense-remote.safetensors", d.dense),
-            lm4: size("lm_head-q4.bin", d.lm4),
+            dense: size("dense-remote.safetensors", d.dense).saturating_sub(heads.map_or(0, |h| h.unloaded)),
+            lm4: if heads.is_some_and(|h| h.trellis) { 0 } else { size("lm_head-q4.bin", d.lm4) },
             // (an MTP expert store mtp/experts/ replaces the file's INT8 experts: both counted)
             mtp: size("mtp/mtp-int8.safetensors", d.mtp) + size("mtp/experts/experts.bin", 0),
-            ngram_resident: {
+            ngram_resident: micrinf_models::c8_ngram_resident(model_dir).unwrap_or_else(|| {
                 // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
                 let t =
                     if model_dir.join("ngram-trellis/format.json").exists() { "ngram-trellis" } else { "ngram-tiers" };
                 size(&format!("{t}/resident.bin"), 400_000_000) + size(&format!("{t}/resident-ids.npy"), 12_500_128)
-            },
+            }),
+            draft: 0,
         }
     }
 }
@@ -174,6 +228,7 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
             + files.lm4
             + CUDA_PREFILL
             + if mtp { files.mtp } else { 0 }
+            + files.draft
             + ring_bytes(),
         cpu_fixed: files.ngram_resident + CPU_OVERHEAD,
         per_token: per_token(kv, mtp),
@@ -393,7 +448,31 @@ mod tests {
         lm4: 161_141_248,
         mtp: 887_341_795,
         ngram_resident: 2_475_000_128,
+        draft: 0,
     };
+
+    #[test]
+    fn files_of_the_language_mode() {
+        use micrinf_models::LangMode;
+        let d = std::env::temp_dir().join(format!("micrinf-memory-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // both heads, trellis: lm_head.* 300 bytes, lm_head_full.* 500
+        let t = |a: u64, b: u64| serde_json::json!({"dtype": "U8", "shape": [b - a], "data_offsets": [a, b]});
+        let h = serde_json::to_vec(&serde_json::json!({"model.norm.weight": t(0, 100),
+            "lm_head.c8_words": t(100, 300), "lm_head.s1_words": t(300, 400),
+            "lm_head_full.c8_words": t(400, 800), "lm_head_full.s1_words": t(800, 900)}))
+        .unwrap();
+        let mut f = (h.len() as u64).to_le_bytes().to_vec();
+        f.extend(&h);
+        f.extend(vec![0u8; 900]);
+        std::fs::write(d.join("dense-remote.safetensors"), &f).unwrap();
+        let n = f.len() as u64;
+        let (k, g) = (Files::read_mode(&d, LangMode::Korean), Files::read_mode(&d, LangMode::Global));
+        assert_eq!((k.dense, k.lm4), (n - 500, 0));
+        assert_eq!((g.dense, g.lm4), (n - 300, 0));
+        assert_eq!(k.ngram_resident, Files::PUBLISHED.ngram_resident, "no n-gram store: the published tiers");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn calibration_and_table() {
@@ -460,9 +539,19 @@ mod tests {
         assert_eq!(long_pool(&f, 1 << 20, kv, true, 21_000_000_000), None);
     }
 
+    /// the 0.2.x 3.8-bit model's files (the limits below were measured with them)
+    const V02: Files = Files {
+        experts: 16_545_430_016,
+        dense: 3_277_197_792,
+        lm4: 161_141_248,
+        mtp: 887_341_795,
+        ngram_resident: 412_500_128,
+        draft: 0,
+    };
+
     #[test]
     fn resize_on_a_32gb_m5() {
-        let f = Files::PUBLISHED;
+        let f = V02;
         let budget = M5_32.working_set - GPU_MARGIN;
         let kv = KvCache::Int8;
         // growing from the default: the new estimate plus one layer's K cache
@@ -488,10 +577,12 @@ mod tests {
         let err = check(dir, 262144, KvCache::F16, true, &M5_32).unwrap_err();
         assert!(err.contains("use --max-context") && err.contains("--kv-cache int8"), "{err}");
         let err = check(dir, 1 << 20, KvCache::Int8, true, &M5_32).unwrap_err();
-        // 253952 before the raw indexer keys became per-sequence rings (2,560 bytes per token less)
-        assert!(err.contains("use --max-context 294912 or less"), "{err}");
-        // the larger build's limit (the fp16 KV at 128K that failed with out-of-memory is refused there)
+        // the 0.2.x model: 294912 (253952 before the raw indexer keys became per-sequence rings)
         let budget = M5_32.working_set - GPU_MARGIN;
+        assert_eq!(max_fitting_context(&V02, KvCache::Int8, true, budget), 294912);
+        let max = max_fitting_context(&Files::read(dir), KvCache::Int8, true, budget);
+        assert!(err.contains(&format!("use --max-context {max} or less")), "{err}");
+        // the larger build's limit (the fp16 KV at 128K that failed with out-of-memory is refused there)
         assert_eq!(max_fitting_context(&LARGER, KvCache::Int8, true, budget), 172032); // 155648 with capacity-sized raw indexer keys
         assert!(estimate(&LARGER, 131072, KvCache::F16, true).gpu() > budget);
         assert!(check(dir, 32768, KvCache::F16, true, &M5_32).is_ok());

@@ -57,7 +57,7 @@ const BILLING_HEADER: &str = "x-anthropic-billing-header";
 /// * tools: {name, description, input_schema} -> {type: function, function: {name, description, parameters}};
 ///   tools without input_schema (server tools like web_search) are skipped and listed in `skipped_tools`.
 /// * effort: thinking.type "disabled" -> off; else output_config.effort low -> low, medium/high -> high,
-///   max/xhigh -> xhigh; else thinking adaptive/enabled -> high (template default); no thinking field at
+///   xhigh, max; else thinking adaptive/enabled -> high (template default); no thinking field at
 ///   all -> `default_effort`.
 pub fn map_request(body: &Value, default_effort: &str) -> Result<Mapped, MapError> {
     let mut messages: Vec<Value> = Vec::new();
@@ -147,7 +147,8 @@ pub fn map_effort(body: &Value, default_effort: &str) -> String {
     match effort {
         Some("low") => return "low".into(),
         Some("medium") | Some("high") => return "high".into(),
-        Some("max") | Some("xhigh") => return "xhigh".into(),
+        Some("xhigh") => return "xhigh".into(),
+        Some("max") => return "max".into(),
         _ => {}
     }
     match thinking_type {
@@ -348,7 +349,8 @@ pub fn map_openai_effort(body: &Value, default_effort: &str) -> String {
         Some("none") | Some("minimal") | Some("off") => "off".into(),
         Some("low") => "low".into(),
         Some("medium") | Some("high") => "high".into(),
-        Some("xhigh") | Some("max") => "xhigh".into(),
+        Some("xhigh") => "xhigh".into(),
+        Some("max") => "max".into(),
         // enable_thinking: true without an effort: the template default
         _ if kw.and_then(|k| k.get("enable_thinking")).and_then(|e| e.as_bool()) == Some(true) => "high".into(),
         _ => default_effort.into(),
@@ -391,8 +393,11 @@ pub fn map_openai(body: &Value, default_effort: &str) -> Result<Mapped, MapError
                 let mut a = Map::new();
                 a.insert("role".into(), "assistant".into());
                 a.insert("content".into(), openai_text(content).into());
-                let reasoning =
-                    m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(|r| r.as_str()).unwrap_or("");
+                let reasoning = m
+                    .get("reasoning_content")
+                    .and_then(|r| r.as_str())
+                    .or_else(|| m.get("reasoning").and_then(|r| r.as_str()))
+                    .unwrap_or("");
                 if !reasoning.is_empty() {
                     a.insert("reasoning_content".into(), reasoning.into());
                 }
@@ -521,7 +526,7 @@ mod tests {
         assert_eq!(e(json!({"output_config": {"effort": "low"}})), "low");
         assert_eq!(e(json!({"output_config": {"effort": "medium"}})), "high");
         assert_eq!(e(json!({"output_config": {"effort": "high"}})), "high");
-        assert_eq!(e(json!({"output_config": {"effort": "max"}})), "xhigh");
+        assert_eq!(e(json!({"output_config": {"effort": "max"}})), "max");
         assert_eq!(e(json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})), "high");
         assert_eq!(e(json!({"thinking": {"type": "adaptive"}})), "high");
         assert_eq!(e(json!({})), "low");
@@ -569,6 +574,11 @@ mod tests {
         let p = map_openai(&json!({"continue_final_message": true, "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "A"}]}), "off").unwrap();
         assert_eq!(p.prefill, Some((String::new(), "A".into())));
         assert!(map_openai(&json!({"messages": []}), "off").is_err());
+        // a null reasoning_content does not hide `reasoning`
+        let msgs = json!({"messages": [{"role": "user", "content": "q"},
+            {"role": "assistant", "content": "A", "reasoning_content": null, "reasoning": "r"},
+            {"role": "user", "content": "q2"}]});
+        assert_eq!(map_openai(&msgs, "high").unwrap().messages[1]["reasoning_content"], "r");
     }
 
     #[test]

@@ -1176,8 +1176,8 @@ KERNEL void __launch_bounds__(256) pf_exp_act(PfActP p)
         p.act[k * 512 + i] = __float2half(a[i] * nrm);
 }
 
-// Grouped routed-expert GEMM (from the authors' offload-MoE prefill kernel): one block = one expert's tile of up to
-// kM pairs x 128 output rows; weight tiles of every record format dequantized into shared memory (trellis decoded),
+// Grouped routed-expert GEMM (from the Micrinf authors' own offload-MoE kernels): one block = one expert's tile of up
+// to kM pairs x 128 output rows; weight tiles of every record format dequantized into shared memory (trellis decoded),
 // WMMA FP16 with f32 accumulation, double-buffered K steps of 64. Gate/up: X = the pair's token row (rotated for
 // trellis records), out gu f32 [pairs][1024]. Down: X = act [pairs][512], out y fp16 [pairs][2048] = W act * w.
 constexpr int GT_K = 64;

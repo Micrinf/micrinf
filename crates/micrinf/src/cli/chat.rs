@@ -8,8 +8,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
-use crate::chat::session::{done_line, AttachInfo, Session, SessionConfig, SessionEvent, EFFORTS};
+use crate::chat::prefs::{self, ThinkingMode};
+use crate::chat::session::{done_line, AttachInfo, ModeInfo, Reload, Session, SessionConfig, SessionEvent, EFFORTS};
 use crate::tui::{self, App, LogBuffer, TuiOptions};
+use micrinf_models::LangMode;
 use micrinf_server::brand;
 use micrinf_server::client::RemoteEngine;
 use micrinf_server::daemon;
@@ -59,9 +61,10 @@ pub struct ChatArgs {
     /// Start even if the hardware / OS / model checks fail
     #[arg(long)]
     pub skip_checks: bool,
-    /// Reasoning effort: xhigh | high | low | off (off: faster; high for hard questions)
-    #[arg(long, default_value = "off")]
-    pub effort: String,
+    /// Reasoning effort: off | low | high | xhigh | max (off: faster; high for hard questions; max: no thinking
+    /// budget) [default: the chat's last /effort, else off; -p: off]
+    #[arg(long)]
+    pub effort: Option<String>,
     /// Sampling temperature, 0 = greedy [default: by effort: thinking 0.6, off 0.7]
     #[arg(long, alias = "temperature")]
     pub temp: Option<f32>,
@@ -96,6 +99,15 @@ pub struct ChatArgs {
     /// (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
+    /// Language mode of a model with two output heads (Mac): korean (vocabulary tuned for Korean, English and code,
+    /// slightly faster) or global (all languages, ~3-5 % slower) [default: the chat's last /mode, else korean]. Only
+    /// that head is loaded. Also --lm-head a|full
+    #[cfg(target_os = "macos")]
+    #[arg(long = "mode", alias = "lm-head")]
+    pub mode: Option<LangMode>,
+    /// the chat's last /mode (chat-prefs.json): used without --mode when the model offers it
+    #[arg(skip)]
+    pub saved_mode: Option<LangMode>,
     /// Compact the conversation automatically when a prompt reaches this fraction of the context (0 = never)
     #[arg(long, default_value_t = 0.9)]
     pub compact_at: f32,
@@ -107,10 +119,11 @@ pub struct ChatArgs {
     pub slots: usize,
     #[arg(long, default_value_t = 1024)]
     pub slot_min_tokens: usize,
-    /// TUI: start with thinking blocks expanded (Ctrl+T toggles); -p: print the thinking on stderr
+    /// TUI: thinking blocks always expanded for this run (/thinking show; default: the last /thinking, else hide);
+    /// -p: print the thinking on stderr
     #[arg(long)]
     pub show_thinking: bool,
-    /// -p: print the turn summary (✓ line) on stderr
+    /// -p: print the turn's stats line on stderr
     #[arg(short = 'v', long)]
     pub verbose: bool,
     /// TUI: capture the mouse for wheel scrolling (then select text with Shift/Option + drag)
@@ -176,7 +189,7 @@ fn load_assets(paths: &ModelPaths) -> Result<(Arc<Tok>, Arc<ChatTemplate>)> {
 fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
     SessionConfig {
         model_id: a.model_id.clone(),
-        effort: a.effort.clone(),
+        effort: a.effort.clone().unwrap_or_else(|| "off".into()),
         system: a.system.clone().filter(|s| !s.is_empty()),
         sampling: micrinf_server::sampling::Overrides {
             temperature: a.temp,
@@ -191,6 +204,39 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
         max_context,
         compact_at: a.compact_at,
     }
+}
+
+/// The language mode asked for: `--mode`, else the chat's last `/mode`.
+fn wanted_mode(a: &ChatArgs) -> Option<LangMode> {
+    #[cfg(target_os = "macos")]
+    if a.mode.is_some() {
+        return a.mode;
+    }
+    a.saved_mode
+}
+
+/// The mode to start the model in `dir` with: `--mode` (an error when the model does not offer it), else the last
+/// `/mode`, else the app's language mode or this Mac's (Korean: korean, else global; micrinf-models
+/// `default_lang_mode`), when the model offers it, else korean.
+fn start_mode(a: &ChatArgs, dir: &Path) -> Result<LangMode> {
+    #[cfg(target_os = "macos")]
+    if let Some(m) = a.mode {
+        model::check_mode(m, dir)?;
+        return Ok(m);
+    }
+    let want = a.saved_mode.unwrap_or_else(micrinf_models::default_lang_mode);
+    Ok(micrinf_models::effective_mode(want, dir))
+}
+
+/// The language mode of a server, from its status (None: a server without the choice, e.g. Linux or older).
+fn status_mode(status: &serde_json::Value) -> Option<ModeInfo> {
+    let active = status.get("lang_mode").and_then(|m| m.as_str()).and_then(LangMode::parse)?;
+    let global = status
+        .get("lang_modes")
+        .and_then(|m| m.as_array())
+        .is_some_and(|v| v.iter().any(|m| m.as_str() == Some(LangMode::Global.as_str())));
+    let modes = if global { micrinf_models::BOTH_MODES } else { micrinf_models::KOREAN_ONLY };
+    Some(ModeInfo { active, modes })
 }
 
 /// Attach to the server at `url` (whose status is `status`).
@@ -220,7 +266,8 @@ fn attach(
         None => model::resolve(a.model.as_deref())?,
     };
     if let (Some(want), Some(have)) = (a.model.as_ref().and_then(|m| m.canonicalize().ok()), &server_dir) {
-        if &want != have {
+        // (the server names its folder as given, a symbolic link included)
+        if Some(&want) != have.canonicalize().ok().as_ref() {
             eprintln!(
                 "{}: note: the running server uses {}; `{} stop` first to switch to {}",
                 brand::CLI,
@@ -231,6 +278,30 @@ fn attach(
         }
     }
     let (tok, tpl) = load_assets(&paths)?;
+    let mode = status_mode(status);
+    // a running server keeps its mode: say how to switch when another one is asked for
+    #[cfg(target_os = "macos")]
+    let explicit = a.mode.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let explicit = false;
+    let note = match (&mode, wanted_mode(a)) {
+        // (a one-shot prompt has no /mode)
+        (Some(m), Some(w)) if m.active != w && m.modes.contains(&w) && a.prompt.is_some() => Some(format!(
+            "the running server is in the {} mode; `{} stop` first to start it in the {w} mode",
+            m.active,
+            brand::CLI
+        )),
+        (Some(m), Some(w)) if m.active != w && m.modes.contains(&w) => {
+            Some(format!("the running server is in the {} mode; /mode {w} switches it (restarts the server)", m.active))
+        }
+        (Some(m), Some(w)) if !m.modes.contains(&w) && explicit => {
+            Some(format!("--mode {w}: the running server's model has only the korean vocabulary (one output head)"))
+        }
+        _ => None,
+    };
+    if let (Some(n), true) = (&note, a.prompt.is_some()) {
+        eprintln!("{}: note: {n}", brand::CLI);
+    }
     let max_context = status
         .get("max_context")
         .and_then(|m| m.as_u64())
@@ -242,11 +313,48 @@ fn attach(
     let log = ((started || status.get("state").and_then(|s| s.as_str()) == Some("loading"))
         && daemon::mode() == daemon::Mode::Native)
         .then(|| daemon::log_file(state_dir));
-    Ok(Session::attach(tok, tpl, RemoteEngine::new(url, key), info, session_config(a, max_context), log))
+    let mut s = Session::attach(tok, tpl, RemoteEngine::new(url, key), info, session_config(a, max_context), log);
+    s.mode = mode;
+    s.speculate = status.get("speculate").and_then(|m| m.as_str()).map(String::from);
+    if let Some(n) = note {
+        s.notice(n);
+    }
+    Ok(s)
 }
 
-/// `serve` arguments for a background server started by the chat.
-fn daemon_args(a: &ChatArgs, paths: &ModelPaths, state_dir: &Path) -> Vec<String> {
+/// `/mode` of a chat attached to the server of `state_dir`: restart that server in mode `m`.
+fn server_reload(a: &ChatArgs, state_dir: &Path) -> Reload {
+    let (a, dir) = (a.clone(), state_dir.to_path_buf());
+    Box::new(move |m| restart_server(&a, &dir, m))
+}
+
+/// Stop the server of `state_dir` and start it again with the same options in mode `m` (its options are in the
+/// state file; a server that does not list them gets the chat's), then attach to it.
+fn restart_server(a: &ChatArgs, state_dir: &Path, m: LangMode) -> Result<Session> {
+    let r = daemon::find_running(state_dir).context("the server is no longer running")?;
+    let model_dir = r.file.model_dir.clone().context("the server does not report its model")?;
+    if let Some(e) = model::mode_unavailable(m, &model_dir) {
+        bail!(e);
+    }
+    // the model and the state dir the server ran with, also when they came from its environment (MICRINF_MODEL,
+    // MICRINF_STATE_DIR), which the restarted server does not inherit from this process
+    let set = [
+        ("--mode", &["--lm-head"][..], m.to_string()),
+        ("--model", &[][..], model_dir.to_string_lossy().into_owned()),
+        ("--state-dir", &[][..], state_dir.to_string_lossy().into_owned()),
+    ];
+    let args = match daemon::restart_args(&r.file, &set) {
+        Some(v) => v,
+        None => daemon_args(a, &model::resolve(Some(&model_dir))?, state_dir, m),
+    };
+    daemon::stop(state_dir, Duration::from_secs(30))?;
+    let (r, _) = daemon::ensure_running(state_dir, &args, Duration::from_secs(60))?;
+    crate::menubar::ensure(state_dir, false);
+    attach(a, &r.file.url, r.file.api_key.clone(), &r.status, true, state_dir)
+}
+
+/// `serve` arguments for a background server started by the chat (in language mode `mode`).
+fn daemon_args(a: &ChatArgs, paths: &ModelPaths, state_dir: &Path, mode: LangMode) -> Vec<String> {
     let mut v: Vec<String> = vec![
         "--host".into(),
         a.host.clone(),
@@ -263,6 +371,10 @@ fn daemon_args(a: &ChatArgs, paths: &ModelPaths, state_dir: &Path) -> Vec<String
         "--kv-cache".into(),
         a.kv_cache.to_string(),
     ];
+    #[cfg(target_os = "macos")]
+    v.extend(["--mode".into(), mode.to_string()]);
+    #[cfg(not(target_os = "macos"))]
+    let _ = mode;
     if a.skip_checks {
         v.push("--skip-checks".into());
     }
@@ -272,6 +384,12 @@ fn daemon_args(a: &ChatArgs, paths: &ModelPaths, state_dir: &Path) -> Vec<String
 
 fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
     let state_dir = daemon::state_dir(a.state_dir.as_deref());
+    // a server this chat finds or starts in the state directory: `/mode` restarts it (not one named by --server,
+    // nor Linux's remote / Docker server)
+    let restartable = |mut s: Session| {
+        s.reload = Some(server_reload(a, &state_dir));
+        s
+    };
     let m = mode(a)?;
     if m == Mode::Auto {
         if let Some(url) = &a.server {
@@ -287,13 +405,14 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, started, &state_dir);
         }
         if let Some(r) = daemon::find_running(&state_dir) {
-            return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, false, &state_dir);
+            return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, false, &state_dir).map(restartable);
         }
         if a.no_autostart {
             bail!("no server is running (start one with `{} start` or `{} serve`)", brand::CLI, brand::CLI);
         }
         if !one_shot {
             let paths = super::choose::model(a.model.as_deref())?;
+            let mode = start_mode(a, &paths.model_dir)?;
             let fake = a.serve_args.iter().any(|s| s == "--fake" || s == "--engine=fake");
             if !a.skip_checks && !fake {
                 // fail here, with the friendly message, rather than in the background
@@ -302,17 +421,18 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
                 model::check_memory(&paths.model_dir, ctx, a.kv_cache, a.mtp > 0, false, false)?;
             }
             eprintln!("{}: starting the server in the background ({} stop unloads it)…", brand::CLI, brand::CLI);
-            let (r, started) =
-                daemon::ensure_running(&state_dir, &daemon_args(a, &paths, &state_dir), Duration::from_secs(60))?;
+            let args = daemon_args(a, &paths, &state_dir, mode);
+            let (r, started) = daemon::ensure_running(&state_dir, &args, Duration::from_secs(60))?;
             if started {
                 // the server stays after the chat: show it in the menu bar (Micrinf.app, when installed)
                 crate::menubar::ensure(&state_dir, false);
             }
-            return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, started, &state_dir);
+            return attach(a, &r.file.url, r.file.api_key.clone(), &r.status, started, &state_dir).map(restartable);
         }
         // one-shot without a server: in-process
     }
     let paths = super::choose::model(a.model.as_deref())?;
+    let mode = start_mode(a, &paths.model_dir)?;
     let (tok, tpl) = load_assets(&paths)?;
     let max_context = model::resolve_context(
         a.max_context,
@@ -321,7 +441,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
         a.mtp,
     );
     let cfg = session_config(a, max_context);
-    Ok(match m {
+    let mut s = match m {
         Mode::Fake => Session::spawn_fake(tok, tpl, micrinf_server::fake::FakeConfig::from_env(), cfg, a.slots),
         _ => {
             if !a.skip_checks {
@@ -334,18 +454,38 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
                 opts.capacity_auto = a.max_context == 0;
             }
             opts.kv_cache = a.kv_cache;
+            #[cfg(target_os = "macos")]
+            {
+                opts.lm_head = model::lm_head(mode);
+            }
             opts.token_bytes = Some(tok.token_bytes());
             Session::spawn_metal(tok, tpl, opts, cfg, a.slots, a.slot_min_tokens)
         }
-    })
+    };
+    // in-process: `/mode` stops this engine and loads the model again (the fake model has no second head)
+    if cfg!(target_os = "macos") {
+        s.mode = Some(ModeInfo { active: mode, modes: micrinf_models::modes_in(&paths.model_dir) });
+        let a2 = a.clone();
+        s.reload = Some(Box::new(move |m| {
+            let mut a = a2.clone();
+            #[cfg(target_os = "macos")]
+            {
+                a.mode = Some(m);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = m;
+            build_session(&a, one_shot)
+        }));
+    }
+    Ok(s)
 }
 
 pub fn run(a: ChatArgs) -> Result<()> {
     if a.mtp > 3 {
         bail!("--mtp must be 0 (off) to 3");
     }
-    if !EFFORTS.contains(&a.effort.as_str()) {
-        bail!("--effort must be one of {}", EFFORTS.join(", "));
+    if let Some(e) = a.effort.as_deref().filter(|e| !EFFORTS.contains(e)) {
+        bail!("--effort must be one of {}, got {e:?}", EFFORTS.join(", "));
     }
     if !(0.0..=1.0).contains(&a.compact_at) {
         bail!("--compact-at must be between 0 (off) and 1");
@@ -367,8 +507,18 @@ pub fn run(a: ChatArgs) -> Result<()> {
     }
     let logs = init_logging(&a, true)?;
     crate::update::spawn_check();
+    // the last /effort and /thinking of the chat, unless given here
+    let prefs_path = prefs::path(&daemon::state_dir(a.state_dir.as_deref()));
+    let saved = prefs::load(&prefs_path);
+    let mut a = a;
+    if a.effort.is_none() {
+        a.effort = saved.effort;
+    }
+    a.saved_mode = saved.mode;
+    let thinking = if a.show_thinking { ThinkingMode::Show } else { saved.thinking.unwrap_or_default() };
     let mut session = build_session(&a, false)?;
-    let mut app = App::new(session, a.show_thinking, logs);
+    session.prefs = Some(prefs_path);
+    let mut app = App::new(session, thinking, logs);
     if let Some(line) = crate::update::notice_line() {
         app.note(line);
     }

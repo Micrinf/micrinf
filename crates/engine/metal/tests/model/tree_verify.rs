@@ -1,0 +1,197 @@
+//! Tree verify passes (engine/tree.rs) on the real model: every row of a 16-row tree (branches at several depths,
+//! dense and sparse attention, every position mod 4) gives exactly the logits and greedy token of plain decoding
+//! along its path, with and without the presence penalty; committing a root path (the main chain, side branches,
+//! the root alone) continues exactly like plain decoding, and the path's captured feature rows move to rows 0..k.
+use micrinf_engine_metal::engine::{Engine, EngineOpts, TREE_MAX_ROWS};
+
+/// rows of the test trees (guard flags cover 16 rows: exact trees stay at most 16)
+const ROWS: usize = 16;
+const _: () = assert!(ROWS <= TREE_MAX_ROWS);
+
+fn prompt(n: usize, salt: u32) -> Vec<u32> {
+    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
+}
+
+const CAPTURE: [usize; 5] = [20, 24, 28, 32, 36];
+
+/// 16 rows: the main chain 0..5 (greedy tokens), branches off rows 0, 1, 2 and 6, depth up to 5
+const PARENTS: [i32; 16] = [-1, 0, 1, 2, 3, 4, 0, 6, 7, 2, 9, 1, 11, 12, 6, 14];
+
+fn engine(dir: &std::path::Path) -> Engine {
+    let mut o = EngineOpts::new(dir);
+    o.capacity = 8192;
+    o.mtp = 0;
+    let mut e = Engine::new(&o).unwrap();
+    e.set_capture(&CAPTURE).unwrap();
+    e.enable_tree().unwrap();
+    e
+}
+
+fn path(r: usize) -> Vec<usize> {
+    let mut p = vec![r];
+    while PARENTS[*p.last().unwrap()] >= 0 {
+        p.push(PARENTS[*p.last().unwrap()] as usize);
+    }
+    p.reverse();
+    p
+}
+
+/// Feature rows of the last verify call as raw fp16.
+fn features(e: &Engine) -> Vec<u16> {
+    e.settle().unwrap();
+    let f = e.spec_features().expect("features captured");
+    let n = f.rows * micrinf_engine_metal::dflash::FEAT;
+    f.buf.to_vec::<u16>()[f.offset / 2..f.offset / 2 + n].to_vec()
+}
+
+/// The response state before the tree's root token: presence penalty `p` with g0 generated.
+fn guards(e: &mut Engine, p: f32, g0: u32) {
+    e.penalty_reset(p, 0.0);
+    e.penalty_add(g0);
+}
+
+#[test]
+fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
+    let Some(model) = crate::model() else { return };
+    let mut e = engine(&model.dir);
+    assert_eq!(PARENTS.len(), ROWS);
+    // dense (600..603) and sparse (> 2051 tokens) attention, the tree's root at every position mod 4
+    for (n, salt, p) in [(600, 1, 0.0), (601, 2, 1.5), (602, 3, 0.0), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)] {
+        e.reset();
+        let pr = prompt(n, salt);
+        let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
+        let snap = e.snapshot();
+        guards(&mut e, p, g0);
+        // the main chain: greedy tokens
+        let mut g = vec![g0];
+        for _ in 0..8 {
+            let t = e.step(*g.last().unwrap()).unwrap().token;
+            e.penalty_add(t);
+            g.push(t);
+        }
+        let ids: Vec<u32> =
+            (0..16).map(|r| if r <= 5 { g[r] } else { 1000 + ((r as u32) * 7907 + salt * 31) % 30000 }).collect();
+        e.restore(&snap);
+        guards(&mut e, p, g0);
+        let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
+        let lg: Vec<Vec<f32>> = (0..16).map(|r| e.spec_logits(r)).collect();
+        let feat = features(&e);
+        // drop the pass (commit the root) before the reference decoding
+        e.spec_commit_tree(&[0]).unwrap();
+        for r in 0..16 {
+            e.restore(&snap);
+            guards(&mut e, p, g0);
+            let mut tok = 0;
+            for (j, &a) in path(r).iter().enumerate() {
+                tok = e.step(ids[a]).unwrap().token;
+                if j + 1 < path(r).len() {
+                    e.penalty_add(ids[path(r)[j + 1]]);
+                }
+            }
+            assert_eq!(t[r], tok, "n {n} p {p}: row {r} (path {:?})", path(r));
+            let want = e.logits();
+            let same = want.iter().zip(&lg[r]).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "n {n} p {p}: row {r}: logits differ from the decode step's");
+        }
+        // commits of root paths, then plain decoding on
+        let fw = micrinf_engine_metal::dflash::FEAT;
+        for keep_path in [
+            vec![0],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![0, 6, 7, 8],
+            vec![0, 1, 2, 9, 10],
+            vec![0, 1, 11, 12, 13],
+            vec![0, 6, 14, 15],
+        ] {
+            // reference: plain decoding along the path, its greedy token (the bonus), then 6 more steps
+            e.restore(&snap);
+            guards(&mut e, p, g0);
+            let mut cur = 0;
+            for (j, &a) in keep_path.iter().enumerate() {
+                cur = e.step(ids[a]).unwrap().token;
+                if j + 1 < keep_path.len() {
+                    e.penalty_add(ids[keep_path[j + 1]]);
+                }
+            }
+            let mut want = vec![cur];
+            e.penalty_add(cur);
+            for _ in 0..6 {
+                cur = e.step(cur).unwrap().token;
+                e.penalty_add(cur);
+                want.push(cur);
+            }
+            // tree verify + commit, then the same steps
+            e.restore(&snap);
+            guards(&mut e, p, g0);
+            let pos0 = e.pos;
+            let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
+            let last = *keep_path.last().unwrap();
+            assert_eq!(t[last], want[0], "n {n}: bonus after {keep_path:?}");
+            e.spec_commit_tree(&keep_path).unwrap();
+            assert_eq!(e.pos, pos0 + keep_path.len());
+            // the path's drafts were emitted
+            for &r in &keep_path[1..] {
+                e.penalty_add(ids[r]);
+            }
+            let f = features(&e);
+            for (d, &r) in keep_path.iter().enumerate() {
+                assert!(
+                    f[d * fw..(d + 1) * fw] == feat[r * fw..(r + 1) * fw],
+                    "n {n}: feature row {d} after {keep_path:?}"
+                );
+            }
+            let mut cur = t[last];
+            e.penalty_add(cur);
+            for (j, w) in want.iter().enumerate().skip(1) {
+                cur = e.step(cur).unwrap().token;
+                e.penalty_add(cur);
+                assert_eq!(cur, *w, "n {n} p {p}: token {j} after committing {keep_path:?}");
+            }
+        }
+        eprintln!("n {n} p {p}: 16 tree rows = decode steps (logits bit for bit), 6 root paths commit like decoding");
+    }
+}
+
+/// Two tree passes in a row (the second one's root continuing the first's accepted path) equal decode steps.
+#[test]
+fn consecutive_tree_passes() {
+    let Some(model) = crate::model() else { return };
+    let mut e = engine(&model.dir);
+    let pr = prompt(900, 9);
+    let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
+    let snap = e.snapshot();
+    let mut g = vec![g0];
+    for _ in 0..30 {
+        let t = e.step(*g.last().unwrap()).unwrap().token;
+        g.push(t);
+    }
+    e.restore(&snap);
+    // cycles: a tree whose main chain is the greedy continuation for `a` rows, then a wrong token; side branches
+    let mut cur = 0usize;
+    for (cycle, a) in [3usize, 1, 5, 0, 2, 4].into_iter().enumerate() {
+        let mut ids = vec![g[cur]];
+        let mut parents = vec![-1i32];
+        for d in 1..=5 {
+            ids.push(if d <= a { g[cur + d] } else { 1234 + d as u32 });
+            parents.push(d as i32 - 1);
+        }
+        // a sibling of every main-chain row (never the greedy token)
+        for d in 1..=4 {
+            ids.push(if g[cur + d] == 777 { 778 } else { 777 });
+            parents.push(d as i32 - 1);
+        }
+        let t = e.spec_verify_tree(&ids, &parents).unwrap();
+        for d in 0..=a {
+            assert_eq!(t[d], g[cur + d + 1], "cycle {cycle}: row {d}");
+        }
+        let keep: Vec<usize> = (0..=a).collect();
+        e.spec_commit_tree(&keep).unwrap();
+        cur += a + 1;
+        let _ = features(&e);
+    }
+    for j in 0..4 {
+        let t = e.step(g[cur + j]).unwrap().token;
+        assert_eq!(t, g[cur + j + 1], "plain step {j} after the cycles");
+    }
+    eprintln!("6 consecutive tree passes + commits = decode steps");
+}

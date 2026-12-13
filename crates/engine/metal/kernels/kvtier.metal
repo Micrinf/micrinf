@@ -1,3 +1,5 @@
+// Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
+//
 // SSD-tiered KV (engine/longseq.rs, engine/tiered.rs): kernels of the paged decode path.
 // ===== kPageMap
   // Logical token positions of the QSA selection -> rows of the RAM slot pool: phys[i] = ptab[tok[i] / P] * SR +

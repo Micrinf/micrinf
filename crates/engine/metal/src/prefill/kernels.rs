@@ -32,7 +32,7 @@ impl Enc for Recorder {
 use crate::kernels::{nax, own, trellis};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
 
-use Dtype::{F16, F32, I32, U32, U8};
+use Dtype::{F16, F32, I32, I8, U32, U8};
 
 /// One prefill kernel body and its signature.
 #[derive(Debug)]
@@ -56,6 +56,42 @@ pub static PF_Q8_GEMM: PfSpec = PfSpec {
     body: own::kPfQ8Gemm,
     constant: &["prm"],
     launch: "grid (N/64*WM*32, ceil(M/BM), 1) tg (WM*32, 1, 1); prm = [M]",
+};
+
+/// A trellis dense tensor (src/c8.rs, rows4) dequantized to fp16 in the original domain (kernels/c8.metal kC8Deq):
+/// the trellis projections of a prefill chunk run as fp16 GEMMs on this copy.
+pub static PF_C8_DEQ: PfSpec = PfSpec {
+    name: "pf_c8_deq",
+    inputs: &[("w", U32), ("sc", F32), ("sg_", I8)],
+    outputs: &[("out", F16)],
+    tparams: &["K", "N", "N0"],
+    body: own::kC8Deq,
+    constant: &[],
+    launch: "grid (N * 256, 1, 1) tg (256, 1, 1)",
+};
+
+/// x' = H (signs * x) of the chunk's rows for one tensor or a fused pair, in kC8Nax's column order (kernels/c8.metal
+/// kPfC8Rot).
+pub static PF_C8_ROT: PfSpec = PfSpec {
+    name: "pf_c8_rot",
+    inputs: &[("x", F16), ("sg_", I8), ("prm", I32)],
+    outputs: &[("xr", F16)],
+    tparams: &["K", "NT"],
+    body: own::kPfC8Rot,
+    constant: &[],
+    launch: "grid (NT * 256, rows, 1) tg (256, 1, 1)",
+};
+
+/// A trellis dense tensor's prefill GEMM on x' (kernels/c8.metal kC8Nax: MLX's staged NAX GEMM with the W tile
+/// decoded into threadgroup memory).
+pub static PF_C8_NAX: PfSpec = PfSpec {
+    name: "pf_c8_nax",
+    inputs: &[("x", F16), ("w", U32), ("sc", F32), ("prm", I32)],
+    outputs: &[("y", F16)],
+    tparams: &["C", "N", "YS", "XS", "BM", "BN", "NSG"],
+    body: own::kC8Nax,
+    constant: &[],
+    launch: "grid ((N / BN) * 32 NSG, ceil(rows / BM), 1) tg (32 NSG, 1, 1), BM 64 BN 64 NSG 4",
 };
 
 pub static PF_F16_GEMM: PfSpec = PfSpec {
@@ -356,7 +392,7 @@ pub static PF_GEMV: PfSpec = PfSpec {
     name: "pf_gemv",
     inputs: &[("w", F16), ("x", F16), ("idx", I32), ("prm", I32)],
     outputs: &[("y", F16)],
-    tparams: &["K", "N", "BM", "BN", "SM", "SN", "TM", "TN", "GATE"],
+    tparams: &["K", "N", "BM", "BN", "SM", "SN", "TM", "TN", "GATE", "RZ"],
     body: own::kGemvF16,
     constant: &[],
     launch: "grid (ceil(N/(BM SM TM))*32, BN, BM) tg (32, BN, BM)",
@@ -370,12 +406,32 @@ pub static PF_GROUPED_NAX2: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::n
     name: "pf_grouped_nax2",
     inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
-    tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND"],
-    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
+    tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND", "MINR"],
+    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0 || tiles[threadgroup_position_in_grid.y * 4 + 3] < MINR) return;\n{}", trellis::kGroupedNax2).into_boxed_str()),
     constant: &[],
     launch: "grid ((R / BN) * 32 NSW NSTK, NT, 1) tg (32 NSW NSTK, 1, 1), BM 64 BN 128 XK 64 NSW 8 NSTK 1; XIND: X row of tile row t = xi[t]",
 }
 });
+
+/// routed experts with fewer than MINR rows in a chunk: column tiles on the ALU (kPfColA gate_up, kPfColB down)
+pub static PF_COL_A: PfSpec = PfSpec {
+    name: "pf_col_a",
+    inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
+    outputs: &[("y", F16)],
+    tparams: &["MINR", "FAST"],
+    body: trellis::kPfColA,
+    constant: &[],
+    launch: "grid ((512 / 8) * 256, NT, 1) tg (256, 1, 1)",
+};
+pub static PF_COL_B: PfSpec = PfSpec {
+    name: "pf_col_b",
+    inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
+    outputs: &[("y", F16)],
+    tparams: &["MINR", "FAST"],
+    body: trellis::kPfColB,
+    constant: &[],
+    launch: "grid ((2048 * 4 / 256) * 256, NT, 1) tg (256, 1, 1)",
+};
 
 // ---------------------------------------------------------------- long context (kernels/longctx_prefill.metal)
 pub static PF_LC_SCORE_NAX: PfSpec = PfSpec {
@@ -452,11 +508,13 @@ pub fn source(instances: &[PfInstance]) -> String {
 /// [`source`] with the trellis expert kernels for the part codecs `codecs` only (`store::codecs_of`).
 pub fn source_for(instances: &[PfInstance], codecs: &[crate::codec::Codec]) -> String {
     let header = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         nax::kNaxHeader,
         crate::store::metal_header(codecs),
         trellis::kHeader,
+        trellis::kLib,
         own::HEADER,
+        crate::c8::header_prefill(),
         crate::longctx::HEADER,
         own::kPfHeader,
         own::kPfGdnOps,
