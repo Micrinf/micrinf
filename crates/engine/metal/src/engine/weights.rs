@@ -76,7 +76,8 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
     for i in 0..layers {
         let p = format!("model.layers.{i}.");
         // INT8 (weight, scales, biases) or trellis (words, scales, signs) pairs
-        let q = ["weight", "scales", "biases", "c8_words", "c8_scales", "c8_signs"];
+        let q =
+            ["weight", "scales", "biases", "c8_words", "c8_scales", "c8_signs", "c5_words", "c5_scales", "c5_signs"];
         fuse(&[format!("{p}linear_attn.in_proj_qkv"), format!("{p}linear_attn.in_proj_z")], &q, &mut groups, &mut used);
         fuse(
             &[format!("{p}linear_attn.in_proj_b"), format!("{p}linear_attn.in_proj_a")],
@@ -109,8 +110,9 @@ pub fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Group> {
 ///   dequantized as w = scale q + bias per 128 columns (f32, as fmt2_ref.decode_embed_int8), then rounded to fp16.
 /// * trellis (`model.embed_tokens.c8_*`, rows1, src/c8.rs): a row's words and scale are read and decoded, e = signs *
 ///   H (value * scale) in f32 (one FWHT per token), then rounded to fp16.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct EmbedTable {
+    ssd: Option<std::sync::Arc<std::fs::File>>,
     pub vocab: usize,
     pub hidden: usize,
     /// file offset of row 0 of the values
@@ -124,17 +126,46 @@ pub struct EmbedTable {
 impl EmbedTable {
     /// The table of `st` for rows of `hidden` values (dtype and shapes checked).
     pub fn locate(st: &SafeTensors, hidden: usize) -> Result<EmbedTable> {
-        if let Some(t) =
-            crate::c8::C8Table::parse(st)?.and_then(|c| c.get("model.embed_tokens", crate::c8::Tag::C8).cloned())
-        {
+        let table = crate::c8::C8Table::parse(st)?.unwrap_or_default();
+        if let Some(t) = table.get("model.embed_tokens", crate::c8::Tag::C8).cloned() {
             if t.layout != crate::c8::Layout::Rows1 || t.cols != hidden {
                 return Err(Error(format!("model.embed_tokens.c8: expected rows1 [vocab, {hidden}]")));
             }
-            let (w, s, g) = (st.info(&t.key("words"))?, st.info(&t.key("scales"))?, st.info(&t.key("signs"))?);
+            let (s, g) = (st.info(&t.key("scales"))?, st.info(&t.key("signs"))?);
+            let (ssd, w) = if table.ssd_embed {
+                use crate::safetensors::{parse_json, Json};
+                let f = std::fs::File::open(st.dir.join("embed-c8b/embed-c8b.bin"))?;
+                let mut header = [0; 4096];
+                f.read_exact_at(&mut header, 0)?;
+                let j = parse_json(header.split(|&b| b == 0).next().unwrap(), "SSD embedding")?;
+                if !matches!(j.get("format"),Some(Json::Str(v)) if v=="fmt2-embed-c8-v1")
+                    || !matches!(j.get("layout"),Some(Json::Str(v)) if v=="rows1")
+                    || !matches!(j.get("tail_biting"), Some(Json::Bool(true)))
+                    || !j
+                        .get("consts")
+                        .is_some_and(|v| crate::store::inst3_consts(v).ok() == Some(crate::codec::Inst3Consts::C8))
+                    || [
+                        ("rows", t.rows),
+                        ("cols", hidden),
+                        ("data_offset", 4096),
+                        ("row_bytes", hidden),
+                        ("segment", 128),
+                        ("rate_bits", 1024),
+                    ]
+                    .iter()
+                    .any(|(key, value)| !matches!(j.get(key),Some(Json::Num(n)) if *n as usize==*value))
+                    || f.metadata()?.len() != 4096 + t.word_bytes() as u64
+                {
+                    return Err(Error("invalid SSD embedding header or file size".into()));
+                }
+                (Some(std::sync::Arc::new(f)), 4096)
+            } else {
+                (None, st.info(&t.key("words"))?.begin)
+            };
             let mut signs = vec![0u8; hidden];
             st.file.read_exact_at(&mut signs, g.begin)?;
             let signs = signs.into_iter().map(|b| b as i8).collect();
-            return Ok(EmbedTable { vocab: t.rows, hidden, w: w.begin, q8: None, c8: Some((t, s.begin, signs)) });
+            return Ok(EmbedTable { ssd, vocab: t.rows, hidden, w, q8: None, c8: Some((t, s.begin, signs)) });
         }
         let t = st.info("model.embed_tokens.weight")?;
         let bad = |m: String| Err(Error(format!("model.embed_tokens: {m}")));
@@ -143,13 +174,13 @@ impl EmbedTable {
             t.shape == [vocab, cols] && t.end - t.begin == (vocab * cols) as u64 * el
         };
         match t.dtype.as_str() {
-            "F16" if fits(t, hidden, 2) => Ok(EmbedTable { vocab, hidden, w: t.begin, q8: None, c8: None }),
+            "F16" if fits(t, hidden, 2) => Ok(EmbedTable { ssd: None, vocab, hidden, w: t.begin, q8: None, c8: None }),
             "U32" if hidden.is_multiple_of(128) && fits(t, hidden / 4, 4) => {
                 let (s, b) = (st.info("model.embed_tokens.scales")?, st.info("model.embed_tokens.biases")?);
                 if !(s.dtype == "F16" && b.dtype == "F16" && fits(s, hidden / 128, 2) && fits(b, hidden / 128, 2)) {
                     return bad(format!("INT8 scales / biases must be F16 [{vocab}, {}]", hidden / 128));
                 }
-                Ok(EmbedTable { vocab, hidden, w: t.begin, q8: Some((s.begin, b.begin)), c8: None })
+                Ok(EmbedTable { ssd: None, vocab, hidden, w: t.begin, q8: Some((s.begin, b.begin)), c8: None })
             }
             d => {
                 bad(format!("weight {d} {:?}: expected F16 [vocab, {hidden}] or U32 [vocab, {}]", t.shape, hidden / 4))
@@ -169,7 +200,10 @@ impl EmbedTable {
         if let Some((t, so, signs)) = &self.c8 {
             let row = t.word_bytes() / t.rows;
             let mut w = vec![0u32; row / 4];
-            file.read_exact_at(crate::gpu::bytes_of_mut(&mut w), self.w + (token * row) as u64)?;
+            self.ssd
+                .as_deref()
+                .unwrap_or(file)
+                .read_exact_at(crate::gpu::bytes_of_mut(&mut w), self.w + (token * row) as u64)?;
             let mut s = [0u8; 4];
             file.read_exact_at(&mut s, so + token as u64 * 4)?;
             crate::c8::embed_row(&t.row_values(&w, 0), f32::from_le_bytes(s), signs, out);

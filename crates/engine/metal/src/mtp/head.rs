@@ -142,7 +142,7 @@ fn c8_lin_instances(l: &QLin, xf: usize, inject: bool) -> Vec<crate::specs::Inst
     let mut v = vec![sp("kC8Rot").instance(&t_c8rot(l.k, c8_nt(l), xf), &[])];
     for r in 1..=C8_ROWS {
         v.push(match inject {
-            true => sp("kC8MvNInject").instance(&c8_mvn_inj_args(l.k, l.n, r).0, &[]),
+            true => sp("kC8MvNInject").instance(&c8_mvn_inj_args(l.k, l.n, r, 8).0, &[]),
             false => sp("kC8MvN").instance(&c8_mvn_args(l.k, l.n, c.n0, r, 0).0, &[]),
         });
     }
@@ -481,7 +481,9 @@ impl MtpHead {
                 ci.push(sp8("kC8MvN").instance(&c8_mvn_args(H, v, v, r, 1).0, &[]));
             }
             for nl in 1..=MAXR {
-                ci.push(sp8("kC8RowsM").instance(&t_c8rows_m(nl * mpr, mpr, H).0, &[]));
+                for bits in 4..=8 {
+                    ci.push(sp8("kC8RowsM").instance(&t_c8rows_m(nl * mpr, mpr, H, bits).0, &[]));
+                }
             }
         }
         let tk = Instant::now();
@@ -665,7 +667,7 @@ impl MtpHead {
                 let (h0, inj) = (a0.unwrap(), a1.unwrap());
                 for c0 in (0..rows).step_by(C8_ROWS) {
                     let r = C8_ROWS.min(rows - c0);
-                    let (t, g) = c8_mvn_inj_args(l.k, l.n, r);
+                    let (t, g) = c8_mvn_inj_args(l.k, l.n, r, 8);
                     let xo = at(&self.act.c8x, c0 * l.k * 2);
                     let ho = Arg { buf: h0.buf, offset: h0.offset + c0 * NS * l.n * 2 };
                     let io = Arg { buf: inj.buf, offset: inj.offset + c0 * NS * 2 };
@@ -795,7 +797,7 @@ impl MtpHead {
         let a = &self.act;
         if let Some(c8) = lm.c8 {
             let x2 = at(&a.c8l, if lm.s1.is_some() && lm.share { 0 } else { MAXR * H * 2 });
-            let (t, g) = t_c8rows_m(m, self.mpr, H);
+            let (t, g) = t_c8rows_m(m, self.mpr, H, lm.rescore_bits);
             return self.c8d(enc, "kC8RowsM", &t, &[c8[0], c8[1], x2, Arg::from(&a.cand), Arg::from(&a.exact)], g);
         }
         let tq: TArgs = vec![("K", i(H)), ("M", i(m)), ("MPR", i(self.mpr)), ("OutT", t(Dtype::F16))];

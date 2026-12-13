@@ -292,6 +292,17 @@ impl Gpu {
 
     /// As [`Gpu::buffer`], locked in memory with priority `prio` (crate::mlock).
     pub fn buffer_prio(&self, bytes: usize, prio: crate::mlock::Prio) -> Result<Buffer> {
+        self.buffer_with_lock_prefix(bytes, prio, bytes)
+    }
+
+    /// A mixed arena may have a page-aligned tail of pageable routed experts.
+    pub(crate) fn buffer_with_lock_prefix(
+        &self,
+        bytes: usize,
+        prio: crate::mlock::Prio,
+        lock_bytes: usize,
+    ) -> Result<Buffer> {
+        assert!(lock_bytes <= bytes);
         let raw = self
             .device
             .newBufferWithLength_options(bytes.max(1), MTLResourceOptions::StorageModeShared)
@@ -299,7 +310,9 @@ impl Gpu {
         let pin = self.pin_raw(&raw);
         // SAFETY: the buffer's CPU mapping (shared storage), at least `bytes` long; it stays mapped until the region is
         // forgotten, which `pin` does (unpin, or the last handle's drop) while it still holds the buffer
-        unsafe { crate::mlock::register(raw.contents().as_ptr() as *const u8, bytes, crate::mlock::Kind::Gpu, prio) };
+        unsafe {
+            crate::mlock::register(raw.contents().as_ptr() as *const u8, lock_bytes, crate::mlock::Kind::Gpu, prio)
+        };
         Ok(Buffer { raw, len: bytes, pin })
     }
 
@@ -729,7 +742,7 @@ mod tests {
         gpu.sync_residency();
         let with = gpu.pinned_bytes();
         assert!(with >= 8 << 20, "{with}");
-        let locking = crate::mlock::mode() == crate::mlock::Mode::All;
+        let locking = matches!(crate::mlock::mode(), crate::mlock::Mode::All | crate::mlock::Mode::NonExperts);
         assert_eq!(crate::mlock::registered(addr), locking);
         drop(b);
         gpu.sync_residency();

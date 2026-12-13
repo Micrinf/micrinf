@@ -32,17 +32,31 @@ pub const UI_LANGS: &[&str] = &["", "ko", "en"];
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Sampling {
-    /// "auto" (the model's defaults, chosen by the server per effort) or "manual"
+    /// "auto" (defaults by effort), "greedy" (temperature zero), or "manual"
     pub mode: String,
+    pub force_greedy: bool,
     pub temperature: f64,
     pub top_p: f64,
     pub top_k: u32,
     pub presence_penalty: f64,
 }
 
+impl Sampling {
+    fn forced(&self) -> bool {
+        self.mode == "greedy" && self.force_greedy
+    }
+}
+
 impl Default for Sampling {
     fn default() -> Self {
-        Sampling { mode: "auto".into(), temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+        Sampling {
+            mode: "auto".into(),
+            force_greedy: false,
+            temperature: 0.6,
+            top_p: 0.95,
+            top_k: 20,
+            presence_penalty: 0.0,
+        }
     }
 }
 
@@ -74,6 +88,7 @@ pub struct Settings {
     pub lang_mode: String,
     /// [`SPECULATE`]: the speculative decoding a server starts with
     pub speculate: String,
+    pub idle_unlock_minutes: u32,
     pub port: u16,
     /// empty = no key
     pub api_key: String,
@@ -111,6 +126,7 @@ impl Default for Settings {
             kv_cache: "int8".into(),
             lang_mode: "korean".into(),
             speculate: "auto".into(),
+            idle_unlock_minutes: 10,
             port: DEFAULT_PORT,
             api_key: String::new(),
             max_concurrency: DEFAULT_CONCURRENCY,
@@ -216,7 +232,12 @@ pub fn models_dir(s: &Settings) -> PathBuf {
 /// name in it, else an installed model in it (the default first, as micrinf-models `choose_in`), else none (the
 /// first-run choice offers a download into it). `current` itself when it is in `models`.
 pub fn model_in(models: &Path, current: Option<&Path>) -> Option<PathBuf> {
-    if let Some(c) = current.filter(|c| c.parent() == Some(models) && c.is_dir()) {
+    if let Some(c) = current.filter(|c| {
+        c.parent() == Some(models)
+            && c.is_dir()
+            && !micrinf_models::retired(c)
+            && (micrinf_models::known(c).is_none() || micrinf_models::is_complete(c))
+    }) {
         return Some(c.to_path_buf());
     }
     let same = current.and_then(|c| c.file_name()).map(|n| models.join(n)).filter(|d| micrinf_models::is_complete(d));
@@ -296,8 +317,8 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
         err("ui_lang", "must be ko or en".into());
     }
     let sm = &s.sampling;
-    if !["auto", "manual"].contains(&sm.mode.as_str()) {
-        err("sampling.mode", "must be auto or manual".into());
+    if !["auto", "greedy", "manual"].contains(&sm.mode.as_str()) {
+        err("sampling.mode", "must be auto, greedy or manual".into());
     }
     if sm.mode == "manual" {
         if !(0.0..=2.0).contains(&sm.temperature) {
@@ -349,6 +370,8 @@ pub const RESTART_FIELDS: &[&str] = &[
     "kv_cache",
     "lang_mode",
     "speculate",
+    "idle_unlock_minutes",
+    "sampling.force_greedy",
     "port",
     "api_key",
     "max_concurrency",
@@ -386,6 +409,8 @@ pub struct Applied {
     pub lang_mode: Option<String>,
     /// dflash2 / mtp / off (an older server: unknown)
     pub speculate: Option<String>,
+    pub idle_unlock_minutes: Option<u32>,
+    pub force_greedy: Option<bool>,
     pub port: Option<u16>,
     pub api_key: Option<String>,
     pub max_concurrency: Option<u16>,
@@ -401,6 +426,8 @@ impl Applied {
             kv_cache: Some(s.kv_cache.clone()),
             lang_mode: Some(effective_mode(s, Some(model)).to_string()),
             speculate: Some(effective_speculate(s, Some(model)).to_string()),
+            idle_unlock_minutes: Some(s.idle_unlock_minutes),
+            force_greedy: Some(s.sampling.forced()),
             port: Some(s.port),
             api_key: Some(s.api_key.clone()),
             max_concurrency: Some(s.max_concurrency),
@@ -429,8 +456,14 @@ impl Applied {
         if self.lang_mode.as_ref().is_some_and(|m| m != effective_mode(s, dir)) {
             d.push("lang_mode");
         }
+        if self.idle_unlock_minutes.is_some_and(|m| m != s.idle_unlock_minutes) {
+            d.push("idle_unlock_minutes");
+        }
         if self.speculate.as_ref().is_some_and(|m| m != effective_speculate(s, dir)) {
             d.push("speculate");
+        }
+        if self.force_greedy.is_some_and(|v| v != s.sampling.forced()) {
+            d.push("sampling.force_greedy");
         }
         if self.port.is_some_and(|p| p != s.port) {
             d.push("port");
@@ -461,8 +494,14 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
     if effective_mode(s, Some(model)) == "global" {
         push("--mode", "global".into());
     }
+    if s.idle_unlock_minutes != 10 {
+        push("--idle-unlock-minutes", s.idle_unlock_minutes.to_string());
+    }
     if s.speculate != "auto" {
         push("--speculate", s.speculate.clone());
+    }
+    if s.sampling.forced() {
+        push("--temperature", "0".into());
     }
     push("--port", s.port.to_string());
     if !s.api_key.is_empty() {
@@ -472,6 +511,9 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
     if s.kv_tier {
         push("--kv-tier", "ssd".into());
     }
+    if s.sampling.forced() {
+        a.push("--force-sampling".into());
+    }
     a
 }
 
@@ -479,7 +521,9 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
 pub fn request_fields(s: &Settings) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("max_tokens".into(), json!(s.max_tokens));
-    if s.sampling.mode == "manual" {
+    if s.sampling.mode == "greedy" {
+        m.insert("temperature".into(), json!(0.0));
+    } else if s.sampling.mode == "manual" {
         let sm = &s.sampling;
         m.insert("temperature".into(), json!(sm.temperature));
         m.insert("top_p".into(), json!(sm.top_p));
@@ -523,6 +567,7 @@ pub struct Files {
     dense: u64,
     lm4: u64,
     mtp: u64,
+    draft: u64,
     ngram: u64,
 }
 
@@ -535,7 +580,16 @@ impl Files {
 
     /// [`Files::read_mode`] in the settings' language mode.
     pub fn for_settings(s: &Settings, model: Option<&Path>) -> Files {
-        Files::read_mode(model, micrinf_models::LangMode::parse(&s.lang_mode).unwrap_or_default())
+        let mut f = Files::read_mode(model, micrinf_models::LangMode::parse(&s.lang_mode).unwrap_or_default());
+        match effective_speculate(s, model) {
+            "dflash2" => {
+                f.mtp = 0;
+                f.draft = model.and_then(micrinf_models::draft_in).map_or(0, |d| micrinf_models::draft_bytes(&d));
+            }
+            "off" => f.mtp = 0,
+            _ => {}
+        }
+        f
     }
 
     /// As the engine loads them in language mode `mode`: only that mode's lm head, no 4-bit copy of a trellis one.
@@ -547,7 +601,9 @@ impl Files {
         Files {
             experts: size("d4p-rows4/experts.bin", published.experts),
             // defaults: the 3.8-bit Mac model's files (as micrinf-server memory::Files::PUBLISHED)
-            dense: size("dense-remote.safetensors", 3_630_542_568).saturating_sub(heads.map_or(0, |h| h.unloaded)),
+            dense: size("dense-remote.safetensors", 3_630_542_568).saturating_sub(heads.map_or(0, |h| h.unloaded))
+                + if heads.is_some_and(|h| h.trellis) { micrinf_models::TRELLIS_PREFILL_BYTES } else { 0 },
+            draft: 0,
             lm4: if heads.is_some_and(|h| h.trellis) || model.is_none() { 0 } else { size("lm_head-q4.bin", 0) },
             // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
             mtp: size("mtp/mtp-int8.safetensors", 52_861_984) + size("mtp/experts/experts.bin", 406_845_952),
@@ -562,14 +618,19 @@ impl Files {
         }
     }
 
-    /// GPU bytes of the engine with MTP (micrinf-server `memory::estimate(..).gpu()`; KV bytes per token from
+    fn kv_bytes(&self, kv_cache: &str) -> u64 {
+        let row = if kv_cache == "f16" { 512 } else { 272 };
+        640 + 4 * row * (10 + u64::from(self.mtp > 0))
+    }
+
+    /// GPU bytes of the engine (micrinf-server `memory::estimate(..).gpu()`; KV bytes per token from
     /// micrinf-engine `kv.rs`).
     pub fn gpu(&self, context: usize, kv_cache: &str) -> u64 {
         // raw indexer keys: fixed rings (4 sequences x 10 layers x 8192 rows x 256 B), not per token
-        let kv: u64 = if kv_cache == "f16" { 23_168 } else { 12_608 };
-        let per_token = kv + 2048 + 1 + 8;
+        let kv = self.kv_bytes(kv_cache);
+        let per_token = kv + 2048 + 1 + if self.mtp > 0 { 8 } else { 0 };
         let cap = context.div_ceil(2048) * 2048;
-        self.experts + self.dense + self.lm4 + self.mtp + 83_886_080 + per_token * cap as u64
+        self.experts + self.dense + self.lm4 + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
     }
 
     pub fn total(&self, context: usize, kv_cache: &str) -> u64 {
@@ -597,7 +658,7 @@ impl Files {
         let budget = ws.saturating_sub(GPU_MARGIN);
         let fixed = self.gpu(0, kv_cache);
         let per = self.gpu(2048, kv_cache).saturating_sub(fixed) / 2048;
-        let kv: u64 = if kv_cache == "f16" { 23_168 } else { 12_608 };
+        let kv = self.kv_bytes(kv_cache);
         let kept = per - kv - 2048;
         let decode = budget.checked_sub(fixed + 651 * context as u64)? / per;
         let prefill = budget.checked_sub(fixed + (640 + 4 * row + pf_rows + 11) * context as u64)? / kept.max(1);
@@ -864,6 +925,9 @@ mod tests {
             serve_args(&s, Path::new("/nonexistent/m")),
             ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--max-concurrency", "4"]
         );
+        assert_eq!(from_json(&json!({})).idle_unlock_minutes, 10);
+        let off = Settings { idle_unlock_minutes: 0, ..Settings::default() };
+        assert!(serve_args(&off, Path::new("/nonexistent")).windows(2).any(|w| w == ["--idle-unlock-minutes", "0"]));
         assert!(s.menubar_with_cli && s.auto_compact);
         let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
         assert_eq!(
@@ -1045,6 +1109,34 @@ mod tests {
     }
 
     #[test]
+    fn greedy_is_local_unless_explicitly_forced() {
+        let mut s = from_json(&json!({"sampling":{"mode":"manual","temperature":0.75}}));
+        let dir = Path::new("/nonexistent/m");
+        let before = Applied::from_settings(&s, dir);
+        assert_eq!(request_fields(&s)["temperature"], 0.75);
+        assert!(!s.sampling.force_greedy);
+        s.sampling.mode = "greedy".into();
+        assert!(validate(&s).is_empty());
+        assert_eq!(request_fields(&s)["temperature"], 0.0);
+        assert!(!request_fields(&s).contains_key("top_k"));
+        assert!(!serve_args(&s, dir).iter().any(|v| v == "--temperature" || v == "--force-sampling"));
+        assert!(before.differs(&s).is_empty());
+        s.sampling.force_greedy = true;
+        let s = from_json(&serde_json::to_value(s).unwrap());
+        assert_eq!(before.differs(&s), ["sampling.force_greedy"]);
+        let args = serve_args(&s, dir);
+        assert!(args.windows(2).any(|w| w == ["--temperature", "0"]));
+        assert!(args.contains(&"--force-sampling".to_string()));
+        let forced = Applied::from_settings(&s, dir);
+        let mut auto = s;
+        auto.sampling.mode = "auto".into();
+        assert!(!request_fields(&auto).contains_key("temperature"));
+        assert_eq!(forced.differs(&auto), ["sampling.force_greedy"]);
+        assert!(!serve_args(&auto, dir).contains(&"--force-sampling".to_string()));
+        assert_eq!(auto.sampling.temperature, 0.75);
+    }
+
+    #[test]
     fn rejects_bad_values() {
         let mut s = Settings::default();
         s.max_context = 100;
@@ -1095,7 +1187,31 @@ mod tests {
 
     /// the 0.2.x 3.8-bit model's files (the context limits of these tests were measured with them)
     fn v02() -> Files {
-        Files { experts: 16_545_430_016, dense: 3_277_197_792, lm4: 161_141_248, mtp: 887_341_795, ngram: 412_500_128 }
+        Files {
+            experts: 16_545_430_016,
+            dense: 3_277_197_792,
+            lm4: 161_141_248,
+            mtp: 887_341_795,
+            draft: 0,
+            ngram: 412_500_128,
+        }
+    }
+
+    #[test]
+    fn memory_follows_speculation() {
+        let dir = std::env::temp_dir().join(format!("micrinf-app-draft-{}", std::process::id()));
+        let d = dir.join("dflash2");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.join("blob"), [0u8; 256]).unwrap();
+        std::os::unix::fs::symlink(dir.join("blob"), d.join("model.safetensors")).unwrap();
+        let estimate =
+            |mode: &str| Files::for_settings(&Settings { speculate: mode.into(), ..Settings::default() }, Some(&dir));
+        let (auto, off, mtp) = (estimate("auto"), estimate("off"), estimate("mtp"));
+        assert_eq!(auto.gpu(8192, "int8") - off.gpu(8192, "int8"), 128);
+        assert_eq!(mtp.gpu(8192, "int8") - off.gpu(8192, "int8"), mtp.mtp + (1088 + 8) * 8192);
+        assert_eq!(off.kv_bytes("f16"), 21120);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1112,19 +1228,19 @@ mod tests {
         assert!(context_refusal(1 << 20, "int8", &f, None).is_none());
     }
 
-    /// The 3-bit model: its expert store (the other files are the same), also before it is downloaded.
+    /// The 2.5-bit model: its expert store (the other files are the same), also before it is downloaded.
     #[test]
-    fn three_bit_model_estimate() {
+    fn small_bit_model_estimate() {
         let base = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3.8bit-Mac")));
-        let three = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-3bit-Mac")));
+        let small = Files::read(Some(Path::new("/nonexistent/Qwen4-35B-A3B-Trellis-2.5bit-Mac")));
         assert_eq!(base.experts, Files::read(None).experts);
-        assert_eq!(three.experts, 12_499_991_040);
-        assert_eq!((three.dense, three.ngram), (base.dense, base.ngram));
+        assert_eq!(small.experts, 10_304_993_792);
+        assert_eq!((small.dense, small.ngram), (base.dense, base.ngram));
         let s = Settings::default();
         let gb = |f: &Files| f.total(s.max_context, &s.kv_cache) as f64 / 1e9;
-        assert!((gb(&base) - gb(&three) - 4.05).abs() < 0.01, "{} {}", gb(&base), gb(&three));
-        assert!(three.fits(s.max_context, &s.kv_cache, M5_32.working_set));
-        assert!(three.fits(131072, &s.kv_cache, M5_32.working_set));
+        assert!((gb(&base) - gb(&small) - 6.245).abs() < 0.01, "{} {}", gb(&base), gb(&small));
+        assert!(small.fits(s.max_context, &s.kv_cache, M5_32.working_set));
+        assert!(small.fits(131072, &s.kv_cache, M5_32.working_set));
     }
 
     #[test]
@@ -1257,6 +1373,7 @@ mod tests {
             dense: 3_277_197_792,
             lm4: 161_141_248,
             mtp: 887_341_795,
+            draft: 0,
             ngram: 2_475_000_128,
         };
         let e = estimate_with(

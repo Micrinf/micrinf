@@ -23,7 +23,7 @@
 //! idle period (measured: 1.8 GB of unlocked GPU memory compressed, all of it decompressed by the next 24-token
 //! prefill, 296 ms before the GPU started).
 //!
-//! Priority (mode [`Mode::All`], the default):
+//! Priority (mode [`Mode::All`]):
 //! 1. [`Prio::Ngram`]: the n-gram resident tiers (CPU memory: 16 random rows per token, every prefill and decode step);
 //! 2. [`Prio::Hot`]: GPU buffers used by every step (dense weights, lm_head, MTP head, activations, chunk buffers);
 //! 3. [`Prio::Experts`]: the routed-expert banks (16.5 GB);
@@ -31,6 +31,7 @@
 //! 5. [`Prio::Snapshot`]: the prefix-cache snapshots (host copies of the filled KV prefix), while they live, within
 //!    [`snapshot_cap`].
 //!
+//! [`Mode::NonExperts`] skips routed experts on Macs with 16 or 24 GiB of physical memory.
 //! [`Mode::Cpu`] locks only the CPU-side data (n-gram tiers, snapshots).
 //!
 //! On a 32 GB Mac about 24 GB fit below the limit, less than the engine's ~27 GB at the default context: the rest
@@ -85,6 +86,8 @@ pub enum Mode {
     Cpu = 1,
     /// CPU-side data and every GPU buffer
     All = 2,
+    /// Keep routed experts pageable. Shared experts are fixed weights.
+    NonExperts = 3,
 }
 
 impl std::str::FromStr for Mode {
@@ -92,9 +95,10 @@ impl std::str::FromStr for Mode {
     fn from_str(s: &str) -> Result<Mode, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "1" | "on" | "all" | "true" => Ok(Mode::All),
+            "non-experts" => Ok(Mode::NonExperts),
             "cpu" => Ok(Mode::Cpu),
             "0" | "off" | "none" | "false" => Ok(Mode::Off),
-            o => Err(format!("mlock mode must be all, cpu or off, got {o:?}")),
+            o => Err(format!("mlock mode must be all, non-experts, cpu or off, got {o:?}")),
         }
     }
 }
@@ -164,15 +168,24 @@ pub fn configure(mode: Mode) {
     init();
 }
 
+fn default_mode(physical: Option<u64>) -> Mode {
+    match physical {
+        Some(n) if n == 16 << 30 || n == 24 << 30 => Mode::NonExperts,
+        _ => Mode::All,
+    }
+}
+
 pub fn mode() -> Mode {
     let m = MODE.load(Ordering::Relaxed);
     let m = if m == UNSET {
-        let m = std::env::var("MICRINF_MLOCK").ok().map(|v| v.parse::<Mode>()).unwrap_or(Ok(Mode::All)).unwrap_or_else(
-            |e| {
-                eprintln!("warning: MICRINF_MLOCK: {e}; using all");
-                Mode::All
-            },
-        );
+        let automatic = || default_mode(sysctl_u64("hw.memsize"));
+        let m = match std::env::var("MICRINF_MLOCK").ok().as_deref().map(str::trim) {
+            None | Some("") => automatic(),
+            Some(value) => value.parse::<Mode>().unwrap_or_else(|e| {
+                eprintln!("warning: MICRINF_MLOCK: {e}; using hardware default");
+                automatic()
+            }),
+        };
         // a concurrent configure() wins
         let _ = MODE.compare_exchange(UNSET, m as u8, Ordering::SeqCst, Ordering::SeqCst);
         MODE.load(Ordering::SeqCst)
@@ -182,6 +195,7 @@ pub fn mode() -> Mode {
     match m {
         0 => Mode::Off,
         1 => Mode::Cpu,
+        3 => Mode::NonExperts,
         _ => Mode::All,
     }
 }
@@ -257,15 +271,16 @@ fn wired_now() -> Option<u64> {
     (r == 0).then(|| (buf[1] >> 32) * page() as u64)
 }
 
-fn enabled(kind: Kind) -> bool {
-    match mode() {
+fn enabled(policy: Mode, kind: Kind, prio: Prio) -> bool {
+    match policy {
+        Mode::NonExperts => prio != Prio::Experts,
         Mode::Off => false,
         Mode::Cpu => kind != Kind::Gpu,
         Mode::All => true,
     }
 }
 
-fn page() -> usize {
+pub(crate) fn page() -> usize {
     // SAFETY: no arguments, no side effects
     (unsafe { getpagesize() }).max(4096) as usize
 }
@@ -368,7 +383,7 @@ unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize, wired_floor: u64) 
 /// # Safety
 /// The range must stay mapped until [`forget`] (or forever).
 pub unsafe fn register(ptr: *const u8, len: usize, kind: Kind, prio: Prio) {
-    if len < MIN_BYTES || !enabled(kind) {
+    if len < MIN_BYTES || !enabled(mode(), kind, prio) {
         return;
     }
     let addr = ptr as usize;
@@ -395,6 +410,45 @@ pub unsafe fn forget(ptr: *const u8) {
             LOCKED[r.kind as usize].fetch_sub(r.locked as u64, Ordering::Relaxed);
         }
     }
+}
+
+// The single Metal worker owns idle transitions. Keep registrations alive so
+// the same pages can be pinned again without rebuilding any engine state.
+static IDLE_MINUTES: AtomicU64 = AtomicU64::new(10);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_idle_minutes(minutes: u32) {
+    IDLE_MINUTES.store(minutes.into(), Ordering::Relaxed);
+}
+pub fn idle_minutes() -> u64 {
+    IDLE_MINUTES.load(Ordering::Relaxed)
+}
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Acquire)
+}
+
+pub(crate) fn pause() {
+    let mut regs = REGIONS.lock().unwrap();
+    for r in regs.iter_mut().filter(|r| r.locked > 0) {
+        let (a, _) = r.target();
+        // SAFETY: the registry lock prevents forget and deallocation while
+        // we release the exact prefix previously pinned by lock_pending.
+        if unsafe { munlock(a as *const _, r.locked) } == 0 {
+            LOCKED[r.kind as usize].fetch_sub(r.locked as u64, Ordering::Relaxed);
+            r.locked = 0;
+        } else {
+            eprintln!("idle munlock failed: {}", std::io::Error::last_os_error());
+        }
+    }
+    PAUSED.store(true, Ordering::Release);
+}
+
+pub(crate) fn clear_pause() {
+    PAUSED.store(false, Ordering::Release);
+}
+pub(crate) fn resume() {
+    clear_pause();
+    lock_pending();
 }
 
 /// Whether a region is registered at `addr` (tests).
@@ -450,7 +504,7 @@ pub fn room() -> u64 {
 /// # Safety
 /// The range must be mapped memory of this process.
 pub unsafe fn lock(ptr: *const u8, len: usize, kind: Kind) -> usize {
-    if len < MIN_BYTES || !enabled(kind) {
+    if len < MIN_BYTES || !enabled(mode(), kind, Prio::Hot) {
         return 0;
     }
     // SAFETY: the caller's range is mapped (this function's contract)
@@ -581,6 +635,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn physical_memory_policy() {
+        for gib in [16u64, 24] {
+            let policy = default_mode(Some(gib << 30));
+            assert_eq!(policy, Mode::NonExperts);
+            assert!(!enabled(policy, Kind::Gpu, Prio::Experts));
+            for (kind, prio) in [
+                (Kind::Cpu, Prio::Ngram),
+                (Kind::Gpu, Prio::Hot),
+                (Kind::Gpu, Prio::State),
+                (Kind::Snapshot, Prio::Snapshot),
+            ] {
+                assert!(enabled(policy, kind, prio));
+            }
+        }
+        for physical in [None, Some(32 << 30), Some(48 << 30)] {
+            assert_eq!(default_mode(physical), Mode::All);
+        }
+        assert_eq!("non-experts".parse::<Mode>(), Ok(Mode::NonExperts));
+        assert!(enabled(Mode::All, Kind::Gpu, Prio::Experts));
+        assert!(!enabled(Mode::Cpu, Kind::Gpu, Prio::Hot));
+        assert!(!enabled(Mode::Off, Kind::Cpu, Prio::Ngram));
+    }
+
+    #[test]
     fn wired_total_limits_locks() {
         let gb = 1u64 << 30;
         // a 32 GB Mac: limit ~25.3 GB
@@ -612,7 +690,7 @@ pub(crate) mod tests {
     #[test]
     fn gpu_buffer_locked_and_unpinned() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if mode() != Mode::All {
+        if !enabled(mode(), Kind::Gpu, Prio::Hot) {
             return;
         }
         init();
@@ -622,6 +700,9 @@ pub(crate) mod tests {
         }
         let Ok(gpu) = crate::gpu::Gpu::new() else { return };
         let before = stats().gpu;
+        let experts = gpu.buffer_prio(4 << 20, Prio::Experts).unwrap();
+        assert_eq!(registered(experts.raw_ptr() as usize), mode() == Mode::All);
+        gpu.unpin(&experts);
         let b = gpu.buffer(4 << 20).unwrap();
         lock_pending();
         assert!(stats().gpu >= before + (4 << 20), "{}", describe());
@@ -646,6 +727,13 @@ pub(crate) mod tests {
         assert_eq!(c[123], 7);
         lock_pending();
         assert!(stats().snapshots >= before + (16 << 20), "{}", describe());
+        pause();
+        assert!(paused());
+        assert_eq!(stats().snapshots, 0);
+        assert_eq!(b[123], 7);
+        resume();
+        assert!(!paused());
+        assert!(stats().snapshots >= before + (16 << 20));
         drop(b);
         drop(c);
         assert_eq!(stats().snapshots, before);

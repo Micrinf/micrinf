@@ -806,11 +806,11 @@ impl App {
         if let Some(sp) = s.speculate.as_deref().map(speculate_label) {
             first.insert(2, (sp, plain));
         }
-        use micrinf_server::timing::{gen_field, prefill_field, LIVE_MIN_S};
+        use micrinf_server::timing::{gen_field, live_prefill_field, prefill_field, LIVE_MIN_S};
         let (prefill, decode, reuse) = match (live, &s.last) {
             (Some(l), _) => {
                 let t = &l.timing;
-                let pf = if t.prefill_tok_s > 0.0 { prefill_field(t) } else { "Prefill …".to_string() };
+                let pf = live_prefill_field(t);
                 let dc = if t.decode_s >= LIVE_MIN_S { gen_field(t) } else { "Gen …".to_string() };
                 let ru = match (l.reused, l.sent, &l.base) {
                     (Some(r), Some(se), Some(b)) => format!("reused {} ({b}) sent {}", fmt_k(r), fmt_k(se)),

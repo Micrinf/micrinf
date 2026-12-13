@@ -260,6 +260,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     let (tx, rx) = mpsc::unbounded_channel();
     // the app's chat (and other chat clients) are interactive; agents send tools
     let guess = if prepared.mapped.tools.is_empty() { Priority::Interactive } else { Priority::Main };
+    let answer = crate::server::answer_guard(&st, &prepared, mask.is_some(), !stop.is_empty());
     let job = Job {
         req_id,
         priority: crate::server::request_priority(&headers, guess),
@@ -273,7 +274,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         events: tx,
         enqueued: Instant::now(),
     };
-    let cancel = match st.engine.submit(job) {
+    let cancel = match st.engine.submit_chat(job, answer) {
         Ok(c) => c,
         Err(e) => return oa_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e),
     };

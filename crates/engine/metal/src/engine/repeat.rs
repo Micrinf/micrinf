@@ -28,9 +28,9 @@
 //!   the reasoning's conclusions). Off in constrained generations.
 //!
 //! **Loop stop.** The generation ends (end reason "loop") when the response ends in a pattern of 1..=16 tokens
-//! repeated `loop_stop` times in a row (4x inside code or a tool call: lookup tables), whose text has at least 4
+//! repeated `loop_stop` times in a row outside code and tool calls, whose text has at least 4
 //! non-whitespace characters and is not a table rule or a run of one punctuation character ("====="); a pattern of
-//! literal tokens only needs 4x as many repeats, as in code. Off in
+//! literal tokens only needs 4x as many repeats. Off in
 //! constrained generations (a JSON array such as `[true, true, ...]` repeats on purpose).
 //!
 //! MTP: verify row m is conditioned on the drafts d1..dm; its list is computed from the history plus those drafts
@@ -261,19 +261,19 @@ impl History {
         out
     }
 
-    /// The loop stop: the period of the pattern the response ends in, repeated `reps` times in a row (4x inside code
-    /// or a tool call) with at least 4 non-whitespace characters and not a table rule or a punctuation run; None:
+    /// The loop stop: the period of the pattern the response ends in, repeated `reps` times in a row outside code
+    /// and tool calls with at least 4 non-whitespace characters and not a table rule or a punctuation run; None:
     /// no loop (or `reps` 0).
     pub fn looped(&self, reps: u32) -> Option<usize> {
-        if reps == 0 {
+        if reps == 0 || self.text.exempt() {
             return None;
         }
-        let reps = reps as usize * if self.text.exempt() { 4 } else { 1 };
+        let reps = reps as usize;
         let n = self.toks.len();
         'p: for p in 1..=MAX_PERIOD {
             // data ("[0, 0, 0, ...]"): 4x as many
             let lit = n >= p && self.cls[n - p..].iter().all(|c| c.literal);
-            let reps = if lit && !self.text.exempt() { reps * 4 } else { reps };
+            let reps = if lit { reps * 4 } else { reps };
             if n < p * reps {
                 continue;
             }
@@ -542,15 +542,14 @@ mod tests {
             w.push(&["abcd", if i == 15 { "x" } else { "y" }]);
         }
         assert_eq!(w.h.looped(8), None, "only 4 repeats since the break");
-        // inside code: 4x
-        let mut w = W::new();
-        w.push(&["```", "\n"]);
-        for _ in 0..31 {
-            w.push(&["0x00,"]);
+        for opener in ["```", "`", "<tool_call>"] {
+            let mut w = W::new();
+            w.push(&[opener]);
+            for _ in 0..64 {
+                w.push(&["aaaaaaaa"]);
+                assert_eq!(w.h.looped(8), None);
+            }
         }
-        assert_eq!(w.h.looped(8), None);
-        w.push(&["0x00,"]);
-        assert_eq!(w.h.looped(8), Some(1));
     }
 
     /// Host cost on a 32K-token response with a skewed token distribution (frequent tokens: many occurrences).

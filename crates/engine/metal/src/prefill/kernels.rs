@@ -64,7 +64,7 @@ pub static PF_C8_DEQ: PfSpec = PfSpec {
     name: "pf_c8_deq",
     inputs: &[("w", U32), ("sc", F32), ("sg_", I8)],
     outputs: &[("out", F16)],
-    tparams: &["K", "N", "N0"],
+    tparams: &["K", "N", "N0", "CK"],
     body: own::kC8Deq,
     constant: &[],
     launch: "grid (N * 256, 1, 1) tg (256, 1, 1)",

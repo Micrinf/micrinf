@@ -67,8 +67,7 @@ pub enum Cmd {
     },
     #[cfg_attr(
         target_os = "macos",
-        doc = " Download the model into ~/.micrinf/models/ (resumable): the 3.8-bit model (~45 GB); other sizes",
-        doc = " come later"
+        doc = " Download a Mac model (resumable): 2.5-bit (~38 GB), 3.8-bit (default, ~45 GB) or 5.2-bit (~50 GB)"
     )]
     #[cfg_attr(
         not(target_os = "macos"),

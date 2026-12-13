@@ -454,6 +454,60 @@ pub fn effort_label(m: &Mapped) -> String {
     }
 }
 
+// Honor the existing repetition opt-out (including benchmark runs).
+fn recovery_enabled(st: &AppState, key: &str) -> bool {
+    st.cfg.repeat.on() && std::env::var(key).as_deref() != Ok("0")
+}
+
+/// Answer recovery is restricted to plain conversation.
+pub(crate) fn answer_guard(
+    st: &AppState,
+    p: &Prepared,
+    masked: bool,
+    stops: bool,
+) -> Option<Box<crate::answer_guard::AnswerGuard>> {
+    if masked || stops || !p.mapped.tools.is_empty() || !recovery_enabled(st, "MICRINF_ANSWER_GUARD") {
+        return None;
+    }
+    let user = p.mapped.messages.iter().rev().find(|m| m["role"] == "user")?["content"].as_str()?.to_lowercase();
+    if [
+        "repeat",
+        "verbatim",
+        " times",
+        "twice",
+        "thrice",
+        "duplicate",
+        "transcribe",
+        "exactly",
+        "copy",
+        "code",
+        "json",
+        "markdown",
+        "poem",
+        "lyrics",
+        "table",
+        "반복",
+        "그대로",
+        "번 써",
+        "번씩",
+        "번 적",
+        "회 작성",
+        "여러 번",
+        "코드",
+        "복사",
+        "출력",
+        "가사",
+        "표로",
+        "`",
+    ]
+    .iter()
+    .any(|x| user.contains(x))
+    {
+        return None;
+    }
+    crate::answer_guard::AnswerGuard::new(st.tok.clone(), p.in_thinking)
+}
+
 /// The thinking budget of a chat request ([`ThinkBudget`]): the request's (`thinking.budget_tokens`,
 /// `thinking_budget`), else its effort's (`--think-budget`), within max_new (`crate::sampling::think_budget`). An
 /// effort the server pinned in place of the request's (`pin_effort`) brings its own budget: the request's thinking
@@ -471,7 +525,15 @@ pub fn think_of(
     }
     let effort = &p.mapped.effort;
     let b = crate::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
-    Ok(b.and_then(|b| ThinkBudget::new(&st.tok, b, effort)))
+    let mut think = b.and_then(|b| ThinkBudget::new(&st.tok, b, effort));
+    if let Some(t) = &mut think {
+        if recovery_enabled(st, "MICRINF_THINK_HINT")
+            && v.get("tools").is_none_or(|x| x.as_array().is_some_and(Vec::is_empty))
+        {
+            t.hint = Some(crate::think_hint::Source(st.tok.clone()));
+        }
+    }
+    Ok(think)
 }
 
 /// `</think>` when the response starts in the reasoning (`Job::reasoning_end`: it times the thinking).
@@ -760,6 +822,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         (true, false) => Priority::Interactive,
     };
     let priority = request_priority(&headers, guess);
+    let answer = answer_guard(&st, &prepared, mask.is_some(), !stop_sequences.is_empty());
     let job = Job {
         req_id,
         priority,
@@ -773,7 +836,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         events: tx,
         enqueued: Instant::now(),
     };
-    let guard = match st.engine.submit(job) {
+    let guard = match st.engine.submit_chat(job, answer) {
         Ok(c) => JobGuard::new(c),
         Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", e),
     };

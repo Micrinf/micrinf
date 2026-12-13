@@ -26,10 +26,14 @@ pub const WINDOW: Duration = Duration::from_secs(1);
 /// Token times kept for the window (far above any decode speed: a bound, not a limit).
 const RING: usize = 4096;
 
-/// The shortest prefill (chunk) time taken as a measurement: any real prefill takes longer (a single token is a decode
-/// step, tens of ms). A client that drains the job's start and its first token in one poll sees microseconds between
-/// them, which are its own timing, not the prefill's.
-const MIN_PREFILL_S: f64 = 1e-3;
+/// The shortest measured prefill time that gives a rate, for a meter stamped by the engine (its events carry the
+/// engine's own times: a single token's decode step is tens of ms, a real prefill longer still).
+pub const MIN_PREFILL_S: f64 = 1e-3;
+
+/// The same for a meter whose events are stamped when a client receives them: a client that gets the start, the chunks
+/// and the first token in one poll sees milliseconds between them, which are its own arrival times, not the prefill's
+/// (they gave millions of tokens/s). See [`Meter::client_clock`].
+pub const MIN_CLIENT_PREFILL_S: f64 = 0.05;
 
 /// Speed figures of one generation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -75,6 +79,8 @@ pub struct Meter {
     prefilled: usize,
     prefill_s: f64,
     chunk_best: f64,
+    /// the shortest measured prefill that gives a rate (see [`MIN_PREFILL_S`])
+    min_s: f64,
     first: Option<Instant>,
     last: Option<Instant>,
     think_end: Option<Instant>,
@@ -97,6 +103,7 @@ impl Meter {
             prefilled: 0,
             prefill_s: 0.0,
             chunk_best: 0.0,
+            min_s: MIN_PREFILL_S,
             first: None,
             last: None,
             think_end: None,
@@ -104,6 +111,12 @@ impl Meter {
             ring: VecDeque::new(),
             window_best: 0,
         }
+    }
+
+    /// For a meter fed by a client's arrival times: rates need [`MIN_CLIENT_PREFILL_S`] of measured prefill.
+    pub fn client_clock(mut self) -> Meter {
+        self.min_s = MIN_CLIENT_PREFILL_S;
+        self
     }
 
     /// The prompt tokens to prefill, once known (a client learns them when the job starts).
@@ -134,7 +147,8 @@ impl Meter {
     fn chunk(&mut self, n: usize, now: Instant) {
         let dt = now.saturating_duration_since(self.mark).as_secs_f64();
         self.prefill_s += dt;
-        if dt >= MIN_PREFILL_S {
+        // a chunk measured in a few ms (its events arrived together) is no sample of the fastest chunk
+        if dt >= self.min_s {
             self.chunk_best = self.chunk_best.max(n as f64 / dt);
         }
         self.mark = now;
@@ -203,7 +217,7 @@ impl Meter {
     /// The figures so far; `now` ends a reasoning that has not ended and, without tokens, the duration.
     pub fn timing(&self, now: Instant) -> Timing {
         let end = self.last.unwrap_or(now);
-        let prefill_tok_s = if self.prefilled > 0 && self.prefill_s >= MIN_PREFILL_S {
+        let prefill_tok_s = if self.prefilled > 0 && self.prefill_s >= self.min_s {
             self.prefilled as f64 / self.prefill_s
         } else {
             0.0
@@ -356,6 +370,17 @@ pub fn done_line(t: &Timing) -> String {
     parts.join(" | ")
 }
 
+/// The prefill field of a reply being generated: `Prefill …` while the prompt is still being read and has no rate
+/// yet; once the reply has started (or a rate is known) its running figures, `– (…)` when there is no rate. It never
+/// reads `…` during the decode.
+pub fn live_prefill_field(t: &Timing) -> String {
+    if (t.prefill_tokens > 0 && t.prefill_tok_s > 0.0) || t.gen_tokens > 0 {
+        prefill_field(t)
+    } else {
+        "Prefill …".into()
+    }
+}
+
 /// The line of a reply being generated: the finished line's fields as they become known, `elapsed` counting up.
 /// `1.2s | Prefill …` until a prefill chunk ends, then its running figures (tokens done so far); `Thinking` and
 /// `Gen` once the reply starts (`Gen …` for its first [`LIVE_MIN_S`]):
@@ -365,7 +390,7 @@ pub fn live_line(t: &Timing, elapsed: f64) -> String {
     if let Some(s) = t.thinking_s {
         parts.push(thinking_field(s));
     }
-    parts.push(if t.prefill_tokens > 0 && t.prefill_tok_s > 0.0 { prefill_field(t) } else { "Prefill …".into() });
+    parts.push(live_prefill_field(t));
     if t.gen_tokens > 0 {
         parts.push(if t.decode_s >= LIVE_MIN_S { gen_field(t) } else { "Gen …".into() });
     }
@@ -612,5 +637,57 @@ mod tests {
         let mut m = Meter::new(t0, 10, None);
         m.token(close, at(t0, 1.0));
         assert_eq!(m.timing(at(t0, 1.0)).thinking_s, None);
+    }
+
+    #[test]
+    fn events_arriving_together_give_no_spike() {
+        // a client that gets the start, three chunks and the first token in one poll: 8000 tokens "prefilled" in 2 ms
+        let t0 = Instant::now();
+        let mut m = Meter::new(t0, 8000, None).client_clock();
+        m.resume(at(t0, 1.0));
+        m.progress(2048, at(t0, 1.0002));
+        m.progress(4096, at(t0, 1.0004));
+        m.progress(6144, at(t0, 1.0006));
+        m.token(7, at(t0, 1.0009));
+        let t = m.timing(at(t0, 1.001));
+        assert_eq!((t.prefill_tokens, t.prefill_tok_s, t.prefill_tok_s_max), (8000, 0.0, 0.0));
+        assert_eq!(live_line(&t, 1.001), "1.0s | Prefill – (8000 toks/ 0 cached) | Gen …");
+        // one 2048-token chunk measured in 3 ms (682k tok/s if counted) among real ones: no fastest-chunk spike
+        let mut m = Meter::new(t0, 4096, None).client_clock();
+        m.resume(at(t0, 1.0));
+        m.progress(2048, at(t0, 1.003));
+        m.progress(4096, at(t0, 3.0));
+        m.token(7, at(t0, 3.1));
+        let t = m.timing(at(t0, 3.1));
+        assert!(t.prefill_tok_s_max.is_finite() && t.prefill_tok_s_max < 5000.0, "{t:?}");
+        assert!(t.prefill_tok_s > 1000.0 && t.prefill_tok_s < 2500.0, "{t:?}");
+    }
+
+    #[test]
+    fn live_prefill_never_reads_dots_in_decode() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // reading the prompt: "…" until a rate exists
+        let mut m = Meter::new(t0, 3000, None).client_clock();
+        m.resume(ms(0));
+        assert_eq!(live_line(&m.timing(ms(500)), 0.5), "0.5s | Prefill …");
+        // the first token 20 ms after the start (no progress seen): too short for a rate, and the reply has started: a dash
+        m.token(1, ms(20));
+        let t = m.timing(ms(700));
+        assert!(
+            live_line(&t, 0.7).starts_with("0.7s | Prefill – (3000 toks/ 0 cached) | Gen …"),
+            "{}",
+            live_line(&t, 0.7)
+        );
+        // a longer first wait gives a measured rate (3000 tokens in 0.6 s)
+        let mut m = Meter::new(t0, 3000, None).client_clock();
+        m.resume(ms(0));
+        m.token(1, ms(600));
+        assert!(live_line(&m.timing(ms(700)), 0.7).contains("| Prefill 5000.0(~5000.0) T/s (3000 toks/ 0 cached) |"));
+        // fully cached prompt, decoding: a dash with 0 tokens
+        let mut m = Meter::new(t0, 0, None);
+        m.set_cached_tokens(512);
+        m.token(1, ms(100));
+        assert_eq!(live_line(&m.timing(ms(200)), 0.2), "0.2s | Prefill – (0 toks/ 512 cached) | Gen …");
     }
 }

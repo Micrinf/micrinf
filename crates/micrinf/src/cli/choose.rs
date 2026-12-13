@@ -43,8 +43,7 @@ pub fn model(explicit: Option<&Path>) -> Result<ModelPaths> {
 /// A row of the list: the model, whether it is downloaded, and how much of it is (a download to resume).
 pub struct Row {
     pub model: &'static Model,
-    pub complete: bool,
-    pub partial: u64,
+    pub state: &'static str,
 }
 
 fn rows() -> Vec<Row> {
@@ -52,8 +51,7 @@ fn rows() -> Vec<Row> {
         .into_iter()
         .map(|m| {
             let dir = m.dir();
-            let complete = models::is_complete(&dir);
-            Row { model: m, complete, partial: if complete { 0 } else { models::dir_bytes(&dir) } }
+            Row { model: m, state: models::download_state(&dir) }
         })
         .collect()
 }
@@ -89,10 +87,12 @@ pub fn menu(rows: &[Row], suggest: &Model, free: Option<u64>) -> String {
         }
         if !m.available {
             tags.push("coming soon, not downloadable yet".into());
-        } else if r.complete {
+        } else if r.state == "ready" {
             tags.push("downloaded".into());
-        } else if r.partial > 100_000_000 {
-            tags.push(format!("{} downloaded, resumes", gb(r.partial)));
+        } else if r.state == "legacy" {
+            tags.push("update required, existing files will be checked".into());
+        } else if r.state == "partial" {
+            tags.push("incomplete, resumes after verification".into());
         }
         s += &format!(
             "  {num}  {:<8} {mem:>12}  {:>8}   {}\n",
@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     fn rows() -> Vec<Row> {
-        models::by_bits().into_iter().map(|m| Row { model: m, complete: false, partial: 0 }).collect()
+        models::by_bits().into_iter().map(|m| Row { model: m, state: "missing" }).collect()
     }
 
     /// Enter takes the suggested model, a number another; models not offered yet have no number; a wrong answer
@@ -174,14 +174,14 @@ mod tests {
         assert!(ask_with("").0.is_err());
         #[cfg(target_os = "macos")]
         {
-            // 0.3.0: only 3.8-bit is numbered; the other sizes are listed as coming soon (5 rows, 1 number)
-            assert_eq!((rows.len(), nums.len()), (5, 1));
-            assert_eq!(text.matches("coming soon").count(), 4);
+            // The recommended model is the second downloadable size.
+            assert_eq!((rows.len(), nums.len()), (3, 3));
+            assert_eq!(text.matches("coming soon").count(), 0);
             assert!(
-                text.contains("  -  2.5-bit") && text.contains("  -  3-bit") && text.contains("  1  3.8-bit"),
+                text.contains("  1  2.5-bit") && text.contains("  3  5.2-bit") && text.contains("  2  3.8-bit"),
                 "{text}"
             );
-            assert!(pick("2", &rows, models::DEFAULT).is_err());
+            assert!(pick("4", &rows, models::DEFAULT).is_err());
         }
     }
 }

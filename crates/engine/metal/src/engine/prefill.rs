@@ -88,10 +88,22 @@ impl Engine {
 
     fn q<'a>(&'a self, l: &QLin) -> QW<'a> {
         match l.c8 {
-            Some(c) => {
-                QW { w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)], k: l.k, n: l.n, c8: Some(c.n0), one_x: c.one_x }
-            }
-            None => QW { w: [self.wa(l.w), self.wa(l.s), self.wa(l.b)], k: l.k, n: l.n, c8: None, one_x: false },
+            Some(c) => QW {
+                w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)],
+                k: l.k,
+                n: l.n,
+                bits: l.bits,
+                c8: Some(c.n0),
+                one_x: c.one_x,
+            },
+            None => QW {
+                w: [self.wa(l.w), self.wa(l.s), self.wa(l.b)],
+                k: l.k,
+                n: l.n,
+                bits: l.bits,
+                c8: None,
+                one_x: false,
+            },
         }
     }
     fn f<'a>(&'a self, l: &HLin) -> FW<'a> {

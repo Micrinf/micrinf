@@ -161,7 +161,7 @@ as usual (no special stop reason); the server log has a `thinking budget reached
 - **Script-switch penalty:** discourages an English word in the middle of a Korean sentence (not in code). Off:
   `--script-penalty 0`.
 - **Repetition guard:** a DRY penalty on loops (text repeating back-to-back; copying earlier text once, and
-  numbers and brackets, are free) and a stop for answers stuck in a loop. Off: `--dry-multiplier 0` and
+  numbers and brackets, are free) and a stop for answers stuck in a loop. Both skip recognized code spans and tool calls. Off: `--dry-multiplier 0` and
   `--loop-stop 0`.
 - **Banned tokens:** special tokens that are not valid output at that point (such as `<|im_start|>`, or
   `<tool_call>` without tools) are never generated. Always on.

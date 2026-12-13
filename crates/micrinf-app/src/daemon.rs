@@ -42,7 +42,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             // the chosen folder may be elsewhere (a folder picked by hand); a folder in the models folder may be a
             // symbolic link to the files elsewhere (it is used through the link)
             let dir = selected.filter(|_| is).map(Path::to_path_buf).unwrap_or_else(|| models.join(m.name()));
-            let complete = has_model(&dir);
+            let state=micrinf_models::download_state(&dir);let complete=state=="ready";
             // the language modes: of the download (the table), and of the copy on this Mac (it may be older)
             let heads: Vec<&str> = m.heads.iter().map(|h| h.as_str()).collect();
             let modes: Vec<&str> = if complete {
@@ -52,7 +52,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             };
             json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
                    "available": m.available, "recommended": m.is_default(), "heads": heads, "modes": modes,
-                   "downloaded": complete, "partial_bytes": if complete { 0 } else { dir_bytes(&dir) },
+                   "downloaded": complete, "install_state":state,
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
         .collect();
@@ -66,7 +66,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
         rows.push(json!({"repo": format!("dir:{}", dir.display()), "label": name, "other": true, "memory_gb": 0,
                          "note": ["a model folder", "모델 폴더"], "size_bytes": dir_bytes(&dir), "dir": dir,
                          "available": true, "recommended": false, "heads": modes, "modes": modes, "downloaded": true,
-                         "partial_bytes": 0, "free_bytes": null, "selected": selected == Some(dir.as_path())}));
+                         "install_state": "ready", "free_bytes": null, "selected": selected == Some(dir.as_path())}));
     }
     Value::Array(rows)
 }
@@ -178,6 +178,18 @@ pub struct Request {
     pub gen_tokens: u64,
     /// answer tokens per second since the previous status (`None` before a second look while answering)
     pub tok_s: Option<f64>,
+    /// the server's prefill clock of this request (see [`PrefillClock`]); zeros when the status has none
+    pub prefill: PrefillClock,
+}
+
+/// The server's prefill figures of a request (its `prefill` status object, from the request's own meter): the
+/// tokens measured and their seconds, the running average and the fastest chunk. The seconds stop at the first token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct PrefillClock {
+    pub prefill_tokens: u64,
+    pub prefill_s: f64,
+    pub prefill_tok_s: f64,
+    pub prefill_tok_s_max: f64,
 }
 
 /// Answer tokens of each request at an earlier status (request id -> tokens, seconds, answering), for
@@ -223,6 +235,16 @@ pub fn active_requests(st: &Value, own_job: Option<u64>, rates: &mut Rates, now:
             prefilled_tokens: n("prefilled_tokens"),
             gen_tokens,
             tok_s,
+            prefill: {
+                let p = q.get("prefill");
+                let f = |k: &str| p.and_then(|v| v.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                PrefillClock {
+                    prefill_tokens: f("prefill_tokens") as u64,
+                    prefill_s: f("prefill_s"),
+                    prefill_tok_s: f("prefill_tok_s"),
+                    prefill_tok_s_max: f("prefill_tok_s_max"),
+                }
+            },
         });
     }
     rates.0.retain(|id, _| out.iter().any(|r| r.req_id == *id));
@@ -471,8 +493,8 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
     let kind = text(&["event", "type", "status", "state"]).unwrap_or_default();
     let mut p = Progress {
         // `micrinf download --json`: {"event": "start" | "file" | "progress" | "retry" | "error" | "done", ...}
-        done: num(&["done", "downloaded", "downloaded_bytes", "bytes", "completed"]),
-        total: num(&["total", "total_bytes", "size"]),
+        done: num(&["done", "have", "downloaded", "downloaded_bytes", "bytes", "completed"]),
+        total: num(&["total", "total_bytes"]).or_else(|| if kind == "file" { None } else { num(&["size"]) }),
         file: text(&["file", "path", "name"]),
         message: text(&["message", "msg"]),
         error: text(&["error"]),
@@ -532,19 +554,19 @@ mod tests {
     #[test]
     fn model_choice() {
         use std::path::Path;
-        let three = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac");
-        assert_eq!(super::known_model(three).map(|m| m.label), Some("3-bit"));
+        let small = Path::new("/somewhere/Qwen4-35B-A3B-Trellis-2.5bit-Mac");
+        assert_eq!(super::known_model(small).map(|m| m.label), Some("2.5-bit"));
         assert!(super::known_model(Path::new("/x/my-model")).is_none());
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
         // the chosen folder is shown where it is; the other model where the download would put it
-        let c = super::model_choices_in(Path::new("/nonexistent/models"), Some(three));
+        let c = super::model_choices_in(Path::new("/nonexistent/models"), Some(small));
         assert_eq!((c[0]["selected"].as_bool(), c[1]["selected"].as_bool()), (Some(false), Some(true)));
-        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-3bit-Mac"));
+        assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-2.5bit-Mac"));
         assert_eq!(c[1]["downloaded"].as_bool(), Some(false));
-        // 3.8-bit: recommended and offered; 3-bit: coming soon
+        // 3.8-bit: recommended and offered; 2.5-bit: offered
         assert_eq!((c[0]["recommended"].as_bool(), c[0]["available"].as_bool()), (Some(true), Some(true)));
-        assert_eq!((c[1]["recommended"].as_bool(), c[1]["available"].as_bool()), (Some(false), Some(false)));
+        assert_eq!((c[1]["recommended"].as_bool(), c[1]["available"].as_bool()), (Some(false), Some(true)));
         // the language modes before the download: 3.8-bit has both heads; a model on this Mac: its files say
         assert_eq!(c[0]["heads"], serde_json::json!(["korean", "global"]));
         if c[0]["downloaded"] == false {
@@ -553,7 +575,10 @@ mod tests {
             // an older copy may have one head
             assert_eq!(c[0]["modes"][0], "korean");
         }
-        assert_eq!(c[1]["heads"], serde_json::json!(["korean"]));
+        assert_eq!(c[1]["heads"], serde_json::json!(["korean", "global"]));
+        assert_eq!(c[2]["available"], true);
+        assert_eq!(c.as_array().unwrap().len(), 3);
+        assert_eq!(c[2]["heads"], serde_json::json!(["korean", "global"]));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));
         for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"] {
@@ -591,7 +616,7 @@ mod tests {
         assert_eq!(rows.len(), super::MODELS.len() + 1, "{c}");
         assert_eq!(rows[0]["dir"].as_str(), Some(link.to_str().unwrap()));
         assert_eq!((rows[0]["downloaded"].as_bool(), rows[0]["selected"].as_bool()), (Some(true), Some(true)));
-        assert_eq!(rows[0]["partial_bytes"], 0);
+        assert_eq!(rows[0]["install_state"], "ready");
         let other = rows.last().unwrap();
         assert_eq!((other["label"].as_str(), other["other"].as_bool()), (Some("my-model"), Some(true)));
         assert_eq!(other["selected"].as_bool(), Some(false));
@@ -611,12 +636,13 @@ mod tests {
     /// Settings and the menu bar.
     #[test]
     fn reads_active_requests() {
-        use super::{active_requests, concurrency, Rates};
+        use super::{active_requests, concurrency, PrefillClock, Rates};
         use serde_json::json;
         let seq = |i: u64, state: &str, req: Option<u64>, label: &str, prio: &str, gen: u64| {
             json!({"seq": i, "state": state, "req_id": req, "label": label, "priority": prio, "prompt_tokens": 1000,
                    "reused_tokens": 200, "prefilled_tokens": 300, "gen_tokens": gen, "live_tokens": 0, "kv_tokens": 0,
-                   "queue_s": 0.0, "elapsed_s": 1.0})
+                   "queue_s": 0.0, "elapsed_s": 1.0,
+                   "prefill": {"prefill_tokens": 300, "prefill_s": 0.5, "prefill_tok_s": 600.0, "prefill_tok_s_max": 700.0}})
         };
         let status = |gen: u64| {
             json!({"busy": true, "queued": 1, "sequences": [
@@ -637,6 +663,15 @@ mod tests {
             ("prefill", "claude-code", 500, 1000, 200)
         );
         assert_eq!((r[2].state, r[2].client), ("waiting", "zed"));
+        // the prefill clock is passed on as the server sent it (zeros without it)
+        assert_eq!(
+            r[1].prefill,
+            PrefillClock { prefill_tokens: 300, prefill_s: 0.5, prefill_tok_s: 600.0, prefill_tok_s_max: 700.0 }
+        );
+        assert_eq!(
+            r[0].prefill,
+            PrefillClock { prefill_tokens: 300, prefill_s: 0.5, prefill_tok_s: 600.0, prefill_tok_s_max: 700.0 }
+        );
         // 2 s later: 50 more tokens
         let r = active_requests(&status(60), None, &mut rates, 102.0);
         assert_eq!(r[0].tok_s, Some(25.0));

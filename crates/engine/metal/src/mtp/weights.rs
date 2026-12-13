@@ -157,7 +157,21 @@ fn plan_arena(
     let mut map = std::collections::HashMap::new();
     let mut jobs: Vec<(u64, usize, usize)> = Vec::new();
     let mut off = 0usize;
+    // Legacy INT8 MTP places experts in the same allocation as its fixed tensors.
+    // Group them at a page boundary so the fixed prefix can still be locked.
+    let mut groups: Vec<_> = groups.iter().collect();
+    let mut prefix = None;
+    let split = crate::mlock::mode() == crate::mlock::Mode::NonExperts;
+    let expert = |g: &Vec<String>| g[0].starts_with("layers.0.mlp.experts.");
+    if split {
+        groups.sort_by_key(|g| expert(g));
+    }
     for g in groups {
+        if split && prefix.is_none() && expert(g) {
+            let page = crate::mlock::page();
+            off = off.div_ceil(page) * page;
+            prefix = Some(off);
+        }
         off = off.div_ceil(ALIGN) * ALIGN;
         for n in g {
             let t = st.info(n)?;
@@ -167,7 +181,8 @@ fn plan_arena(
             off += len;
         }
     }
-    let buf = gpu.buffer(off.div_ceil(ALIGN) * ALIGN)?;
+    let size = off.div_ceil(ALIGN) * ALIGN;
+    let buf = gpu.buffer_with_lock_prefix(size, crate::mlock::Prio::Hot, prefix.unwrap_or(size))?;
     for (fo, ao, len) in jobs {
         // SAFETY: disjoint ranges of a fresh buffer the GPU does not use before the plan ran
         unsafe { plan.add(file, fo, buf.raw_ptr().add(ao), len)? };
@@ -386,6 +401,7 @@ pub struct LmHead<'a> {
     pub s1: Option<[Arg<'a>; 3]>,
     /// trellis stage 2 (rows1, C8): words, f32 scales, signs (then w8 / s8 / b8 are not used)
     pub c8: Option<[Arg<'a>; 3]>,
+    pub rescore_bits: usize,
     /// both trellis stages rotate with the same signs (one x' serves both)
     pub share: bool,
     pub w8: Arg<'a>,
@@ -474,6 +490,7 @@ impl BaseHead {
         LmHead {
             s1: None,
             c8: None,
+            rescore_bits: 8,
             share: false,
             w8: Arg::from(&self.lm8[0]),
             s8: Arg::from(&self.lm8[1]),

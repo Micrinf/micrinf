@@ -341,7 +341,7 @@ fn c8_tensor_vectors() {
     // refused tables: other version, rate, constants, layout; a tensor not listed; no table
     let c5 = "[936265119, 888060807, 2415894527, 820322888]";
     for (name, m, what) in [
-        ("v3", meta(3, 1024, c8, "rows4"), "version 3"),
+        ("v4", meta(4, 1024, c8, "rows4"), "version 4"),
         ("r896", meta(2, 896, c8, "rows4"), "896 bits"),
         ("c5", meta(2, 1024, c5, "rows4"), "constants"),
         ("lay", meta(2, 1024, c8, "rows2"), "layout"),
@@ -414,4 +414,96 @@ fn ngram_c8_vectors() {
     let want: Vec<u64> =
         [0u64, 1, 30, 31, 61, 62, 1_250_027].iter().map(|&r| 4096 + (r / 31) * 4096 + (r % 31) * 132).collect();
     assert_eq!(offs, want);
+}
+
+/// Mixed-rate dense projections and an external embedding, from the v3 reference archive.
+#[test]
+fn mixed_dense_vectors() {
+    use micrinf_engine_metal::c8::C8Table;
+    let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else { return };
+    let z = Npz::open(Path::new(&path)).unwrap();
+    if !z.names().any(|n| n == "es_file") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("micrinf-mixed-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("embed-c8b")).unwrap();
+    let path = dir.join("dense.safetensors");
+    let c8 = "[293839371,3955853116,2684329983,545596238]";
+    let c5 = "[936265119,888060807,2415894527,820322888]";
+    let bytes = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    for (prefix, tag, rate, constants) in [("t5", "c5", 768, c5), ("t7", "c8", 896, c8)] {
+        let (_, sc) = z.get::<u32>(&format!("{prefix}_scales"), "'<f4'").unwrap();
+        let (_, sg) = z.get::<u8>(&format!("{prefix}_signs"), "'|i1'").unwrap();
+        let (_, gold) = z.get::<u32>(&format!("{prefix}_W"), "'<f4'").unwrap();
+        for layout in ["rows1", "rows4"] {
+            let (shape, words) = z.get::<u32>(&format!("{prefix}_words_{layout}"), "'<u4'").unwrap();
+            let meta = format!(
+                r#"{{"version":3,"segment":128,"tail_biting":true,"tensors":{{"a.{tag}":{{"rate_bits":{rate},"layout":"{layout}","consts":{constants}}}}}}}"#
+            );
+            write_safetensors_meta(
+                &path,
+                &[
+                    (&format!("a.{tag}_words"), "U32", shape, bytes(&words)),
+                    (&format!("a.{tag}_scales"), "F32", vec![8], bytes(&sc)),
+                    (&format!("a.{tag}_signs"), "I8", vec![256], sg.clone()),
+                ],
+                Some(&meta),
+            );
+            let table = C8Table::parse(&SafeTensors::open(&path).unwrap()).unwrap().unwrap();
+            let t = table.projection("a").unwrap();
+            let signs = sg.iter().map(|&v| v as i8).collect::<Vec<_>>();
+            for (r, &scale) in sc.iter().enumerate() {
+                // The reference constructs W in f64 and stores f32. Compare every bit before fp16 rounding.
+                let values = t.row_values(&words, r);
+                for (j, &sign) in signs.iter().enumerate() {
+                    let sum: f64 = values
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &h)| {
+                            let value = f16_to_f32(h) as f64 * f32::from_bits(scale) as f64;
+                            if (j & k).count_ones() % 2 == 0 {
+                                value
+                            } else {
+                                -value
+                            }
+                        })
+                        .sum();
+                    assert_eq!(
+                        ((sum * sign as f64) as f32).to_bits(),
+                        gold[r * 256 + j],
+                        "{prefix} {layout} row {r} col {j}"
+                    );
+                }
+            }
+        }
+    }
+    let (_, data) = z.get::<u8>("es_file", "'|u1'").unwrap();
+    let (_, sc) = z.get::<u32>("es_scales", "'<f4'").unwrap();
+    let (_, sg) = z.get::<u8>("es_signs", "'|i1'").unwrap();
+    let (_, gold) = z.get::<u32>("es_rows", "'<f4'").unwrap();
+    let meta = format!(
+        r#"{{"version":3,"segment":128,"tail_biting":true,"tensors":{{"model.embed_tokens.c8":{{"rate_bits":1024,"layout":"rows1","consts":{c8},"storage":"ssd","file":"embed-c8b/embed-c8b.bin","data_offset":4096,"row_bytes":256}}}}}}"#
+    );
+    write_safetensors_meta(
+        &path,
+        &[
+            ("model.embed_tokens.c8_scales", "F32", vec![4], bytes(&sc)),
+            ("model.embed_tokens.c8_signs", "I8", vec![256], sg),
+        ],
+        Some(&meta),
+    );
+    let file = dir.join("embed-c8b/embed-c8b.bin");
+    std::fs::write(&file, &data).unwrap();
+    let st = SafeTensors::open(&path).unwrap();
+    let table = EmbedTable::locate(&st, 256).unwrap();
+    for r in 0..4 {
+        let mut out = [0; 256];
+        table.read_row(&st.file, r, &mut out).unwrap();
+        for (j, &v) in out.iter().enumerate() {
+            assert_eq!(v, f32_to_f16(f32::from_bits(gold[r * 256 + j])));
+        }
+    }
+    std::fs::write(&file, &data[..data.len() - 1]).unwrap();
+    assert!(EmbedTable::locate(&st, 256).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -146,6 +146,7 @@ impl App {
                 }
                 ("busy", format!("● Generating{count} · {model}{fake}"))
             }
+            "ready" if st["memory_paused"] == true => ("ready", format!("Ⅱ Paused · {model}{fake}")),
             "ready" => ("ready", format!("● Ready · {model}{fake}")),
             "loading" => ("loading", "◌ Loading the model…".to_string()),
             "starting" | "checking" => ("loading", "◌ Starting the server…".to_string()),
@@ -885,7 +886,7 @@ impl App {
     }
 
     /// Download a model into ~/.micrinf/models with `micrinf download --json --repo <repo>` (resumable: running it
-    /// again continues), showing progress from the folder size (and the file names the CLI reports). On the first run
+    /// again continues), showing verified download progress (and the file names the CLI reports). On the first run
     /// (no model yet) it is the connection state and the server starts when it completes; a model chosen in Settings
     /// downloads beside the running server and is then selected (the page offers to restart the server with it).
     fn download(self: &Arc<Self>, model: &'static daemon::Model) {
@@ -963,11 +964,8 @@ impl App {
             }));
         }
         let status = loop {
-            // the CLI's count (files already complete included); the folder size until it reports one
-            let done = match cli_done.load(Ordering::SeqCst) {
-                0 => daemon::dir_bytes(&dest),
-                d => d,
-            };
+            // The CLI verifies reusable files and ranges. Old model bytes do not count.
+            let done = cli_done.load(Ordering::SeqCst);
             let t = total.load(Ordering::SeqCst).max(done);
             self.emit(ev(
                 "running",
@@ -985,9 +983,10 @@ impl App {
             let _ = r.join();
         }
         *self.download.lock().unwrap() = None;
-        let done = daemon::dir_bytes(&dest);
+        let done = cli_done.load(Ordering::SeqCst);
         match status {
             Some(s) if s.success() => {
+                let done = total.load(Ordering::SeqCst);
                 settings::update(|x| x.model_dir = Some(dest.display().to_string()));
                 self.emit(ev("done", json!({"done": done, "total": done})));
                 if first_run {
@@ -1117,6 +1116,8 @@ fn applied_from_status(server: &Server, st: &Value) -> Applied {
         max_context: st.get("max_context").and_then(|m| m.as_u64()).map(|m| m as usize),
         kv_cache: st.get("kv_cache").and_then(|m| m.as_str()).map(String::from),
         lang_mode: st.get("lang_mode").and_then(|m| m.as_str()).map(String::from),
+        force_greedy: st.get("force_greedy").and_then(Value::as_bool),
+        idle_unlock_minutes: st.get("idle_unlock_minutes").and_then(Value::as_u64).and_then(|m| u32::try_from(m).ok()),
         speculate: st.get("speculate").and_then(|m| m.as_str()).map(String::from),
         port: http::host_port(&server.url).ok().map(|(_, p)| p),
         api_key: Some(server.api_key.clone().unwrap_or_default()),

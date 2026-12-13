@@ -25,10 +25,9 @@ impl Engine {
         let (lmb, other) = match o.lm_head {
             LmHeadChoice::A => ("lm_head", "lm_head_full."),
             LmHeadChoice::Full => {
-                let has = |t| c8t.get("lm_head_full", t).is_some();
-                if !(has(crate::c8::Tag::C8) && has(crate::c8::Tag::S1)) {
+                if c8t.projection("lm_head_full").is_none() || c8t.get("lm_head_full", crate::c8::Tag::S1).is_none() {
                     return Err(Error(
-                        "this model has no full-vocabulary lm_head (lm_head_full.c8 / .s1): use lm head `a`".into(),
+                        "this model has no full-vocabulary lm_head (C5 or C8 with S1): use lm head `a`".into(),
                     ));
                 }
                 ("lm_head_full", "lm_head.")
@@ -42,7 +41,7 @@ impl Engine {
         let arena = Arena::plan(&gpu, &st, &groups, &mut plan, dense_file)?;
         let vocab_map = if o.lm_head == LmHeadChoice::Full {
             // the full head's rows are in token-id order
-            (0..c8t.get(lmb, crate::c8::Tag::C8).unwrap().rows as i32).collect()
+            (0..c8t.projection(lmb).unwrap().rows as i32).collect()
         } else {
             let tv = st.info("vocab_map")?;
             let mut v = vec![0i32; ((tv.end - tv.begin) / 4) as usize];
@@ -59,16 +58,11 @@ impl Engine {
                 n: t.rows,
                 k: t.cols,
                 bits,
-                c8: Some(C8Lin {
-                    sg: arena.off(&t.key("signs"))?,
-                    n0: t.rows,
-                    s1: t.tag == crate::c8::Tag::S1,
-                    one_x: false,
-                }),
+                c8: Some(C8Lin { sg: arena.off(&t.key("signs"))?, n0: t.rows, one_x: false }),
             })
         };
         let ql = |p: &str, bits: usize| -> Result<QLin> {
-            if let Some(t) = c8t.get(p, crate::c8::Tag::C8) {
+            if let Some(t) = c8t.projection(p) {
                 if t.layout != crate::c8::Layout::Rows4 {
                     return Err(Error(format!("{p}: a trellis projection must be in the rows4 layout")));
                 }
@@ -94,11 +88,14 @@ impl Engine {
             match (a.c8, b2.c8) {
                 (None, None) => Ok(QLin { n: a.n + b2.n, ..a }),
                 (Some(ca), Some(cb)) => {
-                    let together = b2.w == a.w + a.n * a.k && b2.s == a.s + a.n * 4 && cb.sg == ca.sg + a.k;
+                    let together = a.bits == b2.bits
+                        && b2.w == a.w + a.n * a.k * a.bits / 8
+                        && b2.s == a.s + a.n * 4
+                        && cb.sg == ca.sg + a.k;
                     if !together || a.k != b2.k {
                         return Err(Error(format!("{p1} / {p2}: trellis pair not placed back to back")));
                     }
-                    let one_x = c8t.signs_shared(p1, p2, crate::c8::Tag::C8);
+                    let one_x = c8t.signs_shared(p1, p2, c8t.projection(p1).unwrap().tag);
                     Ok(QLin { n: a.n + b2.n, c8: Some(C8Lin { n0: a.n, one_x, ..ca }), ..a })
                 }
                 _ => {
@@ -189,8 +186,8 @@ impl Engine {
                     if Format::of(rec.format).map(|f| f.kind) != Some(Kind::F16) {
                         return Err(Error(format!("L{li} E{e}: expert format {} not supported", rec.format)));
                     }
-                    let gu = gpu.buffer(2 * 512 * H * 2)?;
-                    let dn = gpu.buffer(H * 512 * 2)?;
+                    let gu = gpu.buffer_prio(2 * 512 * H * 2, crate::mlock::Prio::Experts)?;
+                    let dn = gpu.buffer_prio(H * 512 * 2, crate::mlock::Prio::Experts)?;
                     // SAFETY: fresh buffers, not used before the plan ran
                     unsafe {
                         plan.add(ebin, rec.offset, gu.raw_ptr(), gu.len())?;
@@ -218,7 +215,7 @@ impl Engine {
         }
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
         // lm_head: stage 2 rows (INT8, or trellis rows1) and the stage-1 copy (lm4 below, or the trellis `s1` tensor)
-        let lm8 = match c8t.get(lmb, crate::c8::Tag::C8) {
+        let lm8 = match c8t.projection(lmb) {
             Some(t) if t.layout == crate::c8::Layout::Rows1 => c8lin(t)?,
             Some(_) => return Err(Error("lm_head.c8: the rescoring rows must be in the rows1 layout".into())),
             None => ql(lmb, 8)?,
@@ -237,7 +234,7 @@ impl Engine {
             }
         }
         // one rotation of the final hidden state serves both stages when their signs agree
-        let lm_share = match (&lm_s1, c8t.get(lmb, crate::c8::Tag::S1), c8t.get(lmb, crate::c8::Tag::C8)) {
+        let lm_share = match (&lm_s1, c8t.get(lmb, crate::c8::Tag::S1), c8t.projection(lmb)) {
             (Some(_), Some(a), Some(b2)) => {
                 let read = |t: &crate::c8::TTensor| -> Result<Vec<u8>> {
                     let i = st.info(&t.key("signs"))?;

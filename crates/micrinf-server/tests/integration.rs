@@ -1752,3 +1752,94 @@ async fn live_context_resize() {
     assert_eq!((code, v["error"]["type"].as_str()), (409, Some("busy")), "{v}");
     drop(r);
 }
+
+#[tokio::test]
+async fn thinking_hint_resumes_live_once_before_budget() {
+    let s = Server::start("think-hint", &["--max-concurrency", "1"], &[]);
+    let passage="The same historical detail is still uncertain. I need to recall the actual names again. Maybe I should verify the earlier assumption. ";
+    let body = json!({"model":"m","max_tokens":3000,"stream":true,"output_config":{"effort":"low"},"thinking":{"type":"adaptive"},
+        "messages":[{"role":"user","content":format!("FAKE_REPLY<<{}</think>Final answer.>>",passage.repeat(72))}]});
+    let (m, _, _) = stream(&s, &body).await;
+    let r = m["content"][0]["thinking"].as_str().unwrap();
+    let hint = "I should move on from repeated checks.";
+    assert!(!r.contains(hint));
+    assert!(r.contains("historical detail"));
+    assert!(r.contains("Considering the limited time"));
+    assert_eq!(m["content"][1]["text"], "Final answer.");
+    let log = s.full_log();
+    let gens: Vec<_> = log.iter().filter(|c| c["cmd"] == "gen").collect();
+    assert_eq!(gens.len(), 3);
+    assert_eq!(gens[1]["from"], "live");
+    assert_eq!(gens[2]["from"], "live");
+    assert!(gens[1]["n_ids"].as_u64().unwrap() < 100);
+    assert_eq!(gens[1]["ban_once"], gens[0]["ban_once"]);
+    assert!(gens[2]["ban_once"].is_null());
+    assert!(!s.stderr.lock().unwrap().iter().any(|l| l.contains("marked unknown")));
+}
+
+#[tokio::test]
+async fn thinking_hint_closes_naturally_without_polluting_history() {
+    let s = Server::start("hint-natural", &["--max-concurrency", "1"], &[]);
+    let passage="The same historical detail is still uncertain. I need to recall the actual names again. Maybe I should verify the earlier assumption. ";
+    let mut messages = vec![
+        json!({"role":"user","content":format!("FAKE_REPLY<<{}</think>Final answer.>>",passage.repeat(15).trim_end())}),
+    ];
+    let c = client();
+    for turn in 0..2 {
+        let body = json!({"model":"m","max_tokens":3000,"reasoning_effort":"low","messages":messages});
+        let result: Value =
+            c.post(s.url("/v1/chat/completions")).json(&body).send().await.unwrap().json().await.unwrap();
+        if turn == 0 {
+            let reply = &result["choices"][0]["message"];
+            let r = reply["reasoning_content"].as_str().unwrap();
+            assert!(!r.contains("I should move on from repeated checks."));
+            assert_eq!(s.full_log().iter().filter(|v| v["cmd"] == "gen").count(), 2);
+            assert!(!r.contains("Considering the limited time"));
+            assert_eq!(reply["content"], "Final answer.");
+            messages.push(reply.clone());
+            messages.push(json!({"role":"user","content":"Thanks."}));
+        } else {
+            let prompt = result["usage"]["prompt_tokens"].as_u64().unwrap();
+            let cached = result["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+            assert_eq!(cached, 0, "{cached}/{prompt}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn answer_guard_chat_paths_and_code() {
+    let s = Server::start("recover", &["--max-concurrency", "1"], &[("MICRINF_FAKE_LOOP_STOP", "1")]);
+    let c = client();
+    let line = "A foggy morning gradually gives way to a sunny afternoon.";
+    let repeated = format!("FAKE_REPLY<<{}>>", vec![line; 5].join(" "));
+    let ob =
+        json!({"model":"m","reasoning_effort":"off","max_tokens":512,"messages":[{"role":"user","content":repeated}]});
+    let reply: Value = c.post(s.url("/v1/chat/completions")).json(&ob).send().await.unwrap().json().await.unwrap();
+    let text = reply["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(text.matches(line).count(), 1, "{text}");
+    assert!(text.contains("Hello!"), "{text}");
+    assert!(!text.contains("Skip the repeated"));
+    assert_eq!(s.last_gen()["from"], "live");
+    let body = json!({"model":"m","max_tokens":512,"stream":true,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":repeated}]});
+    let (m, _, _) = stream(&s, &body).await;
+    let text = m["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.matches(line).count(), 1, "{text}");
+    assert!(!text.contains("Continue the answer"));
+    let mut explicit = ob.clone();
+    explicit["messages"][0]["content"] = json!(format!("Write it five times. {repeated}"));
+    let r: Value = c.post(s.url("/v1/chat/completions")).json(&explicit).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["choices"][0]["message"]["content"].as_str().unwrap().matches(line).count(), 5);
+    let code = format!("```python\ns = \"{}\"\n```", "a".repeat(512));
+    for raw in [
+        code,
+        format!("{line} {line} Different ending."),
+        format!("{line} {line} A foggy morning gradually gives way to rain."),
+        format!("{line} {line}"),
+        format!("{line} A foggy morning can be pleasant."),
+    ] {
+        let mut v = ob.clone();
+        v["messages"][0]["content"] = json!(format!("FAKE_REPLY<<{raw}>>"));
+        let r: Value = c.post(s.url("/v1/chat/completions")).json(&v).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["choices"][0]["message"]["content"], raw);
+    }
+}

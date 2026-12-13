@@ -189,6 +189,7 @@ pub const EARLY_STOP: &str =
 /// the mask belongs to the first generation) nor with the plain worker of a non-stepwise backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThinkBudget {
+    pub(crate) hint: Option<crate::think_hint::Source>,
     /// reasoning tokens
     pub budget: u32,
     /// `</think>`
@@ -207,29 +208,36 @@ impl ThinkBudget {
         }
         let close = tok.token_id("</think>")?;
         let forced = tok.encode(EARLY_STOP).ok().filter(|f| f.contains(&close))?;
-        Some(ThinkBudget { budget, close, forced, effort: effort.to_string() })
+        Some(ThinkBudget { hint: None, budget, close, forced, effort: effort.to_string() })
     }
 }
 
 /// A job's thinking budget while it runs.
 struct ThinkRun {
     b: ThinkBudget,
+    hint: Option<Box<crate::think_hint::Hint>>,
     /// tokens of the response checked for `</think>`
     seen: usize,
     /// the reasoning ended (`</think>` generated or forced)
     closed: bool,
-    /// once the budget ended the first generation: its end and the checkpoints it saved (merged at the end)
-    first: Option<(End, Vec<(String, u64)>)>,
+    budget_hit: bool,
 }
 
 impl ThinkRun {
-    /// The reasoning of `generated` (the response so far) reached the budget.
+    /// Interrupt at a work-unit boundary for one hint or the hard budget.
     fn due(&mut self, generated: &[u32]) -> bool {
-        if !self.closed {
-            self.closed = generated[self.seen.min(generated.len())..].contains(&self.b.close);
-            self.seen = generated.len();
+        if self.closed {
+            return false;
         }
-        !self.closed && generated.len() >= self.b.budget as usize
+        let new = &generated[self.seen.min(generated.len())..];
+        self.seen = generated.len();
+        self.closed = new.contains(&self.b.close);
+        !self.closed
+            && (generated.len() >= self.b.budget as usize
+                || self
+                    .hint
+                    .as_mut()
+                    .is_some_and(|h| generated.len() + h.ids.len() + 128 < self.b.budget as usize && h.due(new)))
     }
 }
 
@@ -342,6 +350,9 @@ pub struct SeqStatus {
     pub kv_tokens: usize,
     pub queue_s: f64,
     pub elapsed_s: f64,
+    /// the request's prefill clock (its meter): tokens, seconds, running average and fastest chunk; the seconds stop at
+    /// the first token (the figures a live line shows, the same ones the finished reply reports)
+    pub prefill: crate::timing::Timing,
 }
 
 /// Figures of a finished generation (status endpoints / UIs).
@@ -387,7 +398,9 @@ struct Shared {
     one_at_a_time: Mutex<Option<OneAtATime>>,
 }
 
+type Answer = Option<Box<crate::answer_guard::AnswerGuard>>;
 struct Queued {
+    answer: Answer,
     job: Job,
     seq: u64,
     cancelled: Arc<AtomicBool>,
@@ -506,10 +519,13 @@ impl Engine {
     /// Queue a job; the handle cancels it (skipped if still queued, stopped early if running and the backend
     /// supports it).
     pub fn submit(&self, job: Job) -> Result<CancelHandle, String> {
+        self.submit_chat(job, None)
+    }
+    pub(crate) fn submit_chat(&self, job: Job, answer: Answer) -> Result<CancelHandle, String> {
         let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(Msg::Job(Queued { job, seq, cancelled: cancelled.clone() })).is_err() {
+        if self.tx.send(Msg::Job(Queued { job, answer, seq, cancelled: cancelled.clone() })).is_err() {
             self.shared.queued.fetch_sub(1, Ordering::Relaxed);
             return Err("model worker is not running".to_string());
         }
@@ -697,6 +713,9 @@ struct Prepared {
     queue_s: f64,
     t0: Instant,
     generated: Vec<u32>,
+    answer: Answer,
+    first: Option<(End, Vec<(String, u64)>)>,
+    hidden: bool,
     /// thinking budget (scheduler only)
     think: Option<ThinkRun>,
     /// `generated[..resumed]` came before the backend's current generation (the reasoning the budget ended and the
@@ -707,6 +726,25 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn emit(&mut self, t: u32) {
+        if let Some(g) = &mut self.answer {
+            g.token(t, &self.job.events);
+        } else {
+            let _ = self.job.events.send(WorkerEvent::Token(t));
+        }
+    }
+    fn sampled(&mut self, t: u32) -> bool {
+        self.meter.token(t, Instant::now());
+        self.generated.push(t);
+        self.emit(t);
+        self.think.as_mut().is_some_and(|k| k.due(&self.generated)) || self.answer.as_ref().is_some_and(|g| g.due())
+    }
+    fn flush_answer(&mut self) {
+        if let Some(mut g) = self.answer.take() {
+            g.flush(&self.job.events);
+        }
+    }
+
     fn remainder(&self) -> &[u32] {
         &self.job.ids[self.plan.reused..]
     }
@@ -780,40 +818,87 @@ fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) 
     // cached = the client's prompt tokens minus those prefilled (with a text match the prompt's tokens differ)
     let cached = n_prompt.saturating_sub(remainder);
     let _ = job.events.send(WorkerEvent::Started { reused: cached, base: source.clone() });
-    let think = job.think.take().map(|b| ThinkRun { b, seen: 0, closed: false, first: None });
+    let think = job.think.take().map(|mut b| ThinkRun {
+        hint: b.hint.take().and_then(|src| crate::think_hint::Hint::new(src.0)).map(Box::new),
+        b,
+        seen: 0,
+        closed: false,
+        budget_hit: false,
+    });
     let mut meter = Meter::new(job.enqueued, remainder, job.reasoning_end);
     meter.set_cached_tokens(cached);
-    Prepared { job, plan, source, queue_s, t0: Instant::now(), generated: Vec::new(), think, resumed: 0, meter }
+    Prepared {
+        job,
+        plan,
+        source,
+        queue_s,
+        t0: Instant::now(),
+        generated: Vec::new(),
+        answer: None,
+        first: None,
+        hidden: false,
+        think,
+        resumed: 0,
+        meter,
+    }
 }
 
-/// Ends the reasoning of `p` at its budget ([`ThinkBudget`]): the generation that stopped at a unit boundary
-/// (`first`, cancelled) is continued from live with its last token and the early-stop text, which go to the client as
-/// generated tokens. Returns the continuation's ids, max_new and sampling (`</think>` banned from now on).
-fn resume_after_think(
-    backend: &mut dyn Backend,
-    p: &mut Prepared,
-    first: End,
-    seq: usize,
-) -> (Vec<u32>, u32, Sampling) {
-    let k = p.think.as_mut().expect("a thinking budget");
-    k.closed = true;
-    k.first = Some((first, backend.take_checkpoints()));
+/// Continue the live KV state with the last sampled token and the inserted text.
+/// A hint keeps the reasoning open. Only the hard budget consumes the closing tag.
+fn continue_job(backend: &mut dyn Backend, p: &mut Prepared, first: End, seq: usize) -> (Vec<u32>, u32, Sampling) {
     let reasoning = p.generated.len();
-    // (not empty: the budget is at least one token)
-    let mut ids = vec![*p.generated.last().expect("generated tokens")];
-    ids.extend_from_slice(&k.b.forced);
-    for &t in &k.b.forced {
-        p.generated.push(t);
-        let _ = p.job.events.send(WorkerEvent::Token(t));
+    let answer = p.answer.as_ref().is_some_and(|g| g.due());
+    let (insert, close, hidden) = if answer {
+        let g = p.answer.take().unwrap();
+        (g.instruction, false, true)
+    } else {
+        let k = p.think.as_mut().expect("thinking budget");
+        k.budget_hit = reasoning >= k.b.budget as usize;
+        k.closed = k.budget_hit;
+        let hint = k.hint.take();
+        if k.budget_hit {
+            (k.b.forced.clone(), true, false)
+        } else {
+            p.answer = None; // one corrective intervention per response
+            (hint.expect("hint due").ids, false, true)
+        }
+    };
+    if let Some((prior, cps)) = &mut p.first {
+        prior.decode_s += first.prefill_s + first.decode_s;
+        cps.extend(backend.take_checkpoints());
+    } else {
+        p.first = Some((first, backend.take_checkpoints()));
     }
-    p.meter.forced(&k.b.forced, Instant::now());
+    p.hidden |= hidden;
+    let mut ids = vec![*p.generated.last().expect("generated tokens")];
+    ids.extend_from_slice(&insert);
+    for &t in &insert {
+        p.generated.push(t);
+        if !hidden {
+            p.emit(t);
+        }
+    }
+    p.meter.forced(&insert, Instant::now());
     p.resumed = p.generated.len();
     let max_new = (p.job.max_new as usize).saturating_sub(p.generated.len()).max(1) as u32;
     let mut s = p.job.sampling.clone();
+    if !answer && !close {
+        tracing::info!(
+            "req#{} seq={seq}: thinking hint after {reasoning} tokens, live continuation with {} input tokens",
+            p.job.req_id,
+            ids.len()
+        );
+        return (ids, max_new, s);
+    }
     if let Some(once) = s.ban.once.take() {
         s.ban.ids.push(once);
         s.ban.ids.sort_unstable();
     }
+    if answer {
+        tracing::info!("req#{} seq={seq}: answer loop recovery from live KV", p.job.req_id);
+        return (ids, max_new, s);
+    }
+    let k = p.think.as_ref().unwrap();
     tracing::info!(
         "req#{} [{}] seq={seq}: thinking budget reached ({reasoning} reasoning tokens, budget {}, effort {}): \
          reasoning ended with the early-stop text",
@@ -834,19 +919,22 @@ fn finish_job(
     result: anyhow::Result<End>,
     extra: &str,
 ) -> Option<LastJob> {
-    let Prepared { job, plan, source, queue_s, t0, generated, think, resumed, meter } = p;
+    let mut p = p;
+    p.flush_answer();
+    let Prepared { job, plan, source, queue_s, t0, generated, think, resumed, meter, first, hidden, .. } = p;
     let send = |ev: WorkerEvent| {
         let _ = job.events.send(ev);
     };
     let remainder = &job.ids[plan.reused..];
-    // the thinking budget ended the first generation: its end and checkpoints
-    let (first, mut saved, budget) = match think {
-        Some(ThinkRun { first: Some((e, cps)), b, .. }) => (Some(e), cps, Some(b.budget)),
-        _ => (None, Vec::new(), None),
+    let budget = think.filter(|k| k.budget_hit).map(|k| k.b.budget);
+    let (first, mut saved) = match first {
+        Some((e, cps)) => (Some(e), cps),
+        None => (None, Vec::new()),
     };
     match result {
         Ok(end) => {
-            if end.reason == EndReason::Cancelled && generated.len() == resumed {
+            if hidden || (end.reason == EndReason::Cancelled && generated.len() == resumed) {
+                // Never reuse or persist a private continuation as the visible history.
                 // stopped inside the prefill: live / snap are not what the cache would assume
                 cache.invalidate();
             } else {
@@ -1439,7 +1527,7 @@ impl Sched {
 
     fn start(&mut self, slot: usize, q: Queued) {
         self.borrow_prefix(slot, &q.job.ids, q.job.req_id);
-        let Queued { mut job, seq, cancelled } = q;
+        let Queued { mut job, seq, cancelled, answer } = q;
         let (events, req_id) = (job.events.clone(), job.req_id);
         let priority = job.priority;
         let mask = job.mask.take();
@@ -1451,7 +1539,10 @@ impl Sched {
         let backend = self.backend.as_mut();
         let cache = &mut self.caches[slot];
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let p = prepare_job(backend, cache, job);
+            let mut p = prepare_job(backend, cache, job);
+            if !masked {
+                p.answer = answer;
+            }
             let r = mask
                 .map_or(Ok(()), |m| backend.set_mask(m))
                 .and_then(|()| backend.start(p.plan.from, p.remainder(), p.job.max_new, &p.job.sampling));
@@ -1582,17 +1673,10 @@ impl Sched {
         let t = Instant::now();
         let backend = self.backend.as_mut();
         let r = {
-            let mut sinks: Vec<(usize, &mut Vec<u32>, &mut Meter, mpsc::UnboundedSender<WorkerEvent>)> = group
-                .iter()
-                .zip(acts.iter_mut())
-                .map(|(&q, a)| (q, &mut a.p.generated, &mut a.p.meter, a.p.job.events.clone()))
-                .collect();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 backend.run_merged(&group, &mut |q, e| {
-                    if let (Some((_, gen, meter, ev)), GenEvent::Token(t)) = (sinks.iter_mut().find(|s| s.0 == q), e) {
-                        meter.token(t, Instant::now());
-                        gen.push(t);
-                        let _ = ev.send(WorkerEvent::Token(t));
+                    if let (Some(i), GenEvent::Token(t)) = (group.iter().position(|&slot| slot == q), e) {
+                        acts[i].p.sampled(t);
                     }
                 })
             }))
@@ -1662,24 +1746,20 @@ impl Sched {
         let ev = a.p.job.events.clone();
         // (a continuation after the thinking budget prefills a few tokens: no progress for the client)
         let resumed = a.p.resumed > 0;
-        let (gen, pre, think, meter) = (&mut a.p.generated, &mut a.prefilled, &mut a.p.think, &mut a.p.meter);
-        meter.resume(t);
+        let (p, pre) = (&mut a.p, &mut a.prefilled);
+        p.meter.resume(t);
         let wake = self.shared.wake.clone();
         let backend = self.backend.as_mut();
         let mut cps: Vec<(String, u64)> = Vec::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             backend.run(slot, quota, &mut |e| match e {
                 GenEvent::Token(t) => {
-                    meter.token(t, Instant::now());
-                    gen.push(t);
-                    let _ = ev.send(WorkerEvent::Token(t));
-                    if think.as_mut().is_some_and(|k| k.due(gen)) {
-                        // back at the next unit boundary, where the reasoning is ended (`after_yield`)
+                    if p.sampled(t) {
                         wake.store(true, Ordering::Relaxed);
                     }
                 }
                 GenEvent::Progress(d, n) if !resumed => {
-                    meter.progress(d, Instant::now());
+                    p.meter.progress(d, Instant::now());
                     *pre = d;
                     let _ = ev.send(WorkerEvent::Progress(d, n));
                 }
@@ -1719,32 +1799,46 @@ impl Sched {
         }
     }
 
-    /// A job whose run yielded: active again, unless its reasoning reached the thinking budget: then its generation
-    /// ends at this unit boundary and continues with the early-stop text ([`ThinkBudget`]).
+    /// Requeue a yielded job, optionally continuing with a hint or the budget stop.
     fn after_yield(&mut self, slot: usize, mut a: Active) {
-        let room = |a: &Active, k: &ThinkRun| a.p.generated.len() + k.b.forced.len() < a.p.job.max_new as usize;
+        let room = |a: &Active, k: &ThinkRun| {
+            let extra = if a.p.generated.len() < k.b.budget as usize {
+                k.hint.as_ref().map_or(0, |h| h.ids.len() + 128)
+            } else {
+                0
+            };
+            a.p.generated.len() + k.b.forced.len() + extra < a.p.job.max_new as usize
+        };
+        let answer = a.p.answer.as_ref().is_some_and(|g| g.due());
+        if answer
+            && a.p.generated.len() + a.p.answer.as_ref().unwrap().instruction.len() + 64 >= a.p.job.max_new as usize
+        {
+            a.p.flush_answer();
+        }
         let due = !a.cancelled.load(Ordering::Relaxed)
-            && a.p.think.as_ref().is_some_and(|k| room(&a, k))
-            && a.p.think.as_mut().is_some_and(|k| k.due(&a.p.generated));
+            && (a.p.answer.as_ref().is_some_and(|g| g.due())
+                || (a.p.think.as_ref().is_some_and(|k| room(&a, k))
+                    && a.p.think.as_mut().is_some_and(|k| k.due(&a.p.generated))));
         if !due {
             self.acts[slot] = Some(a);
             return;
         }
-        let (gen, meter, ev) = (&mut a.p.generated, &mut a.p.meter, a.p.job.events.clone());
+        let p = &mut a.p;
         let backend = self.backend.as_mut();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             backend.run(slot, Quota { cancel: true, ..Quota::default() }, &mut |e| {
                 if let GenEvent::Token(t) = e {
-                    meter.token(t, Instant::now());
-                    gen.push(t);
-                    let _ = ev.send(WorkerEvent::Token(t));
+                    p.sampled(t);
                 }
             })
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("model worker panicked")));
         match r {
             Ok(RunOut::Done(end)) if end.reason == EndReason::Cancelled && !a.p.generated.is_empty() => {
-                let (ids, max_new, s) = resume_after_think(self.backend.as_mut(), &mut a.p, end, slot);
+                if a.cancelled.load(Ordering::Relaxed) || (answer && !a.p.answer.as_ref().is_some_and(|g| g.due())) {
+                    return self.finish(slot, a, Ok(end));
+                }
+                let (ids, max_new, s) = continue_job(self.backend.as_mut(), &mut a.p, end, slot);
                 match self.select(slot).and_then(|_| self.backend.start(From::Live, &ids, max_new, &s)) {
                     Ok(()) => self.acts[slot] = Some(a),
                     Err(e) => self.finish(slot, a, Err(e)),
@@ -1851,6 +1945,7 @@ impl Sched {
                     s.gen_tokens = a.p.generated.len();
                     s.queue_s = a.p.queue_s;
                     s.elapsed_s = a.p.t0.elapsed().as_secs_f64();
+                    s.prefill = a.p.meter.timing(Instant::now());
                 }
                 s
             })

@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! gpu(cap)   = gpu_fixed + per_token x cap          (every engine buffer is GPU memory, mlocked: micrinf_engine::mlock)
-//! gpu_fixed  = experts.bin + dense-remote.safetensors (without the lm head the language mode does not load) +
+//! gpu_fixed  = experts.bin + dense-remote.safetensors (excluding the unused head and streamed Metal embeddings) +
 //!              lm_head-q4.bin (none for a trellis lm head) (+ mtp-int8.safetensors and the MTP expert store
 //!              mtp/experts/experts.bin, when the model has one, with MTP) (+ the DFlash2 draft's INT8 weights)
-//!              + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
+//!              + fixed Metal trellis prefill buffers (when used) + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
 //! per_token  = K + V of the 10 attention layers + pooled indexer group keys (+ MTP layer K + V)
 //!              (micrinf_engine::kv::kv_bytes_per_token) + the prefill chunk's long-context score matrix
 //!              (PREFILL_ROWS x cap / 4 f32 = 2,048 bytes per token) + indexer score rows (decode 1, verify 4)
@@ -60,6 +60,7 @@ fn ring_bytes() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Files {
     pub experts: u64,
+    pub mtp_experts: u64,
     pub dense: u64,
     pub lm4: u64,
     pub mtp: u64,
@@ -82,20 +83,13 @@ pub fn configure(mode: micrinf_models::LangMode, draft: Option<&Path>) {
 
 /// GPU bytes of a DFlash2 draft (`dir`: config.json + one .safetensors file in BF16 / F16 / F32): its matrices are
 /// quantized to INT8 at load, about half of a 16-bit file (an F32 file is counted the same: an over-estimate).
-pub fn draft_bytes(dir: &Path) -> u64 {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let st: u64 = files
-        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum();
-    st / 2
-}
+pub use micrinf_models::draft_bytes;
 
 impl Files {
     #[cfg(target_os = "macos")]
     pub const PUBLISHED: Files = Files {
         experts: 16_549_984_768,
+        mtp_experts: 406_845_952,
         dense: 3_630_542_568,
         // a trellis lm head: no 4-bit copy
         lm4: 0,
@@ -107,6 +101,7 @@ impl Files {
     #[cfg(not(target_os = "macos"))]
     pub const PUBLISHED: Files = Files {
         experts: 16_545_430_016,
+        mtp_experts: 0,
         dense: 3_277_197_792,
         lm4: 161_141_248,
         mtp: 887_341_795,
@@ -131,7 +126,13 @@ impl Files {
         let heads = micrinf_models::dense_heads(model_dir, mode);
         Files {
             experts: size("d4p-rows4/experts.bin", d.experts),
-            dense: size("dense-remote.safetensors", d.dense).saturating_sub(heads.map_or(0, |h| h.unloaded)),
+            mtp_experts: size("mtp/experts/experts.bin", 0),
+            dense: size("dense-remote.safetensors", d.dense).saturating_sub(heads.map_or(0, |h| h.unloaded))
+                + if cfg!(target_os = "macos") && heads.is_some_and(|h| h.trellis) {
+                    micrinf_models::TRELLIS_PREFILL_BYTES
+                } else {
+                    0
+                },
             lm4: if heads.is_some_and(|h| h.trellis) { 0 } else { size("lm_head-q4.bin", d.lm4) },
             // (an MTP expert store mtp/experts/ replaces the file's INT8 experts: both counted)
             mtp: size("mtp/mtp-int8.safetensors", d.mtp) + size("mtp/experts/experts.bin", 0),
@@ -154,6 +155,8 @@ pub struct Estimate {
     pub mtp: bool,
     /// context-independent GPU memory (weights)
     pub gpu_fixed: u64,
+    /// Routed expert stores included in gpu_fixed, regardless of pinning policy.
+    pub routed_experts: u64,
     /// CPU memory (n-gram tiers, runtime)
     pub cpu_fixed: u64,
     /// GPU bytes per token of capacity
@@ -199,12 +202,16 @@ impl Estimate {
             self.snapshot as f64 / GB,
             match micrinf_engine::mlock::mode() {
                 micrinf_engine::mlock::Mode::All => self.locked(),
+                #[cfg(target_os="macos")]
+                micrinf_engine::mlock::Mode::NonExperts => self.locked().saturating_sub(self.routed_experts),
                 micrinf_engine::mlock::Mode::Cpu => self.cpu_fixed.saturating_sub(CPU_OVERHEAD),
                 micrinf_engine::mlock::Mode::Off => 0,
             } as f64
                 / GB,
             match micrinf_engine::mlock::mode() {
                 micrinf_engine::mlock::Mode::All => "",
+                #[cfg(target_os="macos")]
+                micrinf_engine::mlock::Mode::NonExperts => ", excluding routed experts",
                 micrinf_engine::mlock::Mode::Cpu => ", CPU side only",
                 micrinf_engine::mlock::Mode::Off => " off",
             }
@@ -223,6 +230,7 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
         capacity,
         kv,
         mtp,
+        routed_experts: files.experts + if mtp { files.mtp_experts } else { 0 },
         gpu_fixed: files.experts
             + files.dense
             + files.lm4
@@ -444,6 +452,7 @@ mod tests {
     /// calibrated
     const LARGER: Files = Files {
         experts: 18_274_793_984,
+        mtp_experts: 0,
         dense: 3_277_197_792,
         lm4: 161_141_248,
         mtp: 887_341_795,
@@ -466,7 +475,7 @@ mod tests {
         f.extend(&h);
         f.extend(vec![0u8; 900]);
         std::fs::write(d.join("dense-remote.safetensors"), &f).unwrap();
-        let n = f.len() as u64;
+        let n = f.len() as u64 + if cfg!(target_os = "macos") { micrinf_models::TRELLIS_PREFILL_BYTES } else { 0 };
         let (k, g) = (Files::read_mode(&d, LangMode::Korean), Files::read_mode(&d, LangMode::Global));
         assert_eq!((k.dense, k.lm4), (n - 500, 0));
         assert_eq!((g.dense, g.lm4), (n - 300, 0));
@@ -542,6 +551,7 @@ mod tests {
     /// the 0.2.x 3.8-bit model's files (the limits below were measured with them)
     const V02: Files = Files {
         experts: 16_545_430_016,
+        mtp_experts: 0,
         dense: 3_277_197_792,
         lm4: 161_141_248,
         mtp: 887_341_795,

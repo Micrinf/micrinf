@@ -195,13 +195,14 @@ fn others() -> Vec<Instance> {
         spec("kPageMap").instance(&[("P", i(64)), ("SR", i(256))], &[]),
         spec("kIdxScoreRes").instance(&[("ID", i(128)), ("IH", i(4)), ("P", i(16))], &[]),
         // trellis dense tensors (src/c8.rs, kernels/c8.metal)
-        spec("kC8Mv").instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("XF", 0), ("RP", 4), ("FA", 1)]), &[]),
-        spec("kC8MvInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("RP", 2), ("FA", 1)]), &[]),
-        spec("kC8HyperDown").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("FA", 1)]), &[]),
+        spec("kC8Mv")
+            .instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("XF", 0), ("RP", 4), ("CK", 8), ("FA", 1)]), &[]),
+        spec("kC8MvInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("RP", 2), ("CK", 8), ("FA", 1)]), &[]),
+        spec("kC8HyperDown").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("CK", 8), ("FA", 1)]), &[]),
         spec("kC8HyperZ").instance(&[], &[]),
-        spec("kC8HyperDownZ").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("FA", 1)]), &[]),
+        spec("kC8HyperDownZ").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("CK", 8), ("FA", 1)]), &[]),
         spec("kC8HyperUp").instance(
-            &[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true)), ("RP", i(1)), ("FA", i(1))],
+            &[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true)), ("RP", i(1)), ("CK", i(8)), ("FA", i(1))],
             &[],
         ),
         spec("kC8Rot").instance(&ia(&[("K", 8192), ("NT", 1), ("XF", 2)]), &[]),
@@ -209,11 +210,14 @@ fn others() -> Vec<Instance> {
             &ia(&[("K", 2048), ("N", 148104), ("N0", 148104), ("R", 2), ("RP", 4), ("CK", 1), ("FA", 1)]),
             &[],
         ),
-        spec("kC8MvNInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("R", 3), ("RP", 2), ("FA", 1)]), &[]),
+        spec("kC8MvNInject")
+            .instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("R", 3), ("RP", 2), ("CK", 8), ("FA", 1)]), &[]),
         spec("kC8HyperMix").instance(&[("H", i(2048)), ("NS", i(4)), ("COMB", b(false))], &[]),
-        spec("kC8Rows").instance(&ia(&[("K", 2048), ("M", 73 * 64), ("FA", 1)]), &[]),
-        spec("kC8RowsM")
-            .instance(&ia(&[("K", 2048), ("M", 2 * 73 * 64), ("MPR", 73 * 64), ("XS", 2048), ("FA", 1)]), &[]),
+        spec("kC8Rows").instance(&ia(&[("K", 2048), ("M", 73 * 64), ("CK", 8), ("FA", 1)]), &[]),
+        spec("kC8RowsM").instance(
+            &ia(&[("K", 2048), ("M", 2 * 73 * 64), ("MPR", 73 * 64), ("XS", 2048), ("CK", 8), ("FA", 1)]),
+            &[],
+        ),
         spec("kC8Can").instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("CK", 0), ("EPI", 0), ("NS", 4)]), &[]),
     ]
 }

@@ -11,6 +11,8 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
     let mut rng = Rng::new(0x5eed);
     let mut warm = KeepWarm::new();
     let mut pin = PinRetry::new();
+    let idle = std::time::Duration::from_secs(crate::mlock::idle_minutes() * 60);
+    let mut last_work = Instant::now();
     // a panic (a bug, or a failed allocation reported as one) fails this command, not the engine thread
     fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
@@ -19,10 +21,26 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
         })
     }
     loop {
-        let wait = match (warm.wait(), pin.wait(warm.until)) {
+        // A paused worker blocks on its command channel. Neither keep-warm
+        // nor a pending pin retry should wake it. Pool queries are read-only.
+        let mut wait = match (warm.wait(), pin.wait(warm.until)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        if crate::mlock::paused() {
+            wait = None;
+        } else if !idle.is_zero()
+            && crate::mlock::mode() != crate::mlock::Mode::Off
+            && sq.tasks.iter().all(Option::is_none)
+        {
+            let left = idle.saturating_sub(last_work.elapsed());
+            if left.is_zero() {
+                warm.until = None;
+                crate::mlock::pause();
+                continue;
+            }
+            wait = Some(wait.map_or(left, |d| d.min(left)));
+        }
         let cmd = match wait {
             Some(left) => match rx.recv_timeout(left) {
                 Ok(c) => c,
@@ -42,6 +60,11 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
                 Err(_) => break,
             },
         };
+        let work = !matches!(cmd, Cmd::Pool(_));
+        if work && crate::mlock::paused() {
+            crate::mlock::resume();
+            pin = PinRetry::new();
+        }
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, events } => {
                 warm.active();
@@ -314,7 +337,13 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
                 let _ = tx.send(r);
             }
         }
-        pin.gpu_used();
+        if work {
+            last_work = Instant::now();
+            pin.gpu_used();
+        }
+    }
+    if crate::mlock::paused() {
+        crate::mlock::clear_pause();
     }
 }
 

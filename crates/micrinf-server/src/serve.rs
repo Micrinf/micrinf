@@ -184,6 +184,10 @@ pub struct ServeArgs {
     /// memory pressure). Same as MICRINF_MLOCK=off; MICRINF_MLOCK=cpu locks only the CPU-side data
     #[arg(long)]
     pub no_mlock: bool,
+    /// Release memory locks after this many idle minutes on Metal. Zero keeps locks until shutdown.
+    #[cfg(target_os = "macos")]
+    #[arg(long, default_value_t = 10)]
+    pub idle_unlock_minutes: u32,
     /// Do not write the state file (clients then only find this server with --server)
     #[arg(long)]
     pub no_state_file: bool,
@@ -401,6 +405,8 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         bail!("--default-effort must be one of {}", EFFORTS.join(", "));
     }
     let kind = a.engine_kind()?;
+    #[cfg(target_os = "macos")]
+    micrinf_engine::mlock::set_idle_minutes(a.idle_unlock_minutes);
     if a.no_mlock {
         micrinf_engine::mlock::configure(micrinf_engine::mlock::Mode::Off);
     }

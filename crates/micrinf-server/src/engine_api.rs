@@ -239,6 +239,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "lang_modes": st.info.lang_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
         // speculative decoding in use: dflash2 (draft model), mtp (the model's MTP head) or off
         "speculate": st.info.speculate,
+        "force_greedy": st.cfg.force_sampling && st.cfg.sampling.temperature==Some(0.0),
         "max_context": st.max_context(),
         "slots": st.info.slots,
         "can_cancel": es.can_cancel,
@@ -261,6 +262,11 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         // a conversation beyond memory (SSD tier) makes the requests run one at a time for now
         "one_at_a_time": es.one_at_a_time.map(|o| serde_json::json!({"state": o, "reason": "ssd", "note": o.note()})),
     });
+    #[cfg(target_os = "macos")]
+    if st.info.engine == "metal" {
+        v["memory_paused"] = json!(micrinf_engine::mlock::paused());
+        v["idle_unlock_minutes"] = json!(micrinf_engine::mlock::idle_minutes());
+    }
     // Linux: the hardware detected and the CUDA engine's load plan
     #[cfg(not(target_os = "macos"))]
     {

@@ -222,7 +222,7 @@ impl Session {
             decoder: IncrementalDecoder::new(),
             parser: OutputParser::new(in_thinking, vec![], HashMap::new()),
             submitted: Instant::now(),
-            meter: Meter::new(Instant::now(), 0, reasoning_end),
+            meter: Meter::new(Instant::now(), 0, reasoning_end).client_clock(),
             started: None,
             first_token: None,
             last_token: None,

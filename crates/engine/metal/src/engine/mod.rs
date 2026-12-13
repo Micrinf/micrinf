@@ -99,7 +99,7 @@ pub enum LmHeadChoice {
     /// `lm_head` (+ `.s1`): the rows of vocabulary A in `vocab_map` order
     #[default]
     A,
-    /// `lm_head_full` (trellis `.c8` + `.s1`): every token id, in id order (no `vocab_map`)
+    /// `lm_head_full` (trellis C5 or C8 with S1): every token id, in id order (no `vocab_map`)
     Full,
 }
 
