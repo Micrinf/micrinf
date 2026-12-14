@@ -24,7 +24,7 @@
 - **A lightweight, fast local LLM runtime.** A minimal runtime written in Rust · 7–38 MB of runtime, a Docker image of about 1 GB (the vLLM image is about 38 GB). On Mac, it uses Metal kernels for Apple M5+ and DFlash 2 tree verification. The 3.8-bit Qwen4-35B-A3B model delivers **64–75 tok/s** on a 32 GB M5 MacBook Air and starts in about **5 seconds**. [See model benchmarks](#mac-speeds-en)
 - **400K context (default 64K) and concurrent requests.** You can configure a 400K-token context, subject to the model and available memory. The experimental SSD-backed mode supports up to 1M tokens. The app and coding agents can run up to four requests side by side and reuse their shared prompt prefixes.
 - **Language mixing and repetition guards.** The Korean edition is optimized for Korean, English, and code and restricts output tokens from other languages, including Chinese and Japanese. The chat engine discourages script switching and repeated text, and can stop or retry once when generation gets stuck in a loop. The `global` mode uses the full vocabulary.
-- **Tiered quantization designed by Micrinf.** We assign different bit widths to expert tensors based on measured error. Our internal evaluation compares next-token distributions with the original BF16 model. We report [KLD and the evaluation setup](#quantization-quality) for Korean, English, and code.
+- **Tiered quantization designed by Micrinf.** We assign different bit widths to expert tensors based on measured error. Our internal evaluation compares next-token distributions with the original BF16 model. We publish [KLD and task accuracy](#quantization-quality).
 
 <table>
 <tr>
@@ -124,15 +124,27 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 ### Quantization Quality · Micrinf Internal Evaluation
 
-We compare next-token distributions with the original BF16 model on the same inputs, using four documents each for Korean, English, and code. **Lower KLD means a closer match to the original distribution.**
+KLD-11 compares next-token distributions against vLLM BF16 on 349 documents with the full vocabulary. The table pairs each Micrinf Mac edition with the evaluated GGUF closest in base weight size.
 
-| Mac model | Korean | Korean¹ | English | Code | WikiText-2 |
+![Weight size and KLD for all 13 evaluated models](assets/micrinf-kld-size-en.png)
+
+| Model | Base weights¹ | KLD-11 `global` ↓ | Top-1 agreement ↑ | KMMLU-Pro ↑ | MMLU-Pro ↑ |
 |:--|--:|--:|--:|--:|--:|
-| [2.5-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac#quality) | 0.1101 | 0.0988 | 0.0676 | 0.0320 | 0.1372 |
-| [3.8-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac#quality-compared-with-the-original-bf16) | 0.0498 | 0.0388 | 0.0206 | 0.0107 | 0.0787 |
-| [5.2-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac#quality) | 0.04189 | 0.03083 | 0.01600 | 0.00646 | 0.07135 |
+| vLLM BF16 | — | — | — | 339/500 (67.8%) | 406/500 (81.2%) |
+| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1906** | **85.36%** | 64.8% | 81.4% |
+| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2773 | 81.66% | — | — |
+| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0898** | **90.96%** | 65.8% | 81.8% |
+| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0967 | 89.90% | — | — |
+| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0645** | **92.55%** | 68.6% | 81.0% |
+| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0731 | 91.66% | — | — |
 
-¹ Excludes positions where `korean` mode restricts the reference token. Figures come from the respective public Hugging Face model cards. WikiText-2 uses 16 windows.
+Top-1 agreement is the share of positions where the most likely next token matches BF16.
+
+¹ Base model weights exclude the n-gram table. See the [full KLD-11 results](docs/kld-11.md) for all 13 models, top-1 agreement, and the weight-size definitions.
+
+The vLLM BF16 row uses the earlier reference run on the same 500 questions per benchmark. The app settings below apply to Micrinf.
+
+Task scores are one run of 500 questions per benchmark in Micrinf v0.3.1 with `korean` mode, default app sampling and guards, thinking off, and no fixed seed. The 2.5bit-Mac and 3.8bit-Mac runs used 64K context. The 5.2bit-Mac run used an evaluation-only 36K context and 256-row prefill buffer. The GGUF dashes indicate missing task data under the same protocol.
 
 ## By Platform
 

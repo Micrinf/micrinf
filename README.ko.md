@@ -22,7 +22,7 @@
 - **가볍고 빠른 로컬 LLM 런타임.** Rust로 만든 경량 런타임 · 런타임 7~38 MB, Docker 이미지 약 1 GB (vLLM 이미지 약 38 GB). Mac에서는 Apple M5+용 Metal 커널과 DFlash 2 트리 검증을 사용합니다. 32 GB M5 MacBook Air에서 Qwen4-35B-A3B 3.8비트 모델은 **64~75 tok/s**를 기록했고, 모델 시작에는 약 **5초**가 걸렸습니다. [모델별 실측 보기](#mac-speeds-ko)
 - **400K 토큰 문맥(기본 64K)과 동시 요청.** 400K 문맥을 설정할 수 있으며, 사용 가능한 길이는 모델과 메모리에 따라 달라집니다. SSD를 사용하는 실험 모드에서는 최대 1M 토큰을 지원합니다. 앱과 코딩 에이전트에서 최대 4개 요청을 처리하고, 공통 프롬프트는 캐시를 공유합니다.
 - **언어 혼용과 반복 루프 방지.** 한국어 버전은 한국어·영어·코드에 최적화하며, 중국어·일본어 등 다른 언어 토큰의 출력을 제한합니다. 채팅에서는 언어 전환과 반복 구절을 억제하고, 생성이 루프에 빠지면 중단하거나 한 번 복구를 시도합니다. 전체 어휘는 `global` 모드에서 사용할 수 있습니다.
-- **Micrinf가 직접 설계한 계층형 양자화.** 가중치별 오차를 측정해 expert 텐서에 서로 다른 비트 폭을 배정합니다. 자체 평가에서는 원본 BF16과 다음 토큰 분포를 비교하고, 한국어·영어·코드별 [KLD 결과와 기준](#quantization-quality)을 공개합니다.
+- **Micrinf가 직접 설계한 계층형 양자화.** 가중치별 오차를 측정해 expert 텐서에 서로 다른 비트 폭을 배정합니다. 자체 평가에서는 원본 BF16과 다음 토큰 분포를 비교하고, [KLD와 과제 정확도](#quantization-quality)를 공개합니다.
 
 <table>
 <tr>
@@ -121,15 +121,27 @@
 
 ### 양자화 품질 · Micrinf 자체 평가
 
-원본 BF16을 기준으로 동일한 입력의 다음 토큰 분포를 비교했습니다. 한국어·영어·코드에서 각각 문서 4개를 사용했습니다. **KLD가 낮을수록 원본 분포에 가깝습니다.**
+KLD-11은 문서 349개에서 전체 어휘를 사용해 vLLM BF16의 다음 토큰 분포와 비교합니다. 표에는 각 Micrinf Mac 모델과 본체 가중치 크기가 가장 가까운 GGUF를 나란히 놓았습니다.
 
-| Mac 모델 | 한국어 | 한국어¹ | 영어 | 코드 | WikiText-2 |
+![13개 비교 모델의 가중치 크기와 KLD](assets/micrinf-kld-size-ko.png)
+
+| 모델 | 본체 가중치¹ | KLD-11 `global` ↓ | 1위 일치율 ↑ | KMMLU-Pro ↑ | MMLU-Pro ↑ |
 |:--|--:|--:|--:|--:|--:|
-| [2.5비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac#quality) | 0.1101 | 0.0988 | 0.0676 | 0.0320 | 0.1372 |
-| [3.8비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac#quality-compared-with-the-original-bf16) | 0.0498 | 0.0388 | 0.0206 | 0.0107 | 0.0787 |
-| [5.2비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac#quality) | 0.04189 | 0.03083 | 0.01600 | 0.00646 | 0.07135 |
+| vLLM BF16 | — | — | — | 339/500 (67.8%) | 406/500 (81.2%) |
+| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1906** | **85.36%** | 64.8% | 81.4% |
+| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2773 | 81.66% | — | — |
+| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0898** | **90.96%** | 65.8% | 81.8% |
+| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0967 | 89.90% | — | — |
+| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0645** | **92.55%** | 68.6% | 81.0% |
+| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0731 | 91.66% | — | — |
 
-¹ `korean` 모드의 출력 제한에 걸리는 토큰 위치를 제외한 값입니다. 수치는 각 Hugging Face 모델 카드의 공개 평가 결과이며, WikiText-2는 16개 구간을 사용했습니다.
+1위 일치율은 가장 높은 확률의 다음 토큰이 BF16 기준과 같은 비율입니다.
+
+¹ n-gram을 제외한 모델 본체 가중치입니다. KLD와 1위 일치율의 13종 비교 및 크기 산정 기준은 [KLD-11 전체 결과](docs/kld-11.md)를 참고하세요.
+
+vLLM BF16은 기존 평가의 기준 점수입니다. Mac 3종과 과제별로 같은 500문항을 사용했습니다. 아래의 앱 설정은 Micrinf에 적용됩니다.
+
+과제 점수는 Micrinf v0.3.1의 `korean` 모드에서 앱 기본 자동 샘플링과 보호 기능을 유지하고, 생각 끔·시드 미고정으로 과제별 500문항을 한 번 평가한 결과입니다. 2.5·3.8bit-Mac은 64K 문맥, 5.2bit-Mac은 평가 전용 36K 문맥과 256행 프리필 버퍼를 사용했습니다. GGUF의 과제 점수는 동일 조건 데이터가 없어 대시로 표시했습니다.
 
 ## 플랫폼별
 
