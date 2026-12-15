@@ -38,13 +38,24 @@ pub(super) fn prefill_unit(
     }
     let _phase = crate::stats::on().then(crate::stats::prefill_scope);
     let greedy = t.s.temperature <= 0.0;
+    // the first token goes out as soon as it is known: before the drafter's rows of the last chunk (~40 ms) and the
+    // snapshot copy (neither changes it)
+    let (t0, left) = (t.t0, t.max_new);
+    let end_of = &mut t.end;
+    let mut out = |tok: u32| {
+        end_of.prefill_s = t0.elapsed().as_secs_f64();
+        end_of.n_gen = 1;
+        let _ = ev.send(Ev::E(GenEvent::Token(tok)));
+        left > 1
+    };
+    let mut draft_s = 0.0;
     let (first, dlast) = if t.mtp {
         let mt = m.as_mut().unwrap();
         let Mtp { gpu, head, cache, shared, emb, rev, .. } = mt;
         let mut dr = MtpDrafter::with_cache(gpu, head, cache, shared.lm_head(), emb);
         let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy, probe: None };
         sq.last_mtp = Some(slot);
-        let r = spec_prefill_chunk(e, &mut dr, &mut pol, &t.ids, s0, s1)?;
+        let r = spec_prefill_chunk(e, &mut dr, &mut pol, &t.ids, s0, s1, &mut out, &mut draft_s)?;
         if last {
             t.last_row = dr.last_row();
         }
@@ -60,7 +71,7 @@ pub(super) fn prefill_unit(
         };
         let mut dr = DFlashDrafter::new(gpu, model, slot, shared.lm_head(), emb, vmap, drafts);
         let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy, probe: None };
-        spec_prefill_chunk(e, &mut dr, &mut pol, &t.ids, s0, s1)?
+        spec_prefill_chunk(e, &mut dr, &mut pol, &t.ids, s0, s1, &mut out, &mut draft_s)?
     } else {
         let (st, k) = match whole {
             Some(stop) => {
@@ -85,6 +96,7 @@ pub(super) fn prefill_unit(
                 let i = sample(&e.logits(), &t.s, &mut t.rng);
                 e.vocab_map[i] as u32
             };
+            out(tok);
             (Some(tok), None)
         } else {
             (None, None)
@@ -98,15 +110,13 @@ pub(super) fn prefill_unit(
         }
         return Ok(Unit::More);
     };
-    t.end.prefill_s = t.t0.elapsed().as_secs_f64();
     e.penalty_add(tok);
-    t.end.n_gen = 1;
-    // the first token goes out before the snapshot copy (it does not change the engine state)
-    let _ = ev.send(Ev::E(GenEvent::Token(tok)));
     // the old snapshot is freed first: never two host copies of the prefix at once
     sq.snaps[slot] = None;
     sq.snaps[slot] = Some(take_snap(e, m));
-    t.t1 = Some(Instant::now());
+    // (the drafter's rows come after the first token: decoding time)
+    let now = Instant::now();
+    t.t1 = Some(now.checked_sub(std::time::Duration::from_secs_f64(draft_s)).unwrap_or(now));
     t.phase = Phase::Decode { cur: tok, dlast };
     if mtp::SpecBase::is_eos(e, tok) || t.max_new <= 1 {
         return Ok(Unit::Done);
@@ -259,7 +269,10 @@ pub(super) fn decode_unit(
 }
 
 /// One prefill unit of a speculative generation: the chunk ids[s0..s1] through the base, then the drafter's rows of
-/// its positions; at the end of the prompt also the first token and the first draft.
+/// its positions; at the end of the prompt also the first token, given to `out` before the drafter runs, and the first
+/// draft. `out` returns whether more tokens may follow: without them (or after an EOS) the drafter only appends the rows
+/// (the conversation's next turn drafts from them). `draft_s`: the drafter's time after the first token.
+#[allow(clippy::too_many_arguments)]
 fn spec_prefill_chunk<D: mtp::Drafter<Engine>>(
     e: &mut Engine,
     dr: &mut D,
@@ -267,6 +280,8 @@ fn spec_prefill_chunk<D: mtp::Drafter<Engine>>(
     ids: &[u32],
     s0: usize,
     s1: usize,
+    out: &mut dyn FnMut(u32) -> bool,
+    draft_s: &mut f64,
 ) -> Result<(Option<u32>, Option<u32>)> {
     let n = ids.len();
     if s1 < n {
@@ -276,10 +291,13 @@ fn spec_prefill_chunk<D: mtp::Drafter<Engine>>(
     }
     let g = mtp::SpecBase::prefill(e, &ids[s0..s1], true)?.ok_or_else(|| Error("prefill returned no token".into()))?;
     let g0 = pol.first(e, g);
+    let more = out(g0) && !mtp::SpecBase::is_eos(e, g0);
+    let t = Instant::now();
     let mut next = ids[s0 + 1..n].to_vec();
     next.push(g0);
     // (None: the drafter proposes no draft for the first cycle, see crate::dflash::DraftLen)
-    let d = dr.update(e, &next, true)?;
+    let d = dr.update(e, &next, more)?;
+    *draft_s = t.elapsed().as_secs_f64();
     Ok((Some(g0), d))
 }
 
