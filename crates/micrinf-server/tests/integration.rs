@@ -1811,7 +1811,7 @@ async fn answer_guard_chat_paths_and_code() {
     let s = Server::start("recover", &["--max-concurrency", "1"], &[("MICRINF_FAKE_LOOP_STOP", "1")]);
     let c = client();
     let line = "A foggy morning gradually gives way to a sunny afternoon.";
-    let repeated = format!("FAKE_REPLY<<{}>>", vec![line; 5].join(" "));
+    let repeated = format!("FAKE_REPLY<<{}>>", [line; 5].join(" "));
     let ob =
         json!({"model":"m","reasoning_effort":"off","max_tokens":512,"messages":[{"role":"user","content":repeated}]});
     let reply: Value = c.post(s.url("/v1/chat/completions")).json(&ob).send().await.unwrap().json().await.unwrap();
