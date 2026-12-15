@@ -506,7 +506,7 @@ impl BaseHead {
 
 impl Embeddings for BaseHead {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
-        let t = crate::engine::weights::EmbedTable::locate(&self.st, 2048)?;
+        let t = crate::engine::weights::embed_table(&self.st, 2048)?;
         let h = t.hidden;
         if out.len() < ids.len() * h {
             return Err(Error("embed_rows: output too small".into()));

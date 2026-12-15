@@ -401,11 +401,21 @@ impl ChunkBuffers {
     pub unsafe fn write_bus(&self, emb: &[u16]) {
         // SAFETY: the GPU does not use `hx` (this function's contract); the only view, bounds-checked writes
         let hx = unsafe { self.hx.as_mut_slice::<u16>() };
-        for (r, row) in emb.chunks(H).enumerate() {
-            for s in 0..NS {
-                hx[(r * NS + s) * H..(r * NS + s + 1) * H].copy_from_slice(row);
+        // (32 MB for 2048 rows, and the GPU waits for it: on 4 threads)
+        const ROWS: usize = 512;
+        let copy = |hx: &mut [u16], emb: &[u16]| {
+            for (o, row) in hx.chunks_mut(NS * H).zip(emb.chunks(H)) {
+                o.chunks_mut(H).for_each(|o| o.copy_from_slice(row));
             }
-        }
+        };
+        std::thread::scope(|s| {
+            let mut parts = hx.chunks_mut(ROWS * NS * H).zip(emb.chunks(ROWS * H));
+            let first = parts.next();
+            parts.for_each(|(o, e)| {
+                s.spawn(move || copy(o, e));
+            });
+            first.into_iter().for_each(|(o, e)| copy(o, e));
+        });
     }
 }
 

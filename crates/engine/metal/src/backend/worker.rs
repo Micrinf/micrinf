@@ -36,6 +36,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
             let left = idle.saturating_sub(last_work.elapsed());
             if left.is_zero() {
                 warm.until = None;
+                e.drop_read_ahead();
                 crate::mlock::pause();
                 continue;
             }
@@ -96,6 +97,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
                 });
                 let _ = reply.send(r);
             }
+            Cmd::PrefillSoon { before, ids, rows } => e.prefill_soon(&before, &ids, rows),
             Cmd::Run { seq, quota, events } => {
                 warm.active();
                 let r = guard(|| run_task(&mut e, &mut m, &mut sq, &mut cps, seq, &quota, &events, &|| false));

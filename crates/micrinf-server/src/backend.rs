@@ -234,6 +234,10 @@ pub trait Backend: Send {
     fn start(&mut self, _from: From, _ids: &[u32], _max_new: u32, _sampling: &Sampling) -> Result<()> {
         bail!("this backend has no stepwise generation")
     }
+    /// Hint, before the calls that prepare the next generation (`save`, `load_checkpoint`, `reset`, ... `start`): it
+    /// will prefill `ids` after the tokens `before`, in chunks of `rows` rows (0: the backend's). A backend that reads
+    /// rows of the prompt from the SSD starts now. Never changes an output.
+    fn prefill_soon(&mut self, _before: &[u32], _ids: &[u32], _rows: usize) {}
     /// Work units of sequence `seq`'s generation within `quota`.
     fn run(&mut self, _seq: usize, _quota: Quota, _on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
         bail!("this backend has no stepwise generation")
@@ -406,6 +410,9 @@ impl Backend for MetalEngine {
         self.0
             .start(mb_from(from), ids, max_new, &mb_sampling(s), self.1.take(), cps)
             .map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn prefill_soon(&mut self, before: &[u32], ids: &[u32], rows: usize) {
+        self.0.prefill_soon(before, ids, rows)
     }
     fn run(&mut self, seq: usize, quota: Quota, on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
         use micrinf_engine::backend as mb;

@@ -1896,6 +1896,12 @@ pub struct EmbTable {
     table: weights::EmbedTable,
 }
 
+impl EmbTable {
+    pub(super) fn of(st: &SafeTensors) -> Result<EmbTable> {
+        Ok(EmbTable { file: st.file.try_clone()?, table: weights::embed_table(st, H)? })
+    }
+}
+
 impl crate::mtp::Embeddings for EmbTable {
     fn embed_rows(&self, ids: &[u32], out: &mut [u16]) -> Result<()> {
         if out.len() < ids.len() * H {
@@ -1921,7 +1927,6 @@ impl Engine {
 
     /// The embedding table behind its own file handle.
     pub fn embedding_table(&self) -> Result<EmbTable> {
-        let table = weights::EmbedTable::locate(&self.st, H)?;
-        Ok(EmbTable { file: self.st.file.try_clone()?, table })
+        EmbTable::of(&self.st)
     }
 }

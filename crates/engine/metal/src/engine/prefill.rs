@@ -2,9 +2,10 @@
 //!
 //! A prompt of > 4 tokens runs in chunks of `EngineOpts::prefill_rows` rows (2048 default), each chunk as two command buffers (src/prefill): A = the layers before the first PLE layer (they need
 //! only the token embeddings), B = the rest; the last chunk's B adds the final mixer and the decode engine's two-stage
-//! lm_head on the last row. A remainder of <= 4 tokens and prompts of <= 4 tokens take decode steps. CPU inputs overlap the GPU: the first chunk's n-gram rows are looked
-//! up on a helper thread while its embeddings are read and A runs, the next chunk's embeddings + n-gram rows while B runs
-//! (across calls too: [`Engine::prefill_hint`] names the next call's chunk, as the scheduler's one-chunk prefill units). The decode state (KV + indexer keys incl.
+//! lm_head on the last row. A remainder of <= 4 tokens and prompts of <= 4 tokens take decode steps. CPU inputs (SSD reads, engine/reads.rs) overlap the GPU: a chunk's
+//! rows are read while the chunk before it runs (across calls too: [`Engine::prefill_hint`] names the next call's chunk,
+//! as the scheduler's one-chunk prefill units), the first chunk's from the moment the generation is about to start
+//! ([`Engine::prefill_soon`]), else while its A runs. The decode state (KV + indexer keys incl.
 //! every completed group key, DeltaNet + conv states, PLE conv state and n-gram context, conv ping-pong parity) is left
 //! exactly as decode steps would leave it, so decoding, snapshots and slots work unchanged after a prefill.
 //!
@@ -14,8 +15,10 @@
 //! (identical to MLX's dense masked form until the first top-512 near-tie).
 use std::time::Instant;
 
+use super::reads::{Reading, Source};
 use super::*;
 use crate::gpu::{Arg, Cmd, Encoder};
+use crate::mtp::rollback::ngram_ctx_after;
 use crate::prefill::{
     AttnLayer, BankArgs, ChunkBuffers, HyperArgs, LinLayer, MixerLayer, MoeArgs, PleArgs, Prefill, PrefillHost, FW, QW,
 };
@@ -29,21 +32,17 @@ pub(crate) struct Pf {
     pub(crate) head: HashMap<usize, Vec<Cmd>>,
     /// tokens the caller expects to prefill right after the next prefill call ([`Engine::prefill_hint`])
     hint: Vec<u32>,
-    /// CPU inputs of those tokens, read while the previous call's last chunk ran on the GPU
-    ahead: Option<Ahead>,
+    /// chunks being read for later calls (the hint's, and those of [`Engine::prefill_soon`]), oldest first
+    ahead: Vec<Reading>,
+    /// the tables the chunks' inputs are read from
+    src: Source,
 }
 
-/// CPU inputs of a chunk read ahead without touching the n-gram context: valid for exactly `tokens` after exactly
-/// the n-gram context `ctx` (the embeddings depend on the tokens only, the n-gram rows on the context and the tokens;
-/// neither on the model state).
-struct Ahead {
-    tokens: Vec<u32>,
-    ctx: Vec<i64>,
-    emb: Vec<u16>,
-    ng: Option<super::ngram::Lookup<u16>>,
-}
+/// Chunks read ahead for later calls: the next one of a running prompt, and the first one of a new one that
+/// interrupts it (16 MB each at 2048 rows).
+const AHEAD: usize = 2;
 
-/// Whether [`Engine::prefill_hint`] is honoured (a knob for benchmarks; default on).
+/// Whether [`Engine::prefill_hint`] and [`Engine::prefill_soon`] are honoured (a knob for benchmarks; default on).
 pub static READ_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Result of [`Engine::prefill`].
@@ -51,16 +50,10 @@ pub static READ_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub struct PrefillStats {
     /// greedy next token / logit index after the last prompt token
     pub step: Step,
-    /// GPU time of the chunk command buffers (s) and CPU time spent on embeddings + n-gram rows (s)
+    /// GPU time of the chunk command buffers (s) and time spent waiting for embeddings + n-gram rows (s)
     pub gpu_s: f64,
     pub cpu_s: f64,
     pub chunks: usize,
-}
-
-/// CPU-side inputs of one chunk (see `Engine::chunk_inputs`).
-pub(super) struct ChunkInputs {
-    pub(super) emb: Vec<u16>,
-    pub(super) ng: Option<Vec<u16>>,
 }
 
 pub(super) struct Host<'a> {
@@ -83,7 +76,9 @@ impl Engine {
         self.enc_lm(&rec)?;
         let head = HashMap::from([(self.slot, rec.finish())]);
         eprintln!("prefill pipelines + chunk buffers ({rows} rows) in {:.1} s", t.elapsed().as_secs_f64());
-        Ok(Pf { pre, c, head, hint: Vec::new(), ahead: None })
+        let ngram = self.layers.iter().any(|l| l.ple.is_some()).then(|| self.ngram.table());
+        let src = Source { emb: std::sync::Arc::new(self.embedding_table()?), ngram };
+        Ok(Pf { pre, c, head, hint: Vec::new(), ahead: Vec::new(), src })
     }
 
     fn q<'a>(&'a self, l: &QLin) -> QW<'a> {
@@ -118,23 +113,59 @@ impl Engine {
         }
     }
 
-    /// Embedding rows of `tokens` (fp16 bits [n, H]), read with parallel preads.
-    fn read_embeddings(&self, tokens: &[u32]) -> Result<Vec<u16>> {
-        let mut out = vec![0u16; tokens.len() * H];
-        weights::read_embeddings(&self.st, tokens, H, &mut out)?;
-        Ok(out)
+    /// The inputs of `tokens`, the next chunk of the selected sequence: the ones read ahead, else read from now.
+    pub(super) fn chunk_inputs(&mut self, tokens: &[u32]) -> Result<Reading> {
+        let ctx = self.ngram.ctx0();
+        let pf = self.pf.as_mut().expect("prefill buffers");
+        if let Some(i) = pf.ahead.iter().position(|r| r.serves(tokens, &ctx)) {
+            return Ok(pf.ahead.remove(i));
+        }
+        Reading::start(pf.src.clone(), tokens, &ctx)
+    }
+
+    /// Reads the inputs of `tokens` after the n-gram context `ctx` for a later call.
+    fn read_ahead(&mut self, tokens: &[u32], ctx: &[i64]) {
+        let Some(pf) = self.pf.as_mut() else { return };
+        let on = READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed);
+        if !on || tokens.len() <= 4 || tokens.len() > pf.c.rows || pf.ahead.iter().any(|r| r.serves(tokens, ctx)) {
+            return;
+        }
+        while pf.ahead.len() >= AHEAD {
+            pf.ahead.remove(0);
+        }
+        // (no thread: that call reads its inputs itself)
+        pf.ahead.extend(Reading::start(pf.src.clone(), tokens, ctx).ok());
+    }
+
+    /// Hint: a generation is about to start on a sequence that will hold `before` (its last tokens are enough) and
+    /// prefill `next` in chunks of `rows` rows (0: the engine's). The inputs of its first chunk are read from now,
+    /// while the caller switches conversations, and used if that is the chunk that comes. Outputs are unchanged either
+    /// way.
+    pub fn prefill_soon(&mut self, before: &[u32], next: &[u32], rows: usize) {
+        let max = self.spec_chunk();
+        let rows = if rows > 0 { rows.min(max) } else { max };
+        let (n1, eos) = (self.cfg.ngram - 1, self.cfg.eos);
+        let ctx = ngram_ctx_after(&vec![eos; n1], before, before.len(), n1);
+        self.read_ahead(&next[..next.len().min(rows)], &ctx);
     }
 
     /// Hint: `next` are the tokens the caller will prefill right after the next prefill call (one chunk, as the
     /// scheduler's prefill units). Their CPU inputs (embedding rows, n-gram rows: uncached SSD reads) are then read
-    /// while that call's last chunk runs on the GPU, and the following call uses them if it starts with exactly these
-    /// tokens after the same n-gram context (else they are dropped). Outputs are unchanged either way.
+    /// while that call's last chunk runs on the GPU, and the following call uses them if its first chunk is these tokens
+    /// after the same n-gram context. Outputs are unchanged either way.
     pub fn prefill_hint(&mut self, next: &[u32]) {
         if let Some(pf) = self.pf.as_mut() {
             pf.hint.clear();
             if next.len() > 4 && next.len() <= pf.c.rows {
                 pf.hint.extend_from_slice(next);
             }
+        }
+    }
+
+    /// Drops the inputs read ahead (16 MB a chunk) that no call has used.
+    pub fn drop_read_ahead(&mut self) {
+        if let Some(pf) = self.pf.as_mut() {
+            pf.ahead.clear();
         }
     }
 
@@ -194,40 +225,32 @@ impl Engine {
             chunks: 0,
         };
         let t0 = Instant::now();
-        let mut next: Option<ChunkInputs> = None;
         if self.ngram.ctx.is_empty() {
-            self.ngram.ctx = vec![self.cfg.eos; self.cfg.ngram - 1];
+            self.ngram.ctx = self.ngram.ctx0();
         }
-        let ctx0 = self.ngram.ctx.clone();
-        // inputs of the first chunk read ahead by the previous call (only if they are exactly this chunk's)
-        let (hint, ahead) = match self.pf.as_mut() {
-            Some(p) => (std::mem::take(&mut p.hint), p.ahead.take()),
-            None => (Vec::new(), None),
-        };
-        if let (Some(a), Some(&(c0, n))) = (ahead, chunks.first()) {
-            if a.tokens == tokens[c0..c0 + n] && a.ctx == ctx0 {
-                let ng = a.ng.map(|l| self.ngram.commit(l));
-                next = Some(ChunkInputs { emb: a.emb, ng });
-            }
-        }
-        let read_ahead = tail.is_empty() && !hint.is_empty() && READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed);
-        let cancelled = |e: &mut Engine, done: usize| {
-            // the following chunk's n-gram rows may have been looked up already: rewind the context
-            e.ngram.ctx = crate::mtp::rollback::ngram_ctx_after(&ctx0, tokens, done, e.cfg.ngram - 1);
-        };
+        let hint = self.pf.as_mut().map(|p| std::mem::take(&mut p.hint)).unwrap_or_default();
+        let mut next: Option<Reading> = None;
         for (ci, &(c0, n)) in chunks.iter().enumerate() {
             if let Some(c) = cancel {
                 if c() {
-                    cancelled(self, c0);
                     stats.step.wall_s = t0.elapsed().as_secs_f64();
                     return Ok((stats, c0));
                 }
             }
             let last = c0 + n == tokens.len();
+            let inp = match next.take() {
+                Some(r) => r,
+                None => self.chunk_inputs(&tokens[c0..c0 + n])?,
+            };
             let following = chunks.get(ci + 1).map(|&(d, m)| &tokens[d..d + m]);
-            let ahead = (following.is_none() && read_ahead).then_some(&hint[..]);
-            let (gpu_s, cpu_s) =
-                self.prefill_chunk(&tokens[c0..c0 + n], next.take(), following, ahead, last, &mut next)?;
+            let hint = if following.is_none() && tail.is_empty() { &hint[..] } else { &[] };
+            let (gpu_s, cpu_s) = self.prefill_chunk(&tokens[c0..c0 + n], inp, last, &mut |e| {
+                // B runs: the SSD is free for the next chunk's rows
+                match following {
+                    Some(f) => next = e.chunk_inputs(f).ok(),
+                    None => e.read_ahead(hint, &e.ngram.ctx0()),
+                }
+            })?;
             stats.gpu_s += gpu_s;
             stats.cpu_s += cpu_s;
             stats.chunks += 1;
@@ -242,7 +265,6 @@ impl Engine {
         for (j, &t) in tail.iter().enumerate() {
             if let Some(c) = cancel {
                 if c() {
-                    cancelled(self, done + j);
                     stats.step.wall_s = t0.elapsed().as_secs_f64();
                     return Ok((stats, done + j));
                 }
@@ -255,43 +277,16 @@ impl Engine {
         Ok((stats, tokens.len()))
     }
 
-    /// CPU inputs of a chunk: embedding rows (fp16 bits [n, H]) and, with a PLE layer, the n-gram rows (fp16 bits).
-    /// The n-gram lookup advances the n-gram context, so chunks must be prepared in order.
-    pub(super) fn chunk_inputs(&mut self, chunk: &[u32], ngram: bool) -> Result<ChunkInputs> {
-        let emb = self.read_embeddings(chunk)?;
-        let ng =
-            if ngram && self.layers.iter().any(|l| l.ple.is_some()) { Some(self.ngram_rows(chunk)?) } else { None };
-        Ok(ChunkInputs { emb, ng })
-    }
-
-    /// [`Ahead`] inputs of `chunk` following the current n-gram context (not advanced).
-    fn read_ahead(&self, chunk: &[u32]) -> Result<Ahead> {
-        let ctx = self.ngram.ctx0();
-        let emb = self.read_embeddings(chunk)?;
-        let ng =
-            if self.layers.iter().any(|l| l.ple.is_some()) { Some(self.ngram.lookup_f16(&ctx, chunk)?) } else { None };
-        Ok(Ahead { tokens: chunk.to_vec(), ctx, emb, ng })
-    }
-
-    fn ngram_rows(&mut self, chunk: &[u32]) -> Result<Vec<u16>> {
-        self.ngram.embed_batch_f16(chunk)
-    }
-
-    /// One chunk at position `self.pos`. GPU work: command buffer A (layers before the first PLE layer, which need only
-    /// the embeddings) and B (the rest, final mixer [+ lm_head of the last row when `head`]). CPU work overlapped with
-    /// the GPU: unless `inp` has them, this chunk's n-gram rows on a helper thread from the start (while the embeddings
-    /// are read and A is encoded and runs), the next chunk's inputs
-    /// (`following`, into `next_out`; or `ahead`, the next call's chunk, into `Pf::ahead`) while B runs. Returns (GPU
-    /// seconds, CPU seconds not overlapped).
-    #[allow(clippy::too_many_arguments)]
+    /// One chunk at position `self.pos` with the inputs `inp` (maybe still being read). GPU work: command buffer A
+    /// (layers before the first PLE layer, which need only the embeddings) and B (the rest, final mixer [+ lm_head of
+    /// the last row when `head`]), encoded while A runs and the n-gram rows arrive. `running` is called once B runs.
+    /// Returns (GPU seconds, seconds spent waiting for inputs).
     fn prefill_chunk(
         &mut self,
         chunk: &[u32],
-        inp: Option<ChunkInputs>,
-        following: Option<&[u32]>,
-        ahead: Option<&[u32]>,
+        inp: Reading,
         head: bool,
-        next_out: &mut Option<ChunkInputs>,
+        running: &mut dyn FnMut(&mut Engine),
     ) -> Result<(f64, f64)> {
         let s = chunk.len();
         let pos = self.pos;
@@ -305,10 +300,10 @@ impl Engine {
         let new_groups = (pos / 4, (pos + s) / 4);
         let nl = self.layers.len();
         let first_ple = self.layers.iter().position(|l| l.ple.is_some()).unwrap_or(nl);
-        let encode = |e: &Engine, lo: usize, hi: usize, fin: bool| -> Result<crate::gpu::Pending> {
+        let encode = |e: &Engine, lo: usize, hi: usize, fin: bool| -> Result<crate::gpu::Encoded> {
             let pf = e.pf.as_ref().unwrap();
             let host = Host { e, par: e.par };
-            e.gpu.submit_concurrent(|enc: &Encoder| {
+            e.gpu.encode_concurrent(|enc: &Encoder| {
                 for i in lo..hi {
                     match e.capture_slot(i) {
                         None => pf.pre.encode_layer(enc, &host, i, s, pos, new_groups, &pf.c)?,
@@ -333,88 +328,56 @@ impl Engine {
                 Ok(())
             })
         };
-        // first chunk (no inputs prepared during a previous chunk): its n-gram rows on a helper thread started once the
-        // embeddings are read (both are uncached SSD reads: A must not wait for the n-gram ones), overlapping the
-        // encoding and GPU run of command buffer A (layers before the first PLE layer, which do not read c.emb);
-        // later chunks have theirs from the previous chunk (looked up while its command buffer B ran)
-        let helper = inp.is_none() && first_ple < nl;
-        let ctx = self.ngram.ctx0();
-        let me: &Engine = self;
-        let (mut pa, ng, t_in, t_join) = std::thread::scope(|sc| -> Result<_> {
-            let ngr = &me.ngram;
-            let mut h = None;
-            let r = (|| -> Result<_> {
-                let inp = match inp {
-                    Some(i) => i,
-                    None => ChunkInputs { emb: me.read_embeddings(chunk)?, ng: None },
-                };
-                if helper {
-                    h = Some(sc.spawn(move || ngr.lookup_f16(&ctx, chunk)));
-                }
-                let c = &me.pf.as_ref().unwrap().c;
-                // SAFETY: the GPU is idle between chunks (every command buffer is waited for before returning)
-                unsafe {
-                    c.write_bus(&inp.emb);
-                    if let Some(v) = &inp.ng {
-                        c.emb.as_mut_slice::<u16>()[..v.len()].copy_from_slice(v);
-                    }
-                }
-                me.pf.as_ref().unwrap().pre.set_params(c, s, pos, new_groups);
-                let t_in = tc.elapsed().as_secs_f64();
-                // A = the layers before the first PLE layer, also when the n-gram rows are ready: the GPU starts on A
-                // while B is encoded
-                let split = first_ple;
-                let pa = if split > 0 { Some(encode(me, 0, split, false)?) } else { None };
-                Ok((pa, t_in))
-            })();
-            let tj = Instant::now();
-            let ng = h.map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram thread".into()))));
-            let t_join = tj.elapsed().as_secs_f64();
-            let (pa, t_in) = r?;
-            Ok((pa, ng, t_in, t_join))
-        })?;
-        let split = first_ple;
-        let cpu_s = t_in + t_join;
-        if let Some(ng) = ng {
-            let ng = match ng {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(p) = pa.take() {
-                        let _ = p.wait();
-                    }
-                    return Err(e);
-                }
-            };
-            let v = self.ngram.commit(ng);
-            // SAFETY: only command buffer A runs, and it does not use c.emb
-            unsafe { self.pf.as_ref().unwrap().c.emb.as_mut_slice::<u16>()[..v.len()].copy_from_slice(&v) };
+        let width = self.ngram.width();
+        let emb = inp.embeddings()?;
+        let mut wait_s = tc.elapsed().as_secs_f64();
+        {
+            let pf = self.pf.as_ref().unwrap();
+            // SAFETY: the GPU is idle between chunks (every command buffer is waited for before returning)
+            unsafe { pf.c.write_bus(&emb[..s * H]) };
+            pf.pre.set_params(&pf.c, s, pos, new_groups);
         }
-        let pb = encode(self, split, nl, true);
-        let mut prep = Ok(());
-        if pb.is_ok() {
-            if let Some(f) = following {
-                match self.chunk_inputs(f, true) {
-                    Ok(i) => *next_out = Some(i),
-                    Err(e) => prep = Err(e),
+        // A also when the n-gram rows are ready: the GPU starts on A while B is encoded
+        let pa = if first_ple > 0 { Some(encode(self, 0, first_ple, false)?.commit()) } else { None };
+        let pb = encode(self, first_ple, nl, true);
+        let tn = Instant::now();
+        let ng = inp.ngram();
+        wait_s += tn.elapsed().as_secs_f64();
+        let pb = match ng {
+            Ok(ng) => {
+                if let Some(v) = ng {
+                    // SAFETY: only command buffer A runs, and it does not use c.emb (B is not committed yet)
+                    let out = unsafe { self.pf.as_ref().unwrap().c.emb.as_mut_slice::<u16>() };
+                    out[..s * width].copy_from_slice(&v[..s * width]);
                 }
-            } else if let Some(f) = ahead {
-                // the next call's chunk (a hint): a failed read is dropped, that call reads its inputs itself
-                self.pf.as_mut().unwrap().ahead = self.read_ahead(f).ok();
+                pb.map(|b| b.commit())
             }
+            Err(e) => {
+                if let Some(p) = pa {
+                    let _ = p.wait();
+                }
+                return Err(e);
+            }
+        };
+        drop(inp);
+        let ctx = self.ngram.ctx0();
+        self.ngram.count(&ctx, chunk);
+        self.ngram.ctx = ngram_ctx_after(&ctx, chunk, s, self.cfg.ngram - 1);
+        if pb.is_ok() {
+            running(self);
         }
         // wait for both command buffers before reporting an error (e.g. out of memory): the next command must not
         // touch buffers the GPU still uses
         let ga = pa.map(|p| p.wait()).transpose();
         let gb = pb.and_then(|p| p.wait());
         let (ga, gb) = (ga?.map(|t| t.seconds).unwrap_or(0.0), gb?.seconds);
-        prep?;
         self.pos += s;
         self.par ^= 1;
         let c = &self.pf.as_ref().unwrap().c;
         if c.idx_stride > 0 {
             crate::stats::experts(&c.idx.to_vec::<i32>(), nl, c.idx_stride / 4, s);
         }
-        Ok((ga + gb, cpu_s))
+        Ok((ga + gb, wait_s))
     }
 }
 
