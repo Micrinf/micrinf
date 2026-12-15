@@ -183,6 +183,66 @@ pub static PF_ATTN: PfSpec = PfSpec {
     launch: "grid (ceil(S/BQ)*WM*WN*32, NH, 1) tg (WM*WN*32, 1, 1); prm = [S, off + S, off, mask row stride]",
 };
 
+/// The cache's keys and values of a short prefix as contiguous fp16 rows, and the causal attention that reads them
+/// (kPfAttnTile).
+pub static PF_KV_COPY: PfSpec = PfSpec {
+    name: "pf_kv_copy",
+    inputs: &[("kc", F16), ("vc", F16), ("prm", I32), ("pt", I32)],
+    outputs: &[("o", F16)],
+    tparams: &["NKV", "D", "CAP", "ROWS", "KQ", "LP"],
+    body: own::kPfKvCopy,
+    constant: &["prm"],
+    launch: "grid (D / 8, rows rounded up to 128, 2 NKV) tg (D / 8, 1, 1); prm = [S, off + S]",
+};
+pub static PF_ATTN_TILE: PfSpec = PfSpec {
+    name: "pf_attn_tile",
+    inputs: &[("q", F16), ("kv", F16), ("qg", F16), ("prm", I32), ("sc", F32)],
+    outputs: &[("og", F16)],
+    tparams: &["NH", "NKV", "D", "ROWS"],
+    body: own::kPfAttnTile,
+    constant: &["prm", "sc"],
+    launch: "grid (ceil(S / 64) * 256, NH, 1) tg (256, 1, 1); prm = [S, off + S, off]",
+};
+
+/// The sparse attention of 4 tokens at a time over the union of their groups (kPfAttnGroups), and what it reads.
+pub static PF_UNION: PfSpec = PfSpec {
+    name: "pf_union",
+    inputs: &[("rsel", I32), ("prm", I32)],
+    outputs: &[("un", U32), ("cnt", I32)],
+    tparams: &["KG", "STRIDE"],
+    body: own::kPfUnion,
+    constant: &["prm"],
+    launch: "grid (ceil(S / 4) * 512, 1, 1) tg (512, 1, 1); prm = [S, off + S, off]",
+};
+pub static PF_QUERY_ROWS: PfSpec = PfSpec {
+    name: "pf_query_rows",
+    inputs: &[("q", F16), ("prm", I32)],
+    outputs: &[("o", F16)],
+    tparams: &["NH", "NKV", "D"],
+    body: own::kPfQueryRows,
+    constant: &["prm"],
+    launch: "grid (D / 4, NH, S) tg (D / 4, NH, 1); prm = [S]",
+};
+pub static PF_ATTN_GROUPS: PfSpec = PfSpec {
+    name: "pf_attn_groups",
+    inputs: &[
+        ("qr", F16),
+        ("kc", F16),
+        ("vc", F16),
+        ("qg", F16),
+        ("un", U32),
+        ("cnt", I32),
+        ("prm", I32),
+        ("sc", F32),
+        ("pt", I32),
+    ],
+    outputs: &[("og", F16)],
+    tparams: &["NH", "NKV", "D", "CAP", "STRIDE", "KQ", "LP"],
+    body: own::kPfAttnGroups,
+    constant: &["prm", "sc"],
+    launch: "grid (ceil(S / 4) * 256, NKV, 1) tg (256, 1, 1); prm = [S, off + S, off]",
+};
+
 pub static PF_IDX_Q: PfSpec = PfSpec {
     name: "pf_idx_q",
     inputs: &[("qk", F16), ("qw", F16), ("prm", I32), ("rb", F32)],
@@ -363,6 +423,28 @@ pub static PF_ROW_COPY: PfSpec = PfSpec {
     body: own::kPfRowCopy,
     constant: &["prm"],
     launch: "grid (N, 1, 1) tg (256, 1, 1)",
+};
+
+/// The dense products of large chunks (kPfMm).
+pub static PF_MM: PfSpec = PfSpec {
+    name: "pf_mm",
+    inputs: &[("x", F16), ("w", F16)],
+    outputs: &[("y", F16)],
+    tparams: &["K", "N"],
+    body: own::kPfMm,
+    constant: &[],
+    launch: "grid (N, ceil(M / 64), 1) tg (128, 1, 1)",
+};
+/// The two products of a hyper-connection with what follows them, on kPfMm's tiles.
+pub static PF_MM_DOWN: PfSpec = PfSpec { name: "pf_mm_down", body: own::kPfMmDown, ..PF_MM };
+pub static PF_MM_MIX: PfSpec = PfSpec {
+    name: "pf_mm_mix",
+    inputs: &[("x", F16), ("w", F16), ("hn", F16), ("bi", F16)],
+    outputs: &[("y", F16), ("inj", F16)],
+    tparams: &["K", "INJ"],
+    body: own::kPfMmMix,
+    constant: &[],
+    launch: "grid (2048, ceil(M / 32), 1) tg (128, 1, 1)",
 };
 
 pub static PF_THIN_GEMM: PfSpec = PfSpec {

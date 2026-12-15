@@ -25,6 +25,16 @@
 //! | `kPfMoeTiles` | the host-side pair sort of `routed_prefill_banks` (GPU, worst-case tile list) |
 //! | `kPfMoeHad`, `kGroupedNax2`, `kPfMoeAct`, `kPfMoeCombine` | routed experts: H(x * sin) per token (gathered per tile inside kGroupedNax2), gate_up, swiglu + H(. * sdn), down, weighted sum + FP16 expert + shared expert + inject (kGroupedNax2 applies the row scale after the MMA, so it is not bit-identical to a dequantize-then-matmul reference) |
 //!
+//! Chunks of 256 rows or more replace some of these:
+//!
+//! | kernel | instead of |
+//! |---|---|
+//! | `kPfMm` | `kPfF16Gemm` (same bits): one matmul2d tile per simdgroup, operands read straight from device memory |
+//! | `kPfMmDown`, `kPfMmMix` | a hyper-connection's two products with `kPfHyperAct` / `kPfHyperMix` (same bits) |
+//! | `kPfKvCopy` + `kPfAttnTile` | `kPfAttn` (same sums in another order: not bit-exact) |
+//! | `kPfUnion`, `kPfQueryRows`, `kPfAttnGroups` | `kLcPfGatherAttn`: 4 tokens at a time over the union of their groups, each token seeing its own (other order of the sums) |
+//! | `kPfRowsInt8` + `kGroupedNax2` in INT8 | `kGroupedNax2` for part codecs of at most 5 bits (int8.rs; rounds to INT8) |
+//!
 //! # One chunk (S rows at positions off .. off + S), per layer
 //!
 //! ```text
@@ -53,6 +63,7 @@
 //! expert, assigns rows expert by expert and writes the tiles into a worst-case list (ceil(8 S / 64) + 256 tiles);
 //! kGroupedNax2 runs on that fixed grid and threadgroups of empty tiles return at once. Rows are independent in the
 //! GEMM, so the order of the rows inside an expert (atomics) does not change any output.
+pub mod int8;
 pub mod kernels;
 
 use std::collections::HashMap;
@@ -442,15 +453,33 @@ pub struct Prefill {
     gemm: GemmCfg,
     /// part codecs of the store, each with its own kGroupedNax2 instance
     fmts: Vec<i64>,
+    /// those whose large tiles run in INT8
+    int8: int8::Int8,
     /// fp16 scratch of the trellis projections ([`Prefill::enable_c8`])
     c8: Option<Buffer>,
     /// which trellis projections run natively (kPfC8Rot + kC8Nax) instead of kC8Deq + an fp16 GEMM
     c8_route: C8Route,
+    /// chunks from [`LARGE`] rows on use the kernels made for them (false, for the tests: those of smaller chunks)
+    pub large: bool,
+}
+
+/// Rows of a large chunk: its dense products run on kPfMm and its attention on kPfAttnTile / kPfAttnGroups, which touch
+/// whole tiles of up to 64 rows, and its experts of few bits in INT8 (int8.rs)
+const LARGE: usize = 256;
+/// Rows from which every trellis projection is dequantized first (measured at 2,048 only)
+const DEQ_ROWS: usize = 2048;
+/// Positions up to which every token attends to every earlier one (the sparse selection starts beyond KG groups of 4)
+const DENSE: usize = 4 * KG;
+/// Groups 4 tokens can attend to together: KG selected and one unfinished each, rounded up to the tile's 8
+const UNION: usize = (4 * (KG + 1)).next_multiple_of(8);
+const fn mm_fits(k: usize, n: usize) -> bool {
+    k.is_multiple_of(64) && n.is_multiple_of(128)
 }
 
 /// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as kC8Deq + an fp16 GEMM,
-/// `nax` every one that fits kC8Nax natively, `auto` (default) natively when it fits and rotating the chunk's rows
-/// costs less than dequantizing the weights (rows x rotations < N; the GEMMs take about the same time).
+/// `nax` every one that fits kC8Nax natively, `auto` (default) natively when it fits, rotating the chunk's rows costs
+/// less than dequantizing the weights (rows x rotations < N) and the chunk has fewer than DEQ_ROWS rows (from there on
+/// kPfMm's product of the dequantized weights is faster).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum C8Route {
     Deq,
@@ -529,6 +558,9 @@ impl Prefill {
         let gemm = GemmCfg::pick(H, H);
         let mut insts: Vec<PfInstance> = Q8_SHAPES.iter().map(|&(k, n)| gemm.instance(k, n)).collect();
         insts.extend(F16_SHAPES.iter().map(|&(k, n)| gemm.instance_f16(k, n)));
+        insts.extend(
+            F16_SHAPES.iter().filter(|&&(k, n)| mm_fits(k, n)).map(|&(k, n)| PF_MM.instance(&[k as i64, n as i64])),
+        );
         for &(k, n) in F16_SHAPES.iter().chain(THIN_SHAPES.iter()) {
             for (sn, ks) in [(1, 4), (2, 2)] {
                 insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
@@ -546,6 +578,8 @@ impl Prefill {
         insts.push(PF_LC_SCORE_NAX.instance(&[LPG()]));
         insts.push(PF_LC_SELECT_LIST.instance(&[KG as i64, 16, MAXG as i64, 1]));
         insts.push(PF_LC_GATHER_ATTN.instance(&Self::gather_targs(kq)));
+        insts.push(PF_UNION.instance(&[KG as i64, UNION as i64]));
+        insts.push(PF_QUERY_ROWS.instance(&[NH as i64, NKV as i64, HD as i64]));
         // glue
         let (h, ns) = (H as i64, NS as i64);
         insts.push(PF_HYPER_ACT.instance(&[HL as i64, ns]));
@@ -557,6 +591,8 @@ impl Prefill {
         insts.push(PF_ROUTER.instance(&[E as i64, TOPK as i64]));
         insts.push(PF_MOE_TILES.instance(&[TOPK as i64, max_tiles(rows) as i64, TILE_ROWS as i64]));
         let fmts: Vec<i64> = codecs.iter().map(|&c| crate::store::codec_index(c) as i64).collect();
+        let int8 = int8::Int8::new(codecs);
+        insts.extend(int8.instances());
         for &f in &fmts {
             insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS, f)));
             insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(I, H, TILE_ROWS, f)));
@@ -590,18 +626,23 @@ impl Prefill {
             pipes: names.into_iter().zip(pipes).collect(),
             gemm,
             fmts,
+            int8,
             c8: None,
             c8_route: C8Route::Deq,
+            large: true,
         })
     }
 
     /// The kernels compiled for a KV capacity (`CAP` template argument): attention prep and causal attention.
-    fn cap_instances(cap: usize, kv: KvCache) -> [PfInstance; 2] {
+    fn cap_instances(cap: usize, kv: KvCache) -> [PfInstance; 5] {
         let (c, kq) = (cap as i64, kv.kq() as i64);
         let [bq, bk, wm, wn] = ATT_TILE;
         [
             PF_ATTN_PREP.instance(&[NH as i64, NKV as i64, HD as i64, RD as i64, c, ID as i64, IH as i64, kq, LPG()]),
             PF_ATTN.instance(&[NH as i64, NKV as i64, HD as i64, c, bq, bk, wm, wn, 1, 0, kq, LPG()]),
+            PF_KV_COPY.instance(&[NKV as i64, HD as i64, c, DENSE as i64, kq, LPG()]),
+            PF_ATTN_TILE.instance(&[NH as i64, NKV as i64, HD as i64, DENSE as i64]),
+            PF_ATTN_GROUPS.instance(&[NH as i64, NKV as i64, HD as i64, c, UNION as i64, kq, LPG()]),
         ]
     }
 
@@ -663,8 +704,11 @@ impl Prefill {
         // the codecs' tiles side by side: an instance's threadgroups return at once on another codec's tile
         let codecs = b.codecs[!gate as usize];
         for &f in self.fmts.iter().filter(|&&f| codecs >> f & 1 == 1) {
-            let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts, f));
-            enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])?;
+            let grid = [(r / 128) * 256, nt, 1];
+            if self.grouped_int8(enc, gate, f, s, &args, grid)? {
+                continue;
+            }
+            enc.dispatch(self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts, f)), &args, grid, [256, 1, 1])?;
         }
         if col_min() > 1 {
             // the experts with fewer than col_min() rows: column tiles on the ALU beside the NAX tiles
@@ -713,6 +757,9 @@ impl Prefill {
                 }
             }
             insts.push(self.gemm.instance_f16(k, n));
+            if mm_fits(k, n) {
+                insts.push(PF_MM.instance(&[k as i64, n as i64]));
+            }
             for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
                 if c8_nax_fits(k, n, n0) {
                     // a pair rotates once (shared signs, x' row stride K) or per tensor (stride 2 K)
@@ -728,6 +775,8 @@ impl Prefill {
                 insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
             }
         }
+        insts.push(PF_MM_DOWN.instance(&[HC as i64, HL as i64]));
+        insts.extend([0, 1].map(|inj| PF_MM_MIX.instance(&[HL as i64, inj])));
         let mut seen = std::collections::HashSet::new();
         insts.retain(|i| !self.pipes.contains_key(&i.host_name) && seen.insert(i.host_name.clone()));
         let pipes = build(gpu, &insts)?;
@@ -737,6 +786,11 @@ impl Prefill {
         self.c8 = Some(gpu.buffer(max)?);
         self.c8_route = C8Route::from_env();
         Ok(())
+    }
+
+    /// Whether a chunk of `s` rows uses the large chunks' kernels.
+    fn is_large(&self, s: usize) -> bool {
+        self.large && s >= LARGE && s.next_multiple_of(64) <= self.rows
     }
 
     /// y = x W^T of a trellis projection (route [`C8Route`]): natively x' of the rows (kPfC8Rot into the scratch)
@@ -755,7 +809,7 @@ impl Prefill {
             && match self.c8_route {
                 C8Route::Deq => false,
                 C8Route::Nax => true,
-                C8Route::Auto => s * nt < w.n,
+                C8Route::Auto => s * nt < w.n && !(self.is_large(s) && s >= DEQ_ROWS),
             };
         if native {
             // x' of the rows (once, or per tensor of a pair) into the scratch, then one NAX GEMM per tensor
@@ -789,6 +843,14 @@ impl Prefill {
             let t = 32 * sn * ks;
             return enc.dispatch(p, &[x, ws, prm_m, y], [tiles * t, 1, 1], [t, 1, 1]);
         }
+        if self.is_large(s) && mm_fits(w.k, w.n) {
+            return enc.dispatch(
+                self.pipe(&PF_MM, &[w.k as i64, w.n as i64]),
+                &[x, ws, y],
+                [w.n, s.div_ceil(64), 1],
+                [128, 1, 1],
+            );
+        }
         let p = self.pipe(&PF_F16_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
         f16_gemm(enc, p, self.gemm, s, w.n, x, ws, prm_m, y)
     }
@@ -819,6 +881,14 @@ impl Prefill {
             return self.linear_f16_thin(enc, s, prm(c, slot::S), x, w, y);
         }
         assert!(F16_SHAPES.contains(&(w.k, w.n)), "no fp16 GEMM for {}x{}", w.k, w.n);
+        if self.is_large(s) && mm_fits(w.k, w.n) {
+            return enc.dispatch(
+                self.pipe(&PF_MM, &[w.k as i64, w.n as i64]),
+                &[x, w.w, y],
+                [w.n, s.div_ceil(64), 1],
+                [128, 1, 1],
+            );
+        }
         let p = self.pipe(&PF_F16_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
         f16_gemm(enc, p, self.gemm, s, w.n, x, w.w, prm(c, slot::S), y)
     }
@@ -901,6 +971,29 @@ impl Prefill {
         if !normed {
             self.rms(enc, s * NS, a(&c.hx), h.norm, a(&c.hn))?;
             enc.barrier();
+        }
+        if let (Some(scratch), Some(dn), Some(un), true) = (&self.c8, h.down.c8, h.up.c8, self.is_large(s)) {
+            // both projections with the steps after them in one pass each
+            let deq = |w: QW, n0: usize| {
+                let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64, w.bits as i64]);
+                enc.dispatch(p, &[w.w[0], w.w[1], w.w[2], a(scratch)], [w.n * 256, 1, 1], [256, 1, 1])
+            };
+            enc.barrier();
+            deq(h.down, dn)?;
+            if let Some(inj) = h.inject {
+                self.linear_f16(enc, c, s, a(&c.hn), inj, a(&c.bi))?;
+            }
+            enc.barrier();
+            let p = self.pipe(&PF_MM_DOWN, &[HC as i64, HL as i64]);
+            enc.dispatch(p, &[a(&c.hn), a(scratch), a(&c.wa)], [HL, s.div_ceil(64), 1], [128, 1, 1])?;
+            enc.barrier();
+            deq(h.up, un)?;
+            enc.barrier();
+            let p = self.pipe(&PF_MM_MIX, &[HL as i64, h.inject.is_some() as i64]);
+            let args = [a(&c.wa), a(scratch), a(&c.hn), a(&c.bi), out, a(&c.inj)];
+            enc.dispatch(p, &args, [H, s.div_ceil(32), 1], [128, 1, 1])?;
+            enc.barrier();
+            return Ok(());
         }
         self.linear_q8(enc, c, s, a(&c.hn), h.down, a(&c.dn))?;
         if let Some(inj) = h.inject {
@@ -1002,6 +1095,7 @@ impl Prefill {
         let args = [ix, a(b.emap), prm(c, slot::S), a(&c.tiles), a(&c.tok), a(&c.pw), a(&c.src), a(&c.cnt)];
         enc.dispatch(pt, &args, [1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
+        self.int8_rows(enc, true, a(&c.xs), s)?;
         let nr = s * TOPK;
         self.grouped(enc, H, 2 * I, a(&c.xs), b, true, a(&c.tiles), a(&c.tok), s, a(&c.gu))?;
         // shared expert (and FP16 expert) down projection alongside the gate_up GEMM (fills its tail; measured
@@ -1018,6 +1112,7 @@ impl Prefill {
             [128, 1, 1],
         )?;
         enc.barrier();
+        self.int8_rows(enc, false, a(&c.hh), s)?;
         self.grouped(enc, I, H, a(&c.hh), b, false, a(&c.tiles), a(&c.tok), s, a(&c.ye))?;
         enc.barrier();
         let sp = m.special.is_some() as i64;
@@ -1114,6 +1209,71 @@ impl Prefill {
         self.linear_q8(enc, c, s, a(&c.hout), l.out, a(&c.y))
     }
 
+    /// Attention of rows 0..s to their selected groups c.rsel and their own unfinished group: c.qa, the cache (`kc`,
+    /// `vc`, `pt`), the gate in c.qg -> c.og.
+    pub fn sparse_attention(&self, enc: &dyn Enc, [kc, vc, pt]: [Arg; 3], s: usize, c: &ChunkBuffers) -> Result<()> {
+        let (nh, nkv, hd, cap, kq) = (NH as i64, NKV as i64, HD as i64, self.cap as i64, self.kv.kq() as i64);
+        let blocks = s.div_ceil(4);
+        let (counts, rows) = (blocks * UNION * 4, (blocks * (UNION + 1) * 4).next_multiple_of(256));
+        // (whole blocks of 4 rows are read)
+        if let Some(buf) = self.c8.as_ref().filter(|b| self.is_large(s) && rows + blocks * 4 * NH * HD * 2 <= b.len()) {
+            // the projections' scratch is free until the output projection: the blocks' groups, their number, the query
+            // rows by KV head
+            let (un, cnt, qr) = (a(buf), Arg { buf, offset: counts }, Arg { buf, offset: rows });
+            let prm = prm(c, slot::ATT);
+            enc.dispatch(
+                self.pipe(&PF_UNION, &[KG as i64, UNION as i64]),
+                &[a(&c.rsel), prm, un, cnt],
+                [blocks * 512, 1, 1],
+                [512, 1, 1],
+            )?;
+            enc.dispatch(
+                self.pipe(&PF_QUERY_ROWS, &[nh, nkv, hd]),
+                &[a(&c.qa), prm, qr],
+                [HD / 4, NH, s],
+                [HD / 4, NH, 1],
+            )?;
+            enc.barrier();
+            let p = self.pipe(&PF_ATTN_GROUPS, &[nh, nkv, hd, cap, UNION as i64, kq, LPG()]);
+            let args = [qr, kc, vc, a(&c.qg), un, cnt, prm, Arg { buf: &c.fprm, offset: 6 * 4 }, pt, a(&c.og)];
+            return enc.dispatch(p, &args, [blocks * 256, NKV, 1], [256, 1, 1]);
+        }
+        let nsg = crate::longctx::GATHER_NSG;
+        let p = self.pipe(&PF_LC_GATHER_ATTN, &Self::gather_targs(kq));
+        let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.rsel), a(&c.lp), pt, a(&c.og)];
+        enc.dispatch(p, &args, [s * nsg * 32, NKV, 1], [nsg * 32, 1, 1])
+    }
+
+    /// Causal attention of rows 0..s (positions t - s .. t) to every earlier position: c.qa, the cache (`kc`, `vc`,
+    /// `pt`), the gate in c.qg -> c.og.
+    pub fn dense_attention(
+        &self,
+        enc: &dyn Enc,
+        [kc, vc, pt]: [Arg; 3],
+        s: usize,
+        t: usize,
+        c: &ChunkBuffers,
+    ) -> Result<()> {
+        let (nh, nkv, hd, cap, kq) = (NH as i64, NKV as i64, HD as i64, self.cap as i64, self.kv.kq() as i64);
+        let scale = Arg { buf: &c.fprm, offset: 6 * 4 };
+        if let Some(kv) = self.c8.as_ref().filter(|b| self.is_large(s) && t <= DENSE && b.len() >= 4 * NKV * DENSE * HD)
+        {
+            // (the projections' scratch is free until the output projection)
+            let p = self.pipe(&PF_KV_COPY, &[nkv, hd, cap, DENSE as i64, kq, LPG()]);
+            let grid = [HD / 8, t.next_multiple_of(128), 2 * NKV];
+            enc.dispatch(p, &[kc, vc, prm(c, slot::ATT), pt, a(kv)], grid, [HD / 8, 1, 1])?;
+            enc.barrier();
+            let p = self.pipe(&PF_ATTN_TILE, &[nh, nkv, hd, DENSE as i64]);
+            let args = [a(&c.qa), a(kv), a(&c.qg), prm(c, slot::ATT), scale, a(&c.og)];
+            return enc.dispatch(p, &args, [s.div_ceil(64) * 256, NH, 1], [256, 1, 1]);
+        }
+        let [bq, bk, wm, wn] = ATT_TILE;
+        let p = self.pipe(&PF_ATTN, &[nh, nkv, hd, cap, bq, bk, wm, wn, 1, 0, kq, LPG()]);
+        let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.mask), prm(c, slot::ATT), scale, pt, a(&c.og)];
+        let tg = (wm * wn) as usize * 32;
+        enc.dispatch(p, &args, [s.div_ceil(bq as usize) * tg, NH, 1], [tg, 1, 1])
+    }
+
     /// Full-attention mixer of rows 0..s at positions off..off+s: c.m -> c.y (caches appended). `new_groups` = (g0, g1):
     /// indexer group keys completed since the last call (computed every chunk, so the decode steps that follow find
     /// all of them). QSA when (off + s) / 4 > 512: per-row gather attention.
@@ -1162,19 +1322,8 @@ impl Prefill {
             )?;
             enc.barrier();
         }
-        let [bq, bk, wm, wn] = ATT_TILE;
-        let att = |causal: i64, masked: i64| {
-            self.pipe(&PF_ATTN, &[nh, nkv, hd, cap, bq, bk, wm, wn, causal, masked, kq, LPG()])
-        };
-        let att_grid = [s.div_ceil(bq as usize) * (wm * wn) as usize * 32, NH, 1];
-        let att_tg = [(wm * wn) as usize * 32, 1, 1];
         if !qsa {
-            enc.dispatch(
-                att(1, 0),
-                &[a(&c.qa), l.kc, l.vc, a(&c.qg), a(&c.mask), prm(c, slot::ATT), fp(6), l.pt, a(&c.og)],
-                att_grid,
-                att_tg,
-            )?;
+            self.dense_attention(enc, [l.kc, l.vc, l.pt], s, t, c)?;
         } else {
             let ng = t / 4;
             let lp = a(&c.lp);
@@ -1189,14 +1338,7 @@ impl Prefill {
             let psl = self.pipe(&PF_LC_SELECT_LIST, &[KG as i64, 16, MAXG as i64, 1]);
             enc.dispatch(psl, &[a(&c.lsc), lp, a(&c.words), a(&c.rsel)], [s * 1024, 1, 1], [1024, 1, 1])?;
             enc.barrier();
-            let nsg = crate::longctx::GATHER_NSG;
-            let pga = self.pipe(&PF_LC_GATHER_ATTN, &Self::gather_targs(kq));
-            enc.dispatch(
-                pga,
-                &[a(&c.qa), l.kc, l.vc, a(&c.qg), a(&c.rsel), lp, l.pt, a(&c.og)],
-                [s * nsg * 32, NKV, 1],
-                [nsg * 32, 1, 1],
-            )?;
+            self.sparse_attention(enc, [l.kc, l.vc, l.pt], s, c)?;
         }
         enc.barrier();
         self.linear_q8(enc, c, s, a(&c.og), l.o, a(&c.y))

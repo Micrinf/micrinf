@@ -25,6 +25,7 @@ use micrinf_engine_metal::{
     gpu::{Arg, Buffer, Gpu, Pipeline},
     npy::{f16_to_f32, f32_to_f16},
     prefill::{
+        int8::{self, PF_GROUPED_INT8, PF_ROWS_INT8},
         kernels::{build_for as pf_build_for, PF_COL_A, PF_COL_B, PF_GROUPED_NAX2, PF_MOE_TILES},
         max_tiles, TILE_ROWS,
     },
@@ -316,6 +317,48 @@ fn nax_pipes(gpu: &Gpu, codecs: &[Codec]) -> [Vec<Pipeline>; 2] {
         let insts: Vec<_> = codecs.iter().map(|&c| PF_GROUPED_NAX2.instance(&t(codec_index(c) as i64))).collect();
         pf_build_for(gpu, &insts, codecs).unwrap()
     })
+}
+
+/// The tiles of the codecs that the prefill runs in INT8 (int8.rs), on the one-hot rows `x` [n][K]: every weight within half a step of 1 / 126
+/// of its codebook's largest value from the fp16 tile's `y`. `rows`: the tile rows' (codec, row scales).
+#[allow(clippy::too_many_arguments)]
+fn check_int8(
+    gpu: &Gpu,
+    codecs: &[Codec],
+    bk: &LayerBank,
+    gate: bool,
+    x: &Buffer,
+    tl: [&Buffer; 2],
+    y: &[u16],
+    rows: &[(Codec, &[f32])],
+    nt: usize,
+) {
+    if !micrinf_engine_metal::store::a1_experts() {
+        return; // (the prefill's tiles are the same in both decode orders: once is enough)
+    }
+    let (c, r) = if gate { (H, 2 * I) } else { (I, H) };
+    let coarse: Vec<Codec> = codecs.iter().copied().filter(|&c| int8::fits(c)).collect();
+    let mut insts: Vec<_> = coarse.iter().map(|&c| PF_GROUPED_INT8.instance(&int8::targs(gate, c))).collect();
+    insts.push(PF_ROWS_INT8.instance(&[c as i64]));
+    let pipes = pf_build_for(gpu, &insts, codecs).unwrap();
+    let n = x.len() / (2 * c);
+    let (q, ts, out) = (gpu.buffer(n * c).unwrap(), gpu.buffer(n * 4).unwrap(), gpu.buffer(y.len() * 2).unwrap());
+    let grid = [c / 8, n, 1];
+    gpu.run(|e| e.dispatch(pipes.last().unwrap(), &[x, &q, &ts].map(Arg::from), grid, [c / 8, 1, 1])).unwrap();
+    let tail = [tl[0], tl[1], &ts, &out].map(Arg::from);
+    let args = [&[Arg::from(&q)], &bank_args(bk, gate)[..], &tail].concat();
+    pipes[..coarse.len()].iter().for_each(|p| run(gpu, p, &args, [(r / 128) * 256, nt, 1]));
+    let out = out.to_vec::<u16>();
+    for (t, (codec, scale)) in rows.iter().enumerate().filter(|(_, r)| int8::fits(r.0)) {
+        let step = int8::peak(*codec) / 126.;
+        for j in 0..r {
+            let (a, b) = (f16_to_f32(out[t * r + j]), f16_to_f32(y[t * r + j]));
+            assert!(
+                (a - b).abs() <= 0.51 * step * M * scale[j].abs() + 2e-3 * b.abs() + 1e-6,
+                "row {t} value {j}: {a} {b}"
+            );
+        }
+    }
 }
 
 fn run(gpu: &Gpu, p: &Pipeline, args: &[Arg], grid: [usize; 3]) {
@@ -641,6 +684,15 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
         let badc = (0..rows * 2 * I).filter(|&e| !same(gucv[e], guv[e])).count();
         assert_eq!(badc, 0, "{name}: kPfColA (FAST {f}) vs kGroupedNax2 gate_up one-hot mismatches");
     }
+    let of = |r: usize| experts.iter().find(|e| e.e as i32 == idx[pw_v[r] as usize]).unwrap();
+    let mut codecs: Vec<Codec> = Vec::new();
+    for c in experts.iter().flat_map(|e| [e.parts.0, e.parts.1]) {
+        if !codecs.contains(&c) {
+            codecs.push(c);
+        }
+    }
+    let parts: Vec<_> = (0..rows).map(|r| (of(r).parts.0, &of(r).gu.scale[..])).collect();
+    check_int8(gpu, &codecs, bk, true, &xb, [&tiles, &tok], &guv, &parts, k.nt);
     let mut hh = vec![0u16; k.rows * I];
     let mut bad = 0;
     for r in 0..rows {
@@ -659,6 +711,8 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
         [&[Arg::from(&hb)], &bank_args(bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]].concat();
     k.nax[1].iter().for_each(|p| run(gpu, p, &args, [(H / 128) * 256, k.nt, 1]));
     let yv = ye.to_vec::<u16>();
+    let parts: Vec<_> = (0..rows).map(|r| (of(r).parts.1, &of(r).dn.scale[..])).collect();
+    check_int8(gpu, &codecs, bk, false, &hb, [&tiles, &tok], &yv, &parts, k.nt);
     let yc = gpu.buffer(k.rows * H * 2).unwrap();
     let argc =
         [&[Arg::from(&hb)], &bank_args(bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&yc)]].concat();

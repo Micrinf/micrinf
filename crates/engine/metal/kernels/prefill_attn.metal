@@ -510,3 +510,347 @@
     kg[size_t(kv_grp<LP>(pt, g)) * ID + d] = o;
   }
 
+// ===== kPfKvCopy
+  // The cache's first prm[1] keys and values as contiguous fp16 rows for kPfAttnTile: o [2 (K, V)][NKV][R][D], R =
+  // ROWS; rows from prm[1] up to the next multiple of 128 are 0. The values are those the attention kernels read (INT8
+  // rows dequantized, pages resolved). Grid (D / 8, rows rounded up to 128, 2 NKV), threadgroup (D / 8, 1, 1).
+  const uint3 g = thread_position_in_grid;
+  const int kv = g.z % NKV, which = g.z / NKV, d = g.x * 8;
+  device half4* out = (device half4*)(o + ((size_t(which) * NKV + kv) * ROWS + g.y) * D + d);
+  half v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (int(g.y) < prm[1]) {
+    const size_t row = size_t(kv) * CAP + kv_row<LP>(pt, int(g.y));
+    if constexpr (KQ != 0) {
+      q4_kv8_get8<D, KQ>((const device char*)(which ? vc : kc) + row * q4_kv_row<D, KQ>(), d, v);
+    } else {
+      const device half* r = (which ? vc : kc) + row * D + d;
+      for (int i = 0; i < 8; ++i) v[i] = r[i];
+    }
+  }
+  out[0] = half4(v[0], v[1], v[2], v[3]);
+  out[1] = half4(v[4], v[5], v[6], v[7]);
+
+// ===== kPfAttnTile
+  // Causal prefill attention + output gate, the result of kPfAttn up to rounding (other order of the sums; fp16
+  // weights). A threadgroup takes 64 tokens of one head; per step of 128 keys its 8 simdgroups compute 32 tokens x 32
+  // keys of scores each, take the running maximum and write the weights to threadgroup memory, then accumulate 32
+  // channels of all 64 rows each. Keys and values: kPfKvCopy, read by the matrix units straight from device memory
+  // (kPfAttn builds each tile in registers for 16 rows; 2,048 x 2,048 on the M5: 1.7 against 5.4 T products/s). q half
+  // [S, NH, D] and qg with rows up to the next multiple of 64. prm = [S, T, off], sc = [scale]. Grid (ceil(S / 64) *
+  // 256, NH, 1), threadgroup (256, 1, 1).
+  using E2 = metal::dextents<int32_t, 2>;
+  using S2 = metal::array<int32_t, 2>;
+  using TH = metal::tensor<device half, E2, metal::tensor_inline>;
+  using TT = metal::tensor<threadgroup half, E2, metal::tensor_inline>;
+  static_assert(D == 256, "8 simdgroups x 32 channels");
+  const int S = prm[0], T = prm[1], off = prm[2];
+  const int t0 = int(threadgroup_position_in_grid.x) * 64, head = threadgroup_position_in_grid.y;
+  const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+  const int rb = sg & 1, kb = sg >> 1;
+  const int kvh = head / (NH / NKV);
+  // element i of a matmul2d operand or result of 32 columns: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >>
+  // 3) & 1) + fc + (i & 3)
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  threadgroup half P[64 * 128];
+  threadgroup float part[64 * 4];
+  threadgroup float fac[64];
+  constexpr auto ds = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto dv = mpp::tensor_ops::matmul2d_descriptor(
+      64, 32, 64, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<ds, metal::execution_simdgroup> os;
+  mpp::tensor_ops::matmul2d<dv, metal::execution_simdgroup> ov;
+  device half* K = (device half*)kv + size_t(kvh) * ROWS * D;
+  device half* V = K + size_t(NKV) * ROWS * D;
+  TH q_((device half*)q + (size_t(t0) * NH + head) * D, E2(D, 64), S2{1, NH * D});
+  TT p_(P, E2(128, 64), S2{1, 128});
+  TH v0(V, E2(D, 128), S2{1, D});
+  using PS = decltype(p_.template slice<64, 64>(0, 0));
+  using VS = decltype(v0.template slice<32, 64>(0, 0));
+  auto o = ov.template get_destination_cooperative_tensor<PS, VS, float>();
+  for (ushort i = 0; i < 64; i++) o[i] = 0.0f;
+  const float scale2 = sc[0] * 1.44269504089f;
+  float top[4], sum[4];
+  for (int r = 0; r < 4; r++) {
+    top[r] = -3e38f;
+    sum[r] = 0.0f;
+  }
+  const int last = min(T, off + t0 + 64);                  // keys past the last row's position are never seen
+  for (int k0 = 0; k0 < last; k0 += 128) {
+    TH k_(K + size_t(k0) * D, E2(D, 128), S2{1, D});
+    using QS = decltype(q_.template slice<64, 32>(0, 0));
+    using KS = decltype(k_.template slice<64, 32>(0, 0));
+    auto s = os.template get_destination_cooperative_tensor<QS, KS, float>();
+    for (ushort i = 0; i < 32; i++) s[i] = 0.0f;
+    STEEL_PRAGMA_UNROLL
+    for (int g = 0; g < 4; g++) {
+      auto x = q_.template slice<64, 32>(g * 64, rb * 32);
+      auto y = k_.template slice<64, 32>(g * 64, kb * 32);
+      os.run(x, y, s);
+    }
+    float m[4] = {-3e38f, -3e38f, -3e38f, -3e38f};
+    const int c0 = k0 + kb * 32 + fc, r0 = off + t0 + rb * 32 + fr;
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 32; i++) {
+      const int r = 2 * (i >> 4) + ((i >> 2) & 1);
+      const float z = c0 + 16 * ((i >> 3) & 1) + (i & 3) <= r0 + r * 8 ? s[i] * scale2 : -3e38f;
+      s[i] = z;
+      m[r] = max(m[r], z);
+    }
+    STEEL_PRAGMA_UNROLL
+    for (int r = 0; r < 4; r++) {
+      m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(1)));
+      m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(8)));
+      if ((l & 9) == 0) part[(rb * 32 + r * 8 + fr) * 4 + kb] = m[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w[4] = {0, 0, 0, 0};
+    STEEL_PRAGMA_UNROLL
+    for (int r = 0; r < 4; r++) {
+      const threadgroup float* z = part + (rb * 32 + r * 8 + fr) * 4;
+      const float n = max(max(top[r], max(z[0], z[1])), max(z[2], z[3]));
+      const float f = fast::exp2(top[r] - n);
+      top[r] = n;
+      sum[r] *= f;
+      if (kb == 0 && (l & 9) == 0) fac[rb * 32 + r * 8 + fr] = f;
+    }
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 32; i += 4) {
+      const int r = 2 * (i >> 4) + ((i >> 2) & 1);
+      const float4 e = fast::exp2(float4(s[i], s[i + 1], s[i + 2], s[i + 3]) - top[r]);
+      w[r] += e.x + e.y + e.z + e.w;
+      *(threadgroup half4*)(P + (rb * 32 + r * 8 + fr) * 128 + kb * 32 + 16 * ((i >> 3) & 1) + fc) = half4(e);
+    }
+    for (int r = 0; r < 4; r++) sum[r] += w[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 64; i++) o[i] *= fac[16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr];
+    TH v_(V + size_t(k0) * D, E2(D, 128), S2{1, D});
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; h++) {
+      auto x = p_.template slice<64, 64>(h * 64, 0);
+      auto y = v_.template slice<32, 64>(sg * 32, h * 64);
+      ov.run(x, y, o);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int r = 0; r < 4; r++) {
+    float w = sum[r];
+    w += simd_shuffle_xor(w, ushort(1));
+    w += simd_shuffle_xor(w, ushort(8));
+    if ((l & 9) == 0) part[(rb * 32 + r * 8 + fr) * 4 + kb] = w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = 0; i < 64; i += 4) {
+    const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, ch = sg * 32 + 16 * ((i >> 3) & 1) + fc;
+    if (t0 + r >= S) continue;
+    const threadgroup float* z = part + r * 4;
+    const float w = 1.0f / (z[0] + z[1] + z[2] + z[3]);
+    const size_t at = size_t(t0 + r) * NH + head;
+    const device half* g = qg + at * 2 * D + D + ch;
+    device half* y = og + at * D + ch;
+    STEEL_PRAGMA_UNROLL
+    for (int j = 0; j < 4; j++) y[j] = half(o[i + j] * w) * pf_sigmoid(g[j]);
+  }
+
+// ===== kPfUnion
+  // The groups that the 4 tokens of a block attend to, together: token s = 4 b + j has its selected groups rsel[s][0 ..
+  // min(nv, KG)) (ascending, kLcPfSelect LIST) and, when position p = off + s is not the last of its group, its own
+  // unfinished group nv = (p + 1) / 4. un[b][..] = group | (bit j per token that has it) << 28, ascending, padded with
+  // 0 to a multiple of 8 groups; cnt[b] = their number with the padding. prm = [S, T, off]. Grid (ceil(S / 4) * 512, 1,
+  // 1), threadgroup (512, 1, 1).
+  constexpr int LN = KG + 1, NT = 512;
+  static_assert(KG == 512, "one element a thread, one thread two");
+  threadgroup int ls[4][LN];
+  threadgroup ushort own[4][LN + 1];
+  threadgroup ushort blocks[4][LN / 32 + 2];
+  const int tid = thread_position_in_threadgroup.x, b = threadgroup_position_in_grid.x, S = prm[0], off = prm[2];
+  int len[4];
+  for (int j = 0; j < 4; j++) {
+    const int s = 4 * b + j, nv = (off + s + 1) >> 2, n = s < S ? min(nv, KG) : 0;
+    const bool tail = s < S && ((off + s + 1) & 3) != 0;
+    len[j] = n + tail;
+    for (int i = tid; i < LN; i += NT) ls[j][i] = i < n ? rsel[size_t(s) * KG + i] : (i == n && tail ? nv : 0x7fffffff);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // the first place in list j that is not below x
+  auto at = [&](int j, int x) {
+    int lo = 0, hi = len[j];
+    while (lo < hi) {
+      const int m = (lo + hi) >> 1;
+      if (ls[j][m] < x) lo = m + 1;
+      else hi = m;
+    }
+    return lo;
+  };
+  auto has = [&](int j, int x) {
+    const int i = at(j, x);
+    return i < len[j] && ls[j][i] == x;
+  };
+  // a group counts for the first token that has it; own = how many of a list's groups before i count
+  for (int j = 0; j < 4; j++)
+    for (int i = tid; i < LN + 31; i += NT) {
+      bool mine = i < len[j];
+      for (int k = 0; k < j && mine; k++) mine = !has(k, ls[j][i]);
+      const ushort before = simd_prefix_exclusive_sum(ushort(mine));
+      if (i <= LN) own[j][i] = before;
+      const ushort all = simd_sum(ushort(mine));
+      if (i % 32 == 0 && i / 32 < LN / 32 + 2) blocks[j][i / 32] = all;
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto before = [&](int j, int i) {
+    int n = own[j][i];
+    for (int k = 0; k < i / 32; k++) n += blocks[j][k];
+    return n;
+  };
+  device uint* out = un + size_t(b) * STRIDE;
+  for (int j = 0; j < 4; j++)
+    for (int i = tid; i < len[j]; i += NT) {
+      const int x = ls[j][i];
+      uint mask = 0;
+      for (int k = 0; k < 4; k++) mask |= uint(has(k, x)) << k;
+      if (mask & ((1u << j) - 1)) continue;
+      int n = 0;
+      for (int k = 0; k < 4; k++) n += before(k, at(k, x));
+      out[n] = uint(x) | mask << 28;
+    }
+  if (tid == 0) {
+    int n = 0;
+    for (int j = 0; j < 4; j++) n += before(j, len[j]);
+    for (; n % 8 != 0; n++) out[n] = 0;
+    cnt[b] = n;
+  }
+
+// ===== kPfQueryRows
+  // The query rows ordered by KV head: o [NKV][S][NH / NKV][D] = q [S][NH][D]. Grid (D / 4, NH, S), threadgroup (D / 4,
+  // NH, 1).
+  const uint3 g = thread_position_in_grid;
+  constexpr uint HK = NH / NKV;
+  ((device half4*)o)[(((g.y / HK) * size_t(prm[0]) + g.z) * HK + g.y % HK) * (D / 4) + g.x] = ((const device half4*)q)[(size_t(g.z) * NH + g.y) * (D / 4) + g.x];
+
+// ===== kPfAttnGroups
+  // The sparse prefill attention of 4 tokens x 8 heads (the heads of one KV head) at once, the result of
+  // kLcPfGatherAttn up to rounding (other order of the sums; fp16 weights): the keys are the union of the 4 tokens'
+  // groups (kPfUnion), each token sees exactly its own. Per step of 8 groups = 32 keys: their fp16 rows into
+  // threadgroup memory, the scores (one simdgroup), running maximum and weights, the values' rows into the same memory,
+  // then every simdgroup accumulates 32 channels. A key row is read once for the tokens that share it, and both
+  // products run on the matrix units (18K tokens back on the M5: about 16 against 30 ms a layer). qr = kPfQueryRows.
+  // prm = [S, T, off]. Grid (ceil(S / 4) * 256, NKV, 1), threadgroup (256, 1, 1).
+  using E2 = metal::dextents<int32_t, 2>;
+  using S2 = metal::array<int32_t, 2>;
+  using TH = metal::tensor<device half, E2, metal::tensor_inline>;
+  using TT = metal::tensor<threadgroup half, E2, metal::tensor_inline>;
+  static_assert(D == 256 && NH / NKV == 8, "32 rows, 8 simdgroups x 32 channels");
+  const int S = prm[0], off = prm[2], b = threadgroup_position_in_grid.x, kvh = threadgroup_position_in_grid.y;
+  const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup, tid = sg * 32 + l;
+  const int n = cnt[b];
+  const device uint* gl = un + size_t(b) * STRIDE;
+  // element i of a 32 x 32 operand or result: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >> 3) & 1) + fc +
+  // (i & 3)
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  threadgroup half T[32 * D];
+  threadgroup half P[32 * 32];
+  threadgroup float fac[32];
+  constexpr auto ds = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto dv = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<ds, metal::execution_simdgroup> os;
+  mpp::tensor_ops::matmul2d<dv, metal::execution_simdgroup> ov;
+  TH q_((device half*)qr + (size_t(kvh) * S + 4 * b) * 8 * D, E2(D, 32), S2{1, D});
+  TT t_(T, E2(D, 32), S2{1, D}), p_(P, E2(32, 32), S2{1, 32});
+  auto ps = p_.template slice<32, 32>(0, 0);
+  auto vs = t_.template slice<32, 32>(int(sg) * 32, 0);
+  auto o = ov.template get_destination_cooperative_tensor<decltype(ps), decltype(vs), float>();
+  for (ushort i = 0; i < 32; i++) o[i] = 0.0f;
+  // 32 keys x 256 channels of the cache as fp16: 32 values a thread
+  auto stage = [&](const device half* cache, int u0) {
+    const int key = tid >> 3, d = (tid & 7) * 32;
+    const int tok = int(gl[u0 + (key >> 2)] & 0xfffffff) * 4 + (key & 3);
+    const size_t row = size_t(kvh) * CAP + kv_row<LP>(pt, tok);
+    STEEL_PRAGMA_UNROLL
+    for (int w = 0; w < 4; w++) {
+      half v[8];
+      if constexpr (KQ != 0) {
+        q4_kv8_get8<D, KQ>((const device char*)cache + row * q4_kv_row<D, KQ>(), d + w * 8, v);
+      } else {
+        for (int i = 0; i < 8; i++) v[i] = cache[row * D + d + w * 8 + i];
+      }
+      threadgroup half4* z = (threadgroup half4*)(T + key * D + d + w * 8);
+      z[0] = half4(v[0], v[1], v[2], v[3]);
+      z[1] = half4(v[4], v[5], v[6], v[7]);
+    }
+  };
+  const float scale2 = sc[0] * 1.44269504089f;
+  float top[4] = {-3e38f, -3e38f, -3e38f, -3e38f}, sum[4] = {0, 0, 0, 0};
+  for (int u0 = 0; u0 < n; u0 += 8) {
+    stage(kc, u0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      using QS = decltype(q_.template slice<64, 32>(0, 0));
+      using KS = decltype(t_.template slice<64, 32>(0, 0));
+      auto s = os.template get_destination_cooperative_tensor<QS, KS, float>();
+      for (ushort i = 0; i < 32; i++) s[i] = 0.0f;
+      STEEL_PRAGMA_UNROLL
+      for (int g = 0; g < 4; g++) {
+        auto x = q_.template slice<64, 32>(g * 64, 0);
+        auto y = t_.template slice<64, 32>(g * 64, 0);
+        os.run(x, y, s);
+      }
+      float m[4] = {-3e38f, -3e38f, -3e38f, -3e38f};
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 32; i += 4) {  // a lane's 4 neighbouring keys are one group
+        const int r = 2 * (i >> 4) + ((i >> 2) & 1), j = (r * 8 + fr) >> 3;
+        const uint e = gl[u0 + ((16 * ((i >> 3) & 1) + fc) >> 2)];
+        const int first = int(e & 0xfffffff) * 4, pos = off + 4 * b + j;
+        const bool in = (e >> (28 + j)) & 1;
+        STEEL_PRAGMA_UNROLL
+        for (int k = 0; k < 4; k++) {
+          const float z = in && first + k <= pos ? s[i + k] * scale2 : -3e38f;
+          s[i + k] = z;
+          m[r] = max(m[r], z);
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (int r = 0; r < 4; r++) {
+        m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(1)));
+        m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(8)));
+        const float w = max(top[r], m[r]), f = fast::exp2(top[r] - w);
+        top[r] = w;
+        sum[r] *= f;
+        if ((l & 9) == 0) fac[r * 8 + fr] = f;
+      }
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 32; i += 4) {
+        const int r = 2 * (i >> 4) + ((i >> 2) & 1);
+        const float4 e = fast::exp2(float4(s[i], s[i + 1], s[i + 2], s[i + 3]) - top[r]);
+        sum[r] += e.x + e.y + e.z + e.w;
+        *(threadgroup half4*)(P + (r * 8 + fr) * 32 + 16 * ((i >> 3) & 1) + fc) = half4(e);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    stage(vc, u0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 32; i++) o[i] *= fac[16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr];
+    ov.run(ps, vs, o);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (sg == 0) {
+    for (int r = 0; r < 4; r++) {
+      float w = sum[r];
+      w += simd_shuffle_xor(w, ushort(1));
+      w += simd_shuffle_xor(w, ushort(8));
+      if ((l & 9) == 0) fac[r * 8 + fr] = 1.0f / w;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = 0; i < 32; i += 4) {
+    const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, ch = sg * 32 + 16 * ((i >> 3) & 1) + fc, s = 4 * b + (r >> 3);
+    if (s >= S) continue;
+    const size_t at = size_t(s) * NH + kvh * 8 + (r & 7);
+    const device half* g = qg + at * 2 * D + D + ch;
+    device half* y = og + at * D + ch;
+    STEEL_PRAGMA_UNROLL
+    for (int j = 0; j < 4; j++) y[j] = half(o[i + j] * fac[r]) * pf_sigmoid(g[j]);
+  }

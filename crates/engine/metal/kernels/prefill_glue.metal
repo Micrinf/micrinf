@@ -671,3 +671,22 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
   } else {
     Dout.store(tD);
   }
+
+// ===== kPfRowsInt8
+  // The rows of x [.., K] as INT8 with one scale per row: ts = the row's largest value / 127, q = rint(x / ts)
+  // (experts' INT8 tiles). Grid (K / 8, rows, 1), threadgroup (K / 8, 1, 1).
+  threadgroup float part[K / 256];
+  const uint tid = thread_position_in_threadgroup.x, t = threadgroup_position_in_grid.y;
+  const device half4* xi = (const device half4*)(x + size_t(t) * K + tid * 8);
+  const half4 a = xi[0], b = xi[1];
+  const half4 m4 = metal::max(metal::abs(a), metal::abs(b));
+  float m = simd_max(float(metal::max(metal::max(m4.x, m4.y), metal::max(m4.z, m4.w))));
+  if (thread_index_in_simdgroup == 0) part[simdgroup_index_in_threadgroup] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  m = 1e-20f;
+  for (uint i = 0; i < K / 256; ++i) m = metal::max(m, part[i]);
+  if (tid == 0) ts[t] = m / 127.0f;
+  const float f = 127.0f / m;
+  device char4* o = (device char4*)(q + size_t(t) * K + tid * 8);
+  o[0] = char4(metal::rint(float4(a) * f));
+  o[1] = char4(metal::rint(float4(b) * f));
