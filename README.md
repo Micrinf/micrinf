@@ -124,19 +124,19 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 ### Quantization Quality · Micrinf Internal Evaluation
 
-KLD-11 compares next-token distributions against vLLM BF16 on 349 documents with the full vocabulary. The table pairs each Micrinf Mac edition with the evaluated GGUF closest in base weight size.
+KLD-11 compares next-token distributions against vLLM BF16 on 382 documents across 11 domains with the full vocabulary. The table pairs each Micrinf Mac edition with the evaluated GGUF closest in base weight size.
 
 ![Weight size and KLD for all 13 evaluated models](assets/micrinf-kld-size-en.png)
 
 | Model | Base weights¹ | KLD-11 `global` ↓ | Top-1 agreement ↑ | KMMLU-Pro ↑ | MMLU-Pro ↑ |
 |:--|--:|--:|--:|--:|--:|
 | vLLM BF16 | — | — | — | 339/500 (67.8%) | 406/500 (81.2%) |
-| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1906** | **85.36%** | 64.8% | 81.4% |
-| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2773 | 81.66% | — | — |
-| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0898** | **90.96%** | 65.8% | 81.8% |
-| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0967 | 89.90% | — | — |
-| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0645** | **92.55%** | 68.6% | 81.0% |
-| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0731 | 91.66% | — | — |
+| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1991** | **85.1%** | 64.8% | 81.4% |
+| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2837 | 81.5% | — | — |
+| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0915** | **90.8%** | 65.8% | 81.8% |
+| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0978 | 89.9% | — | — |
+| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0653** | **92.5%** | 68.6% | 81.0% |
+| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0742 | 91.6% | — | — |
 
 Top-1 agreement is the share of positions where the most likely next token matches BF16.
 

@@ -121,19 +121,19 @@
 
 ### 양자화 품질 · Micrinf 자체 평가
 
-KLD-11은 문서 349개에서 전체 어휘를 사용해 vLLM BF16의 다음 토큰 분포와 비교합니다. 표에는 각 Micrinf Mac 모델과 본체 가중치 크기가 가장 가까운 GGUF를 나란히 놓았습니다.
+KLD-11은 11개 영역의 문서 382개에서 전체 어휘를 사용해 vLLM BF16의 다음 토큰 분포와 비교합니다. 표에는 각 Micrinf Mac 모델과 본체 가중치 크기가 가장 가까운 GGUF를 나란히 놓았습니다.
 
 ![13개 비교 모델의 가중치 크기와 KLD](assets/micrinf-kld-size-ko.png)
 
 | 모델 | 본체 가중치¹ | KLD-11 `global` ↓ | 1위 일치율 ↑ | KMMLU-Pro ↑ | MMLU-Pro ↑ |
 |:--|--:|--:|--:|--:|--:|
 | vLLM BF16 | — | — | — | 339/500 (67.8%) | 406/500 (81.2%) |
-| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1906** | **85.36%** | 64.8% | 81.4% |
-| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2773 | 81.66% | — | — |
-| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0898** | **90.96%** | 65.8% | 81.8% |
-| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0967 | 89.90% | — | — |
-| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0645** | **92.55%** | 68.6% | 81.0% |
-| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0731 | 91.66% | — | — |
+| **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1991** | **85.1%** | 64.8% | 81.4% |
+| [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2837 | 81.5% | — | — |
+| **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0915** | **90.8%** | 65.8% | 81.8% |
+| [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 20.5 GB | 0.0978 | 89.9% | — | — |
+| **[5.2bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)** | **25.8 GB** | **0.0653** | **92.5%** | 68.6% | 81.0% |
+| [Unsloth UD-Q5_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q5_K_S) | 25.9 GB | 0.0742 | 91.6% | — | — |
 
 1위 일치율은 가장 높은 확률의 다음 토큰이 BF16 기준과 같은 비율입니다.
 
