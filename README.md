@@ -95,8 +95,8 @@ The chart’s GPU memory figures add the engine’s resident GPU buffers at 8K c
 
 | Model | Prefill 2K | Prefill 20K | Korean | English | Code |
 |:--|--:|--:|--:|--:|--:|
-| [2.5-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac) | 1,110 | 1,003 | **65.8** | **69.4** | **92.5** |
-| **[3.8-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) · default** | 1,127 | 1,071 | 64.3 | 67.6 | 74.7 |
+| [2.5-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac) | 1,250 | 1,003 | **65.8** | **69.4** | **92.5** |
+| **[3.8-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) · default** | 1,260 | 1,071 | 64.3 | 67.6 | 74.7 |
 | [5.2-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)¹ | 1,119 | 1,002 | 51.2 | 53.6 | 63.6 |
 
 Prefill measures prompt processing. The last three columns measure generation after the first token with DFlash 2, greedy decoding, thinking off and 512 generated tokens. Sustained workloads can slow down as the Mac warms up.
@@ -166,7 +166,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 | Mac (the same M5 MacBook Air, 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
 |---|---|---|
 | Answer speed | 33 tok/s (MTP 41) | **about 64–75 tok/s** (DFlash 2) |
-| First token at 2K / 20K | 5.5 s / 60 s | **2.0 s / 19 s** (previous 3.8-bit model; re-measurement pending) |
+| First token at 2K / 20K | 5.5 s / 60 s | **1.7 s / 19 s** |
 | Size (without the n-gram table, with MTP) | 20.5 GB | 20.6 GB |
 
 | RTX 3080 10 GB + 32 GB of RAM | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
