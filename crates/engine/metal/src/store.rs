@@ -567,6 +567,8 @@ pub struct LayerBank {
     pub emap: Buffer,
     /// the same for the down bank
     pub dmap: Buffer,
+    /// part codecs that occur in the gate_up and the down bank: bit f for [`codec_index`] f
+    pub codecs: [u32; 2],
     /// experts of no trellis format (FP16 / INT4 / INT8 records: computed elsewhere)
     pub special: Vec<i32>,
 }
@@ -685,6 +687,8 @@ pub fn plan_layer_bank(
         sdn: gpu.buffer(512 * 2)?,
         emap: gpu.buffer_from(&emap)?,
         dmap: gpu.buffer_from(&dmap)?,
+        codecs: [&emap, &dmap]
+            .map(|m| m.iter().step_by(EMAP_STRIDE).filter(|&&f| f >= 0).fold(0, |bits, f| bits | 1u32 << f)),
         special,
     };
     Ok((bank, signs))

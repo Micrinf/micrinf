@@ -207,8 +207,8 @@ struct Kernels {
     xcg: Vec<(usize, Pipeline)>,
     had: Pipeline,
     tiles: Pipeline,
-    nax_gu: Pipeline,
-    nax_dn: Pipeline,
+    /// kGroupedNax2 gate_up and down, one instance per part codec
+    nax: [Vec<Pipeline>; 2],
     /// prefill column tiles (MINR past any expert's rows: every tile), (gate_up, down) with FAST 0 / 1
     col: Vec<(Pipeline, Pipeline)>,
     rows: usize,
@@ -277,15 +277,12 @@ impl Kernels {
         let ts = TILE_ROWS as i64;
         let insts = vec![
             PF_MOE_TILES.instance(&[TOPK as i64, nt as i64, ts]),
-            PF_GROUPED_NAX2.instance(&[H as i64, 2 * I as i64, ts, 128, 64, 8, 1, 1, 0]),
-            PF_GROUPED_NAX2.instance(&[I as i64, H as i64, ts, 128, 64, 8, 1, 0, 0]),
             PF_COL_A.instance(&[1 << 20, 0]),
             PF_COL_B.instance(&[1 << 20, 0]),
             PF_COL_A.instance(&[1 << 20, 1]),
             PF_COL_B.instance(&[1 << 20, 1]),
         ];
-        let [tiles, nax_gu, nax_dn, ca0, cb0, ca1, cb1] =
-            pf_build_for(gpu, &insts, codecs).unwrap().try_into().ok().unwrap();
+        let [tiles, ca0, cb0, ca1, cb1] = pf_build_for(gpu, &insts, codecs).unwrap().try_into().ok().unwrap();
         let col = vec![(ca0, cb0), (ca1, cb1)];
         Kernels {
             exp_a1,
@@ -303,14 +300,22 @@ impl Kernels {
             xt,
             had,
             tiles,
-            nax_gu,
-            nax_dn,
+            nax: nax_pipes(gpu, codecs),
             col,
             rows: tokens * TOPK,
             canon: micrinf_engine_metal::store::a1_experts(),
             nt,
         }
     }
+}
+
+/// kGroupedNax2 gate_up and down as the prefill builds them: one instance per part codec, each for its codec's tiles.
+fn nax_pipes(gpu: &Gpu, codecs: &[Codec]) -> [Vec<Pipeline>; 2] {
+    [(H, 2 * I, 1), (I, H, 0)].map(|(c, r, xind)| {
+        let t = |f| [c as i64, r as i64, TILE_ROWS as i64, 128, 64, 8, 1, xind, 0, f];
+        let insts: Vec<_> = codecs.iter().map(|&c| PF_GROUPED_NAX2.instance(&t(codec_index(c) as i64))).collect();
+        pf_build_for(gpu, &insts, codecs).unwrap()
+    })
 }
 
 fn run(gpu: &Gpu, p: &Pipeline, args: &[Arg], grid: [usize; 3]) {
@@ -624,7 +629,7 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
     let gu = gpu.buffer(k.rows * 2 * I * 2).unwrap();
     let args =
         [&[Arg::from(&xb)], &bank_args(bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]].concat();
-    run(gpu, &k.nax_gu, &args, [(2 * I / 128) * 256, k.nt, 1]);
+    k.nax[0].iter().for_each(|p| run(gpu, p, &args, [(2 * I / 128) * 256, k.nt, 1]));
     let guv = gu.to_vec::<u16>();
     // the same tiles as column tiles (kPfColA): the same values
     let guc = gpu.buffer(k.rows * 2 * I * 2).unwrap();
@@ -652,7 +657,7 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
     let ye = gpu.buffer(k.rows * H * 2).unwrap();
     let args =
         [&[Arg::from(&hb)], &bank_args(bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]].concat();
-    run(gpu, &k.nax_dn, &args, [(H / 128) * 256, k.nt, 1]);
+    k.nax[1].iter().for_each(|p| run(gpu, p, &args, [(H / 128) * 256, k.nt, 1]));
     let yv = ye.to_vec::<u16>();
     let yc = gpu.buffer(k.rows * H * 2).unwrap();
     let argc =
@@ -893,13 +898,9 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
     // prefill: S tokens x TOPK distinct experts of the layer (specials included: no rows), tile list + grouped GEMMs
     let s = 200;
     let nt = max_tiles(s);
-    let ts = TILE_ROWS as i64;
-    let insts = vec![
-        PF_MOE_TILES.instance(&[TOPK as i64, nt as i64, ts]),
-        PF_GROUPED_NAX2.instance(&[H as i64, 2 * I as i64, ts, 128, 64, 8, 1, 1, 0]),
-        PF_GROUPED_NAX2.instance(&[I as i64, H as i64, ts, 128, 64, 8, 1, 0, 0]),
-    ];
-    let [ptiles, pgu, pdn] = pf_build_for(gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
+    let insts = [PF_MOE_TILES.instance(&[TOPK as i64, nt as i64, TILE_ROWS as i64])];
+    let [ptiles] = pf_build_for(gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
+    let [pgu, pdn] = nax_pipes(gpu, &codecs);
     let mut pidx = Vec::with_capacity(s * TOPK);
     for _ in 0..s {
         let mut pool = all.clone();
@@ -927,7 +928,7 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
         let gu = gpu.buffer(s * TOPK * 2 * I * 2).unwrap();
         let args = [&[Arg::from(&x)], &bank_args(&bk, true)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&gu)]]
             .concat();
-        run(gpu, &pgu, &args, [(2 * I / 128) * 256, nt, 1]);
+        pgu.iter().for_each(|p| run(gpu, p, &args, [(2 * I / 128) * 256, nt, 1]));
         let mut hh = vec![0u16; s * TOPK * I];
         for rr in 0..nr {
             let p = pwv[rr] as usize;
@@ -938,7 +939,7 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
         let args =
             [&[Arg::from(&hb)], &bank_args(&bk, false)[..], &[Arg::from(&tiles), Arg::from(&tok), Arg::from(&ye)]]
                 .concat();
-        run(gpu, &pdn, &args, [(H / 128) * 256, nt, 1]);
+        pdn.iter().for_each(|p| run(gpu, p, &args, [(H / 128) * 256, nt, 1]));
         // outputs in pair order (rows of an expert come in any order: atomics)
         let (guv, yev) = (gu.to_vec::<u16>(), ye.to_vec::<u16>());
         let (mut og, mut oy) = (Vec::new(), Vec::new());
