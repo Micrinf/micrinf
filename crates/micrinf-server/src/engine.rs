@@ -755,8 +755,14 @@ impl Prepared {
     }
 }
 
-/// Plans the job's prefix reuse, issues the backend ops and sends `Started`.
-fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) -> Prepared {
+/// Plans the job's prefix reuse, issues the backend ops and sends `Started`. `rows`: rows per prefill chunk of that many
+/// prompt tokens (0: the backend's).
+fn prepare_job(
+    backend: &mut dyn Backend,
+    cache: &mut StateCache,
+    mut job: Job,
+    rows: impl Fn(usize) -> usize,
+) -> Prepared {
     let queue_s = job.enqueued.elapsed().as_secs_f64();
     // the prompt length as the client counted it
     let n_prompt = job.ids.len();
@@ -769,6 +775,9 @@ fn prepare_job(backend: &mut dyn Backend, cache: &mut StateCache, mut job: Job) 
         job.max_new = job.max_new.min(u32::try_from(room).unwrap_or(u32::MAX));
         job.ids = ids;
     }
+    let (before, rest) = job.ids.split_at(plan.reused);
+    let first = plan.checkpoints.iter().map(|c| c.0).min().unwrap_or(rest.len()).min(rest.len());
+    backend.prefill_soon(before, &rest[..first], rows(rest.len()));
     for op in &plan.ops {
         let r = match op {
             Op::Save(n) => backend.save(n),
@@ -1033,7 +1042,7 @@ fn run_job(
     bc: Option<&AtomicBool>,
 ) -> Option<LastJob> {
     let mask = job.mask.take();
-    let mut p = prepare_job(backend, cache, job);
+    let mut p = prepare_job(backend, cache, job, |_| 0);
     // a cancel that raced with the start of `generate` (a backend may clear its flag there) is re-applied here
     let reassert = || {
         if let Some(b) = bc {
@@ -1536,10 +1545,13 @@ impl Sched {
             // the mask belongs to the first generation: no continuation after a thinking budget
             job.think = None;
         }
+        let decoding = self.decoding_beside(slot);
+        let (alone, interleave) = (self.cfg.alone_rows, self.cfg.interleave_rows);
         let backend = self.backend.as_mut();
         let cache = &mut self.caches[slot];
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut p = prepare_job(backend, cache, job);
+            let rows = |left| if decoding && left > LONG_PREFILL { interleave } else { alone };
+            let mut p = prepare_job(backend, cache, job, rows);
             if !masked {
                 p.answer = answer;
             }
@@ -1722,13 +1734,18 @@ impl Sched {
         self.resolve_deadlock();
     }
 
+    /// A job on another sequence decodes (and can run).
+    fn decoding_beside(&self, slot: usize) -> bool {
+        (0..self.n())
+            .any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked && !a.p.generated.is_empty()))
+    }
+
     /// Runs work units of the job on `slot`.
     fn run(&mut self, slot: usize) {
         let others = (0..self.n()).any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked));
         // smaller prefill chunks only for a long prompt while another job decodes (its tokens would stall behind a
         // long chunk); a short prompt (one chunk) goes at once: its first token matters more than a short stall
-        let decoding = (0..self.n())
-            .any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked && !a.p.generated.is_empty()));
+        let decoding = self.decoding_beside(slot);
         let a = self.acts[slot].as_ref().unwrap();
         let left = a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled);
         let decoding = decoding && left > LONG_PREFILL;

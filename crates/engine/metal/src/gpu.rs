@@ -372,6 +372,16 @@ impl Gpu {
     }
 
     fn submit_with(&self, ty: MTLDispatchType, f: impl FnOnce(&Encoder) -> Result<()>) -> Result<Pending> {
+        Ok(self.encode_with(ty, f)?.commit())
+    }
+
+    /// As [`Gpu::submit_concurrent`] without the commit: the CPU may still write the command buffer's inputs, and
+    /// decides when the GPU gets it ([`Encoded::commit`]; dropped, it never runs).
+    pub fn encode_concurrent(&self, f: impl FnOnce(&Encoder) -> Result<()>) -> Result<Encoded> {
+        self.encode_with(MTLDispatchType::Concurrent, f)
+    }
+
+    fn encode_with(&self, ty: MTLDispatchType, f: impl FnOnce(&Encoder) -> Result<()>) -> Result<Encoded> {
         self.sync_residency();
         objc2::rc::autoreleasepool(|_| {
             let cb = self.queue.commandBuffer().ok_or_else(|| Error("commandBuffer failed".into()))?;
@@ -381,9 +391,21 @@ impl Gpu {
             let r = f(&Encoder { enc: &enc });
             enc.endEncoding();
             r?;
-            cb.commit();
-            Ok(Pending { cb })
+            Ok(Encoded { cb })
         })
+    }
+}
+
+/// A recorded command buffer the GPU does not have yet ([`Gpu::encode_concurrent`]).
+#[must_use = "commit the command buffer (dropped, it never runs)"]
+pub struct Encoded {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+impl Encoded {
+    pub fn commit(self) -> Pending {
+        self.cb.commit();
+        Pending { cb: self.cb }
     }
 }
 

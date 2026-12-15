@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 
+use super::blockio::{self, BlockBuf};
 use crate::loader::Plan;
 
 use crate::gpu::{Buffer, Error, Gpu, Result};
@@ -119,8 +120,9 @@ pub struct EmbedTable {
     w: u64,
     /// INT8: file offsets of row 0 of the scales and of the biases
     q8: Option<(u64, u64)>,
-    /// trellis: the tensor, the file offset of the row scales, the signs
-    c8: Option<(crate::c8::TTensor, u64, Vec<i8>)>,
+    /// trellis: the tensor, the row scales (4 bytes per token kept in RAM: they lie far from the words, one more read
+    /// per row), the signs
+    c8: Option<(crate::c8::TTensor, std::sync::Arc<[f32]>, Vec<i8>)>,
 }
 
 impl EmbedTable {
@@ -165,7 +167,13 @@ impl EmbedTable {
             let mut signs = vec![0u8; hidden];
             st.file.read_exact_at(&mut signs, g.begin)?;
             let signs = signs.into_iter().map(|b| b as i8).collect();
-            return Ok(EmbedTable { ssd, vocab: t.rows, hidden, w, q8: None, c8: Some((t, s.begin, signs)) });
+            if s.dtype != "F32" || s.end - s.begin != t.rows as u64 * 4 {
+                return Err(Error(format!("model.embed_tokens.c8: scales must be F32 [{}]", t.rows)));
+            }
+            let mut scales = vec![0f32; t.rows];
+            st.file.read_exact_at(crate::gpu::bytes_of_mut(&mut scales), s.begin)?;
+            let s = scales.into();
+            return Ok(EmbedTable { ssd, vocab: t.rows, hidden, w, q8: None, c8: Some((t, s, signs)) });
         }
         let t = st.info("model.embed_tokens.weight")?;
         let bad = |m: String| Err(Error(format!("model.embed_tokens: {m}")));
@@ -190,6 +198,10 @@ impl EmbedTable {
 
     /// Row `token` (fp16 bits) into `out[..hidden]`, read from `file` (the safetensors file of [`Self::locate`]).
     pub fn read_row(&self, file: &std::fs::File, token: usize, out: &mut [u16]) -> Result<()> {
+        self.read_row_with(file, token, &mut BlockBuf::default(), out)
+    }
+
+    fn read_row_with(&self, file: &std::fs::File, token: usize, buf: &mut BlockBuf, out: &mut [u16]) -> Result<()> {
         let h = self.hidden;
         if token >= self.vocab {
             return Err(Error(format!("token {token} out of the embedding table")));
@@ -197,25 +209,25 @@ impl EmbedTable {
         // (the row's length is checked: an output shorter than `hidden` was written past its end before)
         let n = out.len();
         let out = out.get_mut(..h).ok_or_else(|| Error(format!("embedding row: output of {n} < {h}")))?;
-        if let Some((t, so, signs)) = &self.c8 {
+        if let Some((t, scales, signs)) = &self.c8 {
             let row = t.word_bytes() / t.rows;
             let mut w = vec![0u32; row / 4];
-            self.ssd
-                .as_deref()
-                .unwrap_or(file)
-                .read_exact_at(crate::gpu::bytes_of_mut(&mut w), self.w + (token * row) as u64)?;
-            let mut s = [0u8; 4];
-            file.read_exact_at(&mut s, so + token as u64 * 4)?;
-            crate::c8::embed_row(&t.row_values(&w, 0), f32::from_le_bytes(s), signs, out);
+            let f = self.ssd.as_deref().unwrap_or(file);
+            crate::gpu::bytes_of_mut(&mut w).copy_from_slice(buf.read(f, self.w + (token * row) as u64, row)?);
+            crate::c8::embed_row(&t.row_values(&w, 0), scales[token], signs, out);
             return Ok(());
         }
         match self.q8 {
-            None => file.read_exact_at(crate::gpu::bytes_of_mut(out), self.w + (token * h * 2) as u64)?,
+            None => {
+                crate::gpu::bytes_of_mut(out).copy_from_slice(buf.read(file, self.w + (token * h * 2) as u64, h * 2)?)
+            }
             Some((so, bo)) => {
                 let (mut q, mut s, mut b) = (vec![0u8; h], vec![0u16; h / 128], vec![0u16; h / 128]);
-                file.read_exact_at(&mut q, self.w + (token * h) as u64)?;
-                file.read_exact_at(crate::gpu::bytes_of_mut(&mut s), so + (token * h / 128 * 2) as u64)?;
-                file.read_exact_at(crate::gpu::bytes_of_mut(&mut b), bo + (token * h / 128 * 2) as u64)?;
+                q.copy_from_slice(buf.read(file, self.w + (token * h) as u64, h)?);
+                for (v, o) in [(&mut s, so), (&mut b, bo)] {
+                    let at = o + (token * h / 128 * 2) as u64;
+                    crate::gpu::bytes_of_mut(v).copy_from_slice(buf.read(file, at, h / 128 * 2)?);
+                }
                 for (j, v) in dequant_int8_row(&q, &s, &b).into_iter().enumerate() {
                     out[j] = crate::npy::f32_to_f16(v);
                 }
@@ -241,39 +253,32 @@ fn with_table<R>(st: &SafeTensors, hidden: usize, f: impl FnOnce(&EmbedTable) ->
     }
 }
 
+/// The embedding table of `st` (a handle: the row scales are shared).
+pub fn embed_table(st: &SafeTensors, hidden: usize) -> Result<EmbedTable> {
+    with_table(st, hidden, |t| Ok(t.clone()))
+}
+
 /// One row of the embedding table (fp16 bits), read from the file ([`EmbedTable`], located once per file and width).
 pub fn read_embedding(st: &SafeTensors, token: usize, hidden: usize, out: &mut [u16]) -> Result<()> {
     with_table(st, hidden, |t| t.read_row(&st.file, token, out))
 }
 
-/// Embedding rows of `tokens` into `out` ([n][hidden] fp16 bits) from table `t` of `file`, read with parallel preads:
-/// the rows are uncached 4 KB reads (~75 us each, latency-bound; an INT8 row is 3 of them), so up to 32 threads keep
-/// them in flight. One row is read on the calling thread.
+/// Embedding rows of `tokens` into `out` ([n][hidden] fp16 bits) from table `t` of `file`: every different token's row is
+/// read once (a 2,048-token chunk of real text has 200-700 of them), with up to 32 reads in flight (~75 us each,
+/// latency-bound; an INT8 row is 3 of them), and copied to its repeats.
 pub fn read_rows(t: &EmbedTable, file: &std::fs::File, tokens: &[u32], out: &mut [u16]) -> Result<()> {
-    let hidden = t.hidden;
-    if out.len() < tokens.len() * hidden {
+    let h = t.hidden;
+    if out.len() < tokens.len() * h {
         return Err(Error(format!("embedding rows: output of {} < {} rows", out.len(), tokens.len())));
     }
-    if tokens.len() <= 1 {
-        return tokens.first().map_or(Ok(()), |&tok| t.read_row(file, tok as usize, out));
+    let d = blockio::distinct(tokens.iter().copied().enumerate());
+    let mut rows: Vec<Option<&mut [u16]>> = out.chunks_mut(h).map(Some).collect();
+    let reads = d.first.iter().map(|&(j, tok)| (tok as usize, rows[j].take().expect("one read per row"))).collect();
+    blockio::each(reads, 32, |(tok, o), b| t.read_row_with(file, tok, b, o))?;
+    for (j, src) in d.again {
+        out.copy_within(src * h..(src + 1) * h, j * h);
     }
-    let per = tokens.len().div_ceil(tokens.len().min(32));
-    let errs: Vec<Result<()>> = std::thread::scope(|s| {
-        let hs: Vec<_> = out
-            .chunks_mut(per * hidden)
-            .zip(tokens.chunks(per))
-            .map(|(o, tk)| {
-                s.spawn(move || -> Result<()> {
-                    for (row, &tok) in o.chunks_mut(hidden).zip(tk) {
-                        t.read_row(file, tok as usize, row)?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("embedding thread".into())))).collect()
-    });
-    errs.into_iter().collect()
+    Ok(())
 }
 
 /// [`read_rows`] from the table of `st` (located once, as [`read_embedding`]: locating a trellis table parses the
@@ -354,6 +359,13 @@ mod tests {
         assert_eq!(out, [4, 5, 6, 7]);
         let mut short = vec![0u16; 3];
         assert!(read_embedding(&st, 1, 4, &mut short).is_err());
+        // several rows: repeats get the same values, the rest of the output is left alone
+        let mut rows = vec![7u16; 6 * 4];
+        read_embeddings(&st, &[2, 0, 2, 2, 1], 4, &mut rows).unwrap();
+        assert_eq!(rows, [8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10, 11, 4, 5, 6, 7, 7, 7, 7, 7]);
+        read_embeddings(&st, &[], 4, &mut rows).unwrap();
+        assert!(read_embeddings(&st, &[2, 3], 4, &mut rows).is_err());
+        assert!(read_embeddings(&st, &[0, 0, 0, 0, 0, 0, 0], 4, &mut rows).is_err());
         assert!(read_embedding(&st, 3, 4, &mut out).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

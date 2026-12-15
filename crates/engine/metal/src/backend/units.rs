@@ -21,10 +21,12 @@ pub(super) fn prefill_unit(
     let rows = if rows > 0 { rows.min(e.spec_chunk()) } else { e.spec_chunk() };
     let spec = t.mtp || t.dflash;
     let whole = whole.filter(|_| !spec);
-    let mut s1 = if whole.is_some() { n } else { (s0 + rows).min(n) };
-    if let Some(&(p, _)) = t.stops.iter().find(|c| c.0 > s0 && c.0 < s1) {
-        s1 = p;
-    }
+    // a chunk of up to `rows` rows from `at` ends early at a checkpoint position
+    let end = |at: usize, rows: usize| {
+        let e = (at + rows).min(n);
+        t.stops.iter().map(|c| c.0).find(|&p| p > at && p < e).unwrap_or(e)
+    };
+    let s1 = end(s0, if whole.is_some() { n } else { rows });
     if !reserve(e, m, e.pos + (s1 - s0) + UNIT_MARGIN)? {
         return Ok(Unit::Blocked(e.pos + (s1 - s0) + UNIT_MARGIN));
     }
@@ -32,7 +34,7 @@ pub(super) fn prefill_unit(
     let last = s1 == n;
     if !last {
         // the next unit's chunk (if it is the same): its embedding and n-gram rows are read while this one runs
-        e.prefill_hint(&t.ids[s1..(s1 + rows).min(n)]);
+        e.prefill_hint(&t.ids[s1..end(s1, rows)]);
     }
     let _phase = crate::stats::on().then(crate::stats::prefill_scope);
     let greedy = t.s.temperature <= 0.0;

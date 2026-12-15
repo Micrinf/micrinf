@@ -5,6 +5,7 @@
 //!
 //! Prompts: [`Engine::prefill`] (src/engine/prefill.rs, chunked S-row kernels of src/prefill) for > 4 tokens, decode
 //! steps otherwise.
+mod blockio;
 pub mod config;
 mod encode;
 mod layer;
@@ -16,6 +17,7 @@ mod open;
 mod penalty;
 mod pipes;
 mod prefill;
+mod reads;
 pub mod repeat;
 mod resize;
 pub(crate) mod script;

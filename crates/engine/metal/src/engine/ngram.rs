@@ -1,6 +1,6 @@
 //! N-gram embedding table (PLE input), a port of the reference's `NGram::embed`: the resident tiers in RAM (sorted row
-//! ids + rows), the other rows read row by row from the flat shards with `pread` under `F_NOCACHE` (missing rows of one
-//! token read in parallel).
+//! ids + rows), the other rows read row by row from the flat shards with `pread` under `F_NOCACHE` (in parallel,
+//! src/engine/blockio.rs).
 //!
 //! Three row formats ([`Store::locate`]): FP8 E4M3 with one table-wide scale (ngram-fp8/ + ngram-tiers/, 128 bytes per
 //! row); the trellis store (ngram-trellis/: shards, format.json, resident.bin + resident-ids.npy; 100 bytes per row
@@ -14,11 +14,15 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
 };
 
+use super::blockio::{self, BlockBuf};
 use super::config::Config;
 use crate::gpu::{Error, Result};
 use crate::loader::Plan;
+use crate::mtp::rollback::ngram_ctx_after;
 use crate::npy;
 use crate::safetensors::{parse_json, Json};
 
@@ -75,6 +79,8 @@ const C8_WORDS: usize = 128;
 pub const C8_RECORD: usize = 132;
 /// Format id of the C8 table (ngram-c8b/format.json `format`)
 pub const C8_FORMAT: &str = "fmt2-ngram-c8-block-v1";
+/// Row reads in flight of a lookup
+const READS: usize = 64;
 /// Default resident rows of the C8 tier (~0.4 GB: the best-ranked rows of resident-rank.npy)
 pub const C8_RESIDENT_ROWS: usize = 3_030_303;
 
@@ -480,7 +486,22 @@ fn c8_resident(tiers: &Path, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>
     Ok((idx.iter().map(|&i| ids[i]).collect(), res))
 }
 
+/// The n-gram table and the context of the selected sequence.
 pub struct NGram {
+    table: Arc<NGramTable>,
+    /// the last n - 1 tokens (the reference `LayerCache::ple_ctx`); empty = start of the sequence
+    pub ctx: Vec<i64>,
+}
+
+impl std::ops::Deref for NGram {
+    type Target = NGramTable;
+    fn deref(&self) -> &NGramTable {
+        &self.table
+    }
+}
+
+/// The table: shared with the threads that read rows ahead (engine/reads.rs).
+pub struct NGramTable {
     files: Vec<File>,
     /// (file index, data offset, rows) per shard, in row order
     shards: Vec<(usize, u64)>,
@@ -502,9 +523,7 @@ pub struct NGram {
     eos: i64,
     n: usize,
     hpn: usize,
-    /// the last n - 1 tokens (the reference `LayerCache::ple_ctx`); empty = start of the sequence
-    pub ctx: Vec<i64>,
-    /// rows read from the SSD, kept (off unless [`NGram::set_row_cache`]; merged decode passes turn it on)
+    /// rows read from the SSD, kept (off unless [`NGram::set_row_cache`])
     rcache: Option<RowCache>,
 }
 
@@ -514,7 +533,7 @@ pub(crate) struct RowCache {
     cap: usize,
 }
 
-/// Result of [`NGram::lookup`]: the rows and the context after the batch.
+/// Result of [`NGramTable::lookup`]: the rows and the context after the batch.
 pub struct Lookup<T> {
     pub out: Vec<T>,
     pub ctx: Vec<i64>,
@@ -573,7 +592,7 @@ impl ResIndex {
     }
 }
 
-impl Drop for NGram {
+impl Drop for NGramTable {
     fn drop(&mut self) {
         // SAFETY: both blocks are still allocated
         unsafe {
@@ -667,7 +686,7 @@ impl NGram {
             register(index.blocks.as_ptr() as *const u8, index.bytes(), Kind::Cpu, Prio::Ngram);
             register(res.as_ptr(), res.len(), Kind::Cpu, Prio::Ngram);
         }
-        Ok(NGram {
+        let table = NGramTable {
             files,
             shards,
             starts,
@@ -684,11 +703,53 @@ impl NGram {
             eos: c.eos,
             n: c.ngram,
             hpn: c.heads_per_ngram,
-            ctx: vec![],
             rcache: None,
-        })
+        };
+        Ok(NGram { table: Arc::new(table), ctx: vec![] })
     }
 
+    /// A handle of the table for another thread.
+    pub fn table(&self) -> Arc<NGramTable> {
+        self.table.clone()
+    }
+
+    /// The current context (n - 1 tokens; the start of a sequence = n - 1 eos)
+    pub fn ctx0(&self) -> Vec<i64> {
+        if self.ctx.is_empty() {
+            vec![self.eos; self.n - 1]
+        } else {
+            self.ctx.clone()
+        }
+    }
+
+    /// Embedding (float32, head-major) of the token `id` that follows `ctx`; updates `ctx`.
+    pub fn embed(&mut self, id: i64) -> Result<Vec<f32>> {
+        self.embed_batch(&[id as u32])
+    }
+
+    /// Embeddings of consecutive tokens (as `embed` for each in order, [ids.len(), width] float32); updates `ctx`.
+    pub fn embed_batch(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        let ctx = self.ctx0();
+        let r = self.lookup::<f32>(&ctx, ids)?;
+        Ok(self.commit(r))
+    }
+
+    /// Applies the context of a [`Lookup`] (the lookups must be committed in order).
+    pub fn commit<T>(&mut self, r: Lookup<T>) -> Vec<T> {
+        self.ctx = r.ctx;
+        r.out
+    }
+
+    /// Keeps up to `rows` rows read from the SSD in RAM (0: off). The values are the same; repeated n-grams (several
+    /// sequences on a shared prefix, repeated phrases) skip the uncached preads (~75 us each, ms under SSD load).
+    /// Before the table is shared ([`Self::table`]).
+    pub fn set_row_cache(&mut self, rows: usize) {
+        let t = Arc::get_mut(&mut self.table).expect("the row cache is set before the table is shared");
+        t.rcache = (rows > 0).then(|| RowCache { map: Default::default(), cap: rows });
+    }
+}
+
+impl NGramTable {
     /// Bytes of one stored row (one pread)
     pub fn row_bytes(&self) -> usize {
         self.rb
@@ -777,15 +838,6 @@ impl NGram {
         self.lookup(ctx, ids)
     }
 
-    /// The current context (n - 1 tokens; the start of a sequence = n - 1 eos)
-    pub fn ctx0(&self) -> Vec<i64> {
-        if self.ctx.is_empty() {
-            vec![self.eos; self.n - 1]
-        } else {
-            self.ctx.clone()
-        }
-    }
-
     fn locate(&self, r: i64) -> (usize, u64) {
         let sh = self.starts.partition_point(|&s| s <= r) - 1;
         let (fi, off) = self.shards[sh];
@@ -793,42 +845,25 @@ impl NGram {
         (fi, off + ((r / self.rpb) * self.block + (r % self.rpb) * self.rb) as u64)
     }
 
-    /// Embedding (float32, head-major) of the token `id` that follows `ctx`; updates `ctx`.
-    pub fn embed(&mut self, id: i64) -> Result<Vec<f32>> {
-        self.embed_batch(&[id as u32])
-    }
-
-    /// Embeddings of consecutive tokens (as `embed` for each in order, [ids.len(), width] float32); updates `ctx`.
-    pub fn embed_batch(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        let ctx = self.ctx0();
-        let r = self.lookup::<f32>(&ctx, ids)?;
-        Ok(self.commit(r))
-    }
-
-    /// As [`Self::embed_batch`], fp16 bits (each value `f32_to_f16` of the float32 one).
-    pub fn embed_batch_f16(&mut self, ids: &[u32]) -> Result<Vec<u16>> {
-        let ctx = self.ctx0();
-        let r = self.lookup_f16(&ctx, ids)?;
-        Ok(self.commit(r))
-    }
-
-    /// Applies the context of a [`Lookup`] (the lookups must be committed in order).
-    pub fn commit<T>(&mut self, r: Lookup<T>) -> Vec<T> {
-        self.ctx = r.ctx;
-        r.out
-    }
-
-    /// Rows of `ids` following the context `ctx` (n - 1 tokens; [`Self::ctx0`]) without touching the table's state:
-    /// [ids.len(), width] values. Planning (resident rows, decoded) on up to 8 threads for batches of >= 512 tokens
-    /// (every token's context is known up front); the missing rows are then read from the SSD on up to 64 threads
-    /// (uncached 100-128-byte preads are latency-bound: ~75 us each, ~150-200 K reads/s at a queue depth of 32-64).
+    /// Rows of `ids` following the context `ctx` (n - 1 tokens; [`NGram::ctx0`]): [ids.len(), width] values, the
+    /// resident ones from RAM ([`Self::plan`]), the others from the SSD ([`Self::fill_misses`]).
     pub fn lookup<T: Val>(&self, ctx: &[i64], ids: &[u32]) -> Result<Lookup<T>> {
+        let mut out = vec![T::default(); ids.len() * self.width()];
+        let miss = self.plan(ctx, ids, &mut out);
+        self.fill_misses(&miss, &mut out, &AtomicBool::new(false))?;
+        self.count(ctx, ids);
+        Ok(Lookup { out, ctx: ngram_ctx_after(ctx, ids, ids.len(), self.n - 1) })
+    }
+
+    /// The first half of a lookup of `ids` after `ctx`: writes the resident rows to `out` ([ids.len(), width] values)
+    /// and returns the missing ones for [`Self::fill_misses`]. On up to 8 threads for batches of >= 512 tokens (every
+    /// token's context is known up front).
+    pub fn plan<T: Val>(&self, ctx: &[i64], ids: &[u32], out: &mut [T]) -> Vec<(usize, i64)> {
         let w = self.width();
         let k = self.n - 1;
-        let mut out = vec![T::default(); ids.len() * w];
+        assert_eq!(out.len(), ids.len() * w, "n-gram rows: output size");
         // token i follows full[i .. i + n - 1]
         let full: Vec<i64> = ctx.iter().copied().chain(ids.iter().map(|&t| t as i64)).collect();
-        let new_ctx = full[full.len() - k..].to_vec();
         let np = (ids.len() / 256).clamp(1, 8);
         let per = ids.len().div_ceil(np);
         let plan = |i0: usize, o: &mut [T]| -> Vec<(usize, i64)> {
@@ -839,21 +874,23 @@ impl NGram {
             }
             miss
         };
-        let miss = if np == 1 {
-            plan(0, &mut out)
-        } else {
-            let parts: Vec<Vec<(usize, i64)>> = std::thread::scope(|s| {
-                let hs: Vec<_> =
-                    out.chunks_mut(per * w).enumerate().map(|(c, o)| s.spawn(move || plan(c * per, o))).collect();
-                hs.into_iter().map(|h| h.join().expect("n-gram planning thread")).collect()
-            });
-            parts.concat()
-        };
-        self.fill_misses(&miss, &mut out)?;
+        if np == 1 {
+            return plan(0, out);
+        }
+        let parts: Vec<Vec<(usize, i64)>> = std::thread::scope(|s| {
+            let hs: Vec<_> =
+                out.chunks_mut(per * w).enumerate().map(|(c, o)| s.spawn(move || plan(c * per, o))).collect();
+            hs.into_iter().map(|h| h.join().expect("n-gram planning thread")).collect()
+        });
+        parts.concat()
+    }
+
+    /// Counts the lookups of `ids` after `ctx` in the usage statistics (crate::stats), when they are on.
+    pub fn count(&self, ctx: &[i64], ids: &[u32]) {
         if crate::stats::on() {
+            let full: Vec<i64> = ctx.iter().copied().chain(ids.iter().map(|&t| t as i64)).collect();
             self.record(&full, ids.len());
         }
-        Ok(Lookup { out, ctx: new_ctx })
     }
 
     /// Rows of tokens with their own contexts (a tree verify pass, engine/tree.rs): `rows[j] = (ctx, id)`, the token
@@ -870,70 +907,48 @@ impl NGram {
             }
             self.plan_rows(c, *id as i64, &mut out[j * w..(j + 1) * w], j * w, &mut miss);
         }
-        self.fill_misses(&miss, &mut out)?;
+        self.fill_misses(&miss, &mut out, &AtomicBool::new(false))?;
         Ok(out)
     }
 
-    /// Reads the table rows `miss` (output offset, row id) that `plan_rows` did not find resident into `out`.
-    fn fill_misses<T: Val>(&self, miss: &[(usize, i64)], out: &mut [T]) -> Result<()> {
-        let reads: Vec<(usize, usize, u64)> = miss
-            .iter()
-            .map(|&(dst, r)| {
-                let (fi, off) = self.locate(r);
-                (dst, fi, off)
-            })
-            .collect();
-        let nt = 64.min(reads.len());
-        let rows: Vec<Result<Vec<(usize, Vec<u8>)>>> = if nt <= 1 {
-            vec![reads.iter().map(|&(dst, fi, off)| Ok((dst, self.read_row(fi, off)?))).collect()]
-        } else {
-            std::thread::scope(|s| {
-                let hs: Vec<_> = (0..nt)
-                    .map(|t| {
-                        let reads = &reads;
-                        s.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
-                            reads
-                                .iter()
-                                .skip(t)
-                                .step_by(nt)
-                                .map(|&(dst, fi, off)| Ok((dst, self.read_row(fi, off)?)))
-                                .collect()
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into())))).collect()
-            })
-        };
-        for r in rows {
-            for (dst, row) in r? {
-                self.fmt.decode(&row, &mut out[dst..dst + self.dim]);
-            }
+    /// Reads the table rows `miss` (output offset, a multiple of `dim`; row id) that the planning did not find resident
+    /// into `out`: every different row once (38 % of a 2,048-token chunk's are repeats, the median of 32 prompts), on
+    /// up to [`READS`] threads (latency-bound: ~75 us a read), each decoding what it read; the repeats are copied.
+    /// Setting `stop` ends the reads with an error.
+    pub fn fill_misses<T: Val>(&self, miss: &[(usize, i64)], out: &mut [T], stop: &AtomicBool) -> Result<()> {
+        let d = blockio::distinct(miss.iter().copied());
+        let mut slots: Vec<Option<&mut [T]>> = out.chunks_mut(self.dim).map(Some).collect();
+        let reads =
+            d.first.iter().map(|&(dst, r)| (r, slots[dst / self.dim].take().expect("one read per row"))).collect();
+        blockio::each(reads, READS, |(r, o), b| match stop.load(Ordering::Relaxed) {
+            false => self.read_row(r, b, o),
+            true => Err(Error("n-gram reads stopped".into())),
+        })?;
+        for (dst, src) in d.again {
+            out.copy_within(src..src + self.dim, dst);
         }
         Ok(())
     }
 
-    fn read_row(&self, fi: usize, off: u64) -> Result<Vec<u8>> {
+    /// The values of the table row `r`, read from its shard (or the row cache).
+    fn read_row<T: Val>(&self, r: i64, b: &mut BlockBuf, out: &mut [T]) -> Result<()> {
+        let (fi, off) = self.locate(r);
         if let Some(c) = &self.rcache {
             if let Some(r) = c.map.read().unwrap().get(&(fi, off)) {
-                return Ok(r.to_vec());
+                self.fmt.decode(r, out);
+                return Ok(());
             }
         }
-        let mut b = vec![0u8; self.rb];
-        self.files[fi].read_exact_at(&mut b, off).map_err(|e| Error(format!("n-gram pread: {e}")))?;
+        let row = b.read(&self.files[fi], off, self.rb).map_err(|e| Error(format!("n-gram pread: {e}")))?;
+        self.fmt.decode(row, out);
         if let Some(c) = &self.rcache {
             let mut m = c.map.write().unwrap();
             if m.len() >= c.cap {
                 m.clear();
             }
-            m.insert((fi, off), b.clone().into_boxed_slice());
+            m.insert((fi, off), row.into());
         }
-        Ok(b)
-    }
-
-    /// Keeps up to `rows` rows read from the SSD in RAM (0: off). The values are the same; repeated n-grams (several
-    /// sequences on a shared prefix, repeated phrases) skip the uncached preads (~75 us each, ms under SSD load).
-    pub fn set_row_cache(&mut self, rows: usize) {
-        self.rcache = (rows > 0).then(|| RowCache { map: Default::default(), cap: rows });
+        Ok(())
     }
 }
 
@@ -1410,6 +1425,67 @@ ngram_heads 37 41 43 47\n";
         let (hit, _) =
             check_lookups(&mut ng, &tokens(&mut rng, 300), |r| decode_ref(6, &cb[..], &recs[r as usize], 128));
         assert_eq!(hit, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Inputs read ahead on their own thread (engine/reads.rs): the rows of the direct lookups, whenever they are asked
+    /// for; a dropped reading stops; a failed one reports its error to the caller.
+    #[test]
+    fn read_ahead_inputs() {
+        use super::super::{reads::*, verify::EmbTable, H};
+        let d = tmp("ahead");
+        write_c8(&d, &[70, 98], &[3, 50, 120], 12);
+        let mut emb = format!(
+            r#"{{"model.embed_tokens.weight":{{"dtype":"F16","shape":[1000,{H}],"data_offsets":[0,{}]}}}}"#,
+            2000 * H
+        )
+        .into_bytes();
+        emb.splice(0..0, (emb.len() as u64).to_le_bytes());
+        emb.extend((0..1000 * H).flat_map(|i| ((i / H * 7 + i % H) as u16).to_le_bytes()));
+        std::fs::write(d.join("e.safetensors"), emb).unwrap();
+        let st = crate::safetensors::SafeTensors::open(&d.join("e.safetensors")).unwrap();
+        let ng = open(&d);
+        let src = Source { emb: Arc::new(EmbTable::of(&st).unwrap()), ngram: Some(ng.table()) };
+        let mut rng = Rng(77);
+        let toks = tokens(&mut rng, 700);
+        let ctx = [11i64, 12];
+        let want = ng.lookup_f16(&ctx, &toks).unwrap().out;
+        let r = Reading::start(src.clone(), &toks, &ctx).unwrap();
+        assert!(r.serves(&toks, &ctx) && r.serves(&toks[..512], &ctx));
+        assert!(
+            !r.serves(&toks, &[11, 13]) && !r.serves(&toks[1..], &ctx) && !r.serves(&[&toks[..], &[1]].concat(), &ctx)
+        );
+        let e = r.embeddings().unwrap();
+        assert_eq!(e.len(), 700 * H);
+        for (row, &t) in e.chunks(H).zip(&toks) {
+            assert!(row.iter().enumerate().all(|(j, &v)| v == (t as usize * 7 + j) as u16));
+        }
+        assert_eq!(r.ngram().unwrap().unwrap(), want);
+        // the n-gram rows first, or nothing at all
+        let r = Reading::start(src.clone(), &toks, &ctx).unwrap();
+        assert_eq!(r.ngram().unwrap().unwrap(), want);
+        for _ in 0..20 {
+            drop(Reading::start(src.clone(), &toks, &ctx).unwrap());
+        }
+        // no n-gram layers
+        let r = Reading::start(Source { ngram: None, ..src.clone() }, &toks[..9], &ctx).unwrap();
+        assert_eq!(r.embeddings().unwrap(), e[..9 * H]);
+        assert!(r.ngram().unwrap().is_none());
+        // a token outside the table; the other rows still arrive
+        let r = Reading::start(src, &[5, 1000], &ctx).unwrap();
+        assert!(r.embeddings().is_err());
+        assert!(r.ngram().is_ok());
+        // shards that lost their rows
+        for f in std::fs::read_dir(d.join("ngram-c8b")).unwrap() {
+            let p = f.unwrap().path();
+            if p.extension().is_some_and(|e| e == "bin") {
+                std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(4096).unwrap();
+            }
+        }
+        let src = Source { emb: Arc::new(EmbTable::of(&st).unwrap()), ngram: Some(ng.table()) };
+        let r = Reading::start(src, &toks, &ctx).unwrap();
+        assert!(r.embeddings().is_ok());
+        assert!(r.ngram().is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

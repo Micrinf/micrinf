@@ -174,6 +174,11 @@ enum Cmd {
         checkpoints: Vec<(usize, String)>,
         reply: Sender<Result<()>>,
     },
+    PrefillSoon {
+        before: Vec<u32>,
+        ids: Vec<u32>,
+        rows: usize,
+    },
     Run {
         seq: usize,
         quota: Quota,
@@ -218,6 +223,8 @@ pub struct MetalBackend {
     thread: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     seqs: usize,
+    /// rows per prefill chunk of the engine
+    chunk: usize,
 }
 
 impl MetalBackend {
@@ -225,7 +232,7 @@ impl MetalBackend {
     /// With `opts.mtp > 0` the MTP head (mtp/mtp-int8.safetensors) is loaded too and every generation runs
     /// speculative decoding with `opts.mtp` drafts per cycle.
     pub fn spawn(opts: EngineOpts) -> Result<MetalBackend> {
-        let nseq = opts.seqs.max(1);
+        let (nseq, chunk) = (opts.seqs.max(1), opts.prefill_rows);
         let (tx, rx) = channel::<Cmd>();
         let (ready_tx, ready_rx) = channel::<Result<()>>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -260,7 +267,7 @@ impl MetalBackend {
             })
             .map_err(|e| Error(format!("engine thread: {e}")))?;
         ready_rx.recv().map_err(|_| Error("engine thread exited".into()))??;
-        Ok(MetalBackend { tx: Some(tx), thread: Some(thread), cancel, seqs: nseq })
+        Ok(MetalBackend { tx: Some(tx), thread: Some(thread), cancel, seqs: nseq, chunk })
     }
 
     /// Cancel flag of the running (or next) generation: setting it makes [`MetalBackend::generate`] stop before its
@@ -375,6 +382,15 @@ impl MetalBackend {
     ) -> Result<()> {
         let (ids, sampling) = (ids.to_vec(), sampling.clone());
         self.simple(|reply| Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, reply })
+    }
+    /// Hint, before the calls that prepare a sequence for a generation (saving the old conversation, restoring a
+    /// prefix, [`MetalBackend::start`]): it will prefill `ids`, after the tokens `before`, in chunks of `rows` rows
+    /// (0: the engine's). The first chunk's rows are read from the SSD from now. Never changes an output.
+    pub fn prefill_soon(&mut self, before: &[u32], ids: &[u32], rows: usize) {
+        // (the n-gram context is the last few tokens; a chunk has at most the engine's rows)
+        let before = before[before.len().saturating_sub(16)..].to_vec();
+        let ids = ids[..ids.len().min(self.chunk)].to_vec();
+        let _ = self.send(Cmd::PrefillSoon { before, ids, rows });
     }
     /// Runs work units of sequence `seq`'s generation (started with [`MetalBackend::start`]) within `quota`,
     /// reporting tokens and progress through `on_event`.

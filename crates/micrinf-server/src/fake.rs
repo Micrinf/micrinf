@@ -221,6 +221,8 @@ pub struct FakeBackend {
     swapped: Vec<bool>,
     /// the beyond-RAM sequence (`FakeConfig::long_tokens`)
     long: Option<usize>,
+    /// the tokens before and of the next generation's first chunk (`prefill_soon`), checked when it starts
+    soon: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 impl FakeBackend {
@@ -245,6 +247,7 @@ impl FakeBackend {
             res: vec![0; n],
             swapped: vec![false; n],
             long: None,
+            soon: None,
         }
     }
 
@@ -588,6 +591,12 @@ impl Backend for FakeBackend {
             self.live = self.snap.clone();
             self.kv = kv_write(&self.kv, &self.snap);
         }
+        if let Some((before, first)) = self.soon.take() {
+            // (a backend would have read the wrong rows)
+            if self.live != before || !ids.starts_with(&first) {
+                bail!("fake: the generation is not the one prefill_soon named");
+            }
+        }
         self.long_switch(self.live.len() + ids.len() + max_new as usize)?;
         self.tasks[self.sel] = Some(FakeTask {
             ids: ids.to_vec(),
@@ -615,6 +624,10 @@ impl Backend for FakeBackend {
             self.tasks[seq] = None;
         }
         r
+    }
+
+    fn prefill_soon(&mut self, before: &[u32], ids: &[u32], _rows: usize) {
+        self.soon = Some((before.to_vec(), ids.to_vec()));
     }
 
     fn reserve(&mut self, tokens: usize) -> Result<bool> {

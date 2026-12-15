@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::tiered::ATTN_LAYERS;
 use super::*;
+use crate::mtp::rollback::ngram_ctx_after;
 
 /// Pinned: the first SINK and the newest RECENT tokens of every layer.
 pub const SINK: usize = 256;
@@ -842,16 +843,21 @@ impl Engine {
             let cmds = rec.finish();
             self.pf.as_mut().unwrap().head.insert(self.slot, cmds);
         }
-        let inp = self.chunk_inputs(chunk, true)?;
+        let inp = self.chunk_inputs(chunk)?;
+        let (emb, ng) = (inp.embeddings()?, inp.ngram()?);
+        let ctx = self.ngram.ctx0();
+        self.ngram.count(&ctx, chunk);
+        self.ngram.ctx = ngram_ctx_after(&ctx, chunk, s, self.cfg.ngram - 1);
         let new_groups = (pos / 4, (pos + s) / 4);
         {
             let pf = self.pf.as_ref().unwrap();
             let c = &pf.c;
             // SAFETY: the GPU is idle between chunks
             unsafe {
-                c.write_bus(&inp.emb);
-                if let Some(v) = &inp.ng {
-                    c.emb.as_mut_slice::<u16>()[..v.len()].copy_from_slice(v);
+                c.write_bus(&emb[..s * H]);
+                if let Some(v) = &ng {
+                    let n = s * self.ngram.width();
+                    c.emb.as_mut_slice::<u16>()[..n].copy_from_slice(&v[..n]);
                 }
             }
             pf.pre.set_params(c, s, pos, new_groups);
