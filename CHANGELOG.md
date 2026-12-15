@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 - 2026-12-15
+
+Faster first token on the Mac. Same models, same output: no download needed.
+
+- Read the first chunk of a prompt ahead of the GPU. Its embedding and n-gram rows are read once each, in
+  aligned blocks, from the moment the request is planned.
+- Send the first token before the draft model prepares its first block. The second token follows about 40 ms
+  later than before; the time for a whole answer does not change.
+- Give each weight format its own expert kernel in the prefill.
+- On an M5 MacBook Air (32 GB) with the 3.8-bit model, the first token of a 2,048-token prompt comes after
+  about 1.65 s (1.9 s in 0.3.1), that of a 200-token prompt after 0.27 s (0.31 s). Prompts of 20,000 tokens take
+  about as long as before.
+
 ## 0.3.1 - 2026-12-14
 
 - Choose 2.5-bit, 3.8-bit (default) or 5.2-bit in the Mac app and CLI. All three offer korean and global

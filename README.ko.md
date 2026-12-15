@@ -92,8 +92,8 @@
 
 | 모델 | 입력 2K | 입력 20K | 한국어 생성 | 영어 생성 | 코드 생성 |
 |:--|--:|--:|--:|--:|--:|
-| [2.5비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac) | 1,110 | 1,003 | **65.8** | **69.4** | **92.5** |
-| **[3.8비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) · 기본** | 1,127 | 1,071 | 64.3 | 67.6 | 74.7 |
+| [2.5비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac) | 1,250 | 1,003 | **65.8** | **69.4** | **92.5** |
+| **[3.8비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) · 기본** | 1,260 | 1,071 | 64.3 | 67.6 | 74.7 |
 | [5.2비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac)¹ | 1,119 | 1,002 | 51.2 | 53.6 | 63.6 |
 
 입력은 프롬프트를 읽는 속도, 생성은 첫 토큰 이후 답변을 쓰는 속도입니다. 생각을 끄고 DFlash 2 그리디로 512토큰씩 생성했습니다. 장시간 사용하면 발열에 따라 속도가 낮아집니다.
@@ -161,7 +161,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 | Mac (같은 M5 MacBook Air 32 GB) | llama.cpp + Unsloth UD-IQ4_XS | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) |
 |---|---|---|
 | 답변 속도 | 33 tok/s (MTP 41) | **약 64~75 tok/s** (DFlash 2) |
-| 첫 토큰 2K / 20K | 5.5초 / 60초 | **2.0초 / 19초** (이전 3.8비트 모델; 재측정 예정) |
+| 첫 토큰 2K / 20K | 5.5초 / 60초 | **1.7초 / 19초** |
 | 크기 (n-gram 제외, MTP 포함) | 20.5 GB | 20.6 GB |
 
 | RTX 3080 10 GB + RAM 32 GB | [Strata](https://github.com/Niko1221/Strata) Compact | Strata Compact-v3 | Strata Balanced | [Micrinf 3.8bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) |
