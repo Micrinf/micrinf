@@ -57,3 +57,96 @@
   pf_mm_t_nax_staged<K, N, BM, 64, 64, BM / WM, false>(w, (const device half*)w, (const device half*)w, x, y, Ws, prm[0],
                                                         threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
                                                         thread_index_in_simdgroup);
+
+// ===== kPfMm
+  // y[M, N] = x[M, K] W^T, fp16, float sums: one matmul2d tile of 64 rows x 32 columns per simdgroup, both operands
+  // straight from device memory, K in blocks of 64 (M5: 17 to 23 % faster than the staged kPfF16Gemm for 2,048 rows). K
+  // and N multiples of 128, rows rounded up to 64 (x and y must have them). Grid (N / 128 * 128, ceil(M / 64), 1),
+  // threadgroup (128, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using S = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  const int mo = int(threadgroup_position_in_grid.y) * 64, no = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+  Tn a((device half*)x + size_t(mo) * K, E(K, 64), S{1, K}), b((device half*)w + size_t(no) * K, E(K, 32), S{1, K});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      64, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using A = decltype(a.template slice<64, 64>(0, 0));
+  using B = decltype(b.template slice<64, 32>(0, 0));
+  auto c = op.template get_destination_cooperative_tensor<A, B, float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = 0.0f;
+  for (int k = 0; k < K; k += 64) {
+    auto s = a.template slice<64, 64>(k, 0);
+    auto t = b.template slice<64, 32>(k, 0);
+    op.run(s, t, c);
+  }
+  device half* o = y + size_t(mo) * N + no;
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto q = c.get_multidimensional_index(i);
+      o[size_t(q[1]) * N + q[0]] = half(c[i]);
+    }
+
+// ===== kPfMmDown
+  // A hyper-connection's down projection with kPfHyperAct: a = silu(y / 4) (fp16 steps). Grid and threadgroup as kPfMm.
+  using E = metal::dextents<int32_t, 2>;
+  using S = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  const int mo = int(threadgroup_position_in_grid.y) * 64, no = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+  Tn a((device half*)x + size_t(mo) * K, E(K, 64), S{1, K}), b((device half*)w + size_t(no) * K, E(K, 32), S{1, K});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      64, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using A = decltype(a.template slice<64, 64>(0, 0));
+  using B = decltype(b.template slice<64, 32>(0, 0));
+  auto c = op.template get_destination_cooperative_tensor<A, B, float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = 0.0f;
+  for (int k = 0; k < K; k += 64) {
+    auto s = a.template slice<64, 64>(k, 0);
+    auto t = b.template slice<64, 32>(k, 0);
+    op.run(s, t, c);
+  }
+  device half* o = y + size_t(mo) * N + no;
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto q = c.get_multidimensional_index(i);
+      const half v = half(c[i]) * half(0.25);
+      o[size_t(q[1]) * N + q[0]] = v * q4_sigmoid(v);
+    }
+
+// ===== kPfMmMix
+  // A hyper-connection's up projection with kPfHyperMix: a simdgroup computes 32 columns of 32 rows for the four
+  // streams (rows s 2048 + c of the up weights) and mixes them, so the [M, 8192] product is never written: mixed = mean
+  // over s of sigmoid(up) hn, fp16 steps in stream order; INJ: the inject factors from bi. K 256. Grid (2048 / 32 * 32,
+  // ceil(M / 32), 1), threadgroup (128, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using S = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  const int mo = int(threadgroup_position_in_grid.y) * 32, no = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+  Tn a((device half*)x + size_t(mo) * K, E(K, 32), S{1, K});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using A = decltype(a.template slice<64, 32>(0, 0));
+  half mix[40];
+  STEEL_PRAGMA_UNROLL
+  for (int r = 0; r < 4; r++) {
+    Tn b((device half*)w + size_t(r * 2048 + no) * K, E(K, 32), S{1, K});
+    using B = decltype(b.template slice<64, 32>(0, 0));
+    auto c = op.template get_destination_cooperative_tensor<A, B, float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = 0.0f;
+    for (int k = 0; k < K; k += 64) {
+      auto s = a.template slice<64, 32>(k, 0);
+      auto t = b.template slice<64, 32>(k, 0);
+      op.run(s, t, c);
+    }
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) {
+        auto q = c.get_multidimensional_index(i);
+        const half p = q4_sigmoid(half(c[i])) * hn[size_t(mo + q[1]) * 8192 + r * 2048 + no + q[0]];
+        mix[i] = r == 0 ? p + half(0) : p + mix[i];
+        if (r == 3) y[size_t(mo + q[1]) * 2048 + no + q[0]] = mix[i] * half(0.25);
+      }
+  }
+  if (INJ && no == 0)
+    for (uint j = thread_index_in_simdgroup; j < 128; j += 32) inj[size_t(mo) * 4 + j] = half(2) * q4_sigmoid(bi[size_t(mo) * 4 + j] * half(0.25));
