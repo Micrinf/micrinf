@@ -475,6 +475,7 @@ impl PrefillHost for Host<'_> {
                 sdn: &b.sdn,
                 emap: &b.emap,
                 dmap: &b.dmap,
+                codecs: b.codecs,
             },
             special: m
                 .special

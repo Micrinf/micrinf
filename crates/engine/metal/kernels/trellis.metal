@@ -1172,7 +1172,7 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
       }                                                                                                   \
     }                                                                                                     \
   }
-  TRELLIS_SWITCH(te.f, NAX2_KLOOP(TC))
+  TRELLIS_SWITCH(FMT, NAX2_KLOOP(TC))
   // epilogue: C^T * row scale -> threadgroup [token][BN] (reusing the X buffers) -> 16-byte row chunks of Y
   const device float* SB = bs + size_t(te.slot) * R;
   threadgroup half* ot = xs;

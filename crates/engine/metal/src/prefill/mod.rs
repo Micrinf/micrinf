@@ -191,6 +191,8 @@ pub struct BankArgs<'a> {
     /// per-expert maps of the gate_up and the down bank
     pub emap: &'a Buffer,
     pub dmap: &'a Buffer,
+    /// part codecs of the gate_up and the down bank (`store::LayerBank::codecs`)
+    pub codecs: [u32; 2],
 }
 
 /// MoE of one layer (reference `Model::moe`).
@@ -438,6 +440,8 @@ pub struct Prefill {
     pub rows: usize,
     pipes: HashMap<String, Pipeline>,
     gemm: GemmCfg,
+    /// part codecs of the store, each with its own kGroupedNax2 instance
+    fmts: Vec<i64>,
     /// fp16 scratch of the trellis projections ([`Prefill::enable_c8`])
     c8: Option<Buffer>,
     /// which trellis projections run natively (kPfC8Rot + kC8Nax) instead of kC8Deq + an fp16 GEMM
@@ -552,8 +556,11 @@ impl Prefill {
         insts.push(PF_PLE_CONV.instance(&[HC as i64]));
         insts.push(PF_ROUTER.instance(&[E as i64, TOPK as i64]));
         insts.push(PF_MOE_TILES.instance(&[TOPK as i64, max_tiles(rows) as i64, TILE_ROWS as i64]));
-        insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS)));
-        insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(I, H, TILE_ROWS)));
+        let fmts: Vec<i64> = codecs.iter().map(|&c| crate::store::codec_index(c) as i64).collect();
+        for &f in &fmts {
+            insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS, f)));
+            insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(I, H, TILE_ROWS, f)));
+        }
         if col_min() > 1 {
             insts.push(PF_COL_A.instance(&[col_min() as i64, col_fast() as i64]));
             insts.push(PF_COL_B.instance(&[col_min() as i64, col_fast() as i64]));
@@ -582,6 +589,7 @@ impl Prefill {
             rows,
             pipes: names.into_iter().zip(pipes).collect(),
             gemm,
+            fmts,
             c8: None,
             c8_route: C8Route::Deq,
         })
@@ -629,8 +637,8 @@ impl Prefill {
     }
 
     /// kGroupedNax2 template arguments (BM = tile rows, BN 128, XK 64, NSW 8, NSTK 1); XIND: X rows through c.tok
-    fn nax2_targs(c: usize, r: usize, bm: usize) -> Vec<i64> {
-        vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64, col_min() as i64]
+    fn nax2_targs(c: usize, r: usize, bm: usize, fmt: i64) -> Vec<i64> {
+        vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64, col_min() as i64, fmt]
     }
 
     /// Routed-expert grouped GEMM y [rows, r] = x [rows, c] W_e^T over the tile list (kGroupedNax2), with the gate_up
@@ -652,8 +660,12 @@ impl Prefill {
         let (m, v, sc) = if gate { (b.emap, b.gv, b.gs) } else { (b.dmap, b.dv, b.ds) };
         let args = [x, a(m), a(v), a(sc), tiles, xi, y];
         let (ts, nt) = self.tile_cfg(s);
-        let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts));
-        enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])?;
+        // the codecs' tiles side by side: an instance's threadgroups return at once on another codec's tile
+        let codecs = b.codecs[!gate as usize];
+        for &f in self.fmts.iter().filter(|&&f| codecs >> f & 1 == 1) {
+            let p = self.pipe(&PF_GROUPED_NAX2, &Self::nax2_targs(c, r, ts, f));
+            enc.dispatch(p, &args, [(r / 128) * 256, nt, 1], [256, 1, 1])?;
+        }
         if col_min() > 1 {
             // the experts with fewer than col_min() rows: column tiles on the ALU beside the NAX tiles
             if gate {
