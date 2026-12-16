@@ -10,7 +10,7 @@
 # the GitHub release into $MICRINF_HOME/bin (default ~/.micrinf/bin), adds that to PATH in ~/.bashrc / ~/.zshrc /
 # ~/.profile, and makes sure the engine finds cuBLAS: the system's (CUDA toolkit, JetPack, pip) or, when there is
 # none, NVIDIA's cuBLAS wheel from PyPI unpacked into $MICRINF_HOME/lib (about 0.5 GB), then downloads the model
-# (about 43 GB, resumable). Running it again only does what is missing (a new session with the same MICRINF_HOME:
+# (about 44 GB, resumable). Running it again only does what is missing (a new session with the same MICRINF_HOME:
 # just the PATH). Then: micrinf
 #
 # Options:
@@ -300,7 +300,7 @@ fi
 # ---- the model (resumable; complete files are skipped)
 if [ "$download" = 1 ]; then
     say ""
-    say "Downloading the model (about 43 GB; --no-download skips this, \`micrinf download\` resumes it)"
+    say "Downloading the model (about 44 GB; --no-download skips this, \`micrinf download\` resumes it)"
     "$BIN_DIR/micrinf" download || warn "the model download did not finish: run \`micrinf download\` to resume it"
 fi
 

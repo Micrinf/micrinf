@@ -68,7 +68,7 @@
 
 **VRAM·RAM 계층형 오프로딩.** CUDA 엔진은 밀집 가중치와 KV 캐시를 VRAM에 두고, 자주 쓰이는 expert에 GPU 캐시를 우선 배정합니다. expert 가중치는 시스템 RAM에 보관하며, GPU 캐시에 없는 expert는 GPU로 옮기거나 전송·연산 비용에 따라 CPU에서 처리합니다. RAM이 부족하면 가장 적게 쓰이는 expert는 SSD에서 필요할 때 읽습니다. [CUDA 오프로딩 구현](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
 
-**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 43 GB
+**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 37–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB)
 
 - **Docker 서버 (권장)** — 서버만 컨테이너에서 실행합니다(이미지 약 1 GB, NVIDIA Container Toolkit 필요). 호스트의 `micrinf`가 컨테이너를 켜고 끄며, 로컬 설치와 같은 모델 폴더를 씁니다.
   ```sh

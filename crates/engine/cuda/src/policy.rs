@@ -63,17 +63,15 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    pub fn from_model(model_dir: &Path, store_dir: Option<&Path>) -> crate::util::Result<Sizes> {
+    pub fn from_model(model_dir: &Path, store_dir: Option<&Path>, lm_full: bool) -> crate::util::Result<Sizes> {
         let cfg = Config::load(&model_dir.join("cpp-meta.txt"))?;
         let st = SafeTensors::open(&model_dir.join("dense-remote.safetensors"))?;
         let mut s = Sizes { layers: cfg.layers, ..Default::default() };
         let mut off = 0u64;
-        for g in crate::engine::dense_groups(&st, cfg.layers) {
+        let c8t = crate::c8::Table::of(&st)?;
+        for g in crate::engine::dense_groups(&st, cfg.layers, lm_full) {
             off = off.div_ceil(256) * 256;
-            for n in &g {
-                let t = st.info(n)?;
-                off += t.end - t.begin;
-            }
+            off += crate::engine::group_bytes(&st, &c8t, &g)? as u64;
         }
         s.dense_dev = off.div_ceil(256) * 256;
         for part in ["weight", "scales", "biases"] {
@@ -81,9 +79,14 @@ impl Sizes {
                 s.embed += t.end - t.begin;
             }
         }
-        let vocab_a = st.info("vocab_map").map(|t| (t.end - t.begin) / 4).unwrap_or(0);
+        let vocab_a =
+            if lm_full { cfg.vocab as u64 } else { st.info("vocab_map").map(|t| (t.end - t.begin) / 4).unwrap_or(0) };
         let h = cfg.hidden as u64;
         s.lm4 = vocab_a * h / 2 + 2 * (vocab_a * h / 128 * 2);
+        // stage 1 trellis-coded (tag s1): its words, or (not run directly: the Mac editions) the FP16 rows
+        if let Ok(t) = st.info(if lm_full { "lm_head_full.s1_words" } else { "lm_head.s1_words" }) {
+            s.lm4 = t.end - t.begin + vocab_a * 4 + h;
+        }
         // FP16 prefill copies of the INT8 projections (weights with scales; not lm_head): n * k * 2
         for (name, t) in &st.tensors {
             if let Some(p) = name.strip_suffix(".weight") {
@@ -433,7 +436,9 @@ fn too_small(s: &Sizes, r: &Request, free0: u64) -> String {
 pub fn default_context(model_dir: &Path, kv: KvCache, mtp: usize) -> (usize, String) {
     let Ok(c) = crate::cuda::Cuda::new() else { return (DEFAULT_CONTEXT, "no CUDA device".into()) };
     let g = Gpu::from_cuda(&c);
-    let Ok(s) = Sizes::from_model(model_dir, None) else { return (DEFAULT_CONTEXT, "model sizes unknown".into()) };
+    let Ok(s) = Sizes::from_model(model_dir, None, crate::engine::lm_head_full_env()) else {
+        return (DEFAULT_CONTEXT, "model sizes unknown".into());
+    };
     let r = request_from_env(None, kv, mtp, None, prefill_rows_env());
     match choose(&g, g.free(g.vram_free), &s, &r) {
         Ok(p) => (p.capacity, p.reason),
@@ -447,7 +452,7 @@ pub fn default_context(model_dir: &Path, kv: KvCache, mtp: usize) -> (usize, Str
 pub fn preflight(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool) -> Result<Option<String>, String> {
     let Ok(c) = crate::cuda::Cuda::new() else { return Ok(None) };
     let g = Gpu::from_cuda(&c);
-    let Ok(s) = Sizes::from_model(model_dir, None) else { return Ok(None) };
+    let Ok(s) = Sizes::from_model(model_dir, None, crate::engine::lm_head_full_env()) else { return Ok(None) };
     let r = request_from_env(Some(capacity), kv, mtp as usize, None, prefill_rows_env());
     let p = choose(&g, g.free(g.vram_free), &s, &r)?;
     Ok(Some(format!(

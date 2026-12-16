@@ -71,7 +71,7 @@ pub enum Cmd {
     )]
     #[cfg_attr(
         not(target_os = "macos"),
-        doc = " Download the model into ~/.micrinf/models/ (resumable): Qwen4-35B-A3B-Trellis-3.8bit-Cuda (~43 GB)"
+        doc = " Download the model into ~/.micrinf/models/ (resumable): Qwen4-35B-A3B-Trellis-3.8bit-Cuda (~44 GB)"
     )]
     Download(crate::download::DownloadArgs),
     /// Show whether the server runs: pid, url, model, state, memory (exit status 1 if not running)

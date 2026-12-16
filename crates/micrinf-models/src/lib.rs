@@ -286,30 +286,30 @@ pub const MODELS: &[Model] = &[
         label: "3.8-bit",
         memory_gb: 0.0,
         note: ("the default", "기본"),
-        bytes: 43_470_000_000,
-        experts: 16_545_430_016,
+        bytes: 44_035_895_696,
+        experts: 16_549_984_768,
         available: true,
-        heads: KOREAN_ONLY,
+        heads: BOTH_MODES,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda",
         label: "2.5-bit",
         memory_gb: 0.0,
         note: ("the smallest", "가장 작음"),
-        bytes: 31_080_000_000,
-        experts: 9_999_989_248,
+        bytes: 37_000_738_166,
+        experts: 10_304_993_792,
         available: true,
-        heads: KOREAN_ONLY,
+        heads: BOTH_MODES,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda",
         label: "5.2-bit",
         memory_gb: 0.0,
         note: ("closer to the original", "원본에 더 가까움"),
-        bytes: 49_100_000_000,
-        experts: 22_169_991_680,
+        bytes: 49_655_865_566,
+        experts: 22_169_958_912,
         available: true,
-        heads: KOREAN_ONLY,
+        heads: BOTH_MODES,
     },
     Model {
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Cuda",
@@ -533,9 +533,16 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, p)
 }
 
-/// Files that distinguish the current Mac editions from older downloads in the same repositories.
-#[cfg(target_os = "macos")]
+/// Files that distinguish the current editions from older downloads in the same repositories.
 pub fn edition_files(model: &Model) -> &'static [&'static str] {
+    #[cfg(not(target_os = "macos"))]
+    return match model.label {
+        // the mul1-C editions of the CUDA engine (the 6-bit edition is the earlier format and stays as it is)
+        "2.5-bit" => &["ngram-c8b/format.json", "embed-c8b/format.json"],
+        "3.8-bit" | "5.2-bit" => &["ngram-c8b/format.json"],
+        _ => &[],
+    };
+    #[cfg(target_os = "macos")]
     match model.label {
         "1.9-bit" | "2.5-bit" => &[
             "ngram-c8b/format.json",
@@ -560,15 +567,47 @@ pub fn retired(dir: &Path) -> bool {
 /// A full download is committed only after the CLI has verified all files.
 pub const INSTALL_PENDING: &str = ".micrinf-download.pending";
 
-/// Legacy Mac packages share their repository name with the current edition.
-/// A completed update can still have the old files alongside the new ones.
+/// Files of the earlier editions' layout (4-bit lm_head copy, FP8 / trellis n-gram tables): they mark a legacy folder,
+/// and the new revisions do not contain them.
+const LEGACY_FILES: &[&str] = &["ngram-trellis/format.json", "ngram-fp8/format.json", "lm_head-q4.bin"];
+/// ... and what [`obsolete_files`] may delete.
+const LEGACY_PATHS: &[&str] = &["lm_head-q4.bin", "ngram-trellis", "ngram-fp8", "ngram-tiers"];
+
+/// Legacy packages share their repository name with the current edition (Linux: the 2.5 / 3.8 / 5.2-bit CUDA
+/// editions; the 6-bit one has no newer revision). A completed update can still have the old files alongside the new
+/// ones.
 pub fn needs_update(dir: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && known(dir).is_some_and(|m| m.available)
+    known(dir).is_some_and(|m| m.available && (cfg!(target_os = "macos") || !edition_files(m).is_empty()))
         && !dir.join("ngram-c8b/format.json").is_file()
-        && ["ngram-trellis/format.json", "ngram-fp8/format.json", "lm_head-q4.bin"]
-            .iter()
-            .any(|f| dir.join(f).is_file())
+        && LEGACY_FILES.iter().any(|f| dir.join(f).is_file())
+}
+
+/// Linux: the files of an earlier edition left in `dir` after an update (up to ~21 GB), as paths relative to `dir`:
+/// only in the folder of a published CUDA edition whose current files are all there, and only the known legacy paths
+/// (`lm_head-q4.bin`, `ngram-trellis/`, `ngram-fp8/`, `ngram-tiers/`) that the update did not bring. Empty on macOS and
+/// for anything else.
+pub fn obsolete_files(dir: &Path, listed: &std::collections::HashSet<&str>) -> Vec<String> {
+    let Some(m) = known(dir).filter(|m| m.available && !edition_files(m).is_empty() && !cfg!(target_os = "macos"))
+    else {
+        return vec![];
+    };
+    if !edition_files(m).iter().all(|f| dir.join(f).is_file()) {
+        return vec![];
+    }
+    let mut out = vec![];
+    let mut stack: Vec<PathBuf> = LEGACY_PATHS.iter().map(|p| dir.join(p)).collect();
+    while let Some(p) = stack.pop() {
+        let Ok(md) = p.symlink_metadata() else { continue };
+        if md.is_dir() {
+            stack.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()));
+        } else if let Some(rel) = p.strip_prefix(dir).ok().and_then(|r| r.to_str()) {
+            if !listed.contains(rel) {
+                out.push(rel.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 pub fn pending(dir: &Path) -> bool {
@@ -580,7 +619,6 @@ pub fn is_complete(dir: &Path) -> bool {
     if retired(dir) {
         return false;
     }
-    #[cfg(target_os = "macos")]
     if let Some(m) = known(dir) {
         if !edition_files(m).iter().all(|p| dir.join(p).is_file()) {
             return false;
@@ -649,9 +687,7 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 pub fn choose_in(models: &Path, remembered: Option<&Path>) -> Option<(PathBuf, bool)> {
     if let Some(r) = remembered.filter(|r| r.is_dir() && !retired(r)) {
         // Keep a custom folder selectable, but never auto-start a mixed or incomplete managed package.
-        if r.join(INSTALL_PENDING).exists()
-            || (cfg!(target_os = "macos") && known(r).is_some_and(|m| m.available) && !is_complete(r))
-        {
+        if r.join(INSTALL_PENDING).exists() || (known(r).is_some_and(|m| m.available) && !is_complete(r)) {
             return None;
         }
         return Some((r.to_path_buf(), false));
@@ -694,6 +730,72 @@ mod tests {
             std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
             std::fs::write(dir.join(f), b"x").unwrap();
         }
+    }
+
+    /// The files of the current edition of `m` (empty).
+    fn fake_edition(dir: &Path, m: &Model) {
+        for f in edition_files(m) {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+    }
+
+    /// Linux: a folder of an updated CUDA edition (2.5 / 3.8 / 5.2-bit) with the earlier layout's files is "legacy";
+    /// with the new files it is ready; the earlier files are then offered for deletion, nothing else. The 6-bit
+    /// edition has no newer revision and stays as it is.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn legacy_cuda_folders() {
+        let root = tmp("legacy-cuda");
+        let none = std::collections::HashSet::new();
+        for m in MODELS.iter().filter(|m| m.label != "6-bit") {
+            let d = root.join(m.name());
+            fake_model(&d);
+            assert_ne!(download_state(&d), "legacy", "{}: no legacy marker yet", m.label);
+            // the earlier layouts: 4-bit lm_head copy, trellis n-gram (2.5) or FP8 n-gram + tiers (3.8 / 5.2)
+            std::fs::write(d.join("lm_head-q4.bin"), b"old").unwrap();
+            for f in ["ngram-trellis/ngram-t6-00.bin", "ngram-fp8/ngram-fp8-00.safetensors", "ngram-tiers/resident.bin"]
+            {
+                std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+                std::fs::write(d.join(f), b"old").unwrap();
+            }
+            std::fs::write(d.join("ngram-trellis/format.json"), b"{}").unwrap();
+            assert!(needs_update(&d) && !is_complete(&d));
+            assert_eq!(download_state(&d), "legacy", "{}", m.label);
+            assert!(choose_in(&root, Some(&d)).is_none(), "a legacy folder is not started without asking");
+            assert!(obsolete_files(&d, &none).is_empty(), "nothing is deleted before the new files are there");
+            // the update arrives (the old files are still alongside)
+            fake_edition(&d, m);
+            assert_eq!(download_state(&d), "ready", "{}", m.label);
+            assert!(!needs_update(&d));
+            let old = obsolete_files(&d, &none);
+            assert!(old.contains(&"lm_head-q4.bin".to_string()), "{old:?}");
+            assert!(old.contains(&"ngram-fp8/ngram-fp8-00.safetensors".to_string()), "{old:?}");
+            assert!(old
+                .iter()
+                .all(|p| !p.starts_with("d4p-rows4") && !p.starts_with("ngram-c8b") && !p.starts_with("tokenizer")));
+            assert_eq!(old.len(), 5, "{old:?}");
+            // a file the new revision lists is kept
+            let listed: std::collections::HashSet<&str> = ["ngram-tiers/resident.bin"].into_iter().collect();
+            assert!(!obsolete_files(&d, &listed).contains(&"ngram-tiers/resident.bin".to_string()));
+            // a partial download is not ready
+            std::fs::write(d.join(INSTALL_PENDING), b"").unwrap();
+            assert_eq!(download_state(&d), "partial");
+        }
+        // the 6-bit edition: no edition files, never legacy, nothing obsolete
+        let six = MODELS.iter().find(|m| m.label == "6-bit").unwrap();
+        let d = root.join(six.name());
+        fake_model(&d);
+        std::fs::write(d.join("lm_head-q4.bin"), b"x").unwrap();
+        assert!(!needs_update(&d) && is_complete(&d));
+        assert!(obsolete_files(&d, &none).is_empty());
+        // a folder that is not a published edition is never touched
+        let other = root.join("my-model");
+        fake_model(&other);
+        std::fs::write(other.join("lm_head-q4.bin"), b"x").unwrap();
+        fake_edition(&other, &MODELS[0]);
+        assert!(obsolete_files(&other, &none).is_empty() && !needs_update(&other));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
@@ -783,12 +885,7 @@ mod tests {
         }
         let last = MODELS.last().unwrap();
         fake_model(&models.join(last.name()));
-        #[cfg(target_os = "macos")]
-        for file in edition_files(last) {
-            let path = models.join(last.name()).join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"x").unwrap();
-        }
+        fake_edition(&models.join(last.name()), last);
         std::fs::write(models.join(last.name()).join("d4p-rows4/experts.bin.part"), b"x").unwrap();
         assert_eq!(choose_in(&models, None), None);
         // complete: used when the remembered folder is gone
@@ -796,6 +893,7 @@ mod tests {
         assert_eq!(choose_in(&models, Some(&home.join("gone"))), Some((models.join(last.name()), true)));
         // the default before the others
         fake_model(&models.join(DEFAULT.name()));
+        fake_edition(&models.join(DEFAULT.name()), DEFAULT);
         assert_eq!(choose_in(&models, None), Some((models.join(DEFAULT.name()), true)));
         assert_eq!(choose_in(&models, Some(&hand)), Some((hand.clone(), false)));
         // offered first when nothing is installed: a remembered published model that can be downloaded
@@ -814,6 +912,7 @@ mod tests {
         let models = home.join("models");
         let files = home.join("elsewhere/hf-download");
         fake_model(&files);
+        fake_edition(&files, DEFAULT);
         std::fs::create_dir_all(files.join(DRAFT_DIR)).unwrap();
         std::fs::write(files.join(DRAFT_DIR).join("config.json"), b"{}").unwrap();
         std::fs::write(files.join(DRAFT_DIR).join("model.safetensors"), b"x").unwrap();
@@ -875,8 +974,9 @@ mod tests {
             let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
             assert_eq!(both, ["3.8-bit", "2.5-bit", "1.9-bit", "5.2-bit"]);
         }
+        // Linux: the mul1-C editions carry both heads; the 6-bit edition is the earlier format
         #[cfg(not(target_os = "macos"))]
-        assert!(MODELS.iter().all(|m| m.heads == KOREAN_ONLY));
+        assert!(MODELS.iter().all(|m| m.heads == if m.label == "6-bit" { KOREAN_ONLY } else { BOTH_MODES }));
         assert!(MODELS.iter().all(|m| m.heads.first() == Some(&LangMode::Korean)));
         for (s, m) in [
             ("korean", LangMode::Korean),

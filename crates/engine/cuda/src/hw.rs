@@ -506,7 +506,7 @@ pub fn system_check(model_dir: Option<&std::path::Path>, min_memory_gb: u64) -> 
         ));
     }
     if let Some(dir) = model_dir {
-        if let Ok(s) = policy::Sizes::from_model(dir, None) {
+        if let Ok(s) = policy::Sizes::from_model(dir, None, crate::engine::lm_head_full_env()) {
             if let Some(c) = &cuda {
                 let g = Gpu::from_cuda(c);
                 // Offload only (a discrete GPU that cannot hold the store): the host RAM holds the store

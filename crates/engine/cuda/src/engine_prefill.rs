@@ -115,12 +115,20 @@ impl Engine {
         if let Some(m) = &self.mtp {
             lins.extend(m.gemm_lins());
         }
+        // FP16 projections (trellis-coded tensors decoded at load) are used as they are; trellis codes run directly
+        // are decoded one tensor at a time into the scratch buffer before each GEMM (tr_dec_f16)
+        let tr_max = lins.iter().filter(|l| l.tn != 0).map(|l| l.n * l.k * 2).max().unwrap_or(0);
+        lins.retain(|l| !l.f16 && l.tn == 0);
         let mut bytes = 0usize;
         // without copies (offload, MICRINF_PF_F16COPIES=0): each GEMM dequantizes its weights into one scratch buffer
         let copies = std::env::var("MICRINF_PF_F16COPIES")
             .map(|v| v != "0")
             .unwrap_or(self.off.is_none() && self.plan.f16_copies);
-        let scratch = DevBuf::new(if copies { 256 } else { lins.iter().map(|l| l.n * l.k * 2).max().unwrap_or(256) })?;
+        let scratch = DevBuf::new(tr_max.max(if copies {
+            256
+        } else {
+            lins.iter().map(|l| l.n * l.k * 2).max().unwrap_or(256)
+        }))?;
         for l in lins.into_iter().filter(|_| copies) {
             let n = l.n * l.k;
             let out = DevBuf::new(n * 2)?;
@@ -376,6 +384,30 @@ impl Engine {
     }
     /// FP16 weights of `l`: its copy, or (no copies: offload) dequantized into the scratch buffer.
     pub(super) fn w16(&self, pf: &Pf, l: &QLin) -> Result<u64> {
+        if l.f16 {
+            return Ok(l.w);
+        }
+        if l.tn != 0 {
+            let n = l.n * l.k;
+            if pf.scratch.len < n * 2 {
+                return Err(Error(format!(
+                    "no scratch for a {}x{} trellis projection ({} bytes)",
+                    l.n, l.k, pf.scratch.len
+                )));
+            }
+            let p = TrDecP {
+                w: l.w,
+                sc: l.s,
+                sg: l.b,
+                out: pf.scratch.ptr,
+                k: l.k as i32,
+                n: l.n as i32,
+                tn: l.tn as i32,
+                rows1: l.r1 as i32,
+            };
+            self.k("tr_dec_f16", [l.n as u32, 1, 1], [256, 1, 1], (4 * (l.k + 256)) as u32, &p)?;
+            return Ok(pf.scratch.ptr);
+        }
         Ok(match pf.f16.get(&l.w) {
             Some(w) => w.ptr,
             None => {
@@ -397,7 +429,7 @@ impl Engine {
     }
 
     /// One chunk of `ids` at positions pos .. pos + S; returns the step of its last token when `last`.
-    fn prefill_chunk(&mut self, pf: &Pf, ids: &[u32], next: &[u32], last: bool) -> Result<Option<Step>> {
+    pub(super) fn prefill_chunk(&mut self, pf: &Pf, ids: &[u32], next: &[u32], last: bool) -> Result<Option<Step>> {
         let tq = Instant::now();
         let s = ids.len();
         let p0 = self.pos;
@@ -411,12 +443,7 @@ impl Engine {
         // ---- inputs: embedding rows and n-gram rows (fp16) for the chunk
         {
             let rows = pf.inp_h.slice::<u16>(0, s * H);
-            for (r, &id) in ids.iter().enumerate() {
-                if id as usize >= self.cfg.vocab {
-                    return Err(Error(format!("token {id} out of range")));
-                }
-                read_embedding(&self.st, id as usize, &mut rows[r * H..(r + 1) * H])?;
-            }
+            read_embeddings(&self.st, self.cfg.vocab, ids, rows)?;
             if self.layers.iter().any(|l| l.ple.is_some()) {
                 let ng = pf.inp_h.slice::<u16>(s * H * 2, s * H);
                 self.ngram.embed_batch_f16(ids, ng)?;
@@ -1197,4 +1224,41 @@ mod tests {
         assert!(pf_attn_smem(sm86 + 2048, 2, true) > 101_376 - 8 * 1024);
         assert!(pf_attn_smem(crate::policy::MAX_CONTEXT, 2, false) <= 232_448 - 8 * 1024);
     }
+}
+
+/// The embedding rows of a chunk: every different token once (a 2,048-token chunk has about 440 of them), read and
+/// decoded on several threads (the trellis table on the SSD costs a pread and a 2,048-point transform per row).
+fn read_embeddings(st: &SafeTensors, vocab: usize, ids: &[u32], rows: &mut [u16]) -> Result<()> {
+    if let Some(&id) = ids.iter().find(|&&i| i as usize >= vocab) {
+        return Err(Error(format!("token {id} out of range")));
+    }
+    let mut uniq: Vec<u32> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut buf = vec![0u16; uniq.len() * H];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(uniq.len().max(1));
+    let per = uniq.len().div_ceil(threads).max(1);
+    let res: Vec<Result<()>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = buf
+            .chunks_mut(per * H)
+            .zip(uniq.chunks(per))
+            .map(|(out, toks)| {
+                sc.spawn(move || -> Result<()> {
+                    for (o, &t) in out.chunks_mut(H).zip(toks) {
+                        read_embedding(st, t as usize, o)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in res {
+        r?;
+    }
+    for (r, &id) in ids.iter().enumerate() {
+        let k = uniq.binary_search(&id).unwrap();
+        rows[r * H..(r + 1) * H].copy_from_slice(&buf[k * H..(k + 1) * H]);
+    }
+    Ok(())
 }

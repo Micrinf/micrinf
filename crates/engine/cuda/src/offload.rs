@@ -39,6 +39,8 @@ pub struct OffloadOpts {
     pub cpu_budget_pass: usize,
     pub cpu_gbps: f32,
     pub pcie_gbps: f32,
+    /// slot victim: 0 least recently used, 1 least frequently routed (default; MICRINF_OFFLOAD_LFU)
+    pub lfu: i32,
     pub trellis_rate: f32,
     pub stats: bool,
     /// time the CPU experts of every record class at the start instead of the built-in rates (cpu_gbps,
@@ -60,6 +62,7 @@ impl OffloadOpts {
             cpu_budget_pass: env("MICRINF_OFFLOAD_CPU_EXPERTS_PASS").unwrap_or(16),
             cpu_gbps: env("MICRINF_OFFLOAD_CPU_GBPS").unwrap_or(22.0),
             pcie_gbps: env("MICRINF_OFFLOAD_PCIE_GBPS").unwrap_or(12.5),
+            lfu: env("MICRINF_OFFLOAD_LFU").unwrap_or(1),
             trellis_rate: env("MICRINF_OFFLOAD_TRELLIS_RATE").unwrap_or(0.8),
             stats: std::env::var("MICRINF_OFFLOAD_STATS").map(|v| v == "1").unwrap_or(false),
             calibrate: std::env::var("MICRINF_OFFLOAD_CPU_CALIBRATE").map(|v| v != "0").unwrap_or(true),
@@ -457,6 +460,12 @@ pub fn layer_state(
     a.extend(std::iter::repeat(0u8).take(EXPERTS * 4 + 16));
     for e in 0..EXPERTS {
         a.extend_from_slice(&host.cls[layer * EXPERTS + e].to_le_bytes());
+    }
+    // the record's own bytes (the next-layer prefetch copies exactly them: a slot of the class can be larger)
+    for e in 0..EXPERTS {
+        let f = host.fmt[layer * EXPERTS + e];
+        let b = store::record_bytes(f).unwrap_or(host.class_bytes[host.cls[layer * EXPERTS + e] as usize]) as u32;
+        a.extend_from_slice(&b.to_le_bytes());
     }
     let arrays = DevBuf::from_slice(&a)?;
     param.host = arrays.ptr;

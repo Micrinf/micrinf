@@ -36,6 +36,14 @@ pub struct QmvP {
     pub xdiv: i32,
     pub zrs: i32,
     pub ers: i32,
+    /// trellis-coded weights (qmvt): bits per segment, the projection's mode, lanes per 4-row group
+    pub tn: i32,
+    pub tmode: i32,
+    pub tlg: i32,
+    pub tpad: i32,
+    /// tr_prerot / qmvm: the rotated input rows (permuted layout), halves per row
+    pub xr: P,
+    pub tr_xrs: i32,
 }
 
 #[repr(C)]
@@ -262,6 +270,16 @@ pub struct ExpBP {
     pub src: P,
     pub dst: P,
     pub cpu: P,
+}
+
+/// tb_codebook (tests): the codebook value of every 16-bit state
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TbCodebookP {
+    pub out: P,
+    pub inst: i32,
+    /// inst: the rate code whose constants are used
+    pub code: i32,
 }
 
 #[repr(C)]
@@ -674,6 +692,7 @@ pub struct OffPlanP {
     pub cpu_budget: i32,
     pub cpu_gbps: f32,
     pub pcie_gbps: f32,
+    pub lfu: i32,
 }
 
 #[repr(C)]
@@ -779,4 +798,87 @@ pub struct KgGatherP {
     pub pt: P,
     pub out: P,
     pub ng: i32,
+}
+
+/// tr_dec_f16 (dense_tr.cuh): a trellis-coded tensor decoded to FP16 [n][k], one block per row
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TrDecP {
+    pub w: P,
+    pub sc: P,
+    pub sg: P,
+    pub out: P,
+    pub k: i32,
+    pub n: i32,
+    pub tn: i32,
+    pub rows1: i32,
+}
+
+/// tr_rot_rows: rows of the final hidden state rotated to f32 (lm_head)
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TrRotP {
+    pub x: P,
+    pub sg: P,
+    pub out: P,
+    pub xrs: i32,
+}
+
+/// lm1t_r<R>: lm_head stage 1 from the s1 trellis codes
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Lm1tP {
+    pub w: P,
+    pub sc: P,
+    pub xr: P,
+    pub y: P,
+    pub n: i32,
+    pub ldy: i32,
+}
+
+/// lm2t_scatter: lm_head stage 2 rescoring rows from the rows1 trellis codes
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Lm2tP {
+    pub xr: P,
+    pub w: P,
+    pub sc: P,
+    pub idx: P,
+    pub logits: P,
+    pub m: i32,
+    pub tn: i32,
+}
+
+/// Next-layer expert prefetch (offload.cuh off_pf_plan / off_pf_copy)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OffPfList {
+    pub count: i32,
+    pub pad: [i32; 3],
+    pub src: [u64; 16],
+    pub dst: [u64; 16],
+    pub bytes: [i64; 16],
+    pub logit: [f32; 256],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct OffPfPlanP {
+    pub l: OffLayer,
+    pub rec_bytes: P,
+    pub gate: P,
+    pub x: P,
+    pub list: P,
+    pub top: i32,
+    pub max_copies: i32,
+    pub lfu: i32,
+}
+
+/// ng_wait: the deferred n-gram row of a decode step (offload.cuh)
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct NgWaitP {
+    pub ctl: P,
+    pub src: P,
+    pub dst: P,
+    pub n16: i32,
 }
