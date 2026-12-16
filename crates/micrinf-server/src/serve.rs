@@ -19,6 +19,9 @@ use crate::server::{router, AppState, Bound, Config, ServerInfo};
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tok;
 
+/// Default of `--interleave-rows`.
+const INTERLEAVE_ROWS: usize = if cfg!(target_os = "macos") { 0 } else { 512 };
+
 /// Options of `serve`.
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
@@ -152,8 +155,10 @@ pub struct ServeArgs {
         arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=32))
     )]
     pub max_concurrency: u16,
-    /// Prefill chunk rows while other requests run (smaller: they stall less; larger: faster prefill)
-    #[arg(long, default_value_t = 512)]
+    /// Prefill chunk rows while other requests run (smaller: they stall less; larger: faster prefill). 0: the same
+    /// chunks as for a request alone. On the Mac other chunks round differently, and the answer to a prompt could then
+    /// depend on what else runs.
+    #[arg(long, default_value_t = INTERLEAVE_ROWS)]
     pub interleave_rows: usize,
     /// Number of saved conversation states (LRU; each conversation's prefix stays warm)
     #[arg(long, default_value_t = 4)]

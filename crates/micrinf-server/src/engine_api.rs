@@ -264,6 +264,10 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     });
     #[cfg(target_os = "macos")]
     if st.info.engine == "metal" {
+        // a load that locks the model's memory while other apps leave it: bytes so far and in all
+        if let Some((done, total)) = micrinf_engine::mlock::making_room() {
+            v["making_room"] = json!({"done": done, "total": total});
+        }
         v["memory_paused"] = json!(micrinf_engine::mlock::paused());
         v["idle_unlock_minutes"] = json!(micrinf_engine::mlock::idle_minutes());
     }

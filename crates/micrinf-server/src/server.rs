@@ -249,7 +249,7 @@ pub fn router(state: Arc<AppState>, bound: Bound) -> Router {
         .route("/engine/v1/stats", get(crate::engine_api::stats))
         .route("/engine/v1/stats/reset", post(crate::engine_api::stats_reset))
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(Arc::new(bound), local_only))
         .with_state(state)
 }
@@ -344,6 +344,9 @@ pub fn check_auth(cfg: &Config, headers: &HeaderMap) -> Result<(), Response> {
 async fn hello() -> &'static str {
     "ok"
 }
+
+/// The largest request body: a prompt of 1M tokens is under 10 MB of text, JSON escapes included a few times that.
+const MAX_BODY: usize = 64 << 20;
 
 const CREATED_AT: &str = "2026-12-07T00:00:00Z";
 

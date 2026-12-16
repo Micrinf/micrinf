@@ -9,6 +9,27 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+/// One unit of work the fake engine did for a request. Tests compare the order of the work in its log, which a slow or
+/// busy machine does not change, not the times at which a client saw the tokens.
+#[derive(Debug, Clone, Copy)]
+struct Unit {
+    /// its place in the engine's log, which all requests share
+    at: usize,
+    /// a part of the prompt (else a token of the answer)
+    chunk: bool,
+    ms: f64,
+}
+
+/// Where the request's first token is in the log.
+fn first_token(u: &[Unit]) -> usize {
+    u.iter().find(|u| !u.chunk).expect("no token").at
+}
+
+/// The units within these places of the log.
+fn within(u: &[Unit], from: usize, to: usize) -> Vec<Unit> {
+    u.iter().copied().filter(|u| u.at >= from && u.at <= to).collect()
+}
+
 struct Server {
     child: Child,
     base: String,
@@ -27,6 +48,7 @@ impl Server {
             .arg(&state_dir)
             .args(extra)
             .env("MICRINF_FAKE_LOG", &log_path)
+            .env("MICRINF_FAKE_UNITS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         for (k, v) in env {
@@ -54,6 +76,36 @@ impl Server {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// The units of work of the request with this prompt, in order.
+    fn units(&self, prompt: &[u32]) -> Vec<Unit> {
+        let log = self.log();
+        // (the engine gets the part of the prompt that is not cached; of equal requests the last one)
+        let is = |c: &Value| {
+            let ids: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect();
+            prompt.ends_with(&ids)
+        };
+        let Some(gen) = log.iter().rposition(|c| c["cmd"] == "gen" && is(c)) else { return vec![] };
+        let seq = &log[gen]["seq"];
+        log.iter()
+            .enumerate()
+            .skip(gen + 1)
+            .take_while(|(_, c)| c["cmd"] != "gen" || c["seq"] != *seq)
+            .filter(|(_, c)| c["cmd"] == "unit" && c["seq"] == *seq)
+            .map(|(at, c)| Unit { at, chunk: c["kind"] == "chunk", ms: c["ms"].as_f64().unwrap() })
+            .collect()
+    }
+
+    /// Waits until the engine has done `n` more units of work than at the call.
+    async fn works(&self, n: usize) {
+        // (counted without parsing: this is asked often, and prompts in the log are long)
+        let done = || std::fs::read_to_string(&self.log_path).unwrap_or_default().matches("\"cmd\":\"unit\"").count();
+        let (t, before) = (Instant::now(), done());
+        while done() < before + n {
+            assert!(t.elapsed() < Duration::from_secs(60), "the engine did not do {n} units of work");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -97,20 +149,14 @@ fn ids_with(reply: &str, pad: usize, word: &str) -> Vec<u32> {
 #[derive(Debug, Default)]
 struct Run {
     job: Option<u64>,
-    /// arrival time of each token (from the start of the test)
-    tokens: Vec<(u32, f64)>,
+    tokens: Vec<u32>,
+    /// lines of the engine's log when the server had answered the cancel
+    cancelled_at: Option<usize>,
     end: Value,
 }
 
 /// Streams a /engine/v1/generate call; `cancel_after`: cancel it after this many tokens.
-async fn generate(
-    s: &Server,
-    ids: Vec<u32>,
-    max_new: u32,
-    prio: Option<&str>,
-    cancel_after: Option<usize>,
-    t0: Instant,
-) -> Run {
+async fn generate(s: &Server, ids: Vec<u32>, max_new: u32, prio: Option<&str>, cancel_after: Option<usize>) -> Run {
     let c = reqwest::Client::new();
     let req = json!({"ids": ids, "max_new": max_new, "sampling": {"temperature": 0.0, "top_p": 1.0, "top_k": 0}});
     let mut rb = c.post(s.url("/engine/v1/generate")).json(&req);
@@ -128,7 +174,7 @@ async fn generate(
             match line["event"].as_str().unwrap() {
                 "queued" => out.job = line["job"].as_u64(),
                 "token" => {
-                    out.tokens.push((line["id"].as_u64().unwrap() as u32, t0.elapsed().as_secs_f64()));
+                    out.tokens.push(line["id"].as_u64().unwrap() as u32);
                     if cancel_after == Some(out.tokens.len()) {
                         let v: Value = c
                             .post(s.url("/engine/v1/cancel"))
@@ -140,6 +186,7 @@ async fn generate(
                             .await
                             .unwrap();
                         assert_eq!(v["cancelled"], true);
+                        out.cancelled_at = Some(s.log().len());
                     }
                 }
                 "end" => out.end = line,
@@ -151,7 +198,7 @@ async fn generate(
 }
 
 fn text(r: &Run) -> String {
-    tok().decode(&r.tokens.iter().map(|t| t.0).collect::<Vec<_>>())
+    tok().decode(&r.tokens)
 }
 
 /// Two long replies at --max-concurrency 2 progress together (tokens interleaved, both correct); at 1 the second
@@ -159,19 +206,21 @@ fn text(r: &Run) -> String {
 #[tokio::test]
 async fn two_requests_interleave() {
     let s = Server::start("interleave", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
-    let t0 = Instant::now();
     let (ra, rb) = (format!("a</think>{}", "x ".repeat(60)), format!("b</think>{}", "y ".repeat(60)));
-    let (a, b) = tokio::join!(generate(&s, ids_for(&ra, 0), 500, None, None, t0), async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        generate(&s, ids_for(&rb, 3), 500, None, None, t0).await
+    let (ia, ib) = (ids_for(&ra, 0), ids_for(&rb, 3));
+    let (a, b) = tokio::join!(generate(&s, ia.clone(), 500, None, None), async {
+        s.works(2).await;
+        generate(&s, ib.clone(), 500, None, None).await
     });
     assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
     assert_eq!(b.end["reason"], "eos", "{:?}", b.end);
     assert_eq!(text(&a), format!("{ra}<|im_end|>"));
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
-    // b's first token came long before a's last one: they were interleaved
-    let (a_last, b_first) = (a.tokens.last().unwrap().1, b.tokens[0].1);
-    assert!(b_first < a_last - 1.0, "b first token {b_first:.2}s, a last {a_last:.2}s");
+    // they were interleaved: from b's first token to a's last one, each got about every second token
+    let (ua, ub) = (s.units(&ia), s.units(&ib));
+    let (from, to) = (first_token(&ub), ua.last().unwrap().at);
+    let (na, nb) = (within(&ua, from, to).len(), within(&ub, from, to).len());
+    assert!(na >= 10 && nb * 2 >= na && nb <= na * 2, "{na} and {nb} tokens side by side");
     // the fake saw both sequences
     let seqs: Vec<u64> = s.log().iter().filter(|c| c["cmd"] == "gen").map(|c| c["seq"].as_u64().unwrap()).collect();
     assert_eq!(seqs.len(), 2);
@@ -182,33 +231,35 @@ async fn two_requests_interleave() {
 
     // the same at concurrency 1: the second starts after the first ended
     let s1 = Server::start("serial", &["--max-concurrency", "1"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
-    let t0 = Instant::now();
-    let (a, b) = tokio::join!(generate(&s1, ids_for(&ra, 0), 500, None, None, t0), async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        generate(&s1, ids_for(&rb, 3), 500, None, None, t0).await
+    let (a, b) = tokio::join!(generate(&s1, ids_for(&ra, 0), 500, None, None), async {
+        s1.works(2).await;
+        generate(&s1, ib.clone(), 500, None, None).await
     });
-    assert!(b.tokens[0].1 >= a.tokens.last().unwrap().1);
+    assert!(s1.units(&ib)[0].at > s1.units(&ia).last().unwrap().at, "the second did not wait");
+    assert_eq!(text(&a), format!("{ra}<|im_end|>"));
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
 }
 
 /// Queued jobs start by priority (interactive before side), and a running interactive job gets most of the time.
 #[tokio::test]
 async fn priorities_order_the_queue_and_share_the_time() {
-    let s = Server::start("prio", &["--max-concurrency", "1"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
-    let t0 = Instant::now();
-    let long = format!("m</think>{}", "z ".repeat(40));
-    let (_m, side, inter) = tokio::join!(
-        generate(&s, ids_for(&long, 0), 500, Some("main"), None, t0),
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "30")];
+    let s = Server::start("prio", &["--max-concurrency", "1"], &env);
+    let main = ids_for(&format!("m</think>{}", "z ".repeat(40)), 0);
+    let (side, inter) = (ids_for("side</think>s", 1), ids_for("inter</think>i", 2));
+    tokio::join!(
+        generate(&s, main.clone(), 500, Some("main"), None),
         async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            generate(&s, ids_for("side</think>s", 1), 50, Some("side"), None, t0).await
+            s.works(2).await;
+            generate(&s, side.clone(), 50, Some("side"), None).await
         },
         async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            generate(&s, ids_for("inter</think>i", 2), 50, Some("interactive"), None, t0).await
+            s.works(5).await;
+            generate(&s, inter.clone(), 50, Some("interactive"), None).await
         }
     );
-    assert!(inter.tokens[0].1 < side.tokens[0].1, "interactive {:?} side {:?}", inter.tokens[0], side.tokens[0]);
+    let (side, inter) = (s.units(&side), s.units(&inter));
+    assert!(inter.last().unwrap().at < side[0].at, "interactive {inter:?} side {side:?}");
 
     // two at once, both answering: the priority no longer counts once a job decodes, they share the time equally
     // (time slicing: without merged passes, where every decoding job gets one token per pass)
@@ -217,24 +268,20 @@ async fn priorities_order_the_queue_and_share_the_time() {
         &["--max-concurrency", "2"],
         &[("MICRINF_FAKE_TOKEN_DELAY_MS", "15"), ("MICRINF_MERGED", "0")],
     );
-    let t0 = Instant::now();
-    let (side, inter) = tokio::join!(
-        generate(&s2, ids_for(&format!("s</think>{}", "q ".repeat(200)), 1), 1000, Some("side"), None, t0),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            generate(&s2, ids_for(&format!("i</think>{}", "r ".repeat(60)), 2), 1000, Some("interactive"), None, t0)
-                .await
-        }
-    );
-    let (i0, i1) = (inter.tokens[0].1, inter.tokens.last().unwrap().1);
-    let side_during = side.tokens.iter().filter(|t| t.1 >= i0 && t.1 <= i1).count();
-    let n = inter.tokens.len();
+    let side = ids_for(&format!("s</think>{}", "q ".repeat(200)), 1);
+    let inter = ids_for(&format!("i</think>{}", "r ".repeat(60)), 2);
+    let (rs, ri) = tokio::join!(generate(&s2, side.clone(), 1000, Some("side"), None), async {
+        s2.works(3).await;
+        generate(&s2, inter.clone(), 1000, Some("interactive"), None).await
+    });
+    assert_eq!(rs.end["reason"], "eos");
+    assert_eq!(ri.end["reason"], "eos");
+    let (side, inter) = (s2.units(&side), s2.units(&inter));
+    let (n, during) = (inter.len(), within(&side, inter[0].at, inter.last().unwrap().at).len());
     assert!(
-        side_during * 2 >= n && side_during <= n * 2,
-        "side got {side_during} tokens while interactive got {n} (equal shares expected)"
+        during * 2 >= n && during <= n * 2,
+        "side did {during} units of work while interactive did {n} (equal shares expected)"
     );
-    assert_eq!(side.end["reason"], "eos");
-    assert_eq!(inter.end["reason"], "eos");
 }
 
 /// The v0.2.0 starvation case: the app's chat (interactive) writes a long answer when Zed sends a 16K-token prompt
@@ -242,47 +289,96 @@ async fn priorities_order_the_queue_and_share_the_time() {
 /// ~600 on the real model), and the answer keeps coming meanwhile.
 #[tokio::test]
 async fn long_prompt_keeps_half_speed_beside_an_answer() {
-    // a 2048-row chunk takes 200 ms (16K tokens alone: 8 chunks, 1.6 s), a token 10 ms
+    // a 2048-row chunk takes 200 ms (16K tokens alone: 8 chunks), a token 10 ms
     let s = Server::start(
         "starve",
         &["--max-concurrency", "2", "--max-context", "65536"],
         &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "200")],
     );
-    let t0 = Instant::now();
     let answer = format!("a</think>{}", "x ".repeat(600));
-    let prompt = ids_for("z</think>read it", 16000);
+    let (ask, prompt) = (ids_for(&answer, 0), ids_for("z</think>read it", 16000));
     assert!(prompt.len() > 15_000, "{}", prompt.len());
-    let alone = 0.2 * prompt.len().div_ceil(2048) as f64;
-    let sent = 1.0;
-    let (chat, zed) = tokio::join!(generate(&s, ids_for(&answer, 0), 2000, Some("interactive"), None, t0), async {
-        tokio::time::sleep(Duration::from_secs_f64(sent)).await;
-        generate(&s, prompt, 20, Some("main"), None, t0).await
+    let (chat, zed) = tokio::join!(generate(&s, ask.clone(), 2000, Some("interactive"), None), async {
+        s.works(20).await;
+        generate(&s, prompt.clone(), 20, Some("main"), None).await
     });
     assert_eq!(chat.end["reason"], "eos", "{:?}", chat.end);
     assert_eq!(zed.end["reason"], "eos", "{:?}", zed.end);
     assert_eq!(text(&chat), format!("{answer}<|im_end|>"));
-    // the prompt: about half speed (50 % of the time; 20 % would take 5x as long as alone)
-    let ttft = zed.tokens[0].1 - sent;
-    assert!(ttft < slow(alone * 3.0), "16K prompt read in {ttft:.2} s beside the answer, {alone:.2} s alone");
-    // the answer kept coming while the prompt was read, at a fair share (a token every 10 ms alone)
-    let during = chat.tokens.iter().filter(|t| t.1 > sent && t.1 < zed.tokens[0].1).count();
+    // while the prompt was read, it got about half of the engine's time (it used to get 20 %), the answer the rest
+    let (chat, zed) = (s.units(&ask), s.units(&prompt));
+    let read = first_token(&zed);
+    assert!(chat.last().unwrap().at > read, "the answer ended before the prompt was read");
+    let (chunks, tokens) = (within(&zed, 0, read), within(&chat, zed[0].at, read));
+    let time = |u: &[Unit]| u.iter().map(|u| u.ms).sum::<f64>();
+    let share = time(&chunks) / (time(&chunks) + time(&tokens));
     eprintln!(
-        "16K prompt beside an answer: read in {ttft:.2} s ({alone:.2} s alone), {during} answer tokens meanwhile"
+        "16K prompt beside an answer: {:.0} % of the time, {} answer tokens meanwhile",
+        share * 100.0,
+        tokens.len()
     );
-    // (a token every 10 ms alone; slower runners: the same allowance as the time bounds)
-    assert!(during as f64 > ttft / slow(0.010) * 0.3, "{during} answer tokens in the {ttft:.2} s of the prompt");
-    // a new interactive request still goes first: its first token comes within about one chunk while a long prompt
-    // is read
-    let t1 = Instant::now();
-    let other = ids_with("y</think>read again", 16000, "fill");
-    let (zed2, chat2) = tokio::join!(generate(&s, other, 20, Some("main"), None, t1), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        generate(&s, ids_with("q</think>quick", 2, "hey"), 20, Some("interactive"), None, t1).await
+    assert!((0.35..0.65).contains(&share), "the prompt got {:.0} % of the engine's time", share * 100.0);
+    // and the answer kept coming: never two parts of the prompt in a row (a part takes over a second on the Mac)
+    for w in chunks.windows(2) {
+        assert!(!within(&tokens, w[0].at, w[1].at).is_empty(), "two parts of the prompt in a row");
+    }
+
+    // a new interactive request still goes first while a long prompt is read: from its start to its first token
+    // nothing else runs, and most of the prompt is still to be read then
+    let (other, quick) = (ids_with("y</think>read again", 16000, "fill"), ids_with("q</think>quick", 2, "hey"));
+    let (zed2, _) = tokio::join!(generate(&s, other.clone(), 20, Some("main"), None), async {
+        s.works(1).await;
+        generate(&s, quick.clone(), 20, Some("interactive"), None).await
     });
     assert_eq!(zed2.end["reason"], "eos", "{:?}", zed2.end);
-    let first = chat2.tokens[0].1 - 0.5;
-    assert!(first < slow(0.8), "interactive first token after {first:.2} s during a long prompt");
-    assert!(chat2.tokens[0].1 < zed2.tokens[0].1);
+    let (zed2, quick) = (s.units(&other), s.units(&quick));
+    let first = first_token(&quick);
+    assert!(within(&zed2, quick[0].at, first).is_empty(), "the long prompt ran before the new request's first token");
+    let left = within(&zed2, first, first_token(&zed2)).iter().filter(|u| u.chunk).count();
+    assert!(left >= 2, "the new request waited for the long prompt ({left} parts left)");
+}
+
+/// The status follows a request that runs alone (its whole run is one backend call): the prompt read so far and its
+/// speed, then the answer's tokens.
+#[tokio::test]
+async fn status_follows_a_request_alone() {
+    let s = Server::start(
+        "follow",
+        &["--max-concurrency", "2", "--max-context", "65536"],
+        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "20"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "250")],
+    );
+    let prompt = ids_for(&format!("a</think>{}", "x ".repeat(60)), 16000);
+    let n = prompt.len() as u64;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (out, seen) = tokio::join!(
+        async {
+            let r = generate(&s, prompt, 200, None, None).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        },
+        async {
+            let mut seen = vec![];
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let st: Value = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
+                let q = st["sequences"].as_array().unwrap().iter().find(|q| q["req_id"].is_u64()).cloned();
+                seen.extend(q);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            seen
+        }
+    );
+    assert_eq!(out.end["reason"], "eos", "{:?}", out.end);
+    let mut read: Vec<u64> = seen
+        .iter()
+        .filter(|q| q["state"] == "prefill" && q["prefill"]["prefill_tok_s"].as_f64().unwrap() > 0.0)
+        .map(|q| q["prefilled_tokens"].as_u64().unwrap())
+        .collect();
+    read.dedup();
+    assert!(read.len() >= 3 && read.is_sorted() && read.iter().all(|r| *r < n), "{read:?} of {n}");
+    let mut answered: Vec<u64> =
+        seen.iter().filter(|q| q["state"] == "decode").map(|q| q["gen_tokens"].as_u64().unwrap()).collect();
+    answered.dedup();
+    assert!(answered.len() >= 3 && answered.is_sorted(), "{answered:?}");
 }
 
 /// `/engine/v1/shutdown` while a request runs: the server exits soon after the request is cancelled (the persistent
@@ -290,10 +386,9 @@ async fn long_prompt_keeps_half_speed_beside_an_answer() {
 #[tokio::test]
 async fn shutdown_while_busy_exits_promptly() {
     let mut s = Server::start("shutdown", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "20")]);
-    let t0 = Instant::now();
     let reply = format!("a</think>{}", "x ".repeat(500));
-    let (a, _) = tokio::join!(generate(&s, ids_for(&reply, 0), 1000, None, None, t0), async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    let (a, _) = tokio::join!(generate(&s, ids_for(&reply, 0), 1000, None, None), async {
+        s.works(5).await;
         reqwest::Client::new().post(s.url("/engine/v1/shutdown")).send().await.unwrap();
     });
     assert_eq!(a.end["reason"], "cancelled", "{:?}", a.end);
@@ -323,19 +418,19 @@ async fn beyond_ram_request_runs_alone() {
             ("MICRINF_FAKE_LONG_TOKENS", "60000"),
         ],
     );
-    let t0 = Instant::now();
     // normal concurrency with the tier on
     let (ra, rb) = (format!("a</think>{}", "x ".repeat(100)), format!("b</think>{}", "y ".repeat(40)));
-    let (a, b) = tokio::join!(generate(&s, ids_for(&ra, 0), 500, Some("main"), None, t0), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        generate(&s, ids_for(&rb, 3), 500, Some("main"), None, t0).await
+    let (ia, ib) = (ids_for(&ra, 0), ids_for(&rb, 3));
+    let (a, b) = tokio::join!(generate(&s, ia.clone(), 500, Some("main"), None), async {
+        s.works(3).await;
+        generate(&s, ib.clone(), 500, Some("main"), None).await
     });
     assert_eq!(text(&a), format!("{ra}<|im_end|>"));
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
-    assert!(b.tokens[0].1 < a.tokens.last().unwrap().1 - 0.5, "not side by side");
+    let after = within(&s.units(&ia), first_token(&s.units(&ib)), usize::MAX).len();
+    assert!(after >= 10, "not side by side: {after} tokens of the first after the second began");
 
     // a running (a), a long one (l: 5000 tokens > the 4000-token pool) and one more (c) after it
-    let t0 = Instant::now();
     let rl = "l</think>long done";
     let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (st2, url) = (states.clone(), s.url("/engine/v1/status"));
@@ -353,11 +448,12 @@ async fn beyond_ram_request_runs_alone() {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });
+    let (ia, il, ic) = (ids_for(&ra, 10), ids_for(rl, 5000), ids_for("c</think>after", 12));
     let (a, l, c) = tokio::join!(
-        generate(&s, ids_for(&ra, 10), 500, Some("main"), None, t0),
+        generate(&s, ia.clone(), 500, Some("main"), None),
         async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            generate(&s, ids_for(rl, 5000), 50, Some("main"), None, t0).await
+            s.works(3).await;
+            generate(&s, il.clone(), 50, Some("main"), None).await
         },
         async {
             // sent once the long request is known to wait (a fixed delay raced the long request's admission on a
@@ -366,7 +462,7 @@ async fn beyond_ram_request_runs_alone() {
             while !states.lock().unwrap().iter().any(|x| x == "waiting") && t.elapsed() < Duration::from_secs(60) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            generate(&s, ids_for("c</think>after", 12), 50, Some("main"), None, t0).await
+            generate(&s, ic.clone(), 50, Some("main"), None).await
         }
     );
     watch.abort();
@@ -375,8 +471,9 @@ async fn beyond_ram_request_runs_alone() {
         assert_eq!(text(r), format!("{want}<|im_end|>"));
     }
     // l waited for a; c (queued after l) waited for l
-    assert!(l.tokens[0].1 >= a.tokens.last().unwrap().1, "the long request did not wait");
-    assert!(c.tokens[0].1 >= l.tokens.last().unwrap().1, "a request ran beside the long one");
+    let (a, l, c) = (s.units(&ia), s.units(&il), s.units(&ic));
+    assert!(l[0].at > a.last().unwrap().at, "the long request did not wait");
+    assert!(c[0].at > l.last().unwrap().at, "a request ran beside the long one");
     let seen = states.lock().unwrap().clone();
     assert!(seen.contains(&"waiting".to_string()) && seen.contains(&"running".to_string()), "{seen:?}");
     let log = s.log();
@@ -392,31 +489,33 @@ async fn beyond_ram_request_runs_alone() {
 /// conversation.
 #[tokio::test]
 async fn cancel_during_interleave() {
-    let s = Server::start("cancel", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
-    let t0 = Instant::now();
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "30")];
+    let s = Server::start("cancel", &["--max-concurrency", "2"], &env);
     let rb = format!("b</think>{}", "y ".repeat(50));
-    let (a, b) = tokio::join!(
-        generate(&s, ids_for(&format!("a</think>{}", "x ".repeat(200)), 0), 1000, None, Some(10), t0),
-        async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            generate(&s, ids_for(&rb, 3), 1000, None, None, t0).await
-        }
-    );
+    let (ia, ib) = (ids_for(&format!("a</think>{}", "x ".repeat(200)), 0), ids_for(&rb, 3));
+    let (a, b) = tokio::join!(generate(&s, ia.clone(), 1000, None, Some(30)), async {
+        s.works(2).await;
+        generate(&s, ib.clone(), 1000, None, None).await
+    });
     assert_eq!(a.end["reason"], "cancelled", "{:?}", a.end);
-    assert!(a.tokens.len() < 40, "{} tokens after the cancel", a.tokens.len());
+    // once the server has answered the cancel, at most the token in progress comes
+    let (ua, ub) = (s.units(&ia), s.units(&ib));
+    assert!(ub[0].at < ua.last().unwrap().at, "not interleaved");
+    let after = within(&ua, a.cancelled_at.unwrap(), usize::MAX).len();
+    assert!(after <= 2, "{after} tokens after the cancel");
     assert_eq!(b.end["reason"], "eos");
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
     let st: Value = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
     assert_eq!(st["busy"], false, "{st}");
     // b's conversation continues on its sequence: only the new tokens are sent
     let mut ids = ids_for(&rb, 3);
-    ids.extend(b.tokens.iter().map(|t| t.0).take(b.tokens.len() - 1));
+    ids.extend(b.tokens.iter().copied().take(b.tokens.len() - 1));
     ids.extend(
         tok()
             .encode("<|im_end|>\n<|im_start|>user\nFAKE_REPLY<<c</think>d>><|im_end|>\n<|im_start|>assistant\n<think>")
             .unwrap(),
     );
-    let c = generate(&s, ids, 50, None, None, t0).await;
+    let c = generate(&s, ids, 50, None, None).await;
     assert_eq!(text(&c), "c</think>d<|im_end|>");
     let last = s.log().into_iter().rfind(|c| c["cmd"] == "gen").unwrap();
     assert!(last["n_ids"].as_u64().unwrap() < 30, "{last}");
@@ -431,18 +530,17 @@ async fn memory_budget_queues_then_releases() {
         &["--max-concurrency", "2"],
         &[("MICRINF_FAKE_TOKEN_DELAY_MS", "5"), ("MICRINF_FAKE_KV_TOKENS", "1600")],
     );
-    let t0 = Instant::now();
-    let (a, b) = tokio::join!(generate(&s, ids_for("a</think>long answer here", 600), 100, None, None, t0), async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        generate(&s, ids_for("b</think>other answer", 601), 100, None, None, t0).await
+    let (ia, ib) = (ids_for("a</think>long answer here", 600), ids_for("b</think>other answer", 601));
+    let (a, b) = tokio::join!(generate(&s, ia.clone(), 100, None, None), async {
+        s.works(1).await;
+        generate(&s, ib.clone(), 100, None, None).await
     });
     assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
     assert_eq!(b.end["reason"], "eos", "{:?}", b.end);
     // b started only after a ended, and a's sequence was released for it
-    assert!(b.tokens[0].1 >= a.tokens.last().unwrap().1);
+    assert!(s.units(&ib)[0].at > s.units(&ia).last().unwrap().at, "the second did not wait");
     let log = s.log();
     assert!(log.iter().any(|c| c["cmd"] == "release"), "{log:?}");
-    assert!(slow(1.0) > 0.0);
 }
 
 /// With the KV pool short and swap enabled (track E, engine/swap.rs: the fake's MICRINF_FAKE_SWAP), an idle
@@ -455,22 +553,21 @@ async fn idle_sequence_is_swapped_out_not_released() {
         &["--max-concurrency", "2"],
         &[("MICRINF_FAKE_TOKEN_DELAY_MS", "2"), ("MICRINF_FAKE_KV_TOKENS", "1600"), ("MICRINF_FAKE_SWAP", "1")],
     );
-    let t0 = Instant::now();
     let ra = "a</think>long answer here";
-    let a = generate(&s, ids_for(ra, 600), 100, None, None, t0).await;
+    let a = generate(&s, ids_for(ra, 600), 100, None, None).await;
     assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
     // another conversation: no room next to a's KV, so a's sequence is swapped out
-    let b = generate(&s, ids_for("b</think>other answer", 601), 100, None, None, t0).await;
+    let b = generate(&s, ids_for("b</think>other answer", 601), 100, None, None).await;
     assert_eq!(b.end["reason"], "eos", "{:?}", b.end);
     // a's next turn: back on its sequence (b's is swapped out for the room), only the new tokens prefilled
     let mut ids = ids_for(ra, 600);
-    ids.extend(a.tokens.iter().map(|t| t.0).take(a.tokens.len() - 1));
+    ids.extend(a.tokens.iter().copied().take(a.tokens.len() - 1));
     ids.extend(
         tok()
             .encode("<|im_end|>\n<|im_start|>user\nFAKE_REPLY<<c</think>d>><|im_end|>\n<|im_start|>assistant\n<think>")
             .unwrap(),
     );
-    let c = generate(&s, ids, 50, None, None, t0).await;
+    let c = generate(&s, ids, 50, None, None).await;
     assert_eq!(text(&c), "c</think>d<|im_end|>");
     let log = s.log();
     let cmds: Vec<&str> = log.iter().filter_map(|c| c["cmd"].as_str()).collect();
@@ -490,11 +587,10 @@ async fn swapped_sequences_are_not_evicted_again() {
         &["--max-concurrency", "3"],
         &[("MICRINF_FAKE_TOKEN_DELAY_MS", "2"), ("MICRINF_FAKE_KV_TOKENS", "1600"), ("MICRINF_FAKE_SWAP", "1")],
     );
-    let t0 = Instant::now();
     let replies = ["a</think>long answer here", "b</think>other answer", "c</think>third answer"];
     let mut done = Vec::new();
     for (i, r) in replies.iter().enumerate() {
-        let g = generate(&s, ids_for(r, 600 + i), 100, None, None, t0).await;
+        let g = generate(&s, ids_for(r, 600 + i), 100, None, None).await;
         assert_eq!(g.end["reason"], "eos", "{:?}", g.end);
         done.push(g);
     }
@@ -508,7 +604,7 @@ async fn swapped_sequences_are_not_evicted_again() {
     // the first two conversations continue: swapped back in, only the new tokens prefilled
     for (i, r) in replies.iter().take(2).enumerate() {
         let mut ids = ids_for(r, 600 + i);
-        ids.extend(done[i].tokens.iter().map(|t| t.0).take(done[i].tokens.len() - 1));
+        ids.extend(done[i].tokens.iter().copied().take(done[i].tokens.len() - 1));
         ids.extend(
             tok()
                 .encode(
@@ -516,7 +612,7 @@ async fn swapped_sequences_are_not_evicted_again() {
                 )
                 .unwrap(),
         );
-        let c = generate(&s, ids, 50, None, None, t0).await;
+        let c = generate(&s, ids, 50, None, None).await;
         assert_eq!(text(&c), "x</think>y<|im_end|>");
         let log = s.log();
         let last = log.iter().rfind(|c| c["cmd"] == "gen").unwrap();
@@ -533,9 +629,8 @@ async fn swapped_sequences_are_not_evicted_again() {
 async fn conversation_survives_a_restart() {
     let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "2"), ("MICRINF_PERSIST_MIN_TOKENS", "100")];
     let mut s1 = Server::start("persist", &["--max-concurrency", "2"], &env);
-    let t0 = Instant::now();
     let ra = "a</think>long answer here";
-    let a = generate(&s1, ids_for(ra, 600), 100, None, None, t0).await;
+    let a = generate(&s1, ids_for(ra, 600), 100, None, None).await;
     assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
     reqwest::Client::new().post(s1.url("/engine/v1/shutdown")).send().await.unwrap();
     let st = s1.child.wait().unwrap();
@@ -545,13 +640,13 @@ async fn conversation_survives_a_restart() {
     // restart on the same state directory: the conversation is back on its sequence
     let s2 = Server::start("persist", &["--max-concurrency", "2"], &env);
     let mut ids = ids_for(ra, 600);
-    ids.extend(a.tokens.iter().map(|t| t.0).take(a.tokens.len() - 1));
+    ids.extend(a.tokens.iter().copied().take(a.tokens.len() - 1));
     ids.extend(
         tok()
             .encode("<|im_end|>\n<|im_start|>user\nFAKE_REPLY<<c</think>d>><|im_end|>\n<|im_start|>assistant\n<think>")
             .unwrap(),
     );
-    let c = generate(&s2, ids, 50, None, None, t0).await;
+    let c = generate(&s2, ids, 50, None, None).await;
     assert_eq!(text(&c), "c</think>d<|im_end|>");
     let log = s2.log();
     assert!(log.iter().any(|c| c["cmd"] == "load_persisted"), "{log:?}");
@@ -567,8 +662,7 @@ async fn conversation_survives_a_restart() {
 async fn conversation_of_another_model_is_not_restored() {
     let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "2"), ("MICRINF_PERSIST_MIN_TOKENS", "100")];
     let mut s1 = Server::start("persist-other", &["--max-concurrency", "2"], &env);
-    let t0 = Instant::now();
-    let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None, t0).await;
+    let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None).await;
     assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
     reqwest::Client::new().post(s1.url("/engine/v1/shutdown")).send().await.unwrap();
     assert!(s1.child.wait().unwrap().success());
@@ -578,7 +672,7 @@ async fn conversation_of_another_model_is_not_restored() {
     v[0]["model"] = json!("another model");
     std::fs::write(&index, serde_json::to_string(&v).unwrap()).unwrap();
     let s2 = Server::start("persist-other", &["--max-concurrency", "2"], &env);
-    let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None, t0).await;
+    let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None).await;
     assert_eq!(c.end["reason"], "eos", "{:?}", c.end);
     assert!(!s2.log().iter().any(|c| c["cmd"] == "load_persisted"), "{:?}", s2.log());
     assert!(!s2.state_dir.join("kvcache").exists());
@@ -598,13 +692,12 @@ async fn conversation_of_another_setting_is_not_restored() {
         };
         let name = format!("persist-setting-{next}");
         let mut s1 = Server::start(&name, &["--max-concurrency", "2"], &env("mixed"));
-        let t0 = Instant::now();
-        let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None, t0).await;
+        let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None).await;
         assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
         reqwest::Client::new().post(s1.url("/engine/v1/shutdown")).send().await.unwrap();
         assert!(s1.child.wait().unwrap().success());
         let s2 = Server::start(&name, &["--max-concurrency", "2"], &env(next));
-        let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None, t0).await;
+        let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None).await;
         assert_eq!(c.end["reason"], "eos", "{:?}", c.end);
         let log = s2.log();
         assert_eq!(log.iter().any(|c| c["cmd"] == "load_persisted"), restored, "{next}: {log:?}");
@@ -641,7 +734,7 @@ async fn shared_prefix_is_copied_from_a_busy_sequence() {
     let u2 = json!({"role": "user", "content": format!("FAKE_REPLY<<ok</think>{}>> go on", "w ".repeat(150))});
     let u3 = json!({"role": "user", "content": "FAKE_REPLY<<ok</think>second done>> second"});
     let (busy, m2) = tokio::join!(post(session(json!([u1, a1, u2]), 500)), async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.works(5).await;
         post(session(json!([u3]), 50)).await
     });
     assert_eq!(busy["stop_reason"], "end_turn");
@@ -661,12 +754,11 @@ async fn shared_prefix_is_copied_from_a_busy_sequence() {
 #[tokio::test]
 async fn decoding_jobs_share_merged_passes() {
     let s = Server::start("merged", &["--max-concurrency", "4"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")]);
-    let t0 = Instant::now();
     let replies: Vec<String> = (0..3).map(|k| format!("r{k}</think>{}", "w ".repeat(30 + 10 * k))).collect();
     let (a, b, c) = tokio::join!(
-        generate(&s, ids_for(&replies[0], 0), 500, None, None, t0),
-        generate(&s, ids_for(&replies[1], 1), 500, None, None, t0),
-        generate(&s, ids_for(&replies[2], 2), 500, None, None, t0)
+        generate(&s, ids_for(&replies[0], 0), 500, None, None),
+        generate(&s, ids_for(&replies[1], 1), 500, None, None),
+        generate(&s, ids_for(&replies[2], 2), 500, None, None)
     );
     for (r, want) in [a, b, c].iter().zip(&replies) {
         assert_eq!(r.end["reason"], "eos", "{:?}", r.end);

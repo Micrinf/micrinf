@@ -152,6 +152,34 @@ pub fn probe(s: &Server) -> Option<Value> {
     (code == 200 && v.get("server").and_then(|x| x.as_str()) == Some(SERVER_ID)).then_some(v)
 }
 
+/// The apps that hold the most memory now (1 GB or more, at most three), as `[name, bytes]`: what to close when the
+/// model finds too little. Each app with its helper processes; Micrinf itself is left out.
+pub fn memory_users() -> Vec<(String, u64)> {
+    let out = std::process::Command::new("/bin/ps").args(["-axo", "rss=,comm="]).output();
+    out.map(|o| memory_users_in(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+}
+
+fn memory_users_in(ps: &str) -> Vec<(String, u64)> {
+    let mut by: std::collections::BTreeMap<&str, u64> = Default::default();
+    for line in ps.lines() {
+        let Some((kb, path)) = line.trim_start().split_once(' ') else { continue };
+        let Ok(kb) = kb.parse::<u64>() else { continue };
+        // the outermost .app of the path, else the program's name
+        let name = match path.split_once(".app/") {
+            Some((app, _)) => app.rsplit('/').next().unwrap_or(app),
+            None => path.trim().rsplit('/').next().unwrap_or(path),
+        };
+        if !name.to_lowercase().starts_with("micrinf") {
+            *by.entry(name).or_default() += kb << 10;
+        }
+    }
+    let mut v: Vec<(String, u64)> =
+        by.into_iter().filter(|x| x.1 >= 1 << 30).map(|(n, b)| (n.to_string(), b)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v.truncate(3);
+    v
+}
+
 /// Requests the server answers at once (`sequences` of the status: one per request slot); `None` for a server
 /// without it (before v0.2).
 pub fn concurrency(st: &Value) -> Option<u16> {
@@ -739,5 +767,17 @@ mod tests {
     #[test]
     fn strips_ansi() {
         assert_eq!(super::strip_ansi("\u{1b}[2mINFO\u{1b}[0m ready"), "INFO ready");
+    }
+
+    #[test]
+    fn memory_users_add_up_an_apps_processes() {
+        let ps = "2097152 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n\
+                  1048576 /Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper\n\
+                  20971520 /Applications/Micrinf.app/Contents/MacOS/micrinf\n 524288 /usr/bin/small\n1572864 /opt/homebrew/bin/node\nbad line\n";
+        let gb = 1u64 << 30;
+        assert_eq!(
+            super::memory_users_in(ps),
+            [("Google Chrome".to_string(), 3 * gb), ("node".to_string(), 3 * gb / 2)]
+        );
     }
 }

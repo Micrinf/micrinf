@@ -673,6 +673,7 @@ impl Engine {
         let s = &self.cuda.stream;
         s.h2d(self.act.inp.ptr, self.inp_h.ptr, INP_EMB_ROW + n * H * 2)?;
         if ple {
+            // SAFETY: INP_EMB and INP_TAB are offsets of regions inside inp_h (INP_BYTES)
             s.h2d(self.act.inp.at(INP_EMB), unsafe { self.inp_h.ptr.add(INP_EMB) }, n * H * 2)?;
         }
         s.h2d(self.act.inp.at(INP_TAB), unsafe { self.inp_h.ptr.add(INP_TAB) }, n * TAB_ROW)?;

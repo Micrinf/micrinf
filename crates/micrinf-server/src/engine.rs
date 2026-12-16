@@ -4,13 +4,13 @@
 //! With a stepwise backend (`Backend::stepwise`: the Metal and CUDA engines and the fake) the worker is a scheduler
 //! ([`scheduler`]): up to `max_concurrency` jobs are active at once, one per backend sequence (each with its own
 //! prefix cache), and their work units (a prefill chunk, a decode step or an MTP cycle) are interleaved, with
-//! preemption only between work units and smaller prefill chunks (`SchedConfig::interleave_rows`) while other jobs
-//! decode. GPU time (see [`Sched::pick`]):
-//! - a job that has not run yet, or whose first token is at most one prompt chunk away, runs first (best priority
-//!   first): a short prompt's first token, or a long one's first chunk, does not wait for the others' turns;
+//! preemption only between work units (and, with `SchedConfig::interleave_rows`, smaller prefill chunks while other jobs
+//! decode). GPU time (see [`Sched::pick`]):
+//! - a job that has not run yet runs first (best priority first): a short prompt's first token, or a long one's first
+//!   chunk, does not wait for the others' turns;
 //! - prefilling jobs (no token yet) and decoding jobs are two classes sharing the GPU time half and half
 //!   ([`PREFILL_SHARE`]) while both exist, so a long prompt keeps about half its speed beside answers being written
-//!   (and they keep about half theirs);
+//!   (and they keep about half theirs), one prompt chunk at a time;
 //! - within the prefilling class the priority weights apply (interactive 8 : main 2 : side 1, stride scheduling);
 //!   once a job decodes (after its first token) it shares the decoding class's time equally with the others, which
 //!   run together in merged decode passes when the backend has them.
@@ -79,7 +79,8 @@ pub const PRIORITY_HEADER: &str = "x-micrinf-priority";
 pub struct SchedConfig {
     /// jobs active at once (capped by the backend's sequences)
     pub max_concurrency: usize,
-    /// prefill chunk rows while other jobs are active (0: the backend's chunk)
+    /// prefill chunk rows while other jobs are active (0: the backend's chunk, so that a prompt is computed as it is
+    /// alone)
     pub interleave_rows: usize,
     /// prefill chunk rows otherwise (0: the backend's chunk; measurements: MICRINF_ALONE_ROWS)
     pub alone_rows: usize,
@@ -353,6 +354,23 @@ pub struct SeqStatus {
     /// the request's prefill clock (its meter): tokens, seconds, running average and fastest chunk; the seconds stop at
     /// the first token (the figures a live line shows, the same ones the finished reply reports)
     pub prefill: crate::timing::Timing,
+}
+
+impl SeqStatus {
+    /// The figures of the job that runs on the sequence, as they are now.
+    fn show(&mut self, p: &Prepared, priority: Priority, prefilled: usize) {
+        self.state = if p.generated.is_empty() { "prefill" } else { "decode" };
+        self.req_id = Some(p.job.req_id);
+        self.label = Some(p.job.label.clone());
+        self.priority = Some(priority);
+        self.prompt_tokens = p.job.ids.len();
+        self.reused_tokens = p.plan.reused;
+        self.prefilled_tokens = prefilled;
+        self.gen_tokens = p.generated.len();
+        self.queue_s = p.queue_s;
+        self.elapsed_s = p.t0.elapsed().as_secs_f64();
+        self.prefill = p.meter.timing(Instant::now());
+    }
 }
 
 /// Figures of a finished generation (status endpoints / UIs).
@@ -1606,12 +1624,13 @@ impl Sched {
     }
 
     /// The next job to run (not blocked, unless cancelled: it ends now):
-    /// 1. a job that has not run yet, or whose first token is at most one prompt chunk ([`LONG_PREFILL`]) away (best
-    ///    priority, then the oldest): a short prompt's first token, a long one's first chunk, come at once;
+    /// 1. a job that has not run yet (best priority, then the oldest): a short prompt's first token, a long one's first
+    ///    chunk, come at once;
     /// 2. the class (prefilling / decoding) whose clock (its GPU time divided by its share, [`PREFILL_SHARE`]) is
     ///    behind, when both have runnable jobs (the clocks only count such units: no class banks time or keeps a debt
-    ///    from a time it ran alone);
-    /// 3. within the class the smallest time (prefilling: weighted by priority; decoding: equal shares).
+    ///    from a time it ran alone), and never two prompt chunks in a row;
+    /// 3. within the class the smallest time (prefilling: weighted by priority, but a prompt with at most one chunk
+    ///    ([`LONG_PREFILL`]) left first; decoding: equal shares).
     fn pick(&mut self) -> Option<usize> {
         let runnable = |a: &Active| !a.blocked || a.cancelled.load(Ordering::Relaxed);
         let cands: Vec<usize> = (0..self.n()).filter(|&i| self.acts[i].as_ref().is_some_and(runnable)).collect();
@@ -1625,20 +1644,26 @@ impl Sched {
             let m = self.clock[PRE].max(self.clock[DEC]);
             self.clock = [m, m];
         }
-        // a new job, and one whose first token is at most one prompt chunk away (a short prompt, or the end of a long
-        // one), goes first
-        let first = |a: &Active| {
-            let left = a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled);
-            a.fresh || (class_of(a) == PRE && left <= LONG_PREFILL)
-        };
-        if let Some(&i) = cands.iter().filter(|&&i| first(act(i))).min_by_key(|&&i| (act(i).priority, act(i).seq)) {
+        // a new job goes first: a short prompt's first token, a long one's first chunk
+        if let Some(&i) = cands.iter().filter(|&&i| act(i).fresh).min_by_key(|&&i| (act(i).priority, act(i).seq)) {
             return Some(i);
         }
         let class = if pre && (!dec || self.clock[PRE] <= self.clock[DEC]) { PRE } else { DEC };
+        if self.contended && class == PRE {
+            // what the answers took beyond their share is not made up for with a second chunk in a row: a chunk may take
+            // more than a second, and they stand still meanwhile
+            self.clock[PRE] = self.clock[DEC];
+        }
         let act = |i: usize| self.acts[i].as_ref().unwrap();
+        // (of several prompts, one whose first token is at most one chunk away goes first)
+        let far =
+            |a: &Active| class == PRE && a.p.job.ids.len().saturating_sub(a.p.plan.reused + a.prefilled) > LONG_PREFILL;
         cands.into_iter().filter(|&i| class_of(act(i)) == class).min_by(|&a, &b| {
             let (x, y) = (act(a), act(b));
-            x.vtime.total_cmp(&y.vtime).then(x.priority.cmp(&y.priority)).then(x.seq.cmp(&y.seq))
+            (far(x).cmp(&far(y)))
+                .then(x.vtime.total_cmp(&y.vtime))
+                .then(x.priority.cmp(&y.priority))
+                .then(x.seq.cmp(&y.seq))
         })
     }
 
@@ -1744,6 +1769,10 @@ impl Sched {
     /// Runs work units of the job on `slot`.
     fn run(&mut self, slot: usize) {
         let others = (0..self.n()).any(|i| i != slot && self.acts[i].as_ref().is_some_and(|a| !a.blocked));
+        if !others {
+            // this call may last until the job's end: what waits for it is told first
+            self.publish_now();
+        }
         // smaller prefill chunks only for a long prompt while another job decodes (its tokens would stall behind a
         // long chunk); a short prompt (one chunk) goes at once: its first token matters more than a short stall
         let decoding = self.decoding_beside(slot);
@@ -1767,6 +1796,13 @@ impl Sched {
         let (p, pre) = (&mut a.p, &mut a.prefilled);
         p.meter.resume(t);
         let wake = self.shared.wake.clone();
+        // a job alone runs to its end in one call: the status follows it from here (`publish` runs between calls)
+        let (shared, priority) = (self.shared.clone(), a.priority);
+        let show = |p: &Prepared, prefilled: usize| {
+            if let Some(s) = shared.seqs.lock().unwrap().get_mut(slot) {
+                s.show(p, priority, prefilled);
+            }
+        };
         let backend = self.backend.as_mut();
         let mut cps: Vec<(String, u64)> = Vec::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1775,10 +1811,12 @@ impl Sched {
                     if p.sampled(t) {
                         wake.store(true, Ordering::Relaxed);
                     }
+                    show(p, *pre);
                 }
                 GenEvent::Progress(d, n) if !resumed => {
                     p.meter.progress(d, Instant::now());
                     *pre = d;
+                    show(p, d);
                     let _ = ev.send(WorkerEvent::Progress(d, n));
                 }
                 GenEvent::Progress(..) => {}
@@ -1936,6 +1974,10 @@ impl Sched {
         if busy && self.published.elapsed() < std::time::Duration::from_millis(100) {
             return;
         }
+        self.publish_now();
+    }
+
+    fn publish_now(&mut self) {
         self.published = Instant::now();
         let pool = self.backend.pool();
         let seqs = (0..self.n())
@@ -1946,24 +1988,10 @@ impl Sched {
                     s.kv_tokens = p.seqs.get(i).map_or(0, |x| x.0);
                 }
                 if let Some(a) = &self.acts[i] {
-                    let j = &a.p.job;
-                    s.state = if a.blocked {
-                        "blocked"
-                    } else if a.p.generated.is_empty() {
-                        "prefill"
-                    } else {
-                        "decode"
-                    };
-                    s.req_id = Some(j.req_id);
-                    s.label = Some(j.label.clone());
-                    s.priority = Some(a.priority);
-                    s.prompt_tokens = j.ids.len();
-                    s.reused_tokens = a.p.plan.reused;
-                    s.prefilled_tokens = a.prefilled;
-                    s.gen_tokens = a.p.generated.len();
-                    s.queue_s = a.p.queue_s;
-                    s.elapsed_s = a.p.t0.elapsed().as_secs_f64();
-                    s.prefill = a.p.meter.timing(Instant::now());
+                    s.show(&a.p, a.priority, a.prefilled);
+                    if a.blocked {
+                        s.state = "blocked";
+                    }
                 }
                 s
             })
@@ -2124,7 +2152,8 @@ fn scheduler(
                 *s.shared.current.lock().unwrap() = None;
             }
         }
-        if resizes.is_empty() {
+        // (a shutdown waits to save the conversations: a new job would hold it up)
+        if resizes.is_empty() && persists.is_empty() {
             s.admit();
         }
         s.publish();

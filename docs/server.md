@@ -92,7 +92,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 
 On 16 GB and 24 GB Macs, Micrinf leaves routed expert weights pageable by default. It still tries to lock fixed weights, shared experts, KV buffers and CPU data within the system limits. This does not reduce the GPU memory required to run the model. Set `MICRINF_MLOCK=non-experts` to select this policy on another Mac or `MICRINF_MLOCK=all` to include routed experts.
 
-The first start with DFlash2 times two ways of checking its drafts (about one second), keeps the faster one for this Mac and saves it in `cache/verify-sums.txt` in the state directory. It is timed again when the Micrinf version, the model, the macOS build or the GPU changes. `MICRINF_VERIFY=cores` (plain GPU cores) or `MICRINF_VERIFY=mixed` (with the matrix units) picks one without timing. DFlash2 also drafts text that repeats the conversation, from 8 matching tokens on: `MICRINF_TREE_LOOKUP=<n>` (3 or more) sets that number and `MICRINF_TREE_LOOKUP=0` turns it off.
+The first start with DFlash2 times two ways of checking its drafts (about one second), keeps the faster one for this Mac and saves it in `cache/verify-sums.txt` in the state directory. If that is the one with plain GPU cores, this first start reads the model a second time. It is timed again when the Micrinf version, the model, the macOS build or the GPU changes. `MICRINF_VERIFY=cores` (plain GPU cores) or `MICRINF_VERIFY=mixed` (with the matrix units) picks one without timing. DFlash2 also drafts text that repeats the conversation, from 8 matching tokens on: `MICRINF_TREE_LOOKUP=<n>` (3 or more) sets that number and `MICRINF_TREE_LOOKUP=0` turns it off.
 
 Chat requests from the app, OpenAI Chat Completions and Anthropic Messages can recover once from repetitive
 reasoning or a repeated sentence in prose. Recovery skips tools and structured output. A correction uses the
@@ -144,7 +144,9 @@ does not wait for the others). Prompts being read get the priority shares above 
 a request is answering, it shares the time equally with the other answers, and they are computed together. While
 some requests read prompts and others answer, each side gets about half the time: a long prompt (Zed's or Claude
 Code's ~16K-token ones) is read at about half its speed instead of waiting behind a long chat answer, and the answer
-keeps coming at about half its speed meanwhile.
+keeps coming at about half its speed meanwhile. The two take turns, up to 2,048 tokens of the prompt at a time: the
+answer pauses for one to two seconds on an M5 MacBook Air, then goes on. The prompt is read in the same parts as when
+it runs alone, so its answer does not depend on the other requests.
 
 `micrinf status` and `GET /engine/v1/status` ([api.md](api.md#status)) list the requests being answered.
 

@@ -29,7 +29,8 @@
 //!
 //! Settings (`FakeConfig::from_env`): MICRINF_FAKE_LOG=<file> appends one JSON line per command (tests check the
 //! ids received), MICRINF_FAKE_TOKEN_DELAY_MS, MICRINF_FAKE_CHUNK_DELAY_MS (per 2048-token prefill chunk),
-//! MICRINF_FAKE_LOOP_STOP.
+//! MICRINF_FAKE_LOOP_STOP. MICRINF_FAKE_UNITS=1 also logs every unit of work (`unit`: a prefill `chunk` or a `token`, with
+//! the time it took) before its event goes out: tests check the order of the work with it, not the clock.
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -102,6 +103,8 @@ pub struct FakeConfig {
     /// engine/longseq.rs): a generation that does not fit the KV pool (`kv_tokens`) turns the selected sequence long,
     /// which needs every other sequence to hold no KV; no other sequence can be selected until it is released
     pub long_tokens: usize,
+    /// log every unit of work (MICRINF_FAKE_UNITS=1)
+    pub units: bool,
     /// `Backend::arithmetic` (MICRINF_FAKE_ARITHMETIC)
     pub arithmetic: String,
 }
@@ -127,6 +130,7 @@ impl FakeConfig {
                 "MICRINF_FAKE_KV_TOKENS" => c.kv_tokens = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_SWAP" => c.swap = v == "1",
                 "MICRINF_FAKE_LONG_TOKENS" => c.long_tokens = v.parse().unwrap_or(0),
+                "MICRINF_FAKE_UNITS" => c.units = v == "1",
                 "MICRINF_FAKE_ARITHMETIC" => c.arithmetic = v.to_string(),
                 _ => {}
             }
@@ -254,10 +258,18 @@ impl FakeBackend {
         }
     }
 
+    /// A unit of work of the selected sequence that began at `began` (MICRINF_FAKE_UNITS).
+    fn log_unit(&self, kind: &str, began: Instant) {
+        if self.cfg.units {
+            self.log(json!({"cmd": "unit", "seq": self.sel, "kind": kind, "ms": began.elapsed().as_secs_f64() * 1e3}));
+        }
+    }
+
     fn log(&self, v: Value) {
         if let Some(p) = &self.cfg.log {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "{v}");
+                // (one write: a test may read the file meanwhile)
+                let _ = f.write_all(format!("{v}\n").as_bytes());
             }
         }
     }
@@ -433,6 +445,7 @@ impl FakeBackend {
         let Some(mut t) = self.tasks[self.sel].take() else { bail!("no generation on sequence {}", self.sel) };
         let mut units = 0;
         loop {
+            let began = Instant::now();
             let stop = quota.cancel || cancel(self);
             if t.gen_ids.is_none() {
                 // prefill: chunks of 2048 (or the quota's) rows
@@ -452,6 +465,7 @@ impl FakeBackend {
                     return Ok(RunOut::Done(self.cancel_prefill(&t)));
                 }
                 t.done = s1;
+                self.log_unit("chunk", began);
                 if s1 < n {
                     on_event(GenEvent::Progress(s1, n));
                 } else {
@@ -495,6 +509,7 @@ impl FakeBackend {
                 if let Some(m) = t.mask.as_mut() {
                     m.push(x);
                 }
+                self.log_unit("token", began);
                 on_event(GenEvent::Token(x));
                 fake_stats(&[x]);
                 t.emitted.push(x);

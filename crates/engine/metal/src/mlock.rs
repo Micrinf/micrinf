@@ -18,6 +18,8 @@
 //! whenever the GPU has been idle long enough for Metal to have unwired (backend.rs, until nothing is pending).
 //! CPU-side regions (n-gram tables) are also tried at once when registered (during the load, before the GPU runs).
 //! Once locked, a region stays locked through GPU activity (Metal's wiring of the same pages costs nothing more).
+//! Before the first command buffer of a load, [`lock_before_gpu`] locks step by step: nothing is wired by Metal yet, and
+//! other apps get the time to leave memory.
 //! Buffers are locked whole: when a command buffer runs, Metal makes every allocation of the residency set resident
 //! in full, so a KV cache locked only up to its used rows still has its (compressed) unused rows paged in after an
 //! idle period (measured: 1.8 GB of unlocked GPU memory compressed, all of it decompressed by the next 24-token
@@ -490,6 +492,70 @@ pub fn lock_pending() -> u64 {
     new
 }
 
+/// Bytes locked so far and to lock while [`lock_before_gpu`] runs (total 0: it does not).
+static MAKING_ROOM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `(locked, to lock)` while a model that was just read is being locked piece by piece.
+pub fn making_room() -> Option<(u64, u64)> {
+    let [done, total] = [0, 1].map(|i| MAKING_ROOM[i].load(Ordering::Relaxed));
+    (total > 0).then_some((done.min(total), total))
+}
+
+/// Locks the registered regions in small steps before the first command buffer, for at most `limit`. That command
+/// buffer makes every buffer resident at once: with other apps in memory it failed ("Insufficient Memory", measured
+/// with 19.6 GB available of the 22.8 needed) because macOS had no time to compress or swap them. Each step here
+/// waits until its pages are in memory, so the others leave one after another. Returns the bytes newly locked.
+pub fn lock_before_gpu(limit: std::time::Duration) -> u64 {
+    if mode() == Mode::Off {
+        return 0;
+    }
+    init();
+    let t0 = std::time::Instant::now();
+    let w0 = wired_now().unwrap_or(0);
+    WIRED_BEFORE.store(w0, Ordering::Relaxed);
+    let mut regs = REGIONS.lock().unwrap();
+    let mut order: Vec<usize> = (0..regs.len()).filter(|&i| regs[i].locked < regs[i].target().1).collect();
+    order.sort_by_key(|&i| (regs[i].prio, regs[i].seq));
+    let want: u64 = order.iter().map(|&i| (regs[i].target().1 - regs[i].locked) as u64).sum();
+    let room = wire_room(GLOBAL_LIMIT.load(Ordering::Relaxed), w0, cap().saturating_sub(total_locked()));
+    MAKING_ROOM[0].store(0, Ordering::Relaxed);
+    MAKING_ROOM[1].store(want.min(room), Ordering::Relaxed);
+    let mut new = 0;
+    'regions: for i in order {
+        loop {
+            let r = &regs[i];
+            let (a, t) = r.target();
+            let step = next_step(t - r.locked);
+            if step == 0 {
+                break;
+            }
+            if t0.elapsed() >= limit || new + step as u64 > room {
+                break 'regions;
+            }
+            // SAFETY: as in `lock_pending`: registered regions stay mapped until forgotten, and we hold the registry
+            let l = unsafe { lock_at(a + r.locked, step, r.kind, page(), w0 + new) };
+            regs[i].locked += l;
+            new += l as u64;
+            MAKING_ROOM[0].store(new, Ordering::Relaxed);
+            if l < step {
+                break; // refused: the engine's worker tries again once the GPU is idle
+            }
+        }
+    }
+    MAKING_ROOM[1].store(0, Ordering::Relaxed);
+    new
+}
+
+/// The next step of a region with `left` bytes to lock: 256 MB, without a tiny rest.
+fn next_step(left: usize) -> usize {
+    const STEP: usize = 256 << 20;
+    if left < STEP + MIN_BYTES {
+        left
+    } else {
+        STEP
+    }
+}
+
 /// Wired bytes of the whole system now (None: unknown). `micrinf stop` waits for a stopped server's wired memory to
 /// be released before a new one starts (its locks would be refused otherwise: the wiring limit counts every wired
 /// page).
@@ -633,7 +699,7 @@ impl Drop for LockedBytes {
 pub(crate) mod tests {
     use super::*;
 
-    /// the tests that count locked GPU bytes or allocate GPU buffers that a lock may catch run one at a time
+    /// the tests that count locked bytes or allocate what a lock may catch run one at a time
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -682,6 +748,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn steps_cover_a_region() {
+        for size in [0, page(), 256 << 20, (256 << 20) + page(), (1 << 30) + 5 * page()] {
+            let (mut left, mut n) = (size, 0);
+            while next_step(left) > 0 {
+                left -= next_step(left);
+                n += 1;
+            }
+            assert!(left == 0 && n <= size / (256 << 20) + 1, "{size}: {n} steps");
+        }
+    }
+
+    #[test]
+    fn locks_before_the_gpu_runs() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if mode() == Mode::Off {
+            return;
+        }
+        init();
+        if room() < 64 << 20 {
+            eprintln!("skipped: the system's wiring limit is reached ({})", describe());
+            return;
+        }
+        let before = stats().snapshots;
+        let b = LockedBytes::new(vec![3u8; 8 << 20], Kind::Snapshot);
+        lock_before_gpu(std::time::Duration::from_secs(5));
+        assert!(stats().snapshots >= before + (8 << 20), "{}", describe());
+        assert_eq!((b[77], making_room()), (3, None));
+        drop(b);
+        assert_eq!(stats().snapshots, before);
+    }
+
+    #[test]
     fn span_covers_pages() {
         let p = page();
         let (a, n) = span(3 * p + 10, p);
@@ -723,6 +821,7 @@ pub(crate) mod tests {
     /// a locked vector is counted while it lives and released on drop (8 MB)
     #[test]
     fn locked_bytes_roundtrip() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if mode() == Mode::Off {
             return;
         }

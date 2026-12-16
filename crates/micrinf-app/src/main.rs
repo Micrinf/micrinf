@@ -10,9 +10,13 @@ mod chat;
 mod connect;
 mod daemon;
 mod history;
+mod hotkey;
 mod http;
 mod jsonc;
 mod menu;
+mod panel;
+mod quick;
+mod selection;
 mod settings;
 
 use std::collections::HashMap;
@@ -46,6 +50,20 @@ enum UserEvent {
     Menu(menu::Action),
     /// new state for the status item
     Tray(menu::Status),
+    /// make the quick panel while the app is in front anyway: creating its web view brings the app forward (wry)
+    QuickPrepare,
+    /// the quick panel's global shortcut was pressed
+    QuickToggle,
+    /// selection capture finished on a background thread
+    QuickCaptured(selection::Capture),
+    /// events are waiting in `quick_outbox`
+    QuickWake,
+    /// quick panel content height changed
+    QuickResize(f64),
+    /// the quick panel's gear: close it and open its settings
+    QuickSettings,
+    /// dismiss the quick panel
+    QuickClose,
 }
 
 #[derive(Default)]
@@ -91,6 +109,13 @@ struct App {
     /// a server restart runs (`restart_server`); asked again meanwhile: one more after it
     restarting: AtomicBool,
     restart_again: AtomicBool,
+    quick_outbox: Mutex<Vec<Value>>,
+    quick_active: Arc<Mutex<chat::Active>>,
+    quick_seq: AtomicU64,
+    /// the selection is being read: a second press of the shortcut meanwhile must not read (and copy) it too
+    capturing: AtomicBool,
+    /// the shortcut that macOS refused at start (the page asks when it has loaded)
+    hotkey_failed: Mutex<Option<String>>,
 }
 
 impl App {
@@ -99,6 +124,14 @@ impl App {
         q.push(v);
         if q.len() == 1 {
             let _ = self.proxy.send_event(UserEvent::Wake);
+        }
+    }
+
+    fn emit_quick(&self, v: Value) {
+        let mut q = self.quick_outbox.lock().unwrap();
+        q.push(v);
+        if q.len() == 1 {
+            let _ = self.proxy.send_event(UserEvent::QuickWake);
         }
     }
 
@@ -135,6 +168,14 @@ impl App {
         }
         let fake = if st.get("engine").and_then(|e| e.as_str()) == Some("fake") { " (fake engine)" } else { "" };
         let gbs = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+        // how warm the Mac is (macOS tells four levels), beside Ready
+        let heat = match st["thermal_state"].as_str() {
+            Some("nominal") => " · Cool",
+            Some("fair") => " · Warm",
+            Some("serious") => " · Hot",
+            Some("critical") => " · Very Hot",
+            _ => "",
+        };
         let (kind, line1) = match state.as_str() {
             "ready" if generating || st.get("busy").and_then(|b| b.as_bool()) == Some(true) => {
                 // several requests at once (--max-concurrency): how many
@@ -144,10 +185,10 @@ impl App {
                 if st.get("one_at_a_time").is_some_and(|o| o.is_object()) {
                     count += " · one at a time (SSD)";
                 }
-                ("busy", format!("● Generating{count} · {model}{fake}"))
+                ("busy", format!("● Generating{count}{heat} · {model}{fake}"))
             }
             "ready" if st["memory_paused"] == true => ("ready", format!("Ⅱ Paused · {model}{fake}")),
-            "ready" => ("ready", format!("● Ready · {model}{fake}")),
+            "ready" => ("ready", format!("● Ready{heat} · {model}{fake}")),
             "loading" => ("loading", "◌ Loading the model…".to_string()),
             "starting" | "checking" => ("loading", "◌ Starting the server…".to_string()),
             "stopping" => ("loading", "◌ Stopping the server…".to_string()),
@@ -211,9 +252,11 @@ impl App {
     }
 
     fn fail(&self, title: &str, text: impl Into<String>, can_pick: bool) {
+        let text: String = text.into();
+        let users = text.contains("Insufficient Memory").then(daemon::memory_users);
         self.conn(
             "error",
-            json!({"title": title, "text": text.into(), "log": log_lines(self, 8), "can_pick": can_pick}),
+            json!({"title": title, "text": text, "log": log_lines(self, 8), "can_pick": can_pick, "memory_users": users}),
         );
     }
 
@@ -289,8 +332,9 @@ impl App {
         }
         let t0 = Instant::now();
         let mut misses = 0;
-        let mut ready = false;
+        let (mut ready, mut reading) = (false, false);
         let mut rates = daemon::Rates::default();
+        let mut users: Option<(Instant, Vec<(String, u64)>)> = None;
         while self.epoch.load(Ordering::SeqCst) == epoch {
             match daemon::probe(&server) {
                 Some(mut st) => {
@@ -306,6 +350,9 @@ impl App {
                             // the requests being answered (Settings, the menu bar item)
                             let own = self.active.lock().unwrap().job_id();
                             let reqs = daemon::active_requests(&st, own, &mut rates, t0.elapsed().as_secs_f64());
+                            // this app's prompt is being read: its progress is shown as it comes
+                            reading = self.generating.load(Ordering::SeqCst)
+                                && reqs.iter().find(|r| Some(r.req_id) == own).is_none_or(|r| r.state == "prefill");
                             st["active"] = json!(reqs);
                             // this app's running request (the page's live figures read its entry)
                             st["own_job"] = json!(own);
@@ -321,11 +368,19 @@ impl App {
                                 json!({"status": st, "url": server.url, "started_by_app": by_app, "model_label": label}),
                             );
                         }
-                        _ => self.conn(
-                            "loading",
-                            json!({"elapsed": t0.elapsed().as_secs_f64(), "status": st, "log": log_lines(self, 6),
-                                   "model_label": label}),
-                        ),
+                        _ => {
+                            // other apps are leaving memory for the model: name the large ones (looked up every 3 s)
+                            if st.get("making_room").is_none() {
+                                users = None;
+                            } else if users.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3)) {
+                                users = Some((Instant::now(), daemon::memory_users()));
+                            }
+                            self.conn(
+                                "loading",
+                                json!({"elapsed": t0.elapsed().as_secs_f64(), "status": st, "log": log_lines(self, 6),
+                                       "model_label": label, "memory_users": users.as_ref().map(|u| &u.1)}),
+                            )
+                        }
                     }
                 }
                 None => {
@@ -338,8 +393,15 @@ impl App {
                     }
                 }
             }
-            // fast while loading, slow once ready (memory / context in the status bar)
-            std::thread::sleep(Duration::from_millis(if ready { 2000 } else { 400 }));
+            // fast while loading and while a prompt of this app is read, slow otherwise (memory / context in the
+            // status bar); a request that starts meanwhile is looked at soon
+            let was = self.generating.load(Ordering::SeqCst);
+            for _ in 0..if ready && !reading { 5 } else { 1 } {
+                std::thread::sleep(Duration::from_millis(400));
+                if !was && self.generating.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
         }
     }
 
@@ -354,6 +416,9 @@ impl App {
                 let may_start = !self.menubar_only.load(Ordering::SeqCst);
                 let update = self.update.lock().unwrap().clone();
                 self.emit(json!({"ev": "update", "update": update}));
+                if let Some(k) = self.hotkey_failed.lock().unwrap().take() {
+                    self.emit(json!({"ev": "hotkey_failed", "shortcut": k}));
+                }
                 std::thread::spawn(move || me.connect(may_start));
             }
             "get_settings" => self.send_settings(),
@@ -599,6 +664,77 @@ impl App {
                 self.emit(json!({"ev": "update", "update": null}));
                 self.update_tray();
             }
+            // a button (`index`) or a typed `request`, about the selected `text`, after earlier `turns` or none
+            "quick_run" => {
+                quick::cancel(&self.quick_active);
+                let s = settings::load();
+                let lang = if s.ui_lang == "en" { "en" } else { "ko" };
+                let text = v["text"].as_str().unwrap_or("");
+                let buttons = quick::buttons(&s.quick_actions, lang);
+                let request = |v: &Value| match v["request"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+                    Some(r) => Some(r.to_string()),
+                    None => {
+                        let (_, p) = buttons.get(v["index"].as_u64()? as usize)?;
+                        Some(quick::button_request(p, text, lang))
+                    }
+                };
+                // what was asked and answered before, if this request goes on from it
+                let turns: Option<Vec<(String, String)>> = v["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| Some((request(t)?, t["answer"].as_str()?.to_string())))
+                    .collect();
+                let (Some(request), Some(turns)) = (request(&v), turns) else {
+                    // (changed in Settings while the panel was open)
+                    let msg = if lang == "en" {
+                        "This button has changed. Open the panel again."
+                    } else {
+                        "버튼이 바뀌었습니다. 작은 창을 다시 열어 주세요."
+                    };
+                    return self.emit_quick(json!({"ev": "error", "msg": msg}));
+                };
+                let messages = quick::conversation(&turns, &request, text, lang);
+                let id = self.quick_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let stopped = chat::begin(&self.quick_active, id);
+                self.emit_quick(json!({"ev": "run", "id": id}));
+                std::thread::spawn(move || {
+                    // (looking for a server may take seconds: not on the thread that draws the app)
+                    let server = me.state.lock().unwrap().server.clone();
+                    let Some(server) = server.or_else(|| daemon::find_running().map(|(s, _)| s)) else {
+                        let msg = if lang == "en" {
+                            "The model server is not running. Start it in the Micrinf app first."
+                        } else {
+                            "서버가 실행 중이지 않습니다. 먼저 Micrinf 앱에서 서버를 시작해 주세요."
+                        };
+                        return me.emit_quick(json!({"ev": "error", "id": id, "msg": msg}));
+                    };
+                    quick::run(&server, id, &stopped, messages, s.max_tokens, &me.quick_active, &|e| me.emit_quick(e));
+                });
+            }
+            "quick_settings" => {
+                let _ = self.proxy.send_event(UserEvent::QuickSettings);
+            }
+            "quick_stop" => quick::cancel(&self.quick_active),
+            // Settings records new keys: the current shortcut must reach the page, not open the panel
+            "quick_record" => {
+                let s = if v["on"].as_bool() == Some(true) { String::new() } else { settings::load().quick_shortcut };
+                hotkey::set(&s);
+            }
+            "quick_resize" => {
+                if let Some(h) = v["height"].as_f64() {
+                    let _ = self.proxy.send_event(UserEvent::QuickResize(h));
+                }
+            }
+            "quick_close" => {
+                let _ = self.proxy.send_event(UserEvent::QuickClose);
+            }
+            "quick_open_accessibility" => {
+                let _ = self.proxy.send_event(UserEvent::QuickClose);
+                std::thread::spawn(|| {
+                    selection::prompt_accessibility();
+                });
+            }
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
             _ => {}
         }
@@ -776,6 +912,7 @@ impl App {
             // the language modes the model in use offers (korean; global too with both output heads)
             "model_modes": model.as_deref().map(|m| micrinf_models::modes_in(m).iter().map(|x| x.as_str()).collect::<Vec<_>>()),
             "estimate": settings::estimate(&s, model.as_deref()),
+            "quick_buttons": quick::catalog(),
             "plan": plan,
             "restart_fields": settings::RESTART_FIELDS,
             "restart_pending": restart,
@@ -1046,9 +1183,19 @@ impl App {
         s.last_effort = if s.effort != prev.effort { s.effort.clone() } else { prev.last_effort.clone() };
         // the display language is set on its own (`set_ui_lang`, at once): the form's copy may be older
         s.ui_lang = prev.ui_lang.clone();
+        s.accessibility_version = prev.accessibility_version.clone();
         let errors = settings::validate(&s);
         if !errors.is_empty() {
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": errors}));
+        }
+        // the shortcut first: macOS may refuse it, and then the old one stays
+        if s.quick_shortcut != prev.quick_shortcut && !hotkey::set(&s.quick_shortcut) {
+            hotkey::set(&prev.quick_shortcut);
+            let msg = "macOS refused this shortcut; another app may be using it";
+            return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["quick_shortcut", msg]]}));
+        }
+        if !s.quick_shortcut.is_empty() {
+            let _ = self.proxy.send_event(UserEvent::QuickPrepare);
         }
         // another models folder: the model of the same name there, else one installed there, else none yet (the next
         // start offers a download into it)
@@ -1057,6 +1204,9 @@ impl App {
             s.model_dir = settings::model_in(&models, current_model(&s).as_deref()).map(|d| d.display().to_string());
         }
         if let Err(e) = settings::save(&s) {
+            if s.quick_shortcut != prev.quick_shortcut {
+                hotkey::set(&prev.quick_shortcut);
+            }
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["", format!("cannot write {}: {e}", settings::path().display())]]}));
         }
         let st = self.state.lock().unwrap();
@@ -1142,6 +1292,14 @@ fn parse_args() -> (bool, Option<String>) {
     (menubar_only, state_dir)
 }
 
+fn new_quick_panel(app: &Arc<App>, mtm: objc2::MainThreadMarker) -> panel::Panel {
+    let (ipc, proxy) = (app.clone(), app.proxy.clone());
+    let dismiss = move || {
+        let _ = proxy.send_event(UserEvent::QuickClose);
+    };
+    panel::Panel::new(mtm, move |msg| ipc.on_ipc(msg), dismiss)
+}
+
 fn main() {
     let (menubar_only, state_dir) = parse_args();
     if let Some(d) = state_dir.filter(|d| !d.is_empty()) {
@@ -1181,6 +1339,11 @@ fn main() {
         update: Mutex::new(None),
         restarting: AtomicBool::new(false),
         restart_again: AtomicBool::new(false),
+        quick_outbox: Mutex::new(vec![]),
+        quick_active: Arc::new(Mutex::new(chat::Active::default())),
+        quick_seq: AtomicU64::new(0),
+        capturing: AtomicBool::new(false),
+        hotkey_failed: Mutex::new(None),
     });
     let window = WindowBuilder::new()
         .with_title("Micrinf")
@@ -1214,6 +1377,10 @@ fn main() {
             }
         }
     });
+
+    if selection::after_update(&settings::load().accessibility_version) {
+        settings::update(|s| s.accessibility_version = env!("CARGO_PKG_VERSION").into());
+    }
 
     // a newer release: checked now and every few hours (the CLI asks GitHub at most once a day)
     let checker = app.clone();
@@ -1253,6 +1420,7 @@ fn main() {
     }
 
     let mut menus: Option<menu::Menus> = None;
+    let mut quick_panel: Option<panel::Panel> = None;
     let menu_proxy = Mutex::new(app.proxy.clone());
     let mut menu_handler = Some(move |a: menu::Action| {
         let _ = menu_proxy.lock().unwrap().send_event(UserEvent::Menu(a));
@@ -1275,7 +1443,83 @@ fn main() {
                 if let Some(h) = menu_handler.take() {
                     menus = menu::install(h);
                 }
+                let hk_proxy = app.proxy.clone();
+                let installed = hotkey::install(move || {
+                    let _ = hk_proxy.send_event(UserEvent::QuickToggle);
+                });
+                let shortcut = settings::load().quick_shortcut;
+                if !shortcut.is_empty() {
+                    let _ = app.proxy.send_event(UserEvent::QuickPrepare);
+                }
+                if !(installed && hotkey::set(&shortcut)) {
+                    *app.hotkey_failed.lock().unwrap() = Some(hotkey::label(&shortcut));
+                }
                 app.update_tray();
+            }
+            Event::UserEvent(UserEvent::QuickPrepare) => {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    quick_panel.get_or_insert_with(|| new_quick_panel(&app, mtm));
+                }
+            }
+            Event::UserEvent(UserEvent::QuickToggle) => {
+                if quick_panel.as_ref().is_some_and(|p| p.is_visible()) {
+                    quick::cancel(&app.quick_active);
+                    if let Some(p) = quick_panel.as_mut() {
+                        p.hide();
+                    }
+                } else if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    if app.capturing.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let h = panel::primary_screen_height(mtm);
+                    let proxy = app.proxy.clone();
+                    std::thread::spawn(move || {
+                        let cap = selection::capture(h);
+                        let _ = proxy.send_event(UserEvent::QuickCaptured(cap));
+                    });
+                }
+            }
+            Event::UserEvent(UserEvent::QuickCaptured(cap)) => {
+                app.capturing.store(false, Ordering::SeqCst);
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    let p = quick_panel.get_or_insert_with(|| new_quick_panel(&app, mtm));
+                    let s = settings::load();
+                    let lang = if s.ui_lang == "en" { "en" } else { "ko" };
+                    p.show(mtm, cap.rect);
+                    p.eval(&[json!({
+                        "ev": "open",
+                        "text": cap.text,
+                        "needs_accessibility": cap.needs_accessibility,
+                        "lang": lang,
+                        "shortcut": hotkey::label(&s.quick_shortcut),
+                        "buttons": quick::buttons(&s.quick_actions, lang).into_iter().map(|b| b.0).collect::<Vec<_>>(),
+                    })]);
+                }
+            }
+            Event::UserEvent(UserEvent::QuickWake) => {
+                let batch: Vec<Value> = std::mem::take(&mut *app.quick_outbox.lock().unwrap());
+                if let Some(p) = quick_panel.as_ref() {
+                    p.eval(&batch);
+                }
+            }
+            Event::UserEvent(UserEvent::QuickResize(h)) => {
+                if let (Some(mtm), Some(p)) = (objc2::MainThreadMarker::new(), quick_panel.as_ref()) {
+                    p.resize(mtm, h);
+                }
+            }
+            Event::UserEvent(UserEvent::QuickSettings) => {
+                quick::cancel(&app.quick_active);
+                if let Some(p) = quick_panel.as_mut() {
+                    p.hide();
+                }
+                show(&window, target);
+                app.emit(json!({"ev": "open_settings", "section": "quick"}));
+            }
+            Event::UserEvent(UserEvent::QuickClose) => {
+                quick::cancel(&app.quick_active);
+                if let Some(p) = quick_panel.as_mut() {
+                    p.hide();
+                }
             }
             Event::UserEvent(UserEvent::Tray(s)) => {
                 if let Some(m) = menus.as_mut() {

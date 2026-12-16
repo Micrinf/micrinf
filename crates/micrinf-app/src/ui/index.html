@@ -9,7 +9,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><span id="spec" class="spec hidden"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
+  <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><span id="spec" class="spec hidden"></span><span id="heat" class="hidden"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
   <div class="tools">
     <button id="histbtn" title="Saved chats">History</button>
     <button id="newchat" title="New chat (⌘N)">New chat</button>
@@ -141,6 +141,20 @@
         <label for="s-menubar" id="s-menubar-label">Menu bar</label>
         <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> <span id="s-menubar-text">show the status item when the server is started in a terminal (<code>micrinf start</code>)</span></label></div>
         <div class="hint" id="s-menubar-hint"></div>
+      </div>
+      <div class="row" data-field="quick_shortcut" data-kw="quick panel shortcut hotkey translate explain rewrite grammar selection 빠른 실행 단축키 번역 설명 재작성 문법 선택">
+        <label for="s-quick" id="s-quick-label">Quick panel</label>
+        <div class="ctl"><label class="check"><input id="s-quick" type="checkbox"> <span id="s-quick-text">open with</span></label>
+          <button type="button" id="s-quick-key" aria-live="polite"></button>
+          <button type="button" id="s-quick-default">Default</button></div>
+        <div class="hint" id="s-quick-hint"></div>
+      </div>
+      <div class="row qa-row" data-field="quick_actions" data-kw="quick panel buttons prompt request custom translate explain rewrite grammar 빠른 실행 버튼 요청 문구 번역 설명 재작성 문법">
+        <label id="s-qa-label">Quick panel buttons</label>
+        <div class="ctl"><div id="s-qa-list"></div></div>
+        <div class="ctl qa-add"><span id="s-qa-add-text" class="small"></span><span id="s-qa-examples"></span>
+          <button type="button" id="s-qa-reset"></button></div>
+        <div class="hint" id="s-qa-hint"></div>
       </div>
       <div class="row" data-field="check_updates" data-kw="updates version github 업데이트 새 버전">
         <label for="s-updates" id="s-updates-label">Updates</label>
