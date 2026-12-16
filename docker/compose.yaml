@@ -5,7 +5,7 @@
 #   curl -fsSLO https://raw.githubusercontent.com/Micrinf/micrinf/main/docker/compose.yaml
 #   mkdir -p ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Cuda ~/.micrinf/docker
 #   docker compose --profile rtx up -d       # RTX 30xx or later (Jetson Thor: --profile thor)
-#   docker logs -f micrinf                   # first start: the model download (about 43 GB), then "model ready"
+#   docker logs -f micrinf                   # first start: the model download (about 44 GB), then "model ready"
 #
 # The same host directories as a native install: the model in $MICRINF_MODELS_DIR (default ~/.micrinf/models; one
 # download serves both), the server's state in ~/.micrinf/docker. The server runs as your user (MICRINF_UID /

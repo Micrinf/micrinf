@@ -7,6 +7,7 @@
 //! Linux only: on other targets (the macOS build of the workspace) the crate is empty.
 #![cfg(target_os = "linux")]
 pub mod backend;
+pub mod c8;
 pub mod config;
 pub mod cpu_experts;
 pub mod cublas;

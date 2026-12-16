@@ -21,6 +21,8 @@
 //!   (merged.rs).
 //! --resize CAP[@K] (live context resizing, Engine::resize): in greedy generation (with or without --mtp), change the
 //!   KV capacity to CAP after K generated tokens (default 16); the output must equal the run without it.
+//! --lm-head a|full: vocabulary A's lm_head (default) or the full-vocabulary one of models that carry it
+//!   (lm_head_full: identity vocabulary map, the gathered indices are token ids); MICRINF_LM_HEAD sets the default.
 //! --digest (greedy generation without MTP): a hash of the logits bits after the prompt and after every step on
 //!   stderr ("logits digest"), to compare two builds bit for bit at long contexts.
 use std::io::Write;
@@ -58,6 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--ids-file",
         "--ids-files",
         "--kv",
+        "--lm-head",
         "--merged-modes",
         "--merged-sweep",
         "--model",
@@ -112,6 +115,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cap_auto = get("--capacity").as_deref() == Some("auto");
     if !cap_auto {
         o.capacity = get("--capacity").map(|v| v.parse()).transpose()?.unwrap_or(8192);
+    }
+    match get("--lm-head").as_deref() {
+        None => {}
+        Some("a") => o.lm_head_full = false,
+        Some("full") => o.lm_head_full = true,
+        Some(x) => return Err(format!("--lm-head {x}: a or full").into()),
     }
     if let Some(k) = get("--kv") {
         o.kv_cache = k.parse().map_err(|e: String| e)?;

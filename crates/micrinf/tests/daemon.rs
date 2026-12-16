@@ -252,7 +252,6 @@ fn start_falls_back_to_an_installed_model() {
     for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin"] {
         std::fs::write(dir.join(f), b"x").unwrap();
     }
-    #[cfg(target_os = "macos")]
     for file in micrinf_models::edition_files(m) {
         let path = dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

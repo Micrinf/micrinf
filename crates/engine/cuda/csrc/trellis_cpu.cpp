@@ -17,6 +17,12 @@ namespace micrinf
 {
 namespace trellis_cpu
 {
+//! The store's 3INST constants per rate code (MULT, ADD, MASK, XOR; store.json inst3, set by the engine); QTIP's
+//! by default.
+uint32_t gInst3[8][4] = {{89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u}, {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u},
+    {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u}, {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u},
+    {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u}, {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u},
+    {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u}, {89226354u, 64248484u, 0x8FFF8FFFu, 0x3B603B60u}};
 #if defined(__x86_64__)
 namespace
 {
@@ -192,6 +198,177 @@ TRELLIS_CPU_TARGET void gemvSlots(uint32_t const* values, float const* scales, i
     }
 }
 
+TRELLIS_CPU_TARGET inline float hsumPs(__m256 v)
+{
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
+constexpr int32_t codeOf(int32_t n)
+{
+    return n == 192 ? 0 : n == 256 ? 1 : n == 320 ? 2 : n == 384 ? 3 : n == 448 ? 4 : n == 512 ? 5 : n == 640 ? 6 : 7;
+}
+
+//! 3INST values of eight states (int32 lanes) with rate code C's constants, exactly as the kernels: m = ((s * MULT +
+//! ADD) & MASK) ^ XOR, the two FP16 halves converted and added in f32 (exact for two FP16 values within 2^13 of each
+//! other, as every table's halves are), one rounding to FP16 (nearest even), back to f32.
+template <int32_t C>
+TRELLIS_CPU_TARGET inline __m256 instValues(__m256i st)
+{
+    uint32_t const* k = gInst3[C];
+    __m256i const m = _mm256_xor_si256(
+        _mm256_and_si256(
+            _mm256_add_epi32(_mm256_mullo_epi32(st, _mm256_set1_epi32(static_cast<int32_t>(k[0]))),
+                _mm256_set1_epi32(static_cast<int32_t>(k[1]))),
+            _mm256_set1_epi32(static_cast<int32_t>(k[2]))),
+        _mm256_set1_epi32(static_cast<int32_t>(k[3])));
+    // halves of states 0..3 and 4..7: (lo, hi) pairs; hadd gives the states in order 0 1 4 5 | 2 3 6 7
+    __m256 const a = _mm256_cvtph_ps(_mm256_castsi256_si128(m));
+    __m256 const b = _mm256_cvtph_ps(_mm256_extracti128_si256(m, 1));
+    __m256 const v = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_hadd_ps(a, b), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0xD8));
+}
+
+//! The int16 activation of each (x, x) pair lane as f32.
+TRELLIS_CPU_TARGET inline __m256 pairX(__m256i x)
+{
+    return _mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_slli_epi32(x, 16), 16));
+}
+
+//! unitDot for fmt2 tail-biting parts with the 3INST codebook: per state its exact value (instValues) times the
+//! int8 activation, f32 accumulation (the 3INST value is not affine in a byte sum).
+template <int32_t N, bool kNarrow, int32_t kSlots>
+TRELLIS_CPU_TARGET inline void unitDotInst(
+    uint32_t const* base, int32_t wordStride, int32_t const* const (&xd)[kSlots], __m256 (&acc)[kSlots][2])
+{
+    constexpr int32_t kW = N / 32;
+    __m256i const mask = _mm256_set1_epi32(0xffff);
+#pragma GCC unroll 8
+    for (int32_t s = 0; s < kSlots; ++s)
+    {
+        acc[s][0] = _mm256_setzero_ps();
+        acc[s][1] = _mm256_setzero_ps();
+    }
+#pragma GCC unroll 16
+    for (int32_t t = 0; t < kSEGMENT; ++t)
+    {
+        int32_t const bit = statePos<0, N>(t);
+        int32_t const w = (bit >> 5) % kW;
+        int32_t const w1 = ((bit >> 5) + 1) % kW;
+        int32_t const sh = bit & 31;
+        auto const* cw = reinterpret_cast<__m256i const*>(base + w * wordStride);
+        __m256i lo;
+        __m256i hi;
+        if (sh <= 16)
+        {
+            lo = _mm256_and_si256(_mm256_srli_epi32(_mm256_loadu_si256(cw), sh), mask);
+            hi = _mm256_and_si256(_mm256_srli_epi32(_mm256_loadu_si256(cw + 1), sh), mask);
+        }
+        else
+        {
+            auto const* nw = reinterpret_cast<__m256i const*>(base + w1 * wordStride);
+            lo = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(_mm256_loadu_si256(cw), sh),
+                                      _mm256_slli_epi32(_mm256_loadu_si256(nw), 32 - sh)),
+                mask);
+            hi = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(_mm256_loadu_si256(cw + 1), sh),
+                                      _mm256_slli_epi32(_mm256_loadu_si256(nw + 1), 32 - sh)),
+                mask);
+        }
+        __m256 const p0 = instValues<codeOf(N)>(lo);
+        __m256 const p1 = instValues<codeOf(N)>(hi);
+#pragma GCC unroll 8
+        for (int32_t s = 0; s < kSlots; ++s)
+        {
+            __m256i x0;
+            __m256i x1;
+            if (kNarrow)
+            {
+                x0 = _mm256_load_si256(reinterpret_cast<__m256i const*>(xd[s] + t * 8));
+                x1 = x0;
+            }
+            else
+            {
+                __m256i const v = _mm256_load_si256(reinterpret_cast<__m256i const*>(xd[s] + t * 8));
+                x0 = _mm256_unpacklo_epi16(v, v);
+                x1 = _mm256_unpackhi_epi16(v, v);
+            }
+            acc[s][0] = _mm256_fmadd_ps(p0, pairX(x0), acc[s][0]);
+            acc[s][1] = _mm256_fmadd_ps(p1, pairX(x1), acc[s][1]);
+        }
+    }
+}
+
+template <int32_t N, bool kNarrow, int32_t kSlots>
+TRELLIS_CPU_TARGET void gemvSlotsInst(uint32_t const* values, float const* scales, int32_t cols, Slot const* slots,
+    int32_t rowBegin, int32_t rowEnd, float* out, int32_t outStride)
+{
+    constexpr int32_t kWords = N / 32;
+    int32_t const segments = cols / kSEGMENT;
+    float const norm = std::sqrt(static_cast<float>(cols));
+    int32_t const* xd[kSlots];
+    float mulQ[kSlots];
+    float* outOf[kSlots];
+    for (int32_t s = 0; s < kSlots; ++s)
+    {
+        xd[s] = slots[s].xd;
+        mulQ[s] = slots[s].q * norm;
+        outOf[s] = out + static_cast<int64_t>(slots[s].row) * outStride;
+    }
+    __m256 acc[kSlots][2];
+    if (!kNarrow)
+    {
+        for (int32_t row = rowBegin; row < rowEnd; ++row)
+        {
+            uint32_t const* base = values + (static_cast<int64_t>(row >> 2) * kWords * 4 + (row & 3)) * segments;
+            unitDotInst<N, kNarrow, kSlots>(base, 4 * segments, xd, acc);
+            for (int32_t s = 0; s < kSlots; ++s)
+            {
+                __m256 const f = _mm256_add_ps(acc[s][0], acc[s][1]);
+                outOf[s][row] += hsumPs(f) * mulQ[s] * scales[row];
+            }
+        }
+        return;
+    }
+    for (int32_t group = rowBegin >> 2; group < (rowEnd >> 2); ++group)
+    {
+        uint32_t const* base = values + static_cast<int64_t>(group) * kWords * 4 * segments;
+        unitDotInst<N, kNarrow, kSlots>(base, 4 * segments, xd, acc);
+        int32_t const row = group * 4;
+        for (int32_t s = 0; s < kSlots; ++s)
+        {
+            alignas(32) float l0[8];
+            alignas(32) float l1[8];
+            _mm256_store_ps(l0, acc[s][0]);
+            _mm256_store_ps(l1, acc[s][1]);
+            float const parts[4] = {l0[0] + l0[1] + l0[2] + l0[3], l0[4] + l0[5] + l0[6] + l0[7],
+                l1[0] + l1[1] + l1[2] + l1[3], l1[4] + l1[5] + l1[6] + l1[7]};
+            for (int32_t i = 0; i < 4; ++i)
+            {
+                outOf[s][row + i] += parts[i] * mulQ[s] * scales[row + i];
+            }
+        }
+    }
+}
+
+template <int32_t N, bool kNarrow>
+void gemvAllInst(uint32_t const* values, float const* scales, int32_t cols, Prepared const& in, int32_t rowBegin,
+    int32_t rowEnd, float* out, int32_t outStride)
+{
+    for (int32_t s0 = 0; s0 < in.slots; s0 += 4)
+    {
+        Slot const* slots = in.slot + s0;
+        switch (std::min(4, in.slots - s0))
+        {
+        case 1: gemvSlotsInst<N, kNarrow, 1>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        case 2: gemvSlotsInst<N, kNarrow, 2>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        case 3: gemvSlotsInst<N, kNarrow, 3>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        default: gemvSlotsInst<N, kNarrow, 4>(values, scales, cols, slots, rowBegin, rowEnd, out, outStride); break;
+        }
+    }
+}
+
 template <int32_t K, int32_t N, bool kNarrow>
 void gemvAll(uint32_t const* values, float const* scales, int32_t cols, Prepared const& in, int32_t rowBegin,
     int32_t rowEnd, float* out, int32_t outStride)
@@ -345,8 +522,28 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
         TRELLIS_CPU_CASE(512, 0, 512)
         TRELLIS_CPU_CASE(640, 0, 640)
         TRELLIS_CPU_CASE(768, 0, 768)
+        // mul1 at rate codes 8 / 9 (7 / 8 bits, extended records); no 3INST CPU kernel above 7
+        TRELLIS_CPU_CASE(896, 0, 896)
+        TRELLIS_CPU_CASE(1024, 0, 1024)
 #undef TRELLIS_CPU_CASE
-    default: throw std::invalid_argument("trellis_cpu::gemv: bits must be 2, 3, 4, 6 or an fmt2 segment size");
+#define TRELLIS_CPU_INST(N)                                                                                            \
+    case kINST + N:                                                                                                    \
+        narrow ? gemvAllInst<N, true>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride)                \
+               : gemvAllInst<N, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);              \
+        break;
+        // fmt2 3INST parts (rate codes up to the store's highest)
+        TRELLIS_CPU_INST(192)
+        TRELLIS_CPU_INST(256)
+        TRELLIS_CPU_INST(320)
+        TRELLIS_CPU_INST(384)
+        TRELLIS_CPU_INST(448)
+        TRELLIS_CPU_INST(512)
+        TRELLIS_CPU_INST(640)
+        TRELLIS_CPU_INST(768)
+#undef TRELLIS_CPU_INST
+    default:
+        throw std::invalid_argument(
+            "trellis_cpu::gemv: bits must be 2, 3, 4, 6, an fmt2 segment size or kINST + one");
     }
 }
 
@@ -430,5 +627,12 @@ extern "C"
     void micrinf_trellis_rotate(float* v, int8_t const* sign, int n)
     {
         micrinf::trellis_cpu::rotate(v, sign, n);
+    }
+    //! The store's 3INST constants: consts[8][4] (MULT, ADD, MASK, XOR per rate code).
+    void micrinf_trellis_set_inst3(uint32_t const* consts)
+    {
+        for (int c = 0; c < 8; ++c)
+            for (int i = 0; i < 4; ++i)
+                micrinf::trellis_cpu::gInst3[c][i] = consts[4 * c + i];
     }
 }

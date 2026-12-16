@@ -536,11 +536,10 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
         a.include.is_empty() || a.include.iter().any(|i| p == i || (i.ends_with('/') && p.starts_with(i.as_str())))
     };
     let listing = hf.list().await?;
-    #[cfg(target_os = "macos")]
     if let Some(m) = micrinf_models::by_repo(&a.repo) {
         for path in micrinf_models::edition_files(m) {
             if !listing.iter().any(|f| f.path == *path && f.size > 0) {
-                bail!("{} is missing {path}. This repository does not yet contain the current Mac edition.", a.repo);
+                bail!("{} is missing {path}. This repository does not yet contain the current edition.", a.repo);
             }
         }
     }
@@ -593,7 +592,7 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
     }
     // Never let the app auto-start a folder half way through a full upgrade.
     let marker = dir.join(micrinf_models::INSTALL_PENDING);
-    let managed = a.include.is_empty() && cfg!(target_os = "macos") && micrinf_models::known(dir).is_some();
+    let managed = a.include.is_empty() && micrinf_models::known(dir).is_some();
     if managed && !todo.is_empty() && !marker.is_file() {
         std::fs::create_dir_all(dir)?;
         std::fs::File::create_new(&marker)?;
@@ -643,7 +642,11 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
 
     if a.include.is_empty() {
         let listed: std::collections::HashSet<&str> = todo_paths.iter().map(String::as_str).collect();
-        let (extra, bytes) = extra_files(dir, &listed);
+        let (mut extra, mut bytes) = extra_files(dir, &listed);
+        // files of the earlier edition, removed below once the new ones are checked
+        let old = if managed { micrinf_models::obsolete_files(dir, &listed) } else { vec![] };
+        extra.retain(|p| !old.contains(p));
+        bytes -= old.iter().map(|p| len(&dir.join(p))).sum::<u64>().min(bytes);
         if !extra.is_empty() && !prog.json {
             println!(
                 "{} files here are not part of {} (from an older version?), {:.1} GB; they can be deleted:",
@@ -667,6 +670,19 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
         }
         if managed && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
             std::fs::remove_file(marker)?;
+        }
+        // an updated edition: the earlier layout's files are not used any more (the new files are verified above)
+        if !old.is_empty() {
+            let freed: u64 = old.iter().map(|p| len(&dir.join(p))).sum();
+            for p in &old {
+                std::fs::remove_file(dir.join(p))?;
+            }
+            for d in ["ngram-trellis", "ngram-fp8", "ngram-tiers"] {
+                let _ = std::fs::remove_dir(dir.join(d)); // only when empty
+            }
+            if !prog.json {
+                println!("removed {} files of the earlier edition ({:.1} GB)", old.len(), gb(freed));
+            }
         }
     }
     prog.event(json!({"event": "done", "dir": dir, "total": total}));

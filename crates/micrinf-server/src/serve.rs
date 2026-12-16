@@ -120,10 +120,9 @@ pub struct ServeArgs {
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
-    /// Language mode of a model with two output heads (Mac): korean (vocabulary tuned for Korean, English and code,
+    /// Language mode of a model with two output heads: korean (vocabulary tuned for Korean, English and code,
     /// slightly faster) or global (all languages, ~3-5 % slower; models with both heads only). Only that head is
     /// loaded. Also --lm-head a|full
-    #[cfg(target_os = "macos")]
     #[arg(long = "mode", alias = "lm-head", default_value = "korean")]
     pub mode: micrinf_models::LangMode,
     /// Deprecated: an alias of --max-concurrency ("auto" = 32), which now serves many requests together (merged
@@ -240,11 +239,9 @@ fn init_tracing() {
 /// no Hanja/Kanji or kana; the global head outputs them, so its hint keeps only the sentence on English words in
 /// Korean answers ([`crate::template::GLOBAL_HINTS`]).
 fn system_hints(a: &ServeArgs) -> &'static [&'static str] {
-    #[cfg(target_os = "macos")]
     if a.mode == micrinf_models::LangMode::Global {
         return &crate::template::GLOBAL_HINTS;
     }
-    let _ = a;
     &crate::template::SYSTEM_HINTS
 }
 
@@ -435,10 +432,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;
     }
-    #[cfg(target_os = "macos")]
     if kind == "metal" {
         model::check_mode(a.mode, &paths.model_dir)?;
         // the memory estimates count the lm head of this mode and the draft
+        #[cfg(target_os = "macos")]
         crate::memory::configure(a.mode, a.draft.as_deref().filter(|_| dflash));
     }
     let max_context = model::resolve_context(
@@ -515,6 +512,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             #[cfg(target_os = "macos")]
             {
                 opts.lm_head = model::lm_head(a.mode);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                opts.lm_head_full = a.mode == micrinf_models::LangMode::Global;
             }
             opts.token_bytes = Some(tok.token_bytes());
             #[cfg(not(target_os = "macos"))]
@@ -620,10 +621,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         skip_checks: a.skip_checks,
         state_dir: (!a.no_state_file).then(|| state_dir.clone()),
         max_concurrency: concurrency(&a, kind),
-        #[cfg(target_os = "macos")]
         lang_mode: Some(a.mode),
-        #[cfg(not(target_os = "macos"))]
-        lang_mode: None,
         lang_modes: micrinf_models::modes_in(&paths.model_dir),
         speculate,
     };

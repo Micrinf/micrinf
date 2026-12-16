@@ -6,14 +6,14 @@
 
 Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모델을 실행합니다. API와 연결 방법은 Mac과 같습니다([server.md](server.md), [api.md](api.md)).
 
-**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 43 GB — 또는 Jetson Thor(JetPack 7)
+**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 37–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB) — 또는 Jetson Thor(JetPack 7)
 
 1. **Docker 서버 (권장)** — 서버만 컨테이너에서 실행합니다(NVIDIA Container Toolkit 필요). `micrinf`가 필요할 때 컨테이너를 켜고 `micrinf stop`이 끕니다. 부팅 때 자동으로 켜지지 않으며, 항상 켜 두려면 `~/.micrinf/docker/.env`에 `MICRINF_RESTART=unless-stopped`를 넣으세요. 직접 하려면 [compose.yaml](../docker/compose.yaml) 첫 줄의 안내를 따르세요.
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh -s -- --docker
    ```
-   이미지는 작습니다: 내려받기 약 1 GB(디스크에서 amd64 1.8 GB, arm64 2.5 GB). 비교용으로 쓴 vLLM 이미지는 약 38 GB였습니다. 모델(약 43 GB)은 따로 받습니다.
-2. **또는 로컬 설치** — 명령 하나로 확인·설치·모델 받기(약 43 GB)까지 합니다. root가 필요 없습니다(Colab 같은 환경 포함).
+   이미지는 작습니다: 내려받기 약 1 GB(디스크에서 amd64 1.8 GB, arm64 2.5 GB). 비교용으로 쓴 vLLM 이미지는 약 38 GB였습니다. 모델(기본 3.8-bit 약 44 GB, 2.5-bit 약 37 GB, 5.2-bit 약 50 GB)은 따로 받습니다.
+2. **또는 로컬 설치** — 명령 하나로 확인·설치·모델 받기(기본 3.8-bit 약 44 GB)까지 합니다. root가 필요 없습니다(Colab 같은 환경 포함).
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
    ```
@@ -35,20 +35,21 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 - Linux에서는 JSON 스키마 출력(`response_format`)과 SSD 문맥(`--kv-tier ssd`)을 아직 지원하지 않습니다.
 - **환경 변수:** `MICRINF_HOME`(기본 `~/.micrinf`: 실행 파일·cuBLAS·모델·설정), `MICRINF_MODELS_DIR`(모델만 다른 디스크에), `MICRINF_SERVER`(다른 곳의 서버), `MICRINF_RESIDENCY=resident|offload`.
 - **다른 모델:** 가장 작은 2.5비트, 원본에 더 가까운 5.2비트·6비트 CUDA판은 `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda`(또는 `5.2bit-Cuda`, `6bit-Cuda`)로 받고, 처음 실행할 때 고를 수도 있습니다. 고른 모델은 기억해 두고 다음부터 바로 씁니다.
+- **언어 모드:** 2.5·3.8·5.2비트 CUDA판은 출력 헤드가 둘이라 `micrinf serve --mode global`(모든 언어, 약 3–5 % 느림)을 고를 수 있습니다. 기본은 `korean`입니다. 파일 형식은 [mul1-format.md](mul1-format.md).
 - **문제 해결:** 서버가 시작할 때 드라이버·GPU·cuBLAS·메모리를 확인하고 해결 방법을 알려 줍니다. RTX에서 고정 메모리 오류는 `ulimit -l unlimited`(Docker는 compose가 설정). 다른 GPU용 빌드는 [docker/Dockerfile.cuda](../docker/Dockerfile.cuda)를 참고하세요.
 
 ## English
 
 On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (CUDA). The APIs and clients are the same as on the Mac ([server.md](server.md), [api.md](api.md)).
 
-**Requirements:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 43 GB of disk — or Jetson Thor (JetPack 7)
+**Requirements:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 37–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB) — or Jetson Thor (JetPack 7)
 
 1. **Docker server (recommended)** — only the server runs in a container (needs the NVIDIA Container Toolkit). `micrinf` starts the container when needed and `micrinf stop` stops it. It does not start at boot; for an always-on server put `MICRINF_RESTART=unless-stopped` in `~/.micrinf/docker/.env`. By hand: see the top of [compose.yaml](../docker/compose.yaml).
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh -s -- --docker
    ```
-   The image is small: about 1 GB to download (1.8 GB on disk for amd64, 2.5 GB for arm64); the vLLM image we used for comparison was about 38 GB. The model (about 43 GB) is downloaded separately.
-2. **Or a local install** — one command checks the machine, installs, and downloads the model (about 43 GB). No root needed (works on Colab too).
+   The image is small: about 1 GB to download (1.8 GB on disk for amd64, 2.5 GB for arm64); the vLLM image we used for comparison was about 38 GB. The model (the default 3.8-bit: about 44 GB; 2.5-bit about 37 GB, 5.2-bit about 50 GB) is downloaded separately.
+2. **Or a local install** — one command checks the machine, installs, and downloads the model (the default 3.8-bit: about 44 GB). No root needed (works on Colab too).
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
    ```
@@ -70,4 +71,5 @@ On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (C
 - JSON-schema output (`response_format`) and the SSD context (`--kv-tier ssd`) are not supported on Linux yet.
 - **Environment:** `MICRINF_HOME` (default `~/.micrinf`: binaries, cuBLAS, models, settings), `MICRINF_MODELS_DIR` (the models on another disk), `MICRINF_SERVER` (a server elsewhere), `MICRINF_RESIDENCY=resident|offload`.
 - **Other models:** the smallest 2.5-bit, and the 5.2-bit and 6-bit CUDA models, closer to the original: `micrinf download --repo Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda` (or `5.2bit-Cuda`, `6bit-Cuda`), or pick one at the first run; the choice is remembered.
+- **Language mode:** the 2.5, 3.8 and 5.2-bit CUDA models carry two output heads: `micrinf serve --mode global` (all languages, about 3–5 % slower) selects the full vocabulary; the default is `korean`. File format: [mul1-format.md](mul1-format.md).
 - **Troubleshooting:** the server checks the driver, GPU, cuBLAS and memory at start and says what to do. Pinned-memory errors on an RTX GPU: `ulimit -l unlimited` (compose sets it for Docker). Builds for other GPUs: see [docker/Dockerfile.cuda](../docker/Dockerfile.cuda).

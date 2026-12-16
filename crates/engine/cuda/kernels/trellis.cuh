@@ -7,6 +7,13 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// (global namespace: the engine finds them by name, cuModuleGetGlobal)
+//! The store's 3INST table (store.json inst3, uploaded by the engine): per rate code (MULT, ADD, MASK, XOR) and the
+//! highest 3INST rate code (codes 0..9: fmt2 spec 8.2 adds 8 / 9 = 7 / 8 bits); QTIP's constants at codes 0..4 without a
+//! table.
+__constant__ uint4 c_inst3[10] = {{89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}};
+__constant__ int c_inst3_max = 4; // tr::kINST_MAX_CODE
+
 namespace tr
 {
 constexpr int kROWS_PER_WARP = 4;
@@ -25,29 +32,66 @@ enum Format : int32_t
     //! fmt2 records: 64 + 8 c_gu + c_dn, tail-biting segments of tbBits(c) bits per part
     kTB_FIRST = 64,
     kTB_LAST = 127,
-    //! part formats (partFormat): 64 + c (tail-biting segments of rate code c)
+    //! fmt2 records with the 3INST codebook on their parts of rate code c <= kINST_MAX_CODE (mul1 above): 192 + 8 c_gu
+    //! + c_dn, the layout of 64..127
+    kINST_FIRST = 192,
+    kINST_LAST = 255,
+    //! extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..9, 3INST parts up to the store's highest
+    //! 3INST code (mul1 above), the layout of 64..127 with the parts' sizes
+    kEXT_FIRST = 256,
+    kEXT_LAST = 511,
+    //! part formats (partFormat): 64 + c (mul1 tail-biting segments of rate code c), 192 + c (3INST)
 };
+//! Rate codes of the fmt2 parts (tbBits): 0..9.
+constexpr int kTB_CODES = 10;
+//! Highest rate code of a 3INST part without a store table (3.5 bits per weight): records 192..255 use mul1 above.
+constexpr int kINST_MAX_CODE = 4;
 //! Slot classes of the Offload pools (record formats 0..6 are classes 0..6; fmt2 records are grouped by size).
 constexpr int kFORMATS = 32;
-//! Bits per 128-weight segment of fmt2 rate code c (1.5, 2, 2.5, 3, 3.5, 4, 5, 6 bits per weight).
+//! Bits per 128-weight segment of fmt2 rate code c (1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8 bits per weight).
 __host__ __device__ __forceinline__ constexpr int tbBits(int c)
 {
-    return c == 0 ? 192 : c == 1 ? 256 : c == 2 ? 320 : c == 3 ? 384 : c == 4 ? 448 : c == 5 ? 512 : c == 6 ? 640 : 768;
+    return c == 0 ? 192 : c == 1 ? 256 : c == 2 ? 320 : c == 3 ? 384 : c == 4 ? 448 : c == 5 ? 512 : c == 6 ? 640 : c == 7 ? 768
+        : c == 8 ? 896 : 1024;
 }
 __host__ __device__ __forceinline__ constexpr bool isTB(int32_t f)
 {
-    return f >= kTB_FIRST && f <= kTB_LAST;
+    return (f >= kTB_FIRST && f <= kTB_LAST) || (f >= kINST_FIRST && f <= kINST_LAST) || (f >= kEXT_FIRST && f <= kEXT_LAST);
+}
+//! Rate code of the gate_up / down part of an fmt2 record (64..127, 192..255: 3-bit codes; 256..511: 4-bit codes).
+__host__ __device__ __forceinline__ constexpr int32_t tbPartCode(int32_t f, bool down)
+{
+    return f >= kEXT_FIRST ? (down ? f & 15 : (f >> 4) & 15) : (down ? f & 7 : (f >> 3) & 7);
+}
+//! A 3INST part format (partFormat of a record 192..255 at a rate code <= the store's highest 3INST code).
+__host__ __device__ __forceinline__ constexpr bool isInstPart(int32_t pf)
+{
+    return pf >= kINST_FIRST;
 }
 //! Part format of a record format (gate_up when !down): the record format itself (0..6), or for fmt2 records 64 + c
-//! with c the part's rate code.
-__host__ __device__ __forceinline__ constexpr int32_t partFormat(int32_t f, bool down)
+//! (mul1) or 192 + c (3INST) with c the part's rate code.
+__host__ __device__ __forceinline__ int32_t partFormat(int32_t f, bool down)
 {
-    return !isTB(f) ? f : kTB_FIRST + (down ? f & 7 : (f >> 3) & 7);
+    if (!isTB(f))
+        return f;
+    int32_t const c = tbPartCode(f, down);
+#ifdef __CUDA_ARCH__
+    int32_t const instMax = c_inst3_max;
+#else
+    int32_t const instMax = kINST_MAX_CODE;
+#endif
+    return (f >= kINST_FIRST && c <= instMax ? kINST_FIRST : kTB_FIRST) + c;
 }
-//! Rate code of an fmt2 part format.
+//! Rate code of a segment size (tbBits inverse).
+__host__ __device__ __forceinline__ constexpr int tbCodeOf(int n)
+{
+    return n == 192 ? 0 : n == 256 ? 1 : n == 320 ? 2 : n == 384 ? 3 : n == 448 ? 4 : n == 512 ? 5 : n == 640 ? 6 : n == 768 ? 7
+        : n == 896 ? 8 : 9;
+}
+//! Rate code of an fmt2 part format (64 + c or 192 + c).
 __host__ __device__ __forceinline__ constexpr int32_t tbCode(int32_t pf)
 {
-    return pf & 7;
+    return pf - (pf >= kINST_FIRST ? kINST_FIRST : kTB_FIRST);
 }
 
 //! Trellis record formats: the 4-bit one (kTRELLIS, its own nibble kernels), the K-bit ones (6 / 3 / 2) and fmt2.
@@ -92,6 +136,37 @@ __device__ __forceinline__ half2 mul1Pair(uint32_t s0, uint32_t s1)
     uint32_t const kBias = 0xc931c931u;
     return __hfma2(*reinterpret_cast<half2 const*>(&h), *reinterpret_cast<half2 const*>(&kInv),
         *reinterpret_cast<half2 const*>(&kBias));
+}
+
+//! 3INST codebook values (raw, FP16) of two 16-bit states with the constants k = (MULT, ADD, MASK, XOR) of the part's
+//! rate code (c_inst3): m = ((s * MULT + ADD) & MASK) ^ XOR, value = lo + hi of m's two FP16 halves, one FP16 addition
+//! (round to nearest even). Per state one IMAD and one LOP3 (mask and xor in registers), per pair two PRMT and a HADD2.
+__device__ __forceinline__ uint32_t instM(uint32_t s, uint4 k)
+{
+    uint32_t m;
+    asm("lop3.b32 %0, %1, %2, %3, 0x6a;" : "=r"(m) : "r"(s * k.x + k.y), "r"(k.z), "r"(k.w));
+    return m;
+}
+__device__ __forceinline__ half2 instPairK(uint32_t s0, uint32_t s1, uint4 k)
+{
+    uint32_t const m0 = instM(s0, k);
+    uint32_t const m1 = instM(s1, k);
+    uint32_t const lo = __byte_perm(m0, m1, 0x5410);
+    uint32_t const hi = __byte_perm(m0, m1, 0x7632);
+    return __hadd2(*reinterpret_cast<half2 const*>(&lo), *reinterpret_cast<half2 const*>(&hi));
+}
+//! 3INST values of rate code C's parts (the store's constants for C).
+template <int C>
+__device__ __forceinline__ half2 instPair(uint32_t s0, uint32_t s1)
+{
+    return instPairK(s0, s1, c_inst3[C]);
+}
+
+//! Codebook values of two states of an N-bit segment: mul1, or 3INST when kINST.
+template <bool kINST, int N>
+__device__ __forceinline__ half2 cbPair(uint32_t s0, uint32_t s1)
+{
+    return kINST ? instPair<tbCodeOf(N)>(s0, s1) : mul1Pair(s0, s1);
 }
 
 //! Shared-memory pair index of activation elements (2p, 2p + 1) for trellis rows: 64 pairs per segment plus one pad.
@@ -266,10 +341,11 @@ __device__ __forceinline__ void trellisRowsDotKFixed(uint8_t const* values, floa
         }
 }
 
-//! trellisRowsDotKFixed for the fmt2 tail-biting segments of N bits (N / 32 words, no first state, no padding):
+//! trellisRowsDotKFixed for the fmt2 tail-biting segments of N bits (N / 32 words, no first state, no padding;
+//! codebook mul1, or 3INST when kINST):
 //! state t is the cyclic 16-bit window at bit tbPos<N>(t). A task decodes half a segment, whose windows start at
 //! word N / 64 h; the window offsets inside the half are compile-time constants, and the words wrap modulo N / 32.
-template <int32_t N, int32_t kSegments, int32_t NR = 1>
+template <int32_t N, int32_t kSegments, int32_t NR = 1, bool kINST = false>
 __device__ __forceinline__ void trellisRowsDotTBFixed(uint8_t const* values, float const* scales, int32_t row0,
     half2 const* pairs, int32_t pstride, int32_t lane, float (&acc)[NR][4])
 {
@@ -318,7 +394,7 @@ __device__ __forceinline__ void trellisRowsDotTBFixed(uint8_t const* values, flo
                 int32_t const b1 = tbPos<N>(8 * q + 2 * j + 1);
                 uint32_t const s0 = __funnelshift_r(word[k][b0 / 32], word[k][b0 / 32 + 1], b0 % 32) & 0xffffu;
                 uint32_t const s1 = __funnelshift_r(word[k][b1 / 32], word[k][b1 / 32 + 1], b1 % 32) & 0xffffu;
-                half2 const wv = mul1Pair(s0, s1);
+                half2 const wv = cbPair<kINST, N>(s0, s1);
 #pragma unroll
                 for (int32_t n = 0; n < NR; ++n)
                     a2[n] = __hfma2(wv, x[n * pstride + 4 * q + j], a2[n]);
