@@ -92,15 +92,29 @@ const MTP_TAB: usize = 128;
 pub struct MtpLoad {
     arena: DevBuf,
     map: HashMap<String, (usize, Vec<usize>)>,
+    /// trellis-coded tensors (fmt2_c8): decoded to FP16 into the arena after the reads (fill_c8)
+    c8: Vec<(String, String, usize, crate::c8::Coded)>,
+    path: std::path::PathBuf,
+    /// the 3INST table serving both expert stores when it differs from the main store's (store::merge_inst3)
+    pub inst3: Option<crate::store::Inst3>,
     /// the routed experts as a store (mtp/experts/ next to the file), when present
     store: Option<LayerExperts>,
 }
 
 impl MtpLoad {
-    pub fn plan(plan: &mut crate::loader::Plan, path: &std::path::Path) -> Result<MtpLoad> {
+    /// `main`: the record formats of the main expert store (one 3INST table must serve both stores).
+    pub fn plan(plan: &mut crate::loader::Plan, path: &std::path::Path, main: &[i32]) -> Result<MtpLoad> {
         let st = SafeTensors::open(path)?;
         let f = plan.open(path)?;
-        let mut names: Vec<String> = st.tensors.keys().filter(|n| n.as_str() != "__metadata__").cloned().collect();
+        let c8t = crate::c8::Table::of(&st)?;
+        // coded tensors: one FP16 "<base>.weight" entry each (their coded parts are not loaded)
+        let mut names: Vec<String> = st
+            .tensors
+            .keys()
+            .filter(|n| n.as_str() != "__metadata__" && !c8t.is_part(n))
+            .cloned()
+            .chain(c8t.dense_bases().into_iter().map(|b| format!("{b}.weight")))
+            .collect();
         names.sort();
         // fused pairs contiguous: k | v, shared gate | up (weights, then scales, then biases)
         let pairs = [
@@ -111,7 +125,8 @@ impl MtpLoad {
         let mut used = std::collections::HashSet::new();
         for (a, b) in pairs {
             let mut g = Vec::new();
-            for suf in ["weight", "scales", "biases"] {
+            let coded = c8t.is_c8(a) && c8t.is_c8(b);
+            for suf in ["weight", "scales", "biases"].into_iter().filter(|s| !coded || *s == "weight") {
                 g.push(format!("{a}.{suf}"));
                 g.push(format!("{b}.{suf}"));
             }
@@ -126,9 +141,18 @@ impl MtpLoad {
         let mut map = HashMap::new();
         let mut off = 0usize;
         let mut jobs = Vec::new();
+        let mut c8 = Vec::new();
         for g in &groups {
             off = off.div_ceil(256) * 256;
             for n in g {
+                if let Some((tag, c)) = n.strip_suffix(".weight").and_then(|b| c8t.dense(b)) {
+                    let base = n.strip_suffix(".weight").unwrap();
+                    let (r, k) = crate::c8::dense_shape(&st, &c8t, base)?;
+                    map.insert(n.clone(), (off, vec![r, k, 2]));
+                    c8.push((base.to_string(), tag, off, c));
+                    off += r * k * 2;
+                    continue;
+                }
                 let t = st.info(n)?;
                 let len = (t.end - t.begin) as usize;
                 map.insert(n.clone(), (off, t.shape.clone()));
@@ -142,10 +166,24 @@ impl MtpLoad {
         }
         // the routed experts as a one-layer store (the quantized head): read with the dense weights, resident
         let sd = path.parent().map(|d| d.join("experts")).filter(|d| d.join("store.json").exists());
+        let mut inst3 = None;
         let store = match sd {
             Some(sd) => {
                 crate::store::check_store(&sd)?;
                 let index = crate::store::read_index(&sd.join("index.npy"))?;
+                // one 3INST table for both stores (the kernels' c_inst3): every part of either store's records must
+                // decode as under its own table (merged; the engine installs it when it differs from the main one)
+                let (own, cur) = (crate::store::Inst3::of_store(&sd)?, crate::store::inst3());
+                let fmts: Vec<i32> = index.iter().map(|e| e.format).collect();
+                let m = crate::store::merge_inst3(&cur, main, &own, &fmts).ok_or_else(|| {
+                    Error(format!(
+                        "{}: its 3INST table and the main expert store's cannot be served by one table",
+                        sd.display()
+                    ))
+                })?;
+                if m != cur {
+                    inst3 = Some(m);
+                }
                 let ep = sd.join("experts.bin");
                 let file = std::fs::File::open(&ep).map_err(|e| Error(format!("{}: {e}", ep.display())))?;
                 let fi = plan.open(&ep)?;
@@ -153,7 +191,21 @@ impl MtpLoad {
             }
             None => None,
         };
-        Ok(MtpLoad { arena, map, store })
+        Ok(MtpLoad { arena, map, store, c8, path: path.to_path_buf(), inst3 })
+    }
+
+    /// Decodes the trellis-coded tensors into the arena (after the plan's reads).
+    pub fn fill_c8(&self) -> Result<()> {
+        if self.c8.is_empty() {
+            return Ok(());
+        }
+        let st = SafeTensors::open(&self.path)?;
+        for (base, tag, off, c) in &self.c8 {
+            let (_, _, v) = crate::c8::decode_f16(&st, base, tag, *c)?;
+            crate::cuda::copy_h2d(self.arena.at(*off), crate::util::as_bytes(&v))?;
+        }
+        eprintln!("MTP: {} trellis-coded tensors decoded to fp16", self.c8.len());
+        Ok(())
     }
 }
 
@@ -167,6 +219,9 @@ impl Mtp {
         let q2 = |a: &str, b: &str| -> Result<QLin> {
             let x = q(a)?;
             let y = q(b)?;
+            if x.f16 != y.f16 || x.tn != y.tn {
+                return Err(Error(format!("MTP {a} and {b}: one trellis-coded, one INT8")));
+            }
             Ok(QLin { n: x.n + y.n, ..x })
         };
         let off = |n: &str| -> Result<u64> {
@@ -193,6 +248,9 @@ impl Mtp {
                 b: off(&format!("{p}.biases"))?,
                 n: shp[1],
                 k: shp[2] * 4,
+                f16: false,
+                tn: 0,
+                r1: false,
             })
         };
         let p = "layers.0.";

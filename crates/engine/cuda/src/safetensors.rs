@@ -17,6 +17,8 @@ pub struct SafeTensors {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// absolute offset of the data section (8 + header length)
     pub data_start: u64,
+    /// `__metadata__` string values
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl SafeTensors {
@@ -30,11 +32,19 @@ impl SafeTensors {
         let text = std::str::from_utf8(&hdr).map_err(|_| Error("safetensors header utf8".into()))?;
         let data_start = 8 + n;
         let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
         let Json::Obj(top) = Parser { s: text.as_bytes(), i: 0 }.value()? else {
             return Err(Error("safetensors header is not an object".into()));
         };
         for (name, v) in top {
             if name == "__metadata__" {
+                if let Json::Obj(m) = v {
+                    for (k, v) in m {
+                        if let Json::Str(s) = v {
+                            metadata.insert(k, s);
+                        }
+                    }
+                }
                 continue;
             }
             let Json::Obj(f) = v else { return Err(Error(format!("{name}: not an object"))) };
@@ -50,7 +60,7 @@ impl SafeTensors {
             tensors
                 .insert(name, TensorInfo { dtype: dtype.clone(), shape, begin: data_start + a, end: data_start + b });
         }
-        Ok(SafeTensors { file, tensors, data_start })
+        Ok(SafeTensors { file, tensors, data_start, metadata })
     }
 
     pub fn info(&self, name: &str) -> Result<&TensorInfo> {

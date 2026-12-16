@@ -68,9 +68,16 @@ struct QmvP
     int xdiv;           // routed pair -> input row
     int zrs;            // DOUT: qkvz row stride
     int ers;            // ADDE: e row stride (0: one e for all rows)
+    // trellis-coded weights (qmvt, dense_tr.cuh): w the words (rows4), s the F32 row scales, b the I8 column signs
+    int tn;             // bits per 128-weight segment (512 .. 1024)
+    int tmode;          // the MODE of the projection (qmvt picks its input staging and epilogue)
+    int tlg;            // lanes per row group: 16, 32, 64, 128 or 256 (a group of 4 rows)
+    int tpad;
+    half* xr;           // tr_prerot / qmvm: the rotated input rows in the permuted layout (tr_xrs halves per row)
+    int tr_xrs;
 };
 
-template <int MODE>
+template <int MODE, bool SUM = true>
 __device__ __forceinline__ void qmv_stage(const QmvP& p, int r, float* xs, float* xsum, float* red)
 {
     const int K = p.K, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -131,6 +138,8 @@ __device__ __forceinline__ void qmv_stage(const QmvP& p, int r, float* xs, float
         }
     }
     __syncthreads();
+    if (!SUM)
+        return;
     // sums of the 16-value chunks (the bias term of one lane's 16 products)
     for (int c = tid; c < K / 16; c += blockDim.x)
     {
@@ -143,7 +152,81 @@ __device__ __forceinline__ void qmv_stage(const QmvP& p, int r, float* xs, float
     __syncthreads();
 }
 
-template <int MODE, int LANES, int SPLIT, int R>
+// Epilogue of the MODE class on the reduced rows of one 4-row group (rg of nrg groups): rows[r] its rows, acc[q][r]
+// the sums of input row q.
+template <int MODE, int R>
+__device__ __forceinline__ void qmv_epi(const QmvP& p, const float (&acc)[R][4], const int (&rows)[4], int rg, int nrg)
+{
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+    {
+        half* y = p.y + (size_t)q * p.yrs;
+        if (MODE == M_PLAIN || MODE == M_SWIGLU || MODE == M_DIRECT)
+        {
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                y[rows[r]] = __float2half(acc[q][r]);
+        }
+        else if (MODE == M_ADDE)
+        {
+            const half* e = p.hx + (size_t)q * p.ers;
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                y[rows[r]] = __hadd(__float2half(acc[q][r]), e[rows[r]]);
+        }
+        else if (MODE == M_INJECT || MODE == M_DOUT || MODE == M_INJECT_D || MODE == M_PRE)
+        {
+            const half* inj = p.inj + q * 4;
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+            {
+                half yv = __float2half(acc[q][r]);
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                {
+                    half pr = __hmul(yv, inj[s]);
+                    size_t o = (size_t)s * p.N + rows[r];
+                    y[o] = __hadd(y[o], pr);
+                }
+            }
+        }
+        else if (MODE == M_HUP)
+        {
+            const int H = nrg, c = rg;
+            const half* hn = p.hx + (size_t)q * 4 * H;
+            half m = __float2half(0.0f);
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                half u = __float2half(acc[q][s]);
+                half pr = __hmul(hsig(u), hn[s * H + c]);
+                m = __hadd(pr, m);
+            }
+            y[c] = __hmul(m, __float2half(0.25f));
+        }
+    }
+}
+
+// HUP: inj = 2 sigmoid(bi / 4) of the per-stream partials (block 0, thread 0)
+template <int R>
+__device__ __forceinline__ void qmv_hup_bi(const QmvP& p)
+{
+    if (p.bi != nullptr && blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        for (int q = 0; q < R; ++q)
+            for (int r = 0; r < 4; ++r)
+            {
+                const float* bq = p.bi + q * 16;
+                float b = bq[r * 4] + bq[r * 4 + 1] + bq[r * 4 + 2] + bq[r * 4 + 3];
+                half t = __hdiv(__float2half(b), __float2half(4.0f));
+                p.y2[q * 4 + r] = __hmul(__float2half(2.0f), hsig(t));
+            }
+    }
+}
+
+// W16 (evaluation: trellis-coded tensors decoded to FP16 at load): p.w holds FP16 weights [N][K], no group scales or
+// biases; each row's dot is the plain sum of w x (the INT8 path's sc d + bb xg with sc = 1, bb = 0).
+template <int MODE, int LANES, int SPLIT, int R, bool W16 = false>
 __device__ __forceinline__ void qmv8(const QmvP& p0)
 {
     extern __shared__ float4 smem4[];
@@ -194,17 +277,26 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
         const int nc = p.K / 16;
         for (int c = c0; c < nc; c += cs)
         {
-            uint4 wv[4];
+            uint4 wv[4], wh[W16 ? 4 : 1];
 #pragma unroll
             for (int r = 0; r < 4; ++r)
-                wv[r] = __ldg(reinterpret_cast<const uint4*>(p.w + (size_t)rows[r] * p.K) + c);
+            {
+                if (W16)
+                {
+                    const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.w) + (size_t)rows[r] * p.K) + 2 * c;
+                    wv[r] = __ldg(src);
+                    wh[W16 ? r : 0] = __ldg(src + 1);
+                }
+                else
+                    wv[r] = __ldg(reinterpret_cast<const uint4*>(p.w + (size_t)rows[r] * p.K) + c);
+            }
             const int g = c >> 3;
             float sc[4], bb[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r)
             {
-                sc[r] = __half2float(p.s[(size_t)rows[r] * KG + g]);
-                bb[r] = __half2float(p.b[(size_t)rows[r] * KG + g]);
+                sc[r] = W16 ? 1.0f : __half2float(p.s[(size_t)rows[r] * KG + g]);
+                bb[r] = W16 ? 0.0f : __half2float(p.b[(size_t)rows[r] * KG + g]);
             }
 #pragma unroll
             for (int q = 0; q < R; ++q)
@@ -257,9 +349,11 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
                     {
 #pragma unroll
                         for (int b = 0; b < 4; ++b)
-                            d = fmaf(u8f(wd[wi], b), xv[wi * 4 + b], d);
+                            d = fmaf(W16 ? __half2float(reinterpret_cast<const half*>(wi < 2 ? &wv[r] : &wh[W16 ? r : 0])[(wi & 1) * 4 + b])
+                                         : u8f(wd[wi], b),
+                                xv[wi * 4 + b], d);
                     }
-                    acc[q][r] += sc[r] * d + bb[r] * xg;
+                    acc[q][r] += W16 ? d : sc[r] * d + bb[r] * xg;
                 }
             }
         }
@@ -299,73 +393,21 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
             }
     }
     const bool lead = SPLIT > 1 ? lane == 0 : (lane % LANES) == 0;
-    if (MODE == M_HUP && p.bi != nullptr && blockIdx.x == 0 && tid == 0)
-    {
-        for (int q = 0; q < R; ++q)
-            for (int r = 0; r < 4; ++r)
-            {
-                const float* bq = p.bi + q * 16;
-                float b = bq[r * 4] + bq[r * 4 + 1] + bq[r * 4 + 2] + bq[r * 4 + 3];
-                half t = __hdiv(__float2half(b), __float2half(4.0f));
-                p.y2[q * 4 + r] = __hmul(__float2half(2.0f), hsig(t));
-            }
-    }
+    if (MODE == M_HUP)
+        qmv_hup_bi<R>(p);
     if (!lead || !valid)
         return;
-#pragma unroll
-    for (int q = 0; q < R; ++q)
-    {
-        half* y = p.y + (size_t)q * p.yrs;
-        if (MODE == M_PLAIN || MODE == M_SWIGLU || MODE == M_DIRECT)
-        {
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-                y[rows[r]] = __float2half(acc[q][r]);
-        }
-        else if (MODE == M_ADDE)
-        {
-            const half* e = p.hx + (size_t)q * p.ers;
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-                y[rows[r]] = __hadd(__float2half(acc[q][r]), e[rows[r]]);
-        }
-        else if (MODE == M_INJECT || MODE == M_DOUT || MODE == M_INJECT_D || MODE == M_PRE)
-        {
-            const half* inj = p.inj + q * 4;
-#pragma unroll
-            for (int r = 0; r < 4; ++r)
-            {
-                half yv = __float2half(acc[q][r]);
-#pragma unroll
-                for (int s = 0; s < 4; ++s)
-                {
-                    half pr = __hmul(yv, inj[s]);
-                    size_t o = (size_t)s * p.N + rows[r];
-                    y[o] = __hadd(y[o], pr);
-                }
-            }
-        }
-        else if (MODE == M_HUP)
-        {
-            const int H = nrg, c = rg;
-            const half* hn = p.hx + (size_t)q * 4 * H;
-            half m = __float2half(0.0f);
-#pragma unroll
-            for (int s = 0; s < 4; ++s)
-            {
-                half u = __float2half(acc[q][s]);
-                half pr = __hmul(hsig(u), hn[s * H + c]);
-                m = __hadd(pr, m);
-            }
-            y[c] = __hmul(m, __float2half(0.25f));
-        }
-    }
+    qmv_epi<MODE, R>(p, acc, rows, rg, nrg);
 }
 
 #define QMV8(name, MODE, LANES, SPLIT, R)                                                                              \
     KERNEL void __launch_bounds__(256) name(QmvP p)                                                                    \
     {                                                                                                                  \
         qmv8<MODE, LANES, SPLIT, R>(p);                                                                                \
+    }                                                                                                                  \
+    KERNEL void __launch_bounds__(256) name##_h(QmvP p)                                                                \
+    {                                                                                                                  \
+        qmv8<MODE, LANES, SPLIT, R, true>(p);                                                                          \
     }
 #define QMV8R(name, MODE, LANES, SPLIT)                                                                                \
     QMV8(name, MODE, LANES, SPLIT, 1)                                                                                  \
@@ -392,6 +434,7 @@ QMV8R(qmv8_dout_l32_s2, M_DOUT, 32, 2)
 QMV8(qmv8_dout_l32_s4, M_DOUT, 32, 4, 1)
 QMV8R(qmv8_adde_l32_s2, M_ADDE, 32, 2)
 QMV8R(qmv8_pre_l32_s2, M_PRE, 32, 2)
+#include "dense_tr.cuh"
 
 // RMSNormGated of the DeltaNet head outputs (the DOUT staging as its own pass): for row r (blockIdx.y) and head h
 // (blockIdx.x, one warp): x[r][i] = fp16(fp16(nw * fp16(o rinv)) sigmoid(z)), xsum[r][c] = its 16-value chunk sums in
@@ -1977,7 +2020,7 @@ __device__ __forceinline__ RecLayout rec_layout(int f)
     if (tr::isTB(f))
     {
         // fmt2: gate_up words (1024 rows x 16 segments), f32 scales + signs, down words (2048 x 4), scales + signs
-        const int64_t gw = tr::tbBits((f >> 3) & 7) / 32, dw = tr::tbBits(f & 7) / 32;
+        const int64_t gw = tr::tbBits(tr::tbPartCode(f, false)) / 32, dw = tr::tbBits(tr::tbPartCode(f, true)) / 32;
         const int64_t gus = 1024 * 16 * gw * 4, dnv = gus + 1024 * 4 + 2048, dns = dnv + 2048 * 4 * dw * 4;
         return {0, gus, dnv, dns, dns + 2048 * 4 + 512};
     }
@@ -2048,11 +2091,28 @@ __device__ __forceinline__ int exp_owner(const int* idx, int k, int np, int e, i
 }
 constexpr int GU_PSTR = 1040; // half2 per staged gate_up activation (trellisPairPad layout)
 constexpr int DN_PSTR = 264;  // half2 per staged down activation
-// fmt2 part of rate code c (bits per segment tbBits(c))
+// fmt2 part of rate code c (bits per segment tbBits(c)); 3INST parts (inst: codes <= c_inst3_max) or mul1
 template <int NR, int SEG>
-__device__ __forceinline__ void exp_rows_tb(int c, const uint8_t* v, const float* s, int row0, const half2* x, int xstr,
-    int lane, float (&acc)[NR][4])
+__device__ __forceinline__ void exp_rows_tb(int c, bool inst, const uint8_t* v, const float* s, int row0, const half2* x,
+    int xstr, int lane, float (&acc)[NR][4])
 {
+    if (inst)
+    {
+        switch (c)
+        {
+        case 0: tr::trellisRowsDotTBFixed<192, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 1: tr::trellisRowsDotTBFixed<256, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 2: tr::trellisRowsDotTBFixed<320, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 3: tr::trellisRowsDotTBFixed<384, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 4: tr::trellisRowsDotTBFixed<448, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 5: tr::trellisRowsDotTBFixed<512, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 6: tr::trellisRowsDotTBFixed<640, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 7: tr::trellisRowsDotTBFixed<768, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 8: tr::trellisRowsDotTBFixed<896, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        default: tr::trellisRowsDotTBFixed<1024, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        }
+        return;
+    }
     switch (c)
     {
     case 0: tr::trellisRowsDotTBFixed<192, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
@@ -2062,7 +2122,9 @@ __device__ __forceinline__ void exp_rows_tb(int c, const uint8_t* v, const float
     case 4: tr::trellisRowsDotTBFixed<448, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     case 5: tr::trellisRowsDotTBFixed<512, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     case 6: tr::trellisRowsDotTBFixed<640, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
-    default: tr::trellisRowsDotTBFixed<768, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 7: tr::trellisRowsDotTBFixed<768, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 8: tr::trellisRowsDotTBFixed<896, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    default: tr::trellisRowsDotTBFixed<1024, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     }
 }
 template <int NR, int SEG, int ROWS>
@@ -2072,7 +2134,7 @@ __device__ __forceinline__ void exp_rows(int f, const uint8_t* v, const void* sc
     float acc[NR][4] = {};
     // f: the part format (tr::partFormat)
     if (tr::isTB(f))
-        exp_rows_tb<NR, SEG>(tr::tbCode(f), v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
+        exp_rows_tb<NR, SEG>(tr::tbCode(f), tr::isInstPart(f), v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
     else if (f == tr::kTRELLIS)
         tr::trellisRowsDotFixed<SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
     else if (f == tr::kTRELLIS6)
@@ -2294,6 +2356,21 @@ __device__ __forceinline__ void exp_down_t(const ExpBP& p)
 KERNEL void __launch_bounds__(256) exp_down(ExpBP p)
 {
     exp_down_t<1>(p);
+}
+
+// The codebook value of every 16-bit state (tests): out[s] = mul1, or 3INST when inst.
+struct TbCodebookP
+{
+    half* out;
+    int inst;
+    int code; // inst: the rate code whose constants (c_inst3) are used
+};
+KERNEL void __launch_bounds__(256) tb_codebook(TbCodebookP p)
+{
+    const uint32_t s = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (s >= 65536)
+        return;
+    reinterpret_cast<half2*>(p.out)[s / 2] = p.inst ? tr::instPairK(s, s + 1, c_inst3[p.code % tr::kTB_CODES]) : tr::mul1Pair(s, s + 1);
 }
 
 // end of the MoE block: acc = sum_k fp16(y[k] w[k]) (fp16, k order), z = acc + fp16(sg sh), hx[s H + r] += fp16(z inj[s])
@@ -2710,6 +2787,37 @@ KERNEL void __launch_bounds__(256) q8_rows_scatter(Q8RowsP p)
                 d = fmaf(u8f(wd[wi], b), xs[c * 16 + wi * 4 + b], d);
         const int g = c >> 3;
         acc += __half2float(p.s[(size_t)row * 16 + g]) * d + __half2float(p.b[(size_t)row * 16 + g]) * xsum[c];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0)
+        p.logits[row] = __float2half(acc);
+}
+
+// q8_rows_scatter for FP16 rows (evaluation: the lm_head rescoring rows decoded from trellis at load)
+KERNEL void __launch_bounds__(256) h_rows_scatter(Q8RowsP p)
+{
+    PDL_START();
+    constexpr int K = 2048;
+    __shared__ float xs[K];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < K; i += 256)
+        xs[i] = __half2float(p.x[i]);
+    __syncthreads();
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= p.M)
+        return;
+    const int row = p.idx[r];
+    const half* w = reinterpret_cast<const half*>(p.w) + (size_t)row * K;
+    float acc = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < 8; ++cc)
+    {
+        const int c = lane + 32 * cc;
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(w) + c);
+        const half* h = reinterpret_cast<const half*>(&wv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc = fmaf(__half2float(h[j]), xs[c * 8 + j], acc);
     }
     acc = warp_sum(acc);
     if (lane == 0)

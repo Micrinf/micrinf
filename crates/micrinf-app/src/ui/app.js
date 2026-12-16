@@ -6,6 +6,11 @@ const $ = (id) => document.getElementById(id);
 // UI language: Settings › Language (top right: ko | en), else Korean when the system's preferred language is Korean,
 // else English. Changing it applies at once (applyLocale + the open screens re-rendered).
 const SYS_KO = /^ko\b/i.test(navigator.language || '');
+// the update note: the Mac keeps the files an update no longer needs, Linux removes them after the verified update
+const SYS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+const UPDATE_NOTE = () => SYS_MAC
+  ? tr('Existing files are checked before the download. Older files no longer needed are kept.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 그대로 둡니다.')
+  : tr('Existing files are checked before the download. Older files no longer needed are deleted after the update is verified.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 업데이트를 확인한 뒤 삭제합니다.');
 let KO = SYS_KO;
 const tr = (en, ko) => (KO ? ko : en);
 const post = (o) => window.ipc.postMessage(JSON.stringify(o));
@@ -1552,7 +1557,7 @@ function chooseModel(m) {
     const legacy = m.install_state === 'legacy';
     let text = tr(`About ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir}`, `약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir}`);
     if (m.free_bytes != null) text += tr(` · ${gbs(m.free_bytes)} free`, ` · 남은 공간 ${gbs(m.free_bytes)}`);
-    if (partial || legacy) text += '\n' + tr('Existing files are checked before the download. Older files no longer needed are kept.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 그대로 둡니다.');
+    if (partial || legacy) text += '\n' + UPDATE_NOTE();
     if (running) text += '\n' + tr('The current model keeps running while it downloads.', '받는 동안 지금 모델은 그대로 씁니다.');
     confirmBox(tr(`Download the ${m.label} model?`, `${m.label} 모델을 다운로드할까요?`), text, [
       [tr('Cancel', '취소')],
@@ -1935,7 +1940,7 @@ function setupPanel(extra) {
     '다운로드할 모델을 고르세요. 비트가 적을수록 메모리를 덜 쓰고, 많을수록 원본에 가깝습니다. 나중에 설정에서 바꿀 수 있습니다.');
   text += '\n\n' + tr(`${m.label}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
     `${m.label}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
-  if (partial || legacy) text += '\n' + tr('Existing files are checked before the download. Older files no longer needed are kept.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 그대로 둡니다.');
+  if (partial || legacy) text += '\n' + UPDATE_NOTE();
   if (!partial && !legacy && m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
   extra = extra || (S.dl && S.dl.note);
   if (extra) text += '\n\n' + extra;

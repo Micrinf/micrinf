@@ -50,6 +50,7 @@ extern "C" {
         out_stride: i32,
     );
     fn micrinf_trellis_rotate(v: *mut f32, sign: *const i8, n: i32);
+    fn micrinf_trellis_set_inst3(consts: *const u32);
     fn micrinf_dots_avx2() -> i32;
     fn micrinf_int8_dot(q: *const i8, scales: *const u16, x: *const f32, cols: i32) -> f32;
     fn micrinf_int4_dot(
@@ -89,9 +90,18 @@ fn tbits(f: i32) -> i32 {
     crate::store::is_trellis(f) as i32
 }
 /// The CPU gemv's `bits` for one part of a trellis record (store::part_bits: 2 / 3 / 4 / 6, or fmt2's bits per
-/// segment).
+/// segment; + INST_BITS for a 3INST part).
 fn pbits(f: i32, down: bool) -> i32 {
-    crate::store::part_bits(f, down).unwrap_or(0) as i32
+    crate::store::part_bits(f, down).unwrap_or(0) as i32 + if crate::store::part_inst(f, down) { INST_BITS } else { 0 }
+}
+/// trellis_cpu.h kINST: added to the segment bits of a 3INST part
+const INST_BITS: i32 = 0x1000;
+
+/// The CPU experts' 3INST constants (store.json inst3, per rate code).
+pub fn set_inst3(t: &crate::store::Inst3) {
+    let flat: Vec<u32> = t.consts.iter().flatten().copied().collect();
+    // SAFETY: 32 words, copied by the callee
+    unsafe { micrinf_trellis_set_inst3(flat.as_ptr()) };
 }
 
 fn f16(h: u16) -> f32 {
@@ -270,13 +280,24 @@ impl Drop for CpuRunner {
     }
 }
 
+fn cpu_yield() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("MICRINF_CPU_YIELD").map(|v| v != "0").unwrap_or(true))
+}
+
 fn worker(s: &Shared) {
     let mut seen = 0u64;
+    let mut spins = 0u32;
     let mut idle = std::time::Instant::now();
     while !s.stop.load(Ordering::Relaxed) {
         let g = s.ticket.load(Ordering::Acquire) >> 32;
         if g == seen {
             std::hint::spin_loop();
+            // (MICRINF_CPU_YIELD=0 off) give the core to a runnable thread now and then: the n-gram reader threads wake on it
+            spins = spins.wrapping_add(1);
+            if spins & 127 == 0 && cpu_yield() {
+                std::thread::yield_now();
+            }
             if idle.elapsed().as_millis() > 50 {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
@@ -327,11 +348,16 @@ fn poller(s: &Shared, p: Ptrs) {
     // SAFETY: host-mapped job written by the GPU; sequence read volatile
     let seqp = unsafe { std::ptr::addr_of!((*job).sequence) };
     let mut seen = unsafe { std::ptr::read_volatile(seqp) };
+    let mut pspins = 0u32;
     let mut idle = std::time::Instant::now();
     while !s.stop.load(Ordering::Relaxed) {
         let cur = unsafe { std::ptr::read_volatile(seqp) };
         if cur == seen {
             std::hint::spin_loop();
+            pspins = pspins.wrapping_add(1);
+            if pspins & 127 == 0 && cpu_yield() {
+                std::thread::yield_now();
+            }
             if idle.elapsed().as_millis() > 50 {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
@@ -587,7 +613,22 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for (c, &n) in crate::store::TB_BITS.iter().enumerate() {
+        // mul1 at every rate, then 3INST at every rate: QTIP's constants at codes 0..4, the final C5 constants at 5..7
+        // (the CPU table only: codes 5..7 are not 3INST in the default table, so no other test reads them)
+        const C5: [u32; 4] = [936_265_119, 888_060_807, 0x8FFF_9FFF, 0x30E5_2248];
+        let mut table = crate::store::Inst3::QTIP;
+        for c in 5..8 {
+            table.consts[c] = C5;
+        }
+        set_inst3(&table);
+        let cases: Vec<(usize, usize, bool)> = crate::store::TB_BITS
+            .iter()
+            .enumerate()
+            .map(|(c, &n)| (c, n, false))
+            // 3INST on the CPU exists for rate codes 0..7 only (codes 8 / 9 are mul1 on the CPU)
+            .chain(crate::store::TB_BITS.iter().enumerate().take(8).map(|(c, &n)| (c, n, true)))
+            .collect();
+        for (c, n, inst) in cases {
             for (rows, cols) in [(1024usize, 2048usize), (2048, 512)] {
                 let (segs, nw) = (cols / 128, n / 32);
                 let words: Vec<u32> = (0..rows * segs * nw).map(|_| rnd() as u32).collect();
@@ -596,7 +637,9 @@ mod tests {
                     let (s, t) = (j / 128, j % 128);
                     let seg: Vec<u32> =
                         (0..nw).map(|w| words[(((r >> 2) * nw + w) * 4 + (r & 3)) * segs + s]).collect();
-                    mul1(tb_states(&seg, n)[t]) * scales[r] as f64 * (cols as f64).sqrt()
+                    let st = tb_states(&seg, n)[t];
+                    let v = if inst { crate::store::cb_3inst_with(st, table.consts[c]) as f64 } else { mul1(st) };
+                    v * scales[r] as f64 * (cols as f64).sqrt()
                 };
                 let mut xs: Vec<Vec<f32>> = vec![(0..cols).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect()];
                 for j in [0, 1, 126, 127, cols - 1] {
@@ -623,7 +666,7 @@ mod tests {
                         micrinf_trellis_gemv(
                             words.as_ptr(),
                             scales.as_ptr(),
-                            n as i32,
+                            n as i32 + if inst { INST_BITS } else { 0 },
                             cols as i32,
                             &p,
                             0,
@@ -642,12 +685,13 @@ mod tests {
                         let tol = if xi == 0 { 1e-2 } else { 2e-3 };
                         assert!(
                             (out[r] as f64 - want).abs() <= tol * norm + 1e-9,
-                            "rate {c} {rows}x{cols} input {xi} row {r}: {} vs {want}",
+                            "rate {c} 3inst {inst} {rows}x{cols} input {xi} row {r}: {} vs {want}",
                             out[r]
                         );
                     }
                 }
             }
         }
+        set_inst3(&crate::store::Inst3::QTIP);
     }
 }

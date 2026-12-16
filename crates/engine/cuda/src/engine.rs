@@ -85,6 +85,9 @@ pub struct EngineOpts {
     pub seqs: usize,
     /// KV pool of the sequences in tokens (0: sequences x capacity)
     pub kv_pool: usize,
+    /// the full-vocabulary lm_head (`lm_head_full`, identity vocabulary map: the "global" language mode) instead of
+    /// vocabulary A's (`lm_head`, the "korean" mode); models that carry both heads (MICRINF_LM_HEAD=full)
+    pub lm_head_full: bool,
 }
 
 /// Text bytes of every token id (byte-level BPE: a token can hold part of a character).
@@ -171,6 +174,7 @@ impl EngineOpts {
             token_bytes: None,
             seqs: 1,
             kv_pool: 0,
+            lm_head_full: lm_head_full_env(),
         }
     }
     pub fn weights_dir(&self) -> PathBuf {
@@ -203,6 +207,18 @@ struct QLin {
     b: u64,
     n: usize,
     k: usize,
+    /// FP16 weights [n][k] (trellis-coded tensors decoded at load; no scales / biases): the `_h` kernels
+    f16: bool,
+    /// trellis codes run directly (dense_tr.cuh): bits per 128-weight segment (0: not coded); w the words, s the F32
+    /// row scales, b the I8 column signs; `r1`: rows1 layout (the lm_head rescoring rows), else rows4
+    tn: u32,
+    r1: bool,
+}
+/// lm_head stage 1 from its trellis codes (lm1t kernels): words (rows4), F32 row scales, I8 column signs
+struct Lm1t {
+    w: DevBuf,
+    sc: DevBuf,
+    sg: DevBuf,
 }
 #[derive(Clone, Copy, Debug)]
 struct HLin {
@@ -377,6 +393,30 @@ pub struct Engine {
     _arena: DevBuf,
     lm8: QLin,
     lm4: [DevBuf; 3],
+    /// lm_head stage 1 trellis-coded (lm_head.s1), decoded to FP16 [vocab A][H]: the approximate logits by FP16 GEMV
+    lm1h: Option<DevBuf>,
+    /// lm_head stage 1 run directly from its trellis codes (s1: rows4, 512 bits), and the rotated hidden rows of
+    /// the stage 1 / stage 2 signs ([2][64][2048] f32)
+    lm1t: Option<Lm1t>,
+    lm_xr: DevBuf,
+    /// the rotated input rows of a multi-row qmvt pass (tr_prerot_pairs; TR_XR_STREAM halves per stream)
+    tr_xr: DevBuf,
+    /// next-layer expert prefetch (MICRINF_OFFLOAD_PF = experts predicted, 0 off; MICRINF_OFFLOAD_PF_MAX copies): list buffer
+    pf_top: usize,
+    pf_max: usize,
+    pf_list: DevBuf,
+    /// deferred n-gram row of decode steps (MICRINF_NG_DEFER=0 off): [want, ready] sequence words and the fp16 row, mapped
+    ng_ctl: crate::cuda::HostBuf,
+    ng_row: crate::cuda::HostBuf,
+    ng_seq: i32,
+    ng_defer: bool,
+    /// the prefetch runs on side stream 3 from the start of layer L's MoE until the start of layer L + 1's
+    pf_x: DevBuf,
+    pf_fork: Event,
+    pf_done: Event,
+    pf_pending: std::cell::Cell<bool>,
+    /// the stage 2 rescoring rows' signs equal the stage 1 signs (one rotation serves both)
+    lm_same_signs: bool,
     mixer: HyperW,
     layers: Vec<LayerW>,
     state: Vec<LayerState>,
@@ -531,9 +571,195 @@ struct Prof {
 fn ql(arena: &DevBuf, map: &HashMap<String, (usize, Vec<usize>)>, p: &str) -> Result<QLin> {
     let g = |n: &str| map.get(n).ok_or_else(|| Error(format!("weight {n} missing")));
     let (w, shp) = g(&format!("{p}.weight"))?;
+    if shp.len() == 3 && shp[2] == 2 {
+        // a trellis-coded tensor decoded to FP16 at load (map shape [rows, cols, 2]: see C8_F16)
+        return Ok(QLin { w: arena.at(*w), s: 0, b: 0, n: shp[0], k: shp[1], f16: true, tn: 0, r1: false });
+    }
+    if shp.len() == 3 && shp[2] == C8_DIRECT {
+        // trellis codes run directly: the scales and signs follow in the arena ("<name>#s", "#g"), "#t" = [bits, rows1]
+        let (s, _) = g(&format!("{p}.weight#s"))?;
+        let (b, _) = g(&format!("{p}.weight#g"))?;
+        let (_, t) = g(&format!("{p}.weight#t"))?;
+        return Ok(QLin {
+            w: arena.at(*w),
+            s: arena.at(*s),
+            b: arena.at(*b),
+            n: shp[0],
+            k: shp[1],
+            f16: false,
+            tn: t[0] as u32,
+            r1: t[1] != 0,
+        });
+    }
     let (s, _) = g(&format!("{p}.scales"))?;
     let (b, _) = g(&format!("{p}.biases"))?;
-    Ok(QLin { w: arena.at(*w), s: arena.at(*s), b: arena.at(*b), n: shp[0], k: shp[1] * 4 })
+    Ok(QLin {
+        w: arena.at(*w),
+        s: arena.at(*s),
+        b: arena.at(*b),
+        n: shp[0],
+        k: shp[1] * 4,
+        f16: false,
+        tn: 0,
+        r1: false,
+    })
+}
+
+/// MICRINF_LM_HEAD=full: the global (full-vocabulary) lm_head by default.
+pub fn lm_head_full_env() -> bool {
+    std::env::var("MICRINF_LM_HEAD").is_ok_and(|v| v == "full")
+}
+
+/// Dense arena entries of trellis-coded tensors (c8.rs): "<base>.weight" with map shape [rows, cols, C8_F16], FP16
+/// [rows][cols] filled after the reads by the host decode.
+const C8_F16: usize = 2;
+/// ... and with the codes run directly: map shape [rows, cols, C8_DIRECT] (the words), plus "#s" / "#g" / "#t" entries
+const C8_DIRECT: usize = 3;
+/// Halves of one stream's scratch for the rotated rows of a multi-row qmvt pass: 8 rows of K <= 8192 (the hyper-connection
+/// down projection; K / 2 + K / 32 pairs per row).
+const TR_XR_STREAM: usize = 8 * 2 * (8192 / 2 + 8192 / 32);
+
+/// Device bytes of a dense arena entry (dense_groups): the file range, or FP16 rows x cols of a coded tensor.
+pub(crate) fn dense_bytes(st: &SafeTensors, t: &crate::c8::Table, name: &str) -> Result<usize> {
+    match name.strip_suffix(".weight").filter(|b| t.is_c8(b)) {
+        Some(base) => crate::c8::dense_shape(st, t, base).map(|(r, c)| r * c * 2),
+        None => st.info(name).map(|i| (i.end - i.begin) as usize),
+    }
+}
+
+/// A coded tensor of a dense group that runs directly from its codes.
+pub(crate) struct DirectPart {
+    pub base: String,
+    pub tag: String,
+    pub bits: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub rows1: bool,
+    /// offsets from the group's start: words, scales (F32), signs (I8)
+    pub w_off: usize,
+    pub s_off: usize,
+    pub g_off: usize,
+}
+
+/// The hyper-connection projections (input_mix_weight_down / _up, 2 tensors per layer, 4 launches per layer) are
+/// decoded to MLX-affine INT8 g128 at load and run by the INT8 kernels: their qmvt launches are latency bound (24 / 15 us
+/// cold against 7.5 / 8 us for qmv8) for a quarter of the weight bytes. The down projections always (paired KL against
+/// BF16: 3.8C +0.0004 [-0.0014, +0.0030]); the up projections when their trellis tensors have at most 6 bits (2.5C
+/// +0.0004 [-0.0020, +0.0021]; 3.8C up only +0.0013; the 8-bit tensors of 3.8C / 5.2C would add +0.0022 / +0.0011).
+/// MICRINF_HYPER_INT8=0 keeps them trellis-coded (exact codes, slower).
+pub(crate) fn hyper_int8(t: &crate::c8::Table, base: &str) -> bool {
+    if std::env::var("MICRINF_HYPER_INT8").is_ok_and(|v| v == "0")
+        || !(base.contains("hyper_connection")
+            && (base.ends_with("input_mix_weight_down") || base.ends_with("input_mix_weight_up")))
+    {
+        return false;
+    }
+    base.ends_with("input_mix_weight_down") || t.dense(base).is_some_and(|(_, c)| c.n <= 768)
+}
+/// Dense tensors decoded to INT8 g128 at load: the hyper-connection projections.
+fn int8_member(t: &crate::c8::Table, base: &str) -> bool {
+    hyper_int8(t, base)
+}
+
+/// The INT8 layout of a dense group when every member is converted: (base, rows, cols, weights, scales, biases offsets
+/// from the group start) per member and the total. Weights, scales and biases of the members are contiguous (fused
+/// projections).
+#[allow(clippy::type_complexity)]
+fn int8_group(
+    st: &SafeTensors,
+    t: &crate::c8::Table,
+    g: &[String],
+) -> Option<(Vec<(String, usize, usize, usize, usize, usize)>, usize)> {
+    let mut m = Vec::new();
+    for n in g {
+        let base = n.strip_suffix(".weight").filter(|b| int8_member(t, b))?;
+        let (r, c) = crate::c8::dense_shape(st, t, base).ok()?;
+        if c % 128 != 0 || r % 4 != 0 {
+            return None;
+        }
+        m.push((base.to_string(), r, c));
+    }
+    let al = |x: usize| x.div_ceil(16) * 16;
+    let wsum: usize = m.iter().map(|x| al(x.1 * x.2)).sum();
+    let ssum: usize = m.iter().map(|x| al(x.1 * x.2 / 64)).sum();
+    let (mut w, mut sc, mut bi) = (0usize, wsum, wsum + ssum);
+    let mut out = Vec::new();
+    for (base, r, c) in m {
+        out.push((base, r, c, w, sc, bi));
+        w += al(r * c);
+        sc += al(r * c / 64);
+        bi += al(r * c / 64);
+    }
+    Some((out, wsum + 2 * ssum))
+}
+
+/// The direct layout of a dense group (every member a mul1 coded tensor of one segment size and one column count,
+/// rows4; the lm_head's rescoring rows rows1): its parts and the group's bytes. None: the group is decoded to FP16
+/// at load (MICRINF_DENSE_DIRECT=0 forces that).
+pub(crate) fn direct_group(st: &SafeTensors, t: &crate::c8::Table, g: &[String]) -> Option<(Vec<DirectPart>, usize)> {
+    if std::env::var("MICRINF_DENSE_DIRECT").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let mut parts: Vec<DirectPart> = Vec::new();
+    let mut off = 0usize;
+    for n in g {
+        let base = n.strip_suffix(".weight")?;
+        if int8_member(t, base) {
+            return None;
+        }
+        let (tag, c) = t.dense(base)?;
+        let (rows, cols) = crate::c8::dense_shape(st, t, base).ok()?;
+        let rows1 = !c.rows4;
+        let ok = crate::c8::direct_ok(&c, rows, cols) && (!rows1 || (base.starts_with("lm_head") && cols == 2048));
+        if !ok || parts.last().is_some_and(|p| p.bits != c.n || p.cols != cols || p.rows1 != rows1) {
+            return None;
+        }
+        let wb = rows * cols / 128 * c.n / 8;
+        if st.info(&format!("{base}.{tag}_words")).ok()?.end - st.info(&format!("{base}.{tag}_words")).ok()?.begin
+            != wb as u64
+        {
+            return None;
+        }
+        parts.push(DirectPart { base: base.into(), tag, bits: c.n, rows, cols, rows1, w_off: off, s_off: 0, g_off: 0 });
+        off += wb;
+    }
+    // a fused group (qkv + z, shared gate + up) rotates its input once: its members must share their signs
+    if parts.len() > 1 {
+        let sg: Vec<Vec<i8>> = parts
+            .iter()
+            .map(|p| crate::c8::scales_signs(st, &p.base, &p.tag).map(|x| x.1))
+            .collect::<Result<_>>()
+            .ok()?;
+        if sg.iter().any(|x| *x != sg[0]) {
+            return None;
+        }
+    }
+    off = off.div_ceil(16) * 16;
+    for p in parts.iter_mut() {
+        p.s_off = off;
+        off += p.rows * 4;
+    }
+    off = off.div_ceil(16) * 16;
+    for p in parts.iter_mut() {
+        p.g_off = off;
+        off += p.cols;
+    }
+    Some((parts, off))
+}
+
+/// Device bytes of a dense group (the arena's alignment is applied between groups).
+pub(crate) fn group_bytes(st: &SafeTensors, t: &crate::c8::Table, g: &[String]) -> Result<usize> {
+    if let Some((_, total)) = direct_group(st, t, g) {
+        return Ok(total);
+    }
+    if let Some((_, total)) = int8_group(st, t, g) {
+        return Ok(total);
+    }
+    let mut n = 0;
+    for name in g {
+        n += dense_bytes(st, t, name)?;
+    }
+    Ok(n)
 }
 
 impl Engine {
@@ -568,7 +794,7 @@ impl Engine {
         // ---------------------------------------------------------------- policy: residency, context, MTP, prefill rows
         let gpu = hw.gpu.clone().unwrap_or_default();
         let free0 = gpu.free(cuda.mem_info()?.0 as u64);
-        let sizes = crate::policy::Sizes::from_model(&wd, o.store.as_deref())?;
+        let sizes = crate::policy::Sizes::from_model(&wd, o.store.as_deref(), o.lm_head_full)?;
         let forced = if o.residency == Residency::Offload { Some(true) } else { None };
         let req = crate::policy::request_from_env(Some(o.capacity), o.kv_cache, o.mtp, forced, o.prefill_rows);
         let pplan = crate::policy::choose(&gpu, free0, &sizes, &req).map_err(Error)?;
@@ -588,13 +814,50 @@ impl Engine {
         let mut plan = Plan::new();
         let dfile = plan.open(&dense_path)?;
         // ---------------------------------------------------------------- dense arena (fused projections contiguous)
-        let groups = dense_groups(&st, cfg.layers);
+        // trellis-coded tensors (fmt2 spec 8.2 v2 draft: evaluation of the Mac editions): decoded to FP16 after the reads
+        let c8t = crate::c8::Table::of(&st)?;
+        let groups = dense_groups(&st, cfg.layers, o.lm_head_full);
         let mut map: HashMap<String, (usize, Vec<usize>)> = HashMap::new();
         let mut off = 0usize;
         let mut jobs = Vec::new();
+        let mut c8_jobs: Vec<(String, usize)> = Vec::new();
+        // trellis codes run directly: (base, tag, arena offsets of the scales and signs)
+        let mut tr_jobs: Vec<(String, String, usize, usize)> = Vec::new();
+        // hyper projections decoded to INT8: (base, arena offsets of the weights, scales, biases)
+        let mut hy_jobs: Vec<(String, usize, usize, usize)> = Vec::new();
         for g in &groups {
             off = off.div_ceil(256) * 256;
+            if let Some((parts, total)) = direct_group(&st, &c8t, g) {
+                for (n, p) in g.iter().zip(&parts) {
+                    let t = st.info(&format!("{}.{}_words", p.base, p.tag))?;
+                    jobs.push((t.begin, off + p.w_off, (t.end - t.begin) as usize));
+                    map.insert(n.clone(), (off + p.w_off, vec![p.rows, p.cols, C8_DIRECT]));
+                    map.insert(format!("{n}#s"), (off + p.s_off, vec![]));
+                    map.insert(format!("{n}#g"), (off + p.g_off, vec![]));
+                    map.insert(format!("{n}#t"), (0, vec![p.bits, p.rows1 as usize]));
+                    tr_jobs.push((p.base.clone(), p.tag.clone(), off + p.s_off, off + p.g_off));
+                }
+                off += total;
+                continue;
+            }
+            if let Some((list, total)) = int8_group(&st, &c8t, g) {
+                for (n, (base, r, c, wo, so, bo)) in g.iter().zip(&list) {
+                    map.insert(n.clone(), (off + wo, vec![*r, c / 4]));
+                    map.insert(format!("{base}.scales"), (off + so, vec![*r, c / 128]));
+                    map.insert(format!("{base}.biases"), (off + bo, vec![*r, c / 128]));
+                    hy_jobs.push((base.clone(), off + wo, off + so, off + bo));
+                }
+                off += total;
+                continue;
+            }
             for n in g {
+                if let Some(base) = n.strip_suffix(".weight").filter(|b| c8t.is_c8(b)) {
+                    let (r, c) = crate::c8::dense_shape(&st, &c8t, base)?;
+                    map.insert(n.clone(), (off, vec![r, c, C8_F16]));
+                    c8_jobs.push((base.to_string(), off));
+                    off += r * c * 2;
+                    continue;
+                }
                 let t = st.info(n)?;
                 let len = (t.end - t.begin) as usize;
                 map.insert(n.clone(), (off, t.shape.clone()));
@@ -606,17 +869,45 @@ impl Engine {
         for (fo, ao, len) in jobs {
             plan.add_dev(dfile, fo, arena.at(ao), len);
         }
-        let vocab_map = {
+        // the lm_head: vocabulary A's (vocab_map), or the full vocabulary's (identity map; the global mode)
+        let lmb = if o.lm_head_full { "lm_head_full" } else { "lm_head" };
+        let vocab_map = if o.lm_head_full {
+            if !c8t.is_c8(lmb) || c8t.get(lmb, "s1").is_none() {
+                return Err(Error("global mode: the model has no trellis-coded lm_head_full (.c8 and .s1)".into()));
+            }
+            (0..cfg.vocab as i32).collect::<Vec<i32>>()
+        } else {
             let tv = st.info("vocab_map")?;
             let mut v = vec![0i32; ((tv.end - tv.begin) / 4) as usize];
             st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), tv.begin)?;
             v
         };
         let vocab_a = vocab_map.len();
-        if std::env::var("MICRINF_EMBED_RAM").map(|v| v == "1").unwrap_or(false) {
+        if let Some(r) = crate::c8::SsdRows::open(&st, &c8t, "model.embed_tokens", &wd)? {
+            // v3: the embedding rows read from the SSD per token (scales and signs in RAM)
+            eprintln!("embedding: trellis-coded, {} rows on the SSD (one read and decode per token)", r.rows());
+            let _ = EMBED_SSD.set(r);
+        } else if c8t.is_c8("model.embed_tokens") {
+            // the embedding table decoded to FP16 rows in RAM (one transform per row: as fmt2_ref.lookup_row)
+            let t = Instant::now();
+            let (rows, cols, v) = crate::c8::decode_dense(&st, &c8t, "model.embed_tokens")?;
+            if cols != H {
+                return Err(Error(format!("model.embed_tokens: {cols} columns")));
+            }
+            let _ = EMBED_RAM.set(EmbedRam::F16(v));
+            eprintln!(
+                "embedding: trellis-coded, {rows} rows decoded to fp16 in RAM in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+        } else if std::env::var("MICRINF_EMBED_RAM").map(|v| v == "1").unwrap_or(false) {
             load_embedding_ram(&st)?;
         }
-        if vocab_a != st.info("lm_head.weight")?.shape[0] || vocab_a % 4 != 0 {
+        let lm_rows = if c8t.is_c8(lmb) {
+            crate::c8::dense_shape(&st, &c8t, lmb)?.0
+        } else {
+            st.info("lm_head.weight")?.shape[0]
+        };
+        if vocab_a != lm_rows || vocab_a % 4 != 0 {
             return Err(Error(format!(
                 "vocab_map has {vocab_a} entries; lm_head rows must match and be a multiple of 4"
             )));
@@ -625,6 +916,9 @@ impl Engine {
         let q2 = |a: &str, b: &str| -> Result<QLin> {
             let x = q(a)?;
             let y = q(b)?;
+            if x.f16 != y.f16 || x.tn != y.tn {
+                return Err(Error(format!("{a} and {b}: one trellis-coded, one INT8 (fused projections must match)")));
+            }
             Ok(QLin { n: x.n + y.n, ..x })
         };
         let hl = |p: &str| -> Result<HLin> {
@@ -651,6 +945,13 @@ impl Engine {
         // ---------------------------------------------------------------- experts
         let store_dir = o.store.clone().unwrap_or_else(|| wd.join("d4p-rows4"));
         store::check_store(&store_dir)?;
+        // 3INST constants of the store (store.json inst3): host decisions, the CPU experts and the kernels' c_inst3
+        let inst3 = store::Inst3::of_store(&store_dir)?;
+        store::set_inst3(inst3);
+        upload_inst3(&cuda, &inst3)?;
+        if inst3 != store::Inst3::QTIP {
+            eprintln!("store: 3INST table (rate codes <= {}): {:?}", inst3.max_code, inst3.consts[0]);
+        }
         let index = store::read_index(&store_dir.join("index.npy"))?;
         let efile_path = store_dir.join("experts.bin");
         // residency: the policy's (MICRINF_RESIDENCY overrides)
@@ -751,7 +1052,10 @@ impl Engine {
         }
         eprintln!("{}", store::format_counts(&fmt_counts));
         let mixer = hyper("model.hyper_connection_mixer.", false)?;
-        let lm8 = q("lm_head")?;
+        let lm8 = q(lmb)?;
+        if o.lm_head_full {
+            eprintln!("lm_head: full vocabulary ({vocab_a} rows, identity map)");
+        }
         let ng_store = crate::ngram::Store::locate(&cfg, &wd)?;
         let ng_resident = ng_store.resident_path();
         let ngram = NGram::new(&cfg, ng_store, &mut plan)?;
@@ -762,7 +1066,16 @@ impl Engine {
                 eprintln!("MTP off (plan; MICRINF_OFFLOAD_MTP=1 enables it with the offload strategy)");
                 None
             }
-            _ if mtp_path.exists() => Some(mtp::MtpLoad::plan(&mut plan, &mtp_path)?),
+            _ if mtp_path.exists() => {
+                let main: Vec<i32> = index.iter().map(|e| e.format).collect();
+                let m = mtp::MtpLoad::plan(&mut plan, &mtp_path, &main)?;
+                if let Some(t) = m.inst3 {
+                    store::set_inst3(t);
+                    upload_inst3(&cuda, &t)?;
+                    eprintln!("store: 3INST table for both expert stores (rate codes <= {})", t.max_code);
+                }
+                Some(m)
+            }
             _ => {
                 eprintln!("warning: {} missing: MTP off", mtp_path.display());
                 None
@@ -771,6 +1084,104 @@ impl Engine {
         // ---------------------------------------------------------------- reads
         let threads = std::env::var("MICRINF_LOAD_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let (bytes, secs) = plan.run(&cuda, threads)?;
+        if let Some(m) = &mtp_load {
+            m.fill_c8()?;
+        }
+        // hyper projections: decoded from their trellis codes, quantized to INT8 g128 (w = s q + b)
+        if !hy_jobs.is_empty() {
+            let t = Instant::now();
+            for (base, wo, so, bo) in &hy_jobs {
+                let (rows, cols, v) = crate::c8::decode_dense(&st, &c8t, base)?;
+                let g = cols / 128;
+                let (mut q, mut sc, mut bi) = (vec![0u8; rows * cols], vec![0u16; rows * g], vec![0u16; rows * g]);
+                for r in 0..rows * g {
+                    let x: Vec<f32> = v[r * 128..(r + 1) * 128].iter().map(|&h| f16_to_f32(h)).collect();
+                    let (lo, hi) = x.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, &y| (a.0.min(y), a.1.max(y)));
+                    // the scale and bias as stored (fp16): the codes are rounded against them
+                    let s16 = f32_to_f16(if hi > lo { (hi - lo) / 255.0 } else { 1.0 });
+                    let b16 = f32_to_f16(lo);
+                    let (sf, bf) = (f16_to_f32(s16), f16_to_f32(b16));
+                    sc[r] = s16;
+                    bi[r] = b16;
+                    for (o, &y) in q[r * 128..(r + 1) * 128].iter_mut().zip(&x) {
+                        *o = ((y - bf) / sf).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                crate::cuda::copy_h2d(arena.at(*wo), &q)?;
+                crate::cuda::copy_h2d(arena.at(*so), crate::util::as_bytes(&sc))?;
+                crate::cuda::copy_h2d(arena.at(*bo), crate::util::as_bytes(&bi))?;
+            }
+            eprintln!("dense: {} projections quantized to INT8 in {:.1} s", hy_jobs.len(), t.elapsed().as_secs_f64());
+        }
+        // directly run codes: the scales (F32) and signs go to their places in the arena
+        for (base, tag, so, go) in &tr_jobs {
+            let (sc, sg) = crate::c8::scales_signs(&st, base, tag)?;
+            crate::cuda::copy_h2d(arena.at(*so), crate::util::as_bytes(&sc))?;
+            crate::cuda::copy_h2d(arena.at(*go), crate::util::as_bytes(&sg))?;
+        }
+        if !tr_jobs.is_empty() {
+            eprintln!("dense: {} trellis-coded tensors run directly from their codes (no FP16 copy)", tr_jobs.len());
+        }
+        if !c8_jobs.is_empty() {
+            let t = Instant::now();
+            for (base, off) in &c8_jobs {
+                let (_, _, v) = crate::c8::decode_dense(&st, &c8t, base)?;
+                crate::cuda::copy_h2d(arena.at(*off), crate::util::as_bytes(&v))?;
+            }
+            eprintln!(
+                "dense: {} trellis-coded tensors decoded to fp16 in {:.1} s",
+                c8_jobs.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+        // lm_head stage 1 trellis-coded (tag s1, instead of lm_head-q4.bin): run directly from its codes (lm1t), or
+        // (not mul1 / not rows4 512 bits: the Mac editions) its rows decoded to FP16, an FP16 GEMV
+        let mut lm1t = None;
+        let lm1h = match c8t.get(lmb, "s1") {
+            Some(c) => {
+                let t = Instant::now();
+                let (rows, cols) =
+                    (st.info(&format!("{lmb}.s1_scales"))?.shape[0], st.info(&format!("{lmb}.s1_signs"))?.shape[0]);
+                if rows != vocab_a || cols != H {
+                    return Err(Error(format!("{lmb}.s1: {rows} x {cols}")));
+                }
+                if crate::c8::direct_ok(&c, rows, cols)
+                    && c.rows4
+                    && c.n == 512
+                    && cols == 2048
+                    && !std::env::var("MICRINF_DENSE_DIRECT").is_ok_and(|v| v == "0")
+                {
+                    let (sc, sg) = crate::c8::scales_signs(&st, lmb, "s1")?;
+                    let (words, _) = crate::c8::read::<u32>(&st, &format!("{lmb}.s1_words"), "U32")?;
+                    lm1t = Some(Lm1t {
+                        w: DevBuf::from_slice(&words)?,
+                        sc: DevBuf::from_slice(&sc)?,
+                        sg: DevBuf::from_slice(&sg)?,
+                    });
+                    eprintln!(
+                        "{lmb} stage 1: trellis-coded, run directly from its codes ({rows} rows, {:.2} GB)",
+                        (words.len() * 4) as f64 / 1e9
+                    );
+                    None
+                } else {
+                    let (rows, cols, v) = crate::c8::decode_f16(&st, lmb, "s1", c)?;
+                    let b = DevBuf::from_slice(&v)?;
+                    eprintln!(
+                        "{lmb} stage 1: trellis-coded, decoded to fp16 in {:.1} s ({rows} rows, {cols} cols)",
+                        t.elapsed().as_secs_f64()
+                    );
+                    Some(b)
+                }
+            }
+            None => None,
+        };
+        let lm_same_signs = match (lm1t.as_ref(), c8t.dense(lmb)) {
+            (Some(l), Some((tag, _))) => {
+                let a: Vec<i8> = l.sg.to_vec()?;
+                a == crate::c8::scales_signs(&st, lmb, &tag)?.1
+            }
+            _ => true,
+        };
         // the files just read are in device memory / RAM now: their pages need not stay in the page cache
         for f in [dense_path.clone(), ng_resident, mtp_path.clone()].iter().chain(if offload {
             None
@@ -786,7 +1197,7 @@ impl Engine {
         let mut lm4_src = None;
         let mut st = st;
         if EMBED_RAM.get().is_some() {
-            lm4_src = Some(lm4_source(&st)?);
+            lm4_src = if c8t.is_c8(lmb) { None } else { Some(lm4_source(&st)?) };
             st.file = std::fs::File::open("/dev/null")?;
             eprintln!("dense model file closed (embedding table in RAM)");
         }
@@ -1005,8 +1416,12 @@ impl Engine {
                 false => None,
             },
         };
-        let lm4 =
-            [DevBuf::new(vocab_a * H / 2)?, DevBuf::new(vocab_a * H / 128 * 2)?, DevBuf::new(vocab_a * H / 128 * 2)?];
+        // the 4-bit stage-1 copy (unused when stage 1 is trellis-coded: lm1h)
+        let lm4 = if lm1h.is_some() || lm1t.is_some() {
+            [DevBuf::new(256)?, DevBuf::new(256)?, DevBuf::new(256)?]
+        } else {
+            [DevBuf::new(vocab_a * H / 2)?, DevBuf::new(vocab_a * H / 128 * 2)?, DevBuf::new(vocab_a * H / 128 * 2)?]
+        };
         let mut pen_h = vec![0u32; PEN_HEAD + pen_words];
         pen_h[1..PEN_HEAD].fill(u32::MAX);
         let mut pen_rev = vec![-1i32; cfg.vocab.max(1)];
@@ -1073,6 +1488,22 @@ impl Engine {
             _arena: arena,
             lm8,
             lm4,
+            lm1h,
+            lm1t,
+            lm_xr: DevBuf::new(2 * 64 * 2048 * 4)?,
+            tr_xr: DevBuf::new(4 * TR_XR_STREAM * 2)?,
+            pf_top: std::env::var("MICRINF_OFFLOAD_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            pf_max: std::env::var("MICRINF_OFFLOAD_PF_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            pf_list: DevBuf::zeroed(2048)?,
+            ng_ctl: crate::cuda::HostBuf::mapped(256, true)?,
+            ng_row: crate::cuda::HostBuf::mapped(H * 2, true)?,
+            ng_seq: 0,
+            ng_defer: std::env::var("MICRINF_NG_DEFER").map(|v| v != "0").unwrap_or(true),
+            pf_x: DevBuf::zeroed(2048 * 2)?,
+            pf_fork: Event::new()?,
+            pf_done: Event::new()?,
+            pf_pending: std::cell::Cell::new(false),
+            lm_same_signs,
             mixer,
             layers,
             state,
@@ -1111,7 +1542,9 @@ impl Engine {
             kvp: None,
             kv_cap: cap,
         };
-        e.init_lm4(o)?;
+        if e.lm1h.is_none() && e.lm1t.is_none() {
+            e.init_lm4(o)?;
+        }
         // offload (10 GB class GPUs): smaller prefill chunks and no FP16 weight copies (prefill dequantizes per GEMM)
         let rows = match std::env::var("MICRINF_PREFILL_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(r) => r,
@@ -1314,9 +1747,18 @@ impl Engine {
                 let mut rate = [0f32; store::NFMT];
                 for f in 1..store::NFMT {
                     let sb = host.class_bytes[f].div_ceil(256) * 256;
-                    let Some(e) = (0..host.cls.len()).find(|&e| host.cls[e] == f as i32 && host.rec[e].1 != 0) else {
+                    // a record of the class's most common format (a class can hold several formats of one size,
+                    // mul1 and 3INST ones among them)
+                    let mut count = vec![0usize; store::NCODES];
+                    for e in 0..host.cls.len() {
+                        if host.cls[e] == f as i32 && host.rec[e].1 != 0 {
+                            count[host.fmt[e] as usize] += 1;
+                        }
+                    }
+                    let Some(top) = (0..store::NCODES).filter(|&c| count[c] > 0).max_by_key(|&c| count[c]) else {
                         continue;
                     };
+                    let e = (0..host.cls.len()).find(|&e| host.fmt[e] == top as i32 && host.rec[e].1 != 0).unwrap();
                     if sb == 0 {
                         continue;
                     }
@@ -1719,6 +2161,23 @@ impl Engine {
             }
             Ok(true)
         };
+        if self.lm8.f16 {
+            // the rescoring rows are trellis-coded (no INT8 lm_head to derive from or check against): stage 1 from the
+            // model's lm_head-q4.bin as it is (evaluation; it only picks the candidates the coded rows rescore)
+            let ok = crate::lm4::Header::read(&mf).is_some_and(|h| {
+                h.rows as usize == self.vocab_a
+                    && h.cols as usize == H
+                    && h.sizes.iter().zip(&sizes).all(|(a, b)| *a == *b as u64)
+            });
+            if ok && try_file(&mf, crate::lm4::HEADER as u64)? {
+                eprintln!("lm4: {} (not checked: the rescoring rows are trellis-coded)", mf.display());
+                return Ok(());
+            }
+            return Err(Error(format!(
+                "trellis-coded lm_head without lm_head.s1: stage 1 needs a fitting {}",
+                mf.display()
+            )));
+        }
         if let Some(h) = crate::lm4::Header::read(&mf) {
             // used only when derived from this model's INT8 lm_head (content hash of weight, scales, biases)
             let src = match self.lm4_src {
@@ -1969,6 +2428,13 @@ impl Engine {
     }
 
     /// Kernel name of the R-row variant (`base` for one row, `base_r{n}` otherwise).
+    /// The FP16-weight twin of a qmv8 kernel (`<name>_h`).
+    fn hname(name: &'static str) -> &'static str {
+        thread_local! {
+            static NAMES: std::cell::RefCell<HashMap<&'static str, &'static str>> = std::cell::RefCell::new(HashMap::new());
+        }
+        NAMES.with(|m| *m.borrow_mut().entry(name).or_insert_with(|| Box::leak(format!("{name}_h").into_boxed_str())))
+    }
     fn rname(base: &'static str, n: usize) -> &'static str {
         if n == 1 {
             return base;
@@ -1984,6 +2450,37 @@ impl Engine {
     /// y = W x (MLX affine INT8) for `n` input rows (row strides in `p.xrs` / `p.yrs`); per row exactly the one-row
     /// arithmetic.
     fn qmv(&self, mode: &str, l: &QLin, p: QmvP, n: usize) -> Result<()> {
+        if l.tn != 0
+            && !(self.gm.get()
+                && mode != "hup"
+                && gemm_part(match mode {
+                    "plain" => 2,
+                    "swiglu" => 4,
+                    _ => 8,
+                }))
+        {
+            // trellis codes: chunks of 8 / 4 / 3 / 2 / 1 rows (the staged and rotated inputs of a chunk must fit the
+            // block's shared memory), the row pointers offset
+            let rmax = [8usize, 4, 3, 2, 1]
+                .into_iter()
+                .find(|&r| tr_smem_n(l.k, r) <= (self.cuda.max_smem.max(16 * 1024) as usize) - 8 * 1024)
+                .unwrap_or(1);
+            for (o, c) in tr_chunks(n, rmax) {
+                let mut q = p;
+                let off = |ptr: u64, bytes: usize| if ptr == 0 { 0 } else { ptr + (o * bytes) as u64 };
+                q.x = off(p.x, p.xrs as usize * 2);
+                q.y = off(p.y, p.yrs as usize * 2);
+                q.inj = off(p.inj, 4 * 2);
+                q.y2 = off(p.y2, 4 * 2);
+                q.bi = off(p.bi, 16 * 4);
+                q.xf = off(p.xf, l.k / 16 * 4);
+                if mode == "hup" {
+                    q.hx = off(p.hx, HC * 2);
+                }
+                self.qmv_tr(mode, l, q, c)?;
+            }
+            return Ok(());
+        }
         if self.gm.get()
             && mode != "hup"
             && gemm_part(match mode {
@@ -2045,7 +2542,64 @@ impl Engine {
             _ => Err(Error(format!("batched GEMM: no {mode} projection {}x{}", l.n, l.k))),
         }
     }
+    /// `n` (1, 2, 3, 4 or 8) rows of a trellis-coded projection (dense_tr.cuh qmvt).
+    fn qmv_tr(&self, mode: &str, l: &QLin, mut p: QmvP, n: usize) -> Result<()> {
+        p.w = l.w;
+        p.s = l.s;
+        p.b = l.b;
+        p.k = l.k as i32;
+        p.n = l.n as i32;
+        p.eps = self.cfg.eps;
+        p.tn = l.tn as i32;
+        p.tmode = match mode {
+            "plain" => 0,
+            "inject" => 1,
+            "swiglu" => 2,
+            "hup" => 4,
+            "dout" => 5,
+            "adde" => 8,
+            "pre" => 9,
+            _ => return Err(Error(format!("qmv mode {mode}"))),
+        };
+        // lanes per 4-row group: whole warps share a group the more the fewer rows there are (as the INT8 kernels'
+        // split), but never more lanes than the group has tasks (K / 16: row, segment, half)
+        let tasks = l.k / 16;
+        let mut split = if l.n >= 4096 {
+            1
+        } else if l.n >= 2048 {
+            2
+        } else if l.n >= 1024 {
+            4
+        } else {
+            8
+        };
+        while split > 1 && 32 * split > tasks {
+            split /= 2;
+        }
+        let lg = if tasks < 32 { tasks.max(8) } else { 32 * split };
+        p.tlg = lg as i32;
+        // the rotated input is computed once per block: at most `sms x 6` blocks, each looping over groups
+        let blocks = (l.n / 4).div_ceil(256 / lg).min(self.cuda.sms as usize * 6);
+        // the rotated inputs once per pass instead of once per block: rows 2.. only
+        if n >= 2 {
+            // one scratch per stream (the shared expert runs on a side stream)
+            p.xr = self.tr_xr.ptr + (self.cur.get() * TR_XR_STREAM * 2) as u64;
+            self.k("tr_prerot_pairs", [n as u32, 1, 1], [256, 1, 1], (4 * (l.k + 256)) as u32, &p)?;
+        }
+        let name = match n {
+            1 => "qmvt_r1",
+            2 => "qmvt_r2",
+            3 => "qmvt_r3",
+            4 => "qmvt_r4",
+            8 => "qmvt_r8",
+            _ => return Err(Error(format!("qmvt rows {n}"))),
+        };
+        self.k(name, [blocks as u32, 1, 1], [256, 1, 1], tr_smem_n(l.k, n) as u32, &p)
+    }
     fn qmv_n(&self, mode: &str, l: &QLin, mut p: QmvP, n: usize) -> Result<()> {
+        if l.tn != 0 {
+            return self.qmv_tr(mode, l, p, n);
+        }
         p.w = l.w;
         p.s = l.s;
         p.b = l.b;
@@ -2075,6 +2629,7 @@ impl Engine {
             return Err(Error("multi-row GEMV needs the direct variants (MICRINF_QMV_STAGED unset)".into()));
         }
         let name = Self::rname(name, n);
+        let name = if l.f16 { Self::hname(name) } else { name };
         let blocks = l.n.div_ceil(rows);
         let direct = ["qmv8_direct", "qmv8_injectd", "qmv8_adde", "qmv8_pre"].iter().any(|d| name.starts_with(d));
         let smem = if direct { 0 } else { (n * (l.k + l.k / 16) * 4) as u32 };
@@ -2524,6 +3079,45 @@ impl Engine {
             (Some(o), Some(_)) => (o.shared.src(), o.shared.dst(), o.shared.cpu()),
             _ => (0, 0, 0),
         };
+        // next-layer prefetch (decode steps, MICRINF_OFFLOAD_PF): the previous layer's copies must have landed before this
+        // layer's routing plan; this layer starts the copies for the next (on side stream 3, while its experts and the next
+        // layer's mixer compute)
+        if self.pf_pending.get() {
+            self.cuda.stream.wait(&self.pf_done)?;
+            self.pf_pending.set(false);
+        }
+        if self.pf_top > 0
+            && n == 1
+            && self.concurrent
+            && !self.gm.get()
+            && self.prof.borrow().is_none()
+            && self.off.is_some()
+            && li.is_some_and(|l| l + 1 < self.layers.len())
+        {
+            let (o, li) = (self.off.as_ref().unwrap(), li.unwrap());
+            self.cuda.stream.d2d(self.pf_x.ptr, a.mixed.ptr, 2048 * 2)?;
+            self.pf_fork.record(&self.cuda.stream)?;
+            self.side[2].wait(&self.pf_fork)?;
+            self.cur.set(3);
+            let p = OffPfPlanP {
+                l: o.layers[li + 1].param,
+                rec_bytes: o.layers[li + 1].param.cls + 256 * 4,
+                gate: self.layers[li + 1].moe.router.w,
+                x: self.pf_x.ptr,
+                list: self.pf_list.ptr,
+                top: self.pf_top as i32,
+                max_copies: self.pf_max as i32,
+                lfu: o.opts.lfu,
+            };
+            let r = self
+                .k("off_pf_gate", [32, 1, 1], [256, 1, 1], 0, &p)
+                .and_then(|_| self.k("off_pf_plan", [1, 1, 1], [32, 1, 1], 0, &p))
+                .and_then(|_| self.k("off_pf_copy", [16, 1, 1], [256, 1, 1], 0, &self.pf_list.ptr));
+            self.cur.set(0);
+            r?;
+            self.pf_done.record(&self.side[2])?;
+            self.pf_pending.set(true);
+        }
         let routed = || -> Result<()> {
             // router logits (rows 0..256) and the shared expert gate sigmoid (row 256) in one GEMV
             self.gemv(&m.router, a.mixed.ptr, a.rl.ptr, Some(256), n, H, 260)?;
@@ -2559,6 +3153,7 @@ impl Engine {
                     },
                     cpu_gbps: o.opts.cpu_gbps,
                     pcie_gbps: o.opts.pcie_gbps,
+                    lfu: o.opts.lfu,
                 };
                 self.k("off_plan", [1, 1, 1], [32, 1, 1], 0, &p)?;
             }
@@ -2647,11 +3242,43 @@ impl Engine {
             .as_ref()
             .filter(|b| self.gm.get() && n >= b.lm16_from && v == self.vocab_a)
             .and_then(|b| b.lm16.as_ref());
-        if let (Some(w), Some(pf)) = (lm16, self.pf.as_ref()) {
+        // rotated rows of the final hidden state for the trellis-coded stages (stage 1: region 0, stage 2: region 1)
+        let xr1 = self.lm_xr.ptr;
+        let xr2 = if self.lm_same_signs { xr1 } else { self.lm_xr.at(64 * 2048 * 4) };
+        if n > 64 {
+            return Err(Error(format!("lm_head of {n} rows (at most 64)")));
+        }
+        if let Some(t) = &self.lm1t {
+            let rp = TrRotP { x: a.mixed.ptr, sg: t.sg.ptr, out: xr1, xrs: H as i32 };
+            self.k("tr_rot_rows", [nu, 1, 1], [256, 1, 1], 0, &rp)?;
+            for (o, c) in tr_chunks(n, 8) {
+                let p = Lm1tP {
+                    w: t.w.ptr,
+                    sc: t.sc.ptr,
+                    xr: xr1 + (o * 2048 * 4) as u64,
+                    y: a.logits.at(o * v * 2),
+                    n: v as i32,
+                    ldy: v as i32,
+                };
+                let kn = match c {
+                    1 => "lm1t_r1",
+                    2 => "lm1t_r2",
+                    3 => "lm1t_r3",
+                    4 => "lm1t_r4",
+                    _ => "lm1t_r8",
+                };
+                self.k(kn, [v.div_ceil(32) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+            }
+        } else if let Some(w) = &self.lm1h {
+            // stage 1 trellis-coded: the FP16 rows of vocabulary A's first v entries
+            self.gemv(&HLin { w: w.ptr, n: v, k: H }, a.mixed.ptr, a.logits.ptr, None, n, H, v)?;
+        } else if let (Some(w), Some(pf)) = (lm16, self.pf.as_ref()) {
             // large GEMM passes: stage 1 as one GEMM on the fp16 copy of the 4-bit weights
             self.timed("gemm_lm16", &|| pf.blas.gemm(a.mixed.ptr, w.ptr, a.logits.ptr, n, v, H, v, false))?;
         }
-        for (o, c) in row_chunks(if lm16.is_some() { 0 } else { n }, lm_rows_max()) {
+        for (o, c) in
+            row_chunks(if lm16.is_some() || self.lm1h.is_some() || self.lm1t.is_some() { 0 } else { n }, lm_rows_max())
+        {
             let p = Qmv4P {
                 w: self.lm4[0].ptr,
                 s: self.lm4[1].ptr,
@@ -2669,12 +3296,32 @@ impl Engine {
             PenTopkP { approx: a.logits.ptr, pen, scr, gd, cand: a.cand.ptr, v: v as i32, prs: rs, srs: rs, grs: rs };
         self.k("pen_topk", [nb as u32, nu, 1], [256, 1, 1], 0, &p)?;
         let l8 = self.lm8;
+        if l8.tn != 0 && !self.lm_same_signs {
+            let rp = TrRotP { x: a.mixed.ptr, sg: l8.b, out: xr2, xrs: H as i32 };
+            self.k("tr_rot_rows", [nu, 1, 1], [256, 1, 1], 0, &rp)?;
+        } else if l8.tn != 0 && self.lm1t.is_none() {
+            let rp = TrRotP { x: a.mixed.ptr, sg: l8.b, out: xr2, xrs: H as i32 };
+            self.k("tr_rot_rows", [nu, 1, 1], [256, 1, 1], 0, &rp)?;
+        }
         for r in 0..n {
             let (m, idx) = match &a.iota {
                 // MICRINF_LM_EXACT=1 (evaluation): every row exact
                 Some(io) => (v, io.ptr),
                 None => (nb * TOPK, a.cand.at(r * nb * TOPK * 4)),
             };
+            if l8.tn != 0 {
+                let p = Lm2tP {
+                    xr: xr2 + (r * 2048 * 4) as u64,
+                    w: l8.w,
+                    sc: l8.s,
+                    idx,
+                    logits: a.logits.at(r * v * 2),
+                    m: m as i32,
+                    tn: l8.tn as i32,
+                };
+                self.k("lm2t_scatter", [m.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+                continue;
+            }
             let p = Q8RowsP {
                 x: a.mixed.at(r * H * 2),
                 w: l8.w,
@@ -2684,7 +3331,8 @@ impl Engine {
                 logits: a.logits.at(r * v * 2),
                 m: m as i32,
             };
-            self.k("q8_rows_scatter", [m.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+            let kn = if l8.f16 { "h_rows_scatter" } else { "q8_rows_scatter" };
+            self.k(kn, [m.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
         }
         let p = PenArgmaxP {
             vmap: a.vmap.ptr,
@@ -2721,9 +3369,21 @@ impl Engine {
             0,
             &EmbedP { row: a.inp.at(INP_EMB_ROW), hx: a.hx.ptr },
         )?;
+        // (the n-gram row of a decode step is waited for once, before the first PLE layer: it stays in the inputs)
+        let mut ng_wait = n == 1 && !self.gm.get();
         for (li, l) in self.layers.iter().enumerate() {
             let s = &self.state[li];
             if let Some(p) = &l.ple {
+                if std::mem::take(&mut ng_wait) {
+                    // (the n-gram row of a decode step may still be on its way: see Engine::step)
+                    let ngp = NgWaitP {
+                        ctl: self.ng_ctl.dev,
+                        src: self.ng_row.dev,
+                        dst: a.inp.at(INP_EMB),
+                        n16: (H * 2 / 16) as i32,
+                    };
+                    self.k("ng_wait", [1, 1, 1], [256, 1, 1], 0, &ngp)?;
+                }
                 self.enc_ple(p, n)?;
             }
             self.enc_hyper(&l.attn_hc, n)?;
@@ -2747,7 +3407,17 @@ impl Engine {
     /// Host inputs of a pass over `ids` at positions pos.. (embedding rows, n-gram rows, per-row parameters, state
     /// table); advances the n-gram context by the ids. Returns the pass variant.
     fn prep_rows(&mut self, ids: &[u32]) -> Result<Variant> {
+        self.prep_rows_ex(ids, false)
+    }
+    /// `defer`: a decode step whose n-gram row is read after the launch (see [`Engine::step`]).
+    fn prep_rows_ex(&mut self, ids: &[u32], defer: bool) -> Result<Variant> {
         let n = ids.len();
+        // (sequence 0: no deferred row this pass: ng_wait returns at once)
+        // SAFETY: ng_ctl is a mapped host page of 256 bytes (3 i32 words used), alive as long as the engine
+        unsafe {
+            std::ptr::write_volatile(self.ng_ctl.ptr as *mut i32, 0);
+            std::ptr::write_volatile((self.ng_ctl.ptr as *mut i32).add(2), 0);
+        }
         if n == 0 || n > RM {
             return Err(Error(format!("pass of {n} rows (1..={RM})")));
         }
@@ -2767,7 +3437,11 @@ impl Engine {
             }
             let row = self.inp_h.slice::<u16>(INP_EMB_ROW + r * H * 2, H);
             read_embedding(&self.st, token as usize, row)?;
-            if ple {
+            if ple && n == 1 && defer {
+                self.ng_seq = self.ng_seq.wrapping_add(1).max(1);
+                // SAFETY: ng_ctl is a mapped host page of 256 bytes (3 i32 words used), alive as long as the engine
+                unsafe { std::ptr::write_volatile(self.ng_ctl.ptr as *mut i32, self.ng_seq) };
+            } else if ple && n == 1 {
                 let e = self.ngram.embed(token as i64)?;
                 let dst = self.inp_h.slice::<u16>(INP_EMB + r * H * 2, H);
                 for (d, v) in dst.iter_mut().zip(e) {
@@ -2785,6 +3459,12 @@ impl Engine {
                 sparse_from = r;
             }
             group |= t_ % 4 == 0;
+        }
+        if ple && n > 1 {
+            // the n-gram rows of a multi-row pass together (the rows missing from RAM read by a pool of threads, the
+            // rows decoded on several): as embed per row, in order
+            let dst = self.inp_h.slice::<u16>(INP_EMB, n * H);
+            self.ngram.embed_batch_f16(ids, dst)?;
         }
         // state pointer table
         let nl = self.layers.len();
@@ -2851,17 +3531,61 @@ impl Engine {
         Ok(())
     }
 
+    /// The n-gram row can be read after the launch: PLE layers exist and `ng_wait` is in the graph.
+    fn ngram_deferrable(&self) -> bool {
+        self.layers.iter().any(|l| l.ple.is_some())
+    }
+
     /// Consumes `token` at position `pos` and returns the greedy next token.
     pub fn step(&mut self, token: u32) -> Result<Step> {
+        let r = self.step_inner(token);
+        // the deferred-row sequence is only valid within its step: other passes must not see it in the graph
+        self.ng_clear();
+        r
+    }
+
+    fn ng_clear(&self) {
+        // SAFETY: ng_ctl is a mapped page of 256 bytes; the step's stream has finished (or never launched ng_wait)
+        unsafe { std::ptr::write_volatile(self.ng_ctl.ptr as *mut i32, 0) };
+    }
+
+    fn step_inner(&mut self, token: u32) -> Result<Step> {
         let t0 = Instant::now();
-        let v = self.prep_rows(&[token])?;
+        let defer = self.ng_defer && self.ngram_deferrable();
+        let v = self.prep_rows_ex(&[token], defer)?;
         self.upload(1)?;
         self.ev.0.record(&self.cuda.stream)?;
-        self.run_pass(v)?;
+        let launched = self.run_pass(v);
+        let mut row = Ok(());
+        // SAFETY: ng_ctl is a mapped host page of 256 bytes (3 i32 words used), alive as long as the engine
+        if defer && self.ng_seq != 0 && unsafe { std::ptr::read_volatile(self.ng_ctl.ptr as *const i32) } != 0 {
+            // the n-gram row while the GPU runs. The sequence is published whatever happens here (an error or a panic
+            // of the read included), so that ng_wait never waits for a host that is gone.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ngram.embed(token as i64)));
+            if let Ok(Ok(e)) = &r {
+                let dst = self.ng_row.slice::<u16>(0, H);
+                for (d, v) in dst.iter_mut().zip(e) {
+                    *d = f32_to_f16(*v);
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: ng_ctl is a mapped host page of 256 bytes (3 i32 words used), alive as long as the engine
+            unsafe { std::ptr::write_volatile((self.ng_ctl.ptr as *mut i32).add(1), self.ng_seq) };
+            match r {
+                Ok(r) => row = r.map(|_| ()),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        launched?;
         let s = &self.cuda.stream;
         self.ev.1.record(s)?;
         s.d2h(self.out_h.ptr, self.act.out.ptr, 8)?;
         s.sync()?;
+        row?;
+        // SAFETY: ng_ctl is a mapped host page of 256 bytes (3 i32 words used), alive as long as the engine
+        if unsafe { std::ptr::read_volatile((self.ng_ctl.ptr as *const i32).add(2)) } != 0 {
+            return Err(Error("n-gram row not published within 5 s (the device stopped waiting)".into()));
+        }
         let gpu_ms = self.ev.0.elapsed_ms(&self.ev.1)? as f64;
         self.prof_collect()?;
         self.pos += 1;
@@ -3194,6 +3918,27 @@ pub(crate) fn table_kv() -> bool {
     *T.get_or_init(|| std::env::var("MICRINF_TABLE_KV").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Dynamic shared memory of qmvt for `n` rows: with the pass's rotated rows (tr_prerot_pairs, rows 2..) only those.
+fn tr_smem_n(k: usize, n: usize) -> usize {
+    if n >= 2 {
+        4 * n * (k / 2 + k / 32)
+    } else {
+        tr_smem(k, n)
+    }
+}
+
+/// The kernels' 3INST table (trellis.cuh c_inst3, c_inst3_max).
+pub fn upload_inst3(cuda: &Cuda, t: &store::Inst3) -> Result<()> {
+    let flat: Vec<u8> = t.consts.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+    let (p, n) = cuda.global("c_inst3")?;
+    if n != flat.len() {
+        return Err(Error(format!("c_inst3: {n} bytes on the device, {} expected", flat.len())));
+    }
+    crate::cuda::copy_h2d(p, &flat)?;
+    let (p, _) = cuda.global("c_inst3_max")?;
+    crate::cuda::copy_h2d(p, &(t.max_code as i32).to_le_bytes())
+}
+
 /// Most rows of one INT8 GEMV launch in batched passes (MICRINF_QMV_ROWS: 16, 8 or 4; default 16).
 fn qmv_rows_max() -> usize {
     static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3226,6 +3971,20 @@ fn lm_rows_max() -> usize {
     })
 }
 
+fn tr_smem(k: usize, r: usize) -> usize {
+    4 * (k + 256) + 4 * r * (k / 2 + k / 32)
+}
+/// Row chunks of the trellis kernels (R = 8, 4, 3, 2, 1 rows per launch, at most `max`).
+fn tr_chunks(n: usize, max: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut o = 0;
+    while o < n {
+        let c = [8, 4, 3, 2, 1].into_iter().find(|&c| c <= n - o && c <= max).unwrap();
+        v.push((o, c));
+        o += c;
+    }
+    v
+}
 /// Row chunks (offset, rows) of a pass of `n` rows for kernels instantiated for 1..=4, 8 and 16 rows (up to `max`).
 fn row_chunks(n: usize, max: usize) -> Vec<(usize, usize)> {
     let mut v = Vec::new();
@@ -3282,13 +4041,20 @@ impl Snapshot {
 
 /// Every tensor of the dense file except the embedding table (read per token) and vocab_map, grouped so that the
 /// fused projections (qkv + z, b + a, k + v, shared gate + up) are contiguous (as micrinf-engine's weights.rs).
-pub(crate) fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Vec<String>> {
+///
+/// A model with both heads (`lm_head` of vocabulary A, `lm_head_full`) loads the selected one only (`lm_full`).
+pub(crate) fn dense_groups(st: &SafeTensors, layers: usize, lm_full: bool) -> Vec<Vec<String>> {
+    // trellis-coded tensors: one FP16 "<base>.weight" entry each (its coded parts are not loaded)
+    let c8t = crate::c8::Table::of(st).unwrap_or_default();
+    let has = |n: &str| st.tensors.contains_key(n) || n.strip_suffix(".weight").is_some_and(|b| c8t.is_c8(b));
     let mut used = std::collections::HashSet::new();
     let mut groups = Vec::new();
     let mut fuse = |parts: &[String], suffixes: &[&str], groups: &mut Vec<Vec<String>>| {
-        for suf in suffixes {
+        // coded parts: their weight only
+        let coded = parts.iter().all(|p| c8t.is_c8(p));
+        for suf in suffixes.iter().filter(|s| !coded || **s == "weight") {
             let names: Vec<String> = parts.iter().map(|p| format!("{p}.{suf}")).collect();
-            if names.iter().all(|n| st.tensors.contains_key(n)) {
+            if names.iter().all(|n| has(n)) {
                 for n in &names {
                     used.insert(n.clone());
                 }
@@ -3304,13 +4070,24 @@ pub(crate) fn dense_groups(st: &SafeTensors, layers: usize) -> Vec<Vec<String>> 
         fuse(&[format!("{p}self_attn.k_proj"), format!("{p}self_attn.v_proj")], &["weight"], &mut groups);
         fuse(&[format!("{p}mlp.shared_expert.gate_proj"), format!("{p}mlp.shared_expert.up_proj")], &q, &mut groups);
     }
-    let mut rest: Vec<&String> = st.tensors.keys().collect();
+    let mut rest: Vec<String> = st
+        .tensors
+        .keys()
+        .filter(|n| !c8t.is_part(n))
+        .cloned()
+        .chain(c8t.dense_bases().into_iter().map(|b| format!("{b}.weight")))
+        .collect();
     rest.sort();
     for name in rest {
-        if used.contains(name) || name.starts_with("model.embed_tokens.") || name == "vocab_map" {
+        let other_head = if lm_full { "lm_head." } else { "lm_head_full." };
+        if used.contains(&name)
+            || name.starts_with("model.embed_tokens.")
+            || name == "vocab_map"
+            || name.starts_with(other_head)
+        {
             continue;
         }
-        groups.push(vec![name.clone()]);
+        groups.push(vec![name]);
     }
     groups
 }
@@ -3323,6 +4100,8 @@ pub(crate) fn prefill_buffer_bytes(rows: usize, cap: usize) -> usize {
 /// The embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live on a
 /// transient file system): the fp16 rows, or the INT8 rows with their scales and biases.
 static EMBED_RAM: std::sync::OnceLock<EmbedRam> = std::sync::OnceLock::new();
+/// The trellis-coded embedding rows on the SSD (fmt2_c8 v3 "storage": "ssd"), read per token.
+static EMBED_SSD: std::sync::OnceLock<crate::c8::SsdRows> = std::sync::OnceLock::new();
 
 enum EmbedRam {
     F16(Vec<u16>),
@@ -3382,6 +4161,9 @@ fn lm4_source(st: &SafeTensors) -> Result<(u64, u64)> {
 fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()> {
     let n = out.len();
     let oob = || Error(format!("token {token} out of the embedding table"));
+    if let Some(r) = EMBED_SSD.get() {
+        return r.row(token, out);
+    }
     match EMBED_RAM.get() {
         Some(EmbedRam::F16(v)) => {
             out.copy_from_slice(v.get(token * n..(token + 1) * n).ok_or_else(oob)?);

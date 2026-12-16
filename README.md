@@ -70,7 +70,7 @@
 
 **Tiered VRAM and RAM offload.** The CUDA engine keeps dense weights and the KV cache in VRAM and gives frequently routed experts priority in the GPU cache. System RAM backs the expert store. On a cache miss, the engine weighs GPU transfer against CPU execution. If the store cannot fit in RAM, the least-used experts are read from SSD on demand. [CUDA offload implementation](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
 
-**You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 43 GB of disk
+**You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 37–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB)
 
 - **Docker server (recommended)** — only the server runs in a container (an image of about 1 GB; needs the NVIDIA Container Toolkit). The host's `micrinf` starts and stops it, with the same model folder as the local install.
   ```sh

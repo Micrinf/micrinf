@@ -273,7 +273,8 @@ impl Engine {
     /// The fp16 copy of the 4-bit lm_head for GEMM passes of `lm16_from` rows or more (when the memory holds it).
     fn batch_lm16(&mut self) -> Result<()> {
         let b = self.batch.as_mut().unwrap();
-        if b.lm16_from <= BM && b.gemm_from <= BM && self.pf.is_some() {
+        // (stage 1 trellis-coded: its FP16 rows serve every pass, enc_lm_w)
+        if b.lm16_from <= BM && b.gemm_from <= BM && self.pf.is_some() && self.lm1h.is_none() {
             let n = self.vocab_a * H;
             let (free, _) = self.cuda.mem_info()?;
             if free > n * 2 + (2 << 30) {
