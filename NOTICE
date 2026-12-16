@@ -25,7 +25,7 @@ MLX copyright and license notice below):
                                                      q4_gemv and its threadgroup reduction), rms_single_row
   crates/engine/metal/kernels/qmv.metal            affine quantized matrix-vector product (quantized.h qmv_fast)
   crates/engine/metal/kernels/gemv.metal           fp16 GEMV (gemv.h GEMVKernel), dot product order
-  crates/engine/metal/kernels/attn.metal           one-query attention (sdpa_vector.h), Hadamard transform, RoPE
+  crates/engine/metal/kernels/attn.metal           Hadamard transform (hadamard.h), RoPE (rope.metal)
   crates/engine/metal/kernels/norm.metal           RMSNorm (rms_norm.metal), RoPE (rope.metal)
   crates/engine/metal/kernels/misc.metal           affine quantize / dequantize (quantized.h), argmax order
   crates/engine/metal/kernels/prefill_header.metal      NAX quantized matmul loop (quantized_nax.h
@@ -43,8 +43,8 @@ MLX copyright and license notice below):
   crates/engine/metal/kernels/verify.metal              multi-row qmv_fast / gemv for the speculative verify pass
   crates/engine/metal/kernels/longctx_header.metal      Sigmoid functor, simdgroup MMA fragment layout (steel mma.h)
   crates/engine/metal/kernels/tree.metal                tree variants of the decode kernels: RoPE (rope.metal),
-                                                     argpartition order (arg_reduce), Gated DeltaNet step
-                                                     (gated_delta_update semantics, utils.h log1p)
+                                                     Gated DeltaNet step (gated_delta_update semantics,
+                                                     utils.h log1p)
 
 The trellis expert kernels (kernels/trellis.metal), the trellis dense kernels (kernels/c8.metal), the DFlash2 draft
 kernels (kernels/dflash.metal), the long-context kernels (kernels/longctx_prefill.metal) and the SSD-tiered KV kernels

@@ -210,7 +210,7 @@ constant constexpr float DF_EPS = 1e-6f;
 // ===== kDfCtxKv
   // Context K / V of R rows into the draft's ring: kv [R][2 NKV D] (k_proj | v_proj of the projected target features),
   // k: RMSNorm (kn BF16 [D]) + neox RoPE (rope[r][D / 2][cos, sin]); row r goes to ring slot slot[r]:
-  // kc / vc [slots][NKV][D] float. Grid (D 2 NKV, R, 1), threadgroup (D, 1, 1), D = 128.
+  // kc / vc [slots][NKV][D] fp16. Grid (D 2 NKV, R, 1), threadgroup (D, 1, 1), D = 128.
   threadgroup float nv[D];
   threadgroup float part[D / 32];
   uint h = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y, i = thread_position_in_threadgroup.x;
@@ -218,7 +218,7 @@ constant constexpr float DF_EPS = 1e-6f;
   float v = kv[size_t(r) * 2 * NKV * D + h * D + i];
   size_t dst = (size_t(slot[r]) * NKV + (h % NKV)) * D + i;
   if (h >= NKV) {
-    vc[dst] = v;
+    vc[dst] = half(v);
     return;
   }
   float ss = simd_sum(v * v);
@@ -232,62 +232,152 @@ constant constexpr float DF_EPS = 1e-6f;
   const device float* rt = rope + size_t(r) * D;
   uint f = i % (D / 2);
   float co = rt[2 * f], si = rt[2 * f + 1];
-  kc[dst] = i < D / 2 ? n * co - nv[i + D / 2] * si : n * co + nv[i - D / 2] * si;
-// ===== kDfAttn
-  // Block attention of query row t = threadgroup y, head h = threadgroup x (GQA: kv head h / (NH / NKV)), D = 128:
-  // keys = the context positions in (p0 + t - WIN, p0) (sliding window of WIN tokens including the query) whose ring
-  // slot holds them (tag == position), then the block rows 0..t (causal); softmax(q k / sqrt(D)) v in float.
-  // q [T][NH][D], kc / vc ring [WIN][NKV][D], tags int [WIN], kb / vb [T][NKV][D], prm int [p0]; o [T][NH D].
-  // Grid (128 NH, T, 1), threadgroup (128, 1, 1): 4 simdgroups over the keys (online softmax), merged at the end.
-  threadgroup float ms[4], ls[4];
-  threadgroup float4 accs[4][32];
-  uint h = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  uint kh = h / (NH / NKV);
-  const int p0 = prm[0];
-  const int pt = p0 + int(t);
-  const float scale = 1.0f / metal::sqrt(float(D));
-  float4 qv = *((const device float4*)(q + (size_t(t) * NH + h) * D) + lane) * scale;
-  float m = -INFINITY, l = 0.0f;
-  float4 acc = float4(0.0f);
-  // context positions lo .. p0 - 1 (slot pos % WIN, used when its tag is that position), then the block rows
-  const int lo = max(0, pt - WIN + 1);
-  const uint nctx = uint(max(0, p0 - lo));
-  for (uint j = sg; j < nctx + t + 1; j += 4) {
-    float4 kv4, vv4;
-    if (j < nctx) {
-      const int pos = lo + int(j);
-      const uint sl = uint(pos % WIN);
-      if (tags[sl] != pos) continue;
-      kv4 = *((const device float4*)(kc + (size_t(sl) * NKV + kh) * D) + lane);
-      vv4 = *((const device float4*)(vc + (size_t(sl) * NKV + kh) * D) + lane);
-    } else {
-      uint b = j - nctx;
-      kv4 = *((const device float4*)(kb + (size_t(b) * NKV + kh) * D) + lane);
-      vv4 = *((const device float4*)(vb + (size_t(b) * NKV + kh) * D) + lane);
-    }
-    float s = simd_sum(dot(qv, kv4));
-    float mn = metal::max(m, s);
-    float a = metal::exp(m - mn), e = metal::exp(s - mn);
-    l = l * a + e;
-    acc = acc * a + e * vv4;
-    m = mn;
+  kc[dst] = half(i < D / 2 ? n * co - nv[i + D / 2] * si : n * co + nv[i - D / 2] * si);
+// ===== kDfCtxAttn
+  // The context part of the block attention for 4 query rows x the 8 heads of a KV head at once, on the matrix units:
+  // threadgroup (a, kh, b) adds up the ring slots of the steps a, a + SEG, .. (128 slots a step) for the rows t = 4 b + j.
+  // Row t sees the slots whose position (tag) is in (p0 + t - WIN, p0). Per step every simdgroup scores 32 slots, the
+  // weights follow under the common maximum, then every simdgroup adds 32 channels of all 128 values. The keys and
+  // values are read from the ring in place, whatever their order.
+  // q [T][NH][D], kc / vc ring [WIN][NKV][D] fp16, tags int [WIN], prm int [p0], nr [T]; part[b][kh][a] = per query row
+  // (t, h) maximum, sum of weights, weighted values (32 + 32 + 32 D f32), for kDfAttn.
+  // Grid (128 SEG, NKV, ceil(T / 4)), threadgroup (128, 1, 1).
+  using E2 = metal::dextents<int32_t, 2>;
+  using S2 = metal::array<int32_t, 2>;
+  using TH = metal::tensor<device half, E2, metal::tensor_inline>;
+  using TT = metal::tensor<threadgroup half, E2, metal::tensor_inline>;
+  static_assert(D == 128 && NH / NKV == 8 && WIN % 128 == 0, "32 rows, 4 simdgroups x 32 slots / channels");
+  const int sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup, T = nr[0], p0 = prm[0];
+  const int a = threadgroup_position_in_grid.x, kh = threadgroup_position_in_grid.y, b = threadgroup_position_in_grid.z;
+  // element i of a 32 x 32 result: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >> 3) & 1) + fc + (i & 3)
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  threadgroup half Q[32 * D];
+  threadgroup half P[4][32 * 32];
+  threadgroup float tops[4][32];
+  for (int i = sg * 32 + l; i < 32 * D / 4; i += 128) {
+    const int r = i / (D / 4), t = 4 * b + r / 8;
+    ((threadgroup half4*)Q)[i] =
+        t < T ? half4(((const device float4*)(q + ((size_t(t) * NH) + kh * 8 + r % 8) * D))[i % (D / 4)]) : half4(0);
   }
-  if (lane == 0) { ms[sg] = m; ls[sg] = l; }
-  accs[sg][lane] = acc;
+  constexpr auto ds = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto dv = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<ds, metal::execution_simdgroup> os;
+  mpp::tensor_ops::matmul2d<dv, metal::execution_simdgroup> ov;
+  TT q_(Q, E2(D, 32), S2{1, D});
+  using PS = decltype(TT(P[0], E2(32, 32), S2{1, 32}).template slice<32, 32>(0, 0));
+  using VS = decltype(TH((device half*)vc, E2(D, 32), S2{1, NKV * D}).template slice<32, 32>(0, 0));
+  auto o = ov.template get_destination_cooperative_tensor<PS, VS, float>();
+  for (ushort i = 0; i < 32; i++) o[i] = 0.0f;
+  const float scale2 = 1.44269504089f / metal::sqrt(float(D));
+  constexpr float LOW = -3e38f;
+  float top[4] = {LOW, LOW, LOW, LOW}, sum[4] = {0, 0, 0, 0};
+  for (int s0 = a * 128; s0 < WIN; s0 += SEG * 128) {
+    bool any = false;
+    for (int i = 0; i < 4; i++) {
+      const int pos = tags[s0 + l * 4 + i];
+      any = any || (pos >= 0 && pos < p0 && pos > p0 + 4 * b - WIN);
+    }
+    if (!simd_any(any)) continue;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int k0 = s0 + sg * 32;
+    TH k_((device half*)kc + (size_t(k0) * NKV + kh) * D, E2(D, 32), S2{1, NKV * D});
+    using QS = decltype(q_.template slice<64, 32>(0, 0));
+    using KS = decltype(k_.template slice<64, 32>(0, 0));
+    auto s = os.template get_destination_cooperative_tensor<QS, KS, float>();
+    for (ushort i = 0; i < 32; i++) s[i] = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int g = 0; g < 2; g++) {
+      auto x = q_.template slice<64, 32>(g * 64, 0);
+      auto y = k_.template slice<64, 32>(g * 64, 0);
+      os.run(x, y, s);
+    }
+    float m[4] = {LOW, LOW, LOW, LOW};
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 32; i++) {
+      const int r = 2 * (i >> 4) + ((i >> 2) & 1), t = 4 * b + ((r * 8 + fr) >> 3);
+      const int pos = tags[k0 + 16 * ((i >> 3) & 1) + fc + (i & 3)];
+      s[i] = pos >= 0 && pos < p0 && pos > p0 + t - WIN ? s[i] * scale2 : LOW;
+      m[r] = max(m[r], s[i]);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; r++) {
+      m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(1)));
+      m[r] = max(m[r], simd_shuffle_xor(m[r], ushort(8)));
+      if ((l & 9) == 0) tops[sg][r * 8 + fr] = m[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 4; r++) {
+      const int at = r * 8 + fr;
+      const float w = max(top[r], max(max(tops[0][at], tops[1][at]), max(tops[2][at], tops[3][at])));
+      const float f = fast::exp2(top[r] - w);
+      top[r] = w;
+      sum[r] *= f;
+      for (int i = r * 8 - (r & 1) * 4; i < r * 8 - (r & 1) * 4 + 16; i += 8)
+        for (int j = 0; j < 4; j++) o[i + j] *= f;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 32; i++) {
+      const int r = 2 * (i >> 4) + ((i >> 2) & 1);
+      const float e = s[i] > LOW ? fast::exp2(s[i] - top[r]) : 0.0f;
+      sum[r] += e;
+      P[sg][(r * 8 + fr) * 32 + 16 * ((i >> 3) & 1) + fc + (i & 3)] = half(e);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int g = 0; g < 4; g++) {
+      TT p_(P[g], E2(32, 32), S2{1, 32});
+      TH v_((device half*)vc + (size_t(s0 + g * 32) * NKV + kh) * D, E2(D, 32), S2{1, NKV * D});
+      auto x = p_.template slice<32, 32>(0, 0);
+      auto y = v_.template slice<32, 32>(sg * 32, 0);
+      ov.run(x, y, o);
+    }
+  }
+  device float* out = part + ((size_t(b) * NKV + kh) * SEG + a) * 32 * (D + 2);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0) {
-    float mm = metal::max(metal::max(ms[0], ms[1]), metal::max(ms[2], ms[3]));
-    float den = 0.0f;
-    float4 num = float4(0.0f);
-    for (uint s = 0; s < 4; s++) {
-      if (ms[s] == -INFINITY) continue;
-      float a = metal::exp(ms[s] - mm);
-      den += ls[s] * a;
-      num += accs[s][lane] * a;
-    }
-    *((device float4*)(o + size_t(t) * NH * D + h * D) + lane) = num / den;
+  for (int r = 0; r < 4; r++) {
+    float w = sum[r];
+    w += simd_shuffle_xor(w, ushort(1));
+    w += simd_shuffle_xor(w, ushort(8));
+    if ((l & 9) == 0) tops[sg][r * 8 + fr] = w;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && (l & 9) == 0)
+    for (int r = 0; r < 4; r++) {
+      const int at = r * 8 + fr;
+      out[at] = top[r] * 0.69314718056f;
+      out[32 + at] = tops[0][at] + tops[1][at] + tops[2][at] + tops[3][at];
+    }
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++)
+    out[64 + (16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) * D + sg * 32 + 16 * ((i >> 3) & 1) + fc + (i & 3)] = o[i];
+// ===== kDfAttn
+  // Block attention of query row t = threadgroup y, head h = threadgroup x (GQA: kv head h / (NH / NKV)), D = 128: the
+  // block rows 0..t (causal) as keys, then the SEG context parts of kDfCtxAttn; softmax(q k / sqrt(D)) v in float.
+  // q [T][NH][D], kb / vb [T][NKV][D]; o [T][NH D]. Grid (32 NH, T, 1), threadgroup (32, 1, 1).
+  const uint h = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
+  const uint kh = h / (NH / NKV);
+  const float4 qv = ((const device float4*)(q + (size_t(t) * NH + h) * D))[lane] * (1.0f / metal::sqrt(float(D)));
+  float m = -INFINITY, w = 0.0f;
+  float4 acc = 0.0f;
+  auto add = [&](float s, float n, float4 v) {
+    const float mn = metal::max(m, s), x = metal::exp(m - mn), e = metal::exp(s - mn);
+    w = w * x + e * n;
+    acc = acc * x + e * v;
+    m = mn;
+  };
+  for (uint b = 0; b <= t; b++) {
+    const size_t at = (size_t(b) * NKV + kh) * D;
+    add(simd_sum(dot(qv, ((const device float4*)(kb + at))[lane])), 1.0f, ((const device float4*)(vb + at))[lane]);
+  }
+  const uint r = (t % 4) * 8 + h % 8;
+  for (uint a = 0; a < SEG; a++) {
+    const device float* p = part + ((size_t(t / 4) * NKV + kh) * SEG + a) * 32 * (D + 2);
+    if (p[32 + r] > 0.0f) add(p[r], p[32 + r], ((const device float4*)(p + 64 + r * D))[lane]);
+  }
+  ((device float4*)(o + (size_t(t) * NH + h) * D))[lane] = acc / w;
 // ===== kDfSwiglu
   // act[t, i] = silu(gu[t, i]) * gu[t, I + i] (gate | up fused). Grid (I, T, 1).
   uint i = thread_position_in_grid.x, t = thread_position_in_grid.y;

@@ -262,23 +262,16 @@ impl Engine {
         if rows.iter().any(|x| x.2) {
             for &(r, base, _, slot) in rows.iter().filter(|x| x.2) {
                 let [_, _, _, kg, pt] = self.kv_at(li, base, slot);
-                let args = [at(&v.iq, r * 512 * 2), kg, self.vprm(r), self.fc(3), pt, at(&v.sc, r * scs)];
-                self.d(
-                    enc,
-                    "kIdxScore",
-                    &super::t_idx_score(),
-                    &args,
-                    [(cap / 4).div_ceil(8) * 256, 1, 1],
-                    [256, 1, 1],
-                )?;
+                let (iq, sc) = (at(&v.iq, r * 512 * 2), at(&v.sc, r * scs));
+                self.idx_scores(enc, cap, 1, iq, [kg, pt], None, (self.vprm(r), PRM_STRIDE / 4), sc)?;
             }
             enc.barrier();
             for &(r, base, _, slot) in rows.iter().filter(|x| x.2) {
                 let [_, _, _, _, pt] = self.kv_at(li, base, slot);
                 self.d(
                     enc,
-                    "kIdxTopk",
-                    &super::t_topk(),
+                    "kIdxSel",
+                    &super::t_idx_sel(false),
                     &[at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)],
                     [1024, 1, 1],
                     [1024, 1, 1],
@@ -286,23 +279,24 @@ impl Engine {
             }
             enc.barrier();
         }
-        for &(r, base, sparse, slot) in &rows {
-            let [kc, vc, _, _, pt] = self.kv_at(li, base, slot);
-            let tsd = super::t_sdpa(cap, sparse, self.kv);
-            let args = [
-                at(&v.q, r * 4096 * 2),
-                kc,
-                vc,
-                at(&v.qg, r * 8192 * 2),
-                at(&v.toks, r * tks),
-                self.vprm(r),
-                self.fc(1),
-                pt,
-                at(&v.og, r * 4096 * 2),
-            ];
-            self.d(enc, "kSdpa", &tsd, &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
-        }
-        enc.barrier();
+        let rows: Vec<AttnRow> = rows
+            .iter()
+            .map(|&(r, base, sparse, slot)| {
+                let [kc, vc, _, _, pt] = self.kv_at(li, base, slot);
+                AttnRow {
+                    q: at(&v.q, r * 4096 * 2),
+                    kv: [kc, vc],
+                    pt,
+                    sparse,
+                    toks: at(&v.toks, r * tks),
+                    prm: self.vprm(r),
+                    qg: at(&v.qg, r * 8192 * 2),
+                    part: at(&v.part, r * ATTN_PART_BYTES),
+                    og: at(&v.og, r * 4096 * 2),
+                }
+            })
+            .collect();
+        self.attn_rows(enc, &rows)?;
         self.vinject(enc, &w.o, Arg::from(&v.og), s)?;
         enc.barrier();
         Ok(())

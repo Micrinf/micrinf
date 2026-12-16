@@ -138,7 +138,7 @@ fn others() -> Vec<Instance> {
             ],
             &[],
         ),
-        spec("kSdpa").instance(
+        spec("kAttnKeys").instance(
             &[
                 ("NH", i(16)),
                 ("NKV", i(2)),
@@ -147,10 +147,11 @@ fn others() -> Vec<Instance> {
                 ("SPARSE", b(false)),
                 ("KQ", i(0)),
                 ("LP", i(4)),
+                ("SEG", i(5)),
             ],
             &[],
         ),
-        spec("kSdpa").instance(
+        spec("kAttnKeys").instance(
             &[
                 ("NH", i(16)),
                 ("NKV", i(2)),
@@ -159,6 +160,7 @@ fn others() -> Vec<Instance> {
                 ("SPARSE", b(true)),
                 ("KQ", i(64)),
                 ("LP", i(8)),
+                ("SEG", i(5)),
             ],
             &[],
         ),
@@ -178,8 +180,13 @@ fn others() -> Vec<Instance> {
         spec("kXCanB").instance(&[], &[]),
         spec("kIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64)), ("LP", i(4))], &[]),
         spec("kIdxQ").instance(&[("ID", i(128)), ("RD", i(64))], &[]),
-        spec("kIdxScore").instance(&[("ID", i(128)), ("IH", i(4)), ("LP", i(6))], &[]),
-        spec("kIdxTopk").instance(&[("KG", i(512)), ("LP", i(4))], &[]),
+        spec("kIdxScores").instance(
+            &[("ID", i(128)), ("KG", i(512)), ("PS", i(64)), ("SS", i(2048)), ("LP", i(6)), ("TREE", b(true))],
+            &[],
+        ),
+        spec("kAttnJoin").instance(&[("D", i(256)), ("SEG", i(5))], &[]),
+        spec("kIdxSel").instance(&[("KG", i(512)), ("LP", i(4)), ("TREE", b(false))], &[]),
+        spec("kIdxSel").instance(&[("KG", i(512)), ("LP", i(4)), ("TREE", b(true))], &[]),
         spec("kEmbed").instance(&[("H", i(2048)), ("NS", i(4))], &[]),
         spec("kMoeCombine").instance(&[("H", i(2048)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]),
         spec("kSwiglu").instance(&[("I", i(512))], &[]),
@@ -193,14 +200,12 @@ fn others() -> Vec<Instance> {
         spec("kDeq8").instance(&[("FMA", b(false))], &[]),
         spec("kQuant4").instance(&[], &[]),
         spec("kPageMap").instance(&[("P", i(64)), ("SR", i(256))], &[]),
-        spec("kIdxScoreRes").instance(&[("ID", i(128)), ("IH", i(4)), ("P", i(16))], &[]),
+        spec("kIdxMask").instance(&[("P", i(16))], &[]),
         // trellis dense tensors (src/c8.rs, kernels/c8.metal)
         spec("kC8Mv")
             .instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("XF", 0), ("RP", 4), ("CK", 8), ("FA", 1)]), &[]),
         spec("kC8MvInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("RP", 2), ("CK", 8), ("FA", 1)]), &[]),
-        spec("kC8HyperDown").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("CK", 8), ("FA", 1)]), &[]),
-        spec("kC8HyperZ").instance(&[], &[]),
-        spec("kC8HyperDownZ").instance(&ia(&[("K", 8192), ("N", 256), ("RP", 1), ("CK", 8), ("FA", 1)]), &[]),
+        spec("kC8HyperX").instance(&[], &[]),
         spec("kC8HyperUp").instance(
             &[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true)), ("RP", i(1)), ("CK", i(8)), ("FA", i(1))],
             &[],

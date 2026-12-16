@@ -3,10 +3,12 @@
 //!
 //! * writers (kAttnPrep, kPfAttnPrep, kMtpAttnPrep, kMtpKvPrep): the INT8 rows equal the CPU quantization of the rows
 //!   the fp16 kernel writes (exact), every other output is unchanged;
-//! * readers (kSdpa dense / sparse, kPfAttn, kLcPfGatherAttn, kMtpSdpa): the INT8 kernel on a quantized cache equals
-//!   the fp16 kernel on the dequantized cache bit for bit; kSdpa also against a float CPU attention (tolerance).
+//! * readers (kAttnKeys dense / sparse, kPfAttn, kLcPfGatherAttn, kMtpSdpa): the INT8 kernel on a quantized cache equals
+//!   the fp16 kernel on the dequantized cache bit for bit; kAttnKeys also against a float CPU attention (tolerance).
 //!
 //! Run:  cargo test --release --test kv_cache -- --nocapture
+#[path = "common/attn.rs"]
+mod attn;
 mod common;
 
 use micrinf_engine_metal::{
@@ -372,29 +374,12 @@ fn readers_match_fp16_on_dequantized_cache() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     let mut bad = 0;
     for kq in GROUPS {
-        // ---- decode kSdpa, dense and sparse (also the verify pass)
+        // ---- decode kAttnKeys, dense and sparse (also the verify pass)
         let cap = 512;
         let (k8, k16) = random_cache(&mut rng, cap, kq);
         let (v8, v16) = random_cache(&mut rng, cap, kq);
         let (bk8, bk16, bv8, bv16) = (buf(&gpu, &k8), buf(&gpu, &k16), buf(&gpu, &v8), buf(&gpu, &v16));
-        let ts = |sparse: bool, kq: usize| {
-            vec![
-                ("NH", i(NH)),
-                ("NKV", i(NKV)),
-                ("D", i(HD)),
-                ("CAP", i(cap)),
-                ("SPARSE", b(sparse)),
-                ("KQ", i(kq)),
-                ("LP", i(0)),
-            ]
-        };
-        let insts = [
-            spec("kSdpa").instance(&ts(false, 0), &[]),
-            spec("kSdpa").instance(&ts(false, kq), &[]),
-            spec("kSdpa").instance(&ts(true, 0), &[]),
-            spec("kSdpa").instance(&ts(true, kq), &[]),
-        ];
-        let p = specs::build(&gpu, &insts).unwrap();
+        let p = [(false, 0), (false, kq), (true, 0), (true, kq)].map(|(s, q)| attn::Attn::new(&gpu, cap, s, q, 0));
         let scale = 1.0 / 16.0;
         let sc = buf(&gpu, &[scale]);
         for (sparse, n) in [(false, 300usize), (true, 137)] {
@@ -408,23 +393,14 @@ fn readers_match_fp16_on_dequantized_cache() {
             let (o0, o1) = (gpu.buffer(NH * HD * 2).unwrap(), gpu.buffer(NH * HD * 2).unwrap());
             let j = 2 * sparse as usize;
             gpu.run(|e| {
-                e.dispatch(
-                    &p[j],
-                    &[a(&q), a(&bk16), a(&bv16), a(&qg), a(&tok), a(&prm), a(&sc), a(&ptab), a(&o0)],
-                    [NH * 1024, 1, 1],
-                    [1024, 1, 1],
-                )?;
-                e.dispatch(
-                    &p[j + 1],
-                    &[a(&q), a(&bk8), a(&bv8), a(&qg), a(&tok), a(&prm), a(&sc), a(&ptab), a(&o1)],
-                    [NH * 1024, 1, 1],
-                    [1024, 1, 1],
-                )
+                let keys = |k, v| [a(&q), a(k), a(v), a(&tok), a(&prm), a(&sc), a(&ptab)];
+                p[j].run(e, keys(&bk16, &bv16), a(&qg), a(&o0))?;
+                p[j + 1].run(e, keys(&bk8, &bv8), a(&qg), a(&o1))
             })
             .unwrap();
             let got = o1.to_vec::<u16>();
             bad += same(
-                &format!("kSdpa {} N {n} KQ {kq}", if sparse { "sparse" } else { "dense" }),
+                &format!("kAttnKeys {} N {n} KQ {kq}", if sparse { "sparse" } else { "dense" }),
                 &o0.to_vec::<u16>(),
                 &got,
             );
@@ -447,7 +423,7 @@ fn readers_match_fp16_on_dequantized_cache() {
                 }
             }
             println!("    vs float CPU attention: max rel err {err:.2e}");
-            assert!(err < 2e-2, "kSdpa vs CPU");
+            assert!(err < 2e-2, "kAttnKeys vs CPU");
         }
 
         // ---- prefill kPfAttn (causal NAX, partial blocks at both ends)

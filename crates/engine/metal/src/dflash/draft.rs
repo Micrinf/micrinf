@@ -63,7 +63,7 @@ struct LayerW {
 /// with the position as its tag (-1: empty). A slot is used by attention only if its tag is inside the query's
 /// window and before the block, so missing or stale rows are skipped, never misread.
 struct Ring {
-    /// [layers][window][NKV][HD] float
+    /// [layers][window][NKV][HD] fp16
     kc: Buffer,
     vc: Buffer,
     /// int [window]
@@ -113,11 +113,8 @@ pub struct DraftModel {
     hproj: QMat,
     books: Codebooks,
     rings: Vec<Ring>,
-    /// each sequence's last proposed block (drafts in order), kept between engine units: a drafter is rebuilt
-    /// for every decode unit, the block of the previous unit's proposal is drafted in the next one
-    blocks: Vec<Vec<u32>>,
-    /// the lattice of each sequence's last proposal (candidates and selector projections of its positions; tree
-    /// drafts, crate::dflash::tree), forgotten with the block
+    /// the lattice of each sequence's last proposal (candidates and selector projections of its positions), kept
+    /// between engine units: a drafter is rebuilt for every decode unit, the proposal of one is drafted from in the next
     lats: Vec<Option<Lattice>>,
     /// rows per append pass
     app: usize,
@@ -133,6 +130,8 @@ pub struct DraftModel {
     kb: Buffer,
     vb: Buffer,
     o: Buffer,
+    /// the context parts of the block attention (kDfCtxAttn)
+    part: Buffer,
     att: Buffer,
     gu: Buffer,
     act: Buffer,
@@ -155,7 +154,7 @@ pub struct DraftModel {
 
 /// A proposal's candidates: per drafted position its top candidates (`cands[i]`: position p0 + 1 + i) and the
 /// selector projection rows ([positions][RANK]), after the anchor token.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Lattice {
     pub anchor: u32,
     pub cands: Vec<Candidates>,
@@ -377,7 +376,8 @@ impl DraftModel {
             sp("kDfRms").instance(&[("H", i(H)), ("XS", i(H)), ("YS", i(H))]),
             sp("kDfQkRope").instance(&[("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD))]),
             sp("kDfCtxKv").instance(&[("NKV", i(NKV)), ("D", i(HD))]),
-            sp("kDfAttn").instance(&[("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("WIN", i(w))]),
+            sp("kDfCtxAttn").instance(&t_ctx_attn(w)),
+            sp("kDfAttn").instance(&t_attn()),
             sp("kDfSwiglu").instance(&[("I", i(inter))]),
             sp("kDfHalf").instance(&[]),
         ];
@@ -427,8 +427,8 @@ impl DraftModel {
         let mut rings = Vec::with_capacity(seqs);
         for _ in 0..seqs.max(1) {
             let mut r = Ring {
-                kc: f32b(cfg.layers * w * NKV * HD)?,
-                vc: f32b(cfg.layers * w * NKV * HD)?,
+                kc: gpu.buffer(cfg.layers * w * NKV * HD * 2)?,
+                vc: gpu.buffer(cfg.layers * w * NKV * HD * 2)?,
                 tags: f32b(w)?,
                 next: 0,
             };
@@ -448,7 +448,6 @@ impl DraftModel {
             hproj,
             books,
             prof: Prof::default(),
-            blocks: vec![Vec::new(); rings.len()],
             lats: vec![None; rings.len()],
             rings,
             app,
@@ -462,6 +461,7 @@ impl DraftModel {
             kb: f32b(tb * NKV * HD)?,
             vb: f32b(tb * NKV * HD)?,
             o: f32b(tb * NH * HD)?,
+            part: f32b(tb.div_ceil(4) * NKV * ATTN_PARTS * 32 * (HD + 2))?,
             att: f32b(tb * H)?,
             gu: f32b(tb * 2 * inter)?,
             act: f32b(tb * inter)?,
@@ -563,23 +563,13 @@ impl DraftModel {
         if let Some(r) = self.rings.get_mut(slot) {
             r.clear();
         }
-        self.set_block(slot, Vec::new());
+        self.forget(slot);
     }
 
-    /// Sequence `slot`'s last proposed block (empty: none).
-    pub fn block(&self, slot: usize) -> &[u32] {
-        self.blocks.get(slot).map_or(&[], |b| b.as_slice())
-    }
-
-    /// Records (or, with an empty block, forgets) sequence `slot`'s proposed block.
-    pub fn set_block(&mut self, slot: usize, block: Vec<u32>) {
-        if block.is_empty() {
-            if let Some(l) = self.lats.get_mut(slot) {
-                *l = None;
-            }
-        }
-        if let Some(b) = self.blocks.get_mut(slot) {
-            *b = block;
+    /// Forgets sequence `slot`'s last proposal.
+    pub fn forget(&mut self, slot: usize) {
+        if let Some(l) = self.lats.get_mut(slot) {
+            *l = None;
         }
     }
 
@@ -664,7 +654,7 @@ impl DraftModel {
         let ring = &self.rings[slot];
         self.linear(enc, &self.fc, x, Arg::from(&self.fco), n, true)?;
         self.rms(enc, Arg::from(&self.fco), self.hidden_norm, Arg::from(&self.hctx), n)?;
-        let lsz = w * NKV * HD * 4;
+        let lsz = w * NKV * HD * 2;
         for (l, lw) in self.layers.iter().enumerate() {
             // k_proj | v_proj: rows NH HD.. of the fused projection
             let kvw = lw.qkv.rows(NH * HD, 2 * NKV * HD);
@@ -712,7 +702,7 @@ impl DraftModel {
     fn enc_forward(&self, enc: &Encoder, slot: usize, tb: usize) -> Result<()> {
         let ring = &self.rings[slot];
         let w = self.cfg.window;
-        let lsz = w * NKV * HD * 4;
+        let lsz = w * NKV * HD * 2;
         let a = Arg::from;
         let conv = |enc: &Encoder, x: &Buffer, base: usize, side: usize, res: bool, y: &Buffer| -> Result<()> {
             let ta = [("H", i(H)), ("SIDE", i(side)), ("RES", ms::b(res))];
@@ -729,18 +719,19 @@ impl DraftModel {
             let args =
                 [a(&self.qkv), self.wa(lw.qn), self.wa(lw.kn), a(&self.rope_b), a(&self.q), a(&self.kb), a(&self.vb)];
             self.dispatch(enc, "kDfQkRope", &ta, &args, [HD * (NH + 2 * NKV), tb, 1], [HD, 1, 1])?;
-            let ta = [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("WIN", i(w))];
             let args = [
                 a(&self.q),
                 Arg { buf: &ring.kc, offset: l * lsz },
                 Arg { buf: &ring.vc, offset: l * lsz },
                 a(&ring.tags),
-                a(&self.kb),
-                a(&self.vb),
                 a(&self.prm),
-                a(&self.o),
+                self.nr(tb),
+                a(&self.part),
             ];
-            self.dispatch(enc, "kDfAttn", &ta, &args, [128 * NH, tb, 1], [128, 1, 1])?;
+            let grid = [128 * ATTN_PARTS, NKV, tb.div_ceil(4)];
+            self.dispatch(enc, "kDfCtxAttn", &t_ctx_attn(w), &args, grid, [128, 1, 1])?;
+            let args = [a(&self.q), a(&self.kb), a(&self.vb), a(&self.part), a(&self.o)];
+            self.dispatch(enc, "kDfAttn", &t_attn(), &args, [32 * NH, tb, 1], [32, 1, 1])?;
             self.linear(enc, &lw.o, a(&self.o), a(&self.att), tb, false)?;
             conv(enc, &self.att, lw.abase, 1, true, &self.x)?;
             // MLP sublayer
@@ -777,9 +768,8 @@ impl DraftModel {
     pub fn ring_row(&self, slot: usize, l: usize, s: usize) -> (Vec<f32>, Vec<f32>, i32) {
         let r = &self.rings[slot];
         let o = (l * self.cfg.window + s) * NKV * HD;
-        let kc = r.kc.to_vec::<f32>()[o..o + NKV * HD].to_vec();
-        let vc = r.vc.to_vec::<f32>()[o..o + NKV * HD].to_vec();
-        (kc, vc, r.tags.to_vec::<i32>()[s])
+        let row = |b: &Buffer| b.to_vec::<u16>()[o..o + NKV * HD].iter().map(|&h| crate::npy::f16_to_f32(h)).collect();
+        (row(&r.kc), row(&r.vc), r.tags.to_vec::<i32>()[s])
     }
 
     /// Candidates of the drafted positions 1.. of the last forward: the target lm_head (two-stage: 4-bit scores,
@@ -896,30 +886,16 @@ impl DraftModel {
         Ok(out)
     }
 
-    /// The selector's greedy walk from `anchor` over `cands` with the last forward's projections.
-    pub fn walk(&self, anchor: u32, cands: &[Candidates]) -> Result<Vec<u32>> {
-        self.books.walk(anchor, cands, &self.proj())
+    /// The first `k` drafts of sequence `slot`'s last proposal: the selector's greedy walk over its lattice.
+    pub fn drafts(&self, slot: usize, k: usize) -> Result<Vec<u32>> {
+        let l = self.lattice(slot).ok_or_else(|| Error("draft: no proposal".into()))?;
+        self.books.walk(l.anchor, &l.cands[..k.min(l.cands.len())], &l.proj)
     }
 
-    /// One proposal of sequence `slot`: `drafts` (1..block) drafts from the block [anchor, mask x drafts] at
-    /// positions p0.. (forward and the lm_head candidates in one GPU pass), then the selector walk.
-    #[allow(clippy::too_many_arguments)]
-    pub fn propose(
-        &mut self,
-        gpu: &Gpu,
-        slot: usize,
-        anchor: u32,
-        p0: usize,
-        drafts: usize,
-        emb: &dyn Embeddings,
-        head: &LmHead,
-        vmap: &[i32],
-    ) -> Result<Vec<u32>> {
-        self.propose_with(gpu, slot, None, anchor, p0, drafts, emb, head, vmap)
-    }
-
-    /// [`DraftModel::append`] of `f` at `pos0` and then [`DraftModel::propose`]; when the rows fit one append chunk
-    /// (the usual cycle) both go into one GPU pass (no round trip between them).
+    /// [`DraftModel::append`] of `f` at `pos0` and then one proposal of sequence `slot`: `drafts` (1..block) drafts from
+    /// the block [anchor, mask x drafts] at positions p0.. (forward and lm_head candidates); when the rows fit one
+    /// append chunk (the usual cycle) both go into one GPU pass (no round trip between them). Returns the first draft
+    /// only: a tree takes its own ways through the lattice, a chain asks for [`DraftModel::drafts`].
     #[allow(clippy::too_many_arguments)]
     pub fn append_propose(
         &mut self,
@@ -943,7 +919,8 @@ impl DraftModel {
                 self.clear(slot);
             }
             r?;
-            return self.propose_with(gpu, slot, None, anchor, p0, drafts, emb, head, vmap);
+            self.propose_with(gpu, slot, None, anchor, p0, drafts, emb, head, vmap)?;
+            return self.drafts(slot, 1);
         }
         let pending = (r0 < f.rows).then_some((f, pos0, r0));
         let r = self.propose_with(gpu, slot, pending, anchor, p0, drafts, emb, head, vmap);
@@ -951,7 +928,8 @@ impl DraftModel {
             // (the append went into the failed pass: the ring's next position counts rows that may be unwritten)
             self.clear(slot);
         }
-        r
+        r?;
+        self.drafts(slot, 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -966,7 +944,7 @@ impl DraftModel {
         emb: &dyn Embeddings,
         head: &LmHead,
         vmap: &[i32],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<()> {
         let n = drafts.clamp(1, self.cfg.block - 1) + 1;
         let mut ids = vec![self.cfg.mask_token; n];
         ids[0] = anchor;
@@ -986,7 +964,7 @@ impl DraftModel {
         let t1 = std::time::Instant::now();
         let cands = self.read_candidates(vmap)?;
         let t2 = std::time::Instant::now();
-        let w = self.walk(anchor, &cands);
+        self.books.expect(&cands);
         let proj = self.proj();
         if let Some(l) = self.lats.get_mut(slot) {
             *l = Some(Lattice { anchor, cands, proj });
@@ -994,7 +972,7 @@ impl DraftModel {
         self.prof.forward += (t1 - t0).as_secs_f64();
         self.prof.cands += (t2 - t1).as_secs_f64();
         self.prof.walk += t2.elapsed().as_secs_f64();
-        w
+        Ok(())
     }
 }
 
@@ -1032,6 +1010,17 @@ const DF_NAX: u32 = 3;
 
 fn t_lin_n(k: usize, n: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
     vec![("K", i(k)), ("N", i(n)), ("OT", t(Dtype::F16))]
+}
+
+/// Parts of the ring in the block attention (kDfCtxAttn, one threadgroup each per KV head and 4 query rows)
+const ATTN_PARTS: usize = 8;
+
+fn t_ctx_attn(win: usize) -> [(&'static str, crate::mlx_kernel::TArg); 5] {
+    [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("WIN", i(win)), ("SEG", i(ATTN_PARTS))]
+}
+
+fn t_attn() -> [(&'static str, crate::mlx_kernel::TArg); 4] {
+    [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("SEG", i(ATTN_PARTS))]
 }
 
 fn lm4n_targs(v: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {

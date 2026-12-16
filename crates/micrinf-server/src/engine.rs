@@ -107,7 +107,7 @@ pub struct PersistConfig {
     pub max_bytes: u64,
     pub min_tokens: usize,
     pub min_free: u64,
-    /// the model's identity ([`model_key`]; empty: not checked)
+    /// the model's identity ([`model_key`]; empty: not checked), with the backend's setting once it runs
     pub model: String,
 }
 
@@ -1254,9 +1254,10 @@ impl Sched {
         let mut loaded = 0;
         for (i, en) in entries.iter().take(self.n()).enumerate() {
             let (Some(file), Some(tokens)) = (en["file"].as_str(), en["tokens"].as_array()) else { continue };
-            // computed by another model (or saved before the model was named): its KV does not fit this one
+            // computed by another model (or saved before the model was named): its KV does not fit this one; or with
+            // another setting of the backend (Backend::arithmetic)
             if !pc.model.is_empty() && en["model"].as_str() != Some(pc.model.as_str()) {
-                tracing::info!("sequence {i}: saved conversation is from another model: not restored");
+                tracing::info!("sequence {i}: saved conversation is from another model or setting: not restored");
                 continue;
             }
             let ids: Vec<u32> = tokens.iter().filter_map(|t| t.as_u64().map(|t| t as u32)).collect();
@@ -2042,8 +2043,11 @@ fn scheduler(
     cache: StateCache,
     mut rx: mpsc::UnboundedReceiver<Msg>,
     shared: Arc<Shared>,
-    cfg: SchedConfig,
+    mut cfg: SchedConfig,
 ) {
+    if let Some(p) = cfg.persist.as_mut().filter(|p| !p.model.is_empty() && !backend.arithmetic().is_empty()) {
+        p.model = format!("{}/{}", p.model, backend.arithmetic());
+    }
     let n = cfg.max_concurrency.clamp(1, backend.sequences().max(1));
     tracing::info!("scheduler: up to {n} concurrent requests (backend sequences: {})", backend.sequences());
     let pool = backend.pool();

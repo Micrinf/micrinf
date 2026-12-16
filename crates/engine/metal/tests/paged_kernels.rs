@@ -1,17 +1,21 @@
 //! Paged KV addressing in the attention kernels (template `LP`, kernels/engine_header.metal `kv_row` / `kv_grp`): with
 //! the pages of a cache scattered by a random page table, every reader gives the bits of the contiguous kernel
-//! (`LP = 0`) on the contiguous cache: kSdpa dense and sparse, kIdxScore, kPfAttn (causal NAX, INT8 and fp16 caches),
+//! (`LP = 0`) on the contiguous cache: kAttnKeys dense and sparse, kIdxScores, kPfAttn (causal NAX, INT8 and fp16 caches),
 //! kLcPfGatherAttn, kMtpSdpa, at pages of 16, 64 and 256 tokens. Random data; needs neither the model nor reference
 //! files. GPU: under the bench lock.
 //!   MICRINF_GPU_TESTS=1 cargo test --release -p micrinf-engine-metal --test paged_kernels -- --nocapture
+#[path = "common/attn.rs"]
+mod attn;
 mod common;
+#[path = "common/scores.rs"]
+mod scores;
 
 use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
 use micrinf_engine_metal::longctx::GATHER_NSG;
 use micrinf_engine_metal::mtp::specs as ms;
 use micrinf_engine_metal::npy::f32_to_f16 as h;
 use micrinf_engine_metal::prefill::kernels::{self as pk, PF_ATTN, PF_LC_GATHER_ATTN};
-use micrinf_engine_metal::specs::{self, b, i, spec};
+use micrinf_engine_metal::specs::i;
 
 const NH: usize = 16;
 const NKV: usize = 2;
@@ -120,25 +124,13 @@ fn paged_kernels_match_contiguous() {
             }
         };
 
-        // ---- kSdpa dense (N = t) and sparse (2051 tokens)
+        // ---- kAttnKeys dense (N = t) and sparse (2051 tokens)
         for sparse in [false, true] {
-            let ts = |l: usize| {
-                vec![
-                    ("NH", i(NH as i64)),
-                    ("NKV", i(NKV as i64)),
-                    ("D", i(D as i64)),
-                    ("CAP", i(cap as i64)),
-                    ("SPARSE", b(sparse)),
-                    ("KQ", i(KQ as i64)),
-                    ("LP", i(l as i64)),
-                ]
-            };
-            let pp = specs::build(&gpu, &[spec("kSdpa").instance(&ts(0), &[]), spec("kSdpa").instance(&ts(lp), &[])])
-                .unwrap();
+            let pp = [0, lp].map(|l| attn::Attn::new(&gpu, cap, sparse, KQ, l));
             let n = if sparse { 2051 } else { t };
             let toks: Vec<i32> = (0..n).map(|k| if sparse { (r.u() % t as u64) as i32 } else { k as i32 }).collect();
             let (q, qg, tok) = (buf16(&r.f16s(NH * D, 1.0)), buf16(&r.f16s(NH * 2 * D, 1.0)), bufi(&toks));
-            // (sparse: kIdxTopk hands kSdpa physical rows)
+            // (sparse: kIdxSel hands kAttnKeys physical rows)
             let ptoks: Vec<i32> = if sparse {
                 toks.iter().map(|&x| (pm[x as usize >> lp] << lp) | (x & (p as i32 - 1))).collect()
             } else {
@@ -150,51 +142,37 @@ fn paged_kernels_match_contiguous() {
             macro_rules! run {
                 ($pl:expr, $k:expr, $v:expr, $tk:expr, $pt:expr, $o:expr) => {
                     &|e: &micrinf_engine_metal::gpu::Encoder| {
-                        e.dispatch(
-                            $pl,
-                            &[a(&q), a($k), a($v), a(&qg), a($tk), a(&prm), a(&sc), a($pt), a($o)],
-                            [NH * 1024, 1, 1],
-                            [1024, 1, 1],
-                        )
+                        $pl.run(e, [a(&q), a($k), a($v), a($tk), a(&prm), a(&sc), a($pt)], a(&qg), a($o))
                     }
                 };
             }
-            both(&gpu, run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(&pp[1], &kcp, &vcp, &ptok, &ptb, &o1));
+            both(&gpu, run!(pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(pp[1], &kcp, &vcp, &ptok, &ptb, &o1));
             if !sparse {
-                both(&gpu, run!(&pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(&pp[1], &kcb, &vcb, &tok, &idb, &o1));
-                check("kSdpa dense 32K, identity table", o0.to_vec(), o1.to_vec());
+                both(&gpu, run!(pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(pp[1], &kcb, &vcb, &tok, &idb, &o1));
+                check("kAttnKeys dense 32K, identity table", o0.to_vec(), o1.to_vec());
             }
-            check(if sparse { "kSdpa sparse 2051 of 32K" } else { "kSdpa dense 32K" }, o0.to_vec(), o1.to_vec());
+            check(
+                if sparse { "kAttnKeys sparse 2051 of 32K" } else { "kAttnKeys dense 32K" },
+                o0.to_vec(),
+                o1.to_vec(),
+            );
         }
 
-        // ---- kIdxScore over all groups
+        // ---- kIdxScores over all groups
         {
-            let tsc = |l: usize| vec![("ID", i(128)), ("IH", i(4)), ("LP", i(l as i64))];
-            let pp = specs::build(
-                &gpu,
-                &[spec("kIdxScore").instance(&tsc(0), &[]), spec("kIdxScore").instance(&tsc(lp), &[])],
-            )
-            .unwrap();
             let ng = t / 4;
-            let iq = buf16(&r.f16s(4 * 128, 1.0));
+            let pp = [0, lp].map(|l| scores::Scores::new(&gpu, ng, 8, l, false));
+            let iq = buf16(&r.f16s(8 * 4 * 128, 1.0));
             let prm = bufi(&[t as i32 - 1, t as i32, -1, ng as i32, t as i32, 0, 0, 0]);
             let (o0, o1) = (gpu.buffer(ng * 4).unwrap(), gpu.buffer(ng * 4).unwrap());
-            macro_rules! run {
-                ($pl:expr, $kgx:expr, $pt:expr, $o:expr) => {
-                    &|e: &micrinf_engine_metal::gpu::Encoder| {
-                        e.dispatch(
-                            $pl,
-                            &[a(&iq), a($kgx), a(&prm), a(&isq), a($pt), a($o)],
-                            [ng.div_ceil(8) * 256, 1, 1],
-                            [256, 1, 1],
-                        )
-                    }
-                };
-            }
-            both(&gpu, run!(&pp[0], &kgb, &dummy_pt, &o0), run!(&pp[1], &kgp, &ptb, &o1));
+            both(
+                &gpu,
+                &|e| pp[0].run(e, 1, a(&iq), [a(&kgb), a(&kgb), a(&dummy_pt)], a(&prm), a(&isq), a(&o0)),
+                &|e| pp[1].run(e, 1, a(&iq), [a(&kgp), a(&kgp), a(&ptb)], a(&prm), a(&isq), a(&o1)),
+            );
             let (x, y): (Vec<u32>, Vec<u32>) = (o0.to_vec(), o1.to_vec());
             let halves = |w: Vec<u32>| w.iter().flat_map(|&v| [v as u16, (v >> 16) as u16]).collect::<Vec<u16>>();
-            check("kIdxScore 8K groups", halves(x), halves(y));
+            check("kIdxScores 8K groups", halves(x), halves(y));
         }
 
         // ---- kPfAttn causal (the dense prefill attention: chunks up to 2048 tokens of context), a 2048-row chunk

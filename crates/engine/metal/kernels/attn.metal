@@ -1,6 +1,6 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: sdpa_vector.h, hadamard.h, rope.metal, arg_reduce (argpartition order))
+// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: hadamard.h, rope.metal: kHadamardSin, kIdxGroupKey, kIdxQ)
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
 //
 // MIT License
@@ -25,137 +25,128 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kSdpa
-  // One-query attention over the KV cache, MLX sdpa_vector (sdpa_vector.h, BN = BD = 32, 1024 threads, no mask) bit for
-  // bit, followed by the output gate of reference Model::attention: og[h, d] = fp16(o) * sigmoid(gate) (fp16 ops) with
-  // gate = qg[h * 2 D + D + d]. Keys / values: cache [NKV][CAP][D]; N = prm[1] keys, key i at position i, or (SPARSE)
-  // at position tok[i] (the gathered selection of the indexer, same order as mx::take). scale = sc[0]. KQ > 0: INT8
-  // cache rows (engine_header.metal q4_kv8_*), dequantized to the fp16 values on load, the arithmetic unchanged.
-  // Grid (NH * 1024, 1, 1), threadgroup (1024, 1, 1).
-  constexpr int BN = 32;
-  constexpr int BD = 32;
-  constexpr int qk_per_thread = D / BD;
-  constexpr int v_per_thread = D / BD;
-  typedef float U;
-  thread U qv[qk_per_thread];
-  thread U kk[qk_per_thread];
-  thread U o[v_per_thread];
-  threadgroup U outputs[BN * BD];
-  threadgroup U max_scores[BN];
-  threadgroup U sum_exp_scores[BN];
-  uint simd_gid = simdgroup_index_in_threadgroup, simd_lid = thread_index_in_simdgroup;
-  const int head = threadgroup_position_in_grid.x;
-  const int kv_head = head / (NH / NKV);
-  const int N = prm[1];
-  const float scale = sc[0];
-  const device half* queries = q + head * D + simd_lid * qk_per_thread;
-  const device half* kbase = kc + size_t(kv_head) * CAP * D + simd_lid * qk_per_thread;
-  const device half* vbase = vc + size_t(kv_head) * CAP * D + simd_lid * v_per_thread;
-  for (int i = 0; i < qk_per_thread; i++) qv[i] = static_cast<U>(scale) * queries[i];
-  for (int i = 0; i < v_per_thread; i++) o[i] = 0;
-  U max_score = q4_finite_min;
-  U sum_exp_score = 0;
-  if constexpr (KQ == 0) {
-  // dense + paged: every 32 iterations the lanes load the pages of the simdgroup's next 32 keys (one gather),
-  // each iteration takes its key's page by a shuffle (the loop bounds are uniform in the simdgroup)
-  // (the next iteration's page is shuffled out one iteration ahead: the address is ready when the loop comes round)
-  int pc = 0, pnx = 0;
-  if (!SPARSE && LP > 0) {
-    const int j = int(simd_gid) + BN * int(simd_lid);
-    pc = j < N ? pt[j >> LP] : 0;
-    pnx = simd_shuffle(pc, ushort(0));
-  }
-  for (int i = simd_gid, k = 0; i < N; i += BN, k++) {
-    int p;
-    if (SPARSE) p = tok[i];  // (kIdxTopk writes physical rows)
-    else if (LP == 0) p = i;
-    else {
-      p = (pnx << LP) | (i & ((1 << LP) - 1));
-      const int k1 = k + 1;
-      if ((k1 & 31) == 0) {
-        const int j = i + BN + BN * int(simd_lid);
-        pc = j < N ? pt[j >> LP] : 0;
+// ===== kAttnKeys
+  // One query row's attention over the KV cache for the 8 heads of KV head kvh together, so a key and its value are
+  // read once; both products run on the matrix units. Keys / values: cache [NKV][CAP][D] (KQ > 0: INT8 rows,
+  // engine_header.metal q4_kv8_*); N = prm[1] keys, key i at position i, or (SPARSE) at the physical row tok[i]
+  // (kIdxSel). Threadgroup (a, kvh) adds up part a of the keys, the tiles of 32 keys a, a + SEG, ..: the keys' rows as
+  // fp16 into threadgroup memory, scores and weights under the running maximum (one simdgroup), the values' rows into
+  // the same memory, 32 channels a simdgroup. part[kvh][a] = maximum and sum of weights per head, weighted values
+  // (8 + 8 + 8 D f32), for kAttnJoin. The sums follow the row's own keys alone: a row gets the same numbers in plain
+  // decoding and in a pass with other rows. scale = sc[0].
+  // Grid (SEG * 256, NKV, 1), threadgroup (256, 1, 1).
+  using E2 = metal::dextents<int32_t, 2>;
+  using S2 = metal::array<int32_t, 2>;
+  using TH = metal::tensor<device half, E2, metal::tensor_inline>;
+  using TT = metal::tensor<threadgroup half, E2, metal::tensor_inline>;
+  static_assert(D == 256 && NH / NKV == 8, "8 rows, 8 simdgroups x 32 channels");
+  const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup, tid = sg * 32 + l;
+  const int a = threadgroup_position_in_grid.x, kvh = threadgroup_position_in_grid.y, N = prm[1];
+  // elements 0 .. 3 and 8 .. 11 of an 8 x 32 result: row r, columns c .. c + 3 and 16 + c .. (the others: rows 8 .. 15)
+  const int r = ((l >> 1) & 3) | ((l >> 4) << 2), c = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  threadgroup half T[32 * D];
+  threadgroup half P[8 * 32];
+  threadgroup float fac[8];
+  constexpr auto ds = mpp::tensor_ops::matmul2d_descriptor(
+      8, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto dv = mpp::tensor_ops::matmul2d_descriptor(
+      8, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<ds, metal::execution_simdgroup> os;
+  mpp::tensor_ops::matmul2d<dv, metal::execution_simdgroup> ov;
+  TH q_((device half*)q + kvh * 8 * D, E2(D, 8), S2{1, D});
+  TT t_(T, E2(D, 32), S2{1, D}), p_(P, E2(32, 8), S2{1, 32});
+  auto ps = p_.template slice<32, 8>(0, 0);
+  auto vs = t_.template slice<32, 32>(int(sg) * 32, 0);
+  auto o = ov.template get_destination_cooperative_tensor<decltype(ps), decltype(vs), float>();
+  for (ushort i = 0; i < 16; i++) o[i] = 0.0f;
+  auto stage = [&](const device half* cache, int k0, int n) {
+    const int key = min(int(tid >> 3), n - 1) + k0, d = (tid & 7) * 32;
+    const size_t row = size_t(kvh) * CAP + (SPARSE ? tok[key] : kv_row<LP>(pt, key));
+    _Pragma("clang loop unroll(full)")
+    for (int w = 0; w < 4; w++) {
+      threadgroup half4* z = (threadgroup half4*)(T + (tid >> 3) * D + d + w * 8);
+      if constexpr (KQ != 0) {
+        half v[8];
+        q4_kv8_get8<D, KQ>((const device char*)cache + row * q4_kv_row<D, KQ>(), d + w * 8, v);
+        z[0] = half4(v[0], v[1], v[2], v[3]);
+        z[1] = half4(v[4], v[5], v[6], v[7]);
+      } else {
+        const device half4* v = (const device half4*)(cache + row * D + d + w * 8);
+        z[0] = v[0];
+        z[1] = v[1];
       }
-      pnx = simd_shuffle(pc, ushort(k1 & 31));
     }
-    const device half* keys = kbase + size_t(p) * D;
-    const device half* values = vbase + size_t(p) * D;
-    for (int j = 0; j < qk_per_thread; j++) kk[j] = keys[j];
-    U score = 0;
-    for (int j = 0; j < qk_per_thread; j++) score += qv[j] * kk[j];
-    score = simd_sum(score);
-    U new_max = max(max_score, score);
-    U factor = fast::exp(max_score - new_max);
-    U exp_score = fast::exp(score - new_max);
-    max_score = new_max;
-    sum_exp_score = sum_exp_score * factor + exp_score;
-    for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * values[j];
-  }
-  } else {
-  constexpr int ROW = q4_kv_row<D, KQ>();
-  static_assert(qk_per_thread == 8 && v_per_thread == 8, "8 values per lane");
-  const device char* kb8 = (const device char*)kc + size_t(kv_head) * CAP * ROW;
-  const device char* vb8 = (const device char*)vc + size_t(kv_head) * CAP * ROW;
-  // dense + paged: every 32 iterations the lanes load the pages of the simdgroup's next 32 keys (one gather),
-  // each iteration takes its key's page by a shuffle (the loop bounds are uniform in the simdgroup)
-  // (the next iteration's page is shuffled out one iteration ahead: the address is ready when the loop comes round)
-  int pc = 0, pnx = 0;
-  if (!SPARSE && LP > 0) {
-    const int j = int(simd_gid) + BN * int(simd_lid);
-    pc = j < N ? pt[j >> LP] : 0;
-    pnx = simd_shuffle(pc, ushort(0));
-  }
-  for (int i = simd_gid, k = 0; i < N; i += BN, k++) {
-    int p;
-    if (SPARSE) p = tok[i];  // (kIdxTopk writes physical rows)
-    else if (LP == 0) p = i;
-    else {
-      p = (pnx << LP) | (i & ((1 << LP) - 1));
-      const int k1 = k + 1;
-      if ((k1 & 31) == 0) {
-        const int j = i + BN + BN * int(simd_lid);
-        pc = j < N ? pt[j >> LP] : 0;
-      }
-      pnx = simd_shuffle(pc, ushort(k1 & 31));
-    }
-    half keys[8], values[8];
-    q4_kv8_get8<D, KQ>(kb8 + size_t(p) * ROW, simd_lid * 8, keys);
-    q4_kv8_get8<D, KQ>(vb8 + size_t(p) * ROW, simd_lid * 8, values);
-    for (int j = 0; j < qk_per_thread; j++) kk[j] = keys[j];
-    U score = 0;
-    for (int j = 0; j < qk_per_thread; j++) score += qv[j] * kk[j];
-    score = simd_sum(score);
-    U new_max = max(max_score, score);
-    U factor = fast::exp(max_score - new_max);
-    U exp_score = fast::exp(score - new_max);
-    max_score = new_max;
-    sum_exp_score = sum_exp_score * factor + exp_score;
-    for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * values[j];
-  }
-  }
-  if (simd_lid == 0) {
-    max_scores[simd_gid] = max_score;
-    sum_exp_scores[simd_gid] = sum_exp_score;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  max_score = max_scores[simd_lid];
-  U new_max = simd_max(max_score);
-  U factor = fast::exp(max_score - new_max);
-  sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
-  for (int i = 0; i < v_per_thread; i++) {
-    outputs[simd_lid * BD + simd_gid] = o[i];
+  };
+  const float scale2 = sc[0] * 1.44269504089f;
+  float top = -3e38f, sum = 0;
+  for (int k0 = a * 32; k0 < N; k0 += SEG * 32) {
+    const int n = min(32, N - k0);
+    stage(kc, k0, n);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
-    o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
+    if (sg == 0) {
+      using QS = decltype(q_.template slice<64, 8>(0, 0));
+      using KS = decltype(t_.template slice<64, 32>(0, 0));
+      auto s = os.template get_destination_cooperative_tensor<QS, KS, float>();
+      for (ushort i = 0; i < 16; i++) s[i] = 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int g = 0; g < 4; g++) {
+        auto x = q_.template slice<64, 8>(g * 64, 0);
+        auto y = t_.template slice<64, 32>(g * 64, 0);
+        os.run(x, y, s);
+      }
+      const int4 at = c + int4(0, 1, 2, 3);
+      const float4 s0 = select(float4(-3e38f), float4(s[0], s[1], s[2], s[3]) * scale2, at < n);
+      const float4 s1 = select(float4(-3e38f), float4(s[8], s[9], s[10], s[11]) * scale2, at + 16 < n);
+      const float4 m4 = max(s0, s1);
+      float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+      m = max(m, simd_shuffle_xor(m, ushort(1)));
+      m = max(m, simd_shuffle_xor(m, ushort(8)));
+      const float w = max(top, m), f = fast::exp2(top - w);
+      top = w;
+      if ((l & 9) == 0) fac[r] = f;
+      const float4 e0 = fast::exp2(s0 - w), e1 = fast::exp2(s1 - w);
+      sum = sum * f + dot(e0, float4(1)) + dot(e1, float4(1));
+      *(threadgroup half4*)(P + r * 32 + c) = half4(e0);
+      *(threadgroup half4*)(P + r * 32 + 16 + c) = half4(e1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    stage(vc, k0, n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float f = fac[r];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 16; i++) o[i] = i & 4 ? 0.0f : o[i] * f;
+    ov.run(ps, vs, o);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  if (simd_lid == 0) {
-    for (int i = 0; i < v_per_thread; i++) {
-      uint d = simd_gid * v_per_thread + i;
-      half ov = static_cast<half>(o[i]);
-      og[head * D + d] = ov * q4_sigmoid(qg[head * 2 * D + D + d]);
-    }
+  device float* out = part + size_t(kvh * SEG + a) * (16 + 8 * D);
+  if (sg == 0) {
+    sum += simd_shuffle_xor(sum, ushort(1));
+    sum += simd_shuffle_xor(sum, ushort(8));
+    if ((l & 9) == 0) { out[r] = top * 0.69314718056f; out[8 + r] = sum; }
   }
+  device float* y = out + 16 + r * D + sg * 32 + c;
+  *(device float4*)y = float4(o[0], o[1], o[2], o[3]);
+  *(device float4*)(y + 16) = float4(o[8], o[9], o[10], o[11]);
+// ===== kAttnJoin
+  // The SEG parts of kAttnKeys together, then the output gate of reference Model::attention: og[h, d] = fp16(o) *
+  // sigmoid(gate) (fp16 ops) with gate = qg[h * 2 D + D + d]. Grid (NH * D / 4, 1, 1), threadgroup (D / 4, 1, 1).
+  const int h = threadgroup_position_in_grid.x, c = thread_position_in_threadgroup.x;
+  const device float* p = part + size_t(h / 8 * SEG) * (16 + 8 * D);
+  constexpr size_t ST = 16 + 8 * D;
+  float m = p[h & 7];
+  for (int a = 1; a < SEG; a++) m = max(m, p[a * ST + (h & 7)]);
+  float w = 0;
+  float4 o = 0;
+  for (int a = 0; a < SEG; a++) {
+    const device float* x = p + a * ST;
+    const float f = fast::exp(x[h & 7] - m);
+    w += x[8 + (h & 7)] * f;
+    o += ((const device float4*)(x + 16 + (h & 7) * D))[c] * f;
+  }
+  const half4 g = ((const device half4*)(qg + h * 2 * D + D))[c];
+  const half4 y = half4(o / w);
+  device half4* z = (device half4*)(og + h * D) + c;
+  for (int j = 0; j < 4; j++) (*z)[j] = y[j] * q4_sigmoid(g[j]);
 // ===== kHadamardSin
   // xh = hadamard_transform(x * sin, scale 1) for N = 2048 fp16 values: the fp16 product (MLX multiply) then MLX
   // hadamard_n<half, 2048, 16, 4> (hadamard.h: two radix-16 stages and a final radix-8 stage in threadgroup fp16
@@ -297,109 +288,110 @@
     }
     iq[h * ID + d] = o;
   }
-// ===== kIdxScore
-  // Indexer scores of the ng = prm[3] complete groups: sc[g] = sum_h relu(f32(iq[h]) . f32(kg[g])) / sqrt(ID)
-  // (float32; the head sum from 0 in head order as MLX's column sum; the dot products are simd sums, not MLX's matmul
-  // order: scores can differ from the reference in the last bits, which only matters for near-ties at the top-k boundary).
-  // isq[0] = sqrt(float(ID)). Grid (32 * ceil(ng / 8) * 8, 1, 1) i.e. one simdgroup per group, threadgroup (256, 1, 1).
-  uint lane = thread_index_in_simdgroup;
-  uint g = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
-  const int ng = prm[3];
-  if (int(g) >= ng) return;
-  float tot = 0;
-  const device half* kgr = kg + size_t(kv_grp<LP>(pt, int(g))) * ID;
-  for (int h = 0; h < IH; h++) {
-    float d = 0;
-    for (int j = 0; j < 4; j++) {
-      uint c = lane * 4 + j;
-      d += float(iq[h * ID + c]) * float(kgr[c]);
+// ===== kIdxScores
+  // Indexer scores of the query rows of a pass, up to 8, on the matrix units: sc[r][g] = sum_h relu(iq[r][h] . kg[g]) /
+  // sqrt(ID) for the groups g < ng = prm[r][3] (f32, the head sum ((h0 + h1) + h2) + h3). One tile of 32 query rows
+  // (8 rows x 4 heads) x 32 groups a simdgroup, whatever the number of rows, so a row's scores do not depend on the
+  // others; the keys are read once for all of them. R = nr[0] rows; iq has 8. Rows with ng <= KG need no scores.
+  // TREE (rows of a tree pass): the groups from gc = prm[0][9] on are those completed on the row's path,
+  // kgt[prm[r][16 + g - gc]]: the tiles that hold them are computed for each row with its own keys.
+  // prm rows PS ints apart, score rows SS floats. Grid (32 * (groups / 32), 1, 1), threadgroup (32, 1, 1).
+  using E2 = metal::dextents<int32_t, 2>;
+  using S2 = metal::array<int32_t, 2>;
+  using TH = metal::tensor<device half, E2, metal::tensor_inline>;
+  using TT = metal::tensor<threadgroup half, E2, metal::tensor_inline>;
+  static_assert(ID == 128, "32 values of 4 a key");
+  const int l = thread_index_in_simdgroup, n0 = threadgroup_position_in_grid.x * 32, R = nr[0];
+  int most = 0;
+  for (int r = 0; r < R; r++) most = max(most, prm[r * PS + 3]);
+  if (most <= KG || n0 >= most) return;
+  const int gc = TREE ? prm[9] : most, own = n0 + 32 > gc ? R : 1;
+  threadgroup half K[32 * ID];
+  constexpr auto ds = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<ds, metal::execution_simdgroup> op;
+  TH q_((device half*)iq, E2(ID, 32), S2{1, ID});
+  TT k_(K, E2(ID, 32), S2{1, ID});
+  using QS = decltype(q_.template slice<64, 32>(0, 0));
+  using KS = decltype(k_.template slice<64, 32>(0, 0));
+  auto c = op.template get_destination_cooperative_tensor<QS, KS, float>();
+  // element i of the result: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >> 3) & 1) + fc + (i & 3); the 4 heads
+  // of a query row are the lanes that differ in bits 1 and 2
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  for (int o = 0; o < own; o++) {
+    const int g = n0 + l, ng = TREE ? prm[o * PS + 3] : most;
+    const device half* key = kg;
+    if (g < min(gc, most)) key = kg + size_t(kv_grp<LP>(pt, g)) * ID;
+    else if (TREE && g < ng) key = kgt + size_t(prm[o * PS + 16 + g - gc]) * ID;
+    const bool live = g < min(gc, most) || (TREE && g < ng);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < ID / 4; i++)
+      ((threadgroup half4*)(K + l * ID))[i] = live ? ((const device half4*)key)[i] : half4(0);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort i = 0; i < 32; i++) c[i] = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int x = 0; x < ID; x += 64) {
+      auto a = q_.template slice<64, 32>(x, 0);
+      auto b = k_.template slice<64, 32>(x, 0);
+      op.run(a, b, c);
     }
-    d = simd_sum(d);
-    float rl = metal::max(d, 0.0f);
-    tot = rl + tot;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 32; i += 4) {
+      float4 v = max(float4(c[i], c[i + 1], c[i + 2], c[i + 3]), 0.0f);
+      const float4 v1 = simd_shuffle_xor(v, ushort(2)), v2 = simd_shuffle_xor(v, ushort(4));
+      const float4 v3 = simd_shuffle_xor(v, ushort(6));
+      v = ((v + v1) + v2) + v3;
+      const int r = 4 * (i >> 4) + 2 * ((i >> 2) & 1) + (fr >> 2);
+      if ((l & 6) == 0 && (own > 1 ? r == o : r < R))
+        *(device float4*)(sc + size_t(r) * SS + n0 + 16 * ((i >> 3) & 1) + fc) = v / isq[0];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
-  if (lane == 0) sc[g] = tot / isq[0];
-// ===== kIdxTopk
-  // Top KG groups of the ng = prm[3] scores, ordered as MLX's argpartition (a stable ascending merge sort of -score):
-  // descending score, ties by lower index. Radix select of the KG-th largest key (4 passes of 8 bits over the
-  // orderable float keys), the ties at the threshold taken in index order, bitonic sort of the KG winners. Writes the
-  // selected tokens toks[i * 4 + r] = 4 g_i + r, then the tail tokens 4 ng .. T - 1 (T = prm[4]), as physical rows of
-  // the paged KV (page table pt, template LP; LP = 0: the positions themselves).
-  // Grid (1024, 1, 1), threadgroup (1024, 1, 1). KG <= 1024, a power of two, <= ng.
-  threadgroup atomic_uint hist[256];
-  threadgroup atomic_uint sh_cnt[1];
-  threadgroup uint sh_prefix[1], sh_need[1];
-  threadgroup uint chunk_eq[1024];
-  threadgroup ulong sel[KG];
-  uint tid = thread_position_in_threadgroup.x;
-  const int ng = prm[3];
-  const int T = prm[4];
-  auto keyf = [&](int i) -> uint {
-    uint b = as_type<uint>(sc[i]);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+// ===== kIdxSel
+  // The keys of a query row as physical cache rows toks[0 .. T) (T = prm[4]): the 4 tokens of each of the top KG groups
+  // of the ng = prm[3] scores (ties: the lower group), the groups in ascending order, then the tail 4 ng .. T - 1.
+  // TREE (a row of a tree pass): position q < pos0 = prm[8] has its own row, q >= pos0 the slot pos0 + prm[24 + q - pos0]
+  // of the row's ancestor at that depth (groups from prm[9] on may hold such positions); a row without a selection
+  // (ng <= KG) gets all its positions. Scores are >= 0, or -inf (a group that may not be taken, engine/tiered.rs).
+  // Grid (1024, 1, 1), threadgroup (1024, 1, 1). KG <= 1024.
+  constexpr int NT = 1024, CAPC = 1024;
+  threadgroup atomic_uint hist[LC_NB];
+  threadgroup ulong cand[CAPC];
+  threadgroup int sel[KG];
+  threadgroup atomic_uint cnt[1], taken[1];
+  threadgroup uint scratch[32], res[4];
+  const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const int ng = prm[3], T = prm[4];
+  auto row = [&](int p) -> int {
+    if (TREE && p >= prm[8]) p = prm[8] + prm[24 + p - prm[8]];
+    return kv_row<LP>(pt, p);
   };
-  uint prefix = 0, pmask = 0;
-  uint need = KG;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (uint i = tid; i < 256; i += 1024) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = tid; i < ng; i += 1024) {
-      uint k = keyf(i);
-      if ((k & pmask) == prefix) atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFF], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-      uint acc = 0;
-      int bsel = 0;
-      for (int bkt = 255; bkt >= 0; bkt--) {
-        uint hb = atomic_load_explicit(&hist[bkt], memory_order_relaxed);
-        if (acc + hb >= need) { bsel = bkt; break; }
-        acc += hb;
-      }
-      sh_prefix[0] = prefix | (uint(bsel) << shift);
-      sh_need[0] = need - acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    prefix = sh_prefix[0];
-    need = sh_need[0];
-    pmask |= 0xFFu << shift;
+  if (TREE && ng <= KG) {
+    for (int p = tid; p < T; p += NT) toks[p] = row(p);
+    return;
   }
-  // prefix = threshold key; need = how many of the keys equal to it are taken (lowest indices first)
-  const int per = (ng + 1023) / 1024;
-  int i0 = tid * per, i1 = min(ng, i0 + per);
-  uint neq = 0;
-  for (int i = i0; i < i1; i++) neq += keyf(i) == prefix ? 1u : 0u;
-  chunk_eq[tid] = neq;
-  if (tid == 0) atomic_store_explicit(&sh_cnt[0], 0u, memory_order_relaxed);
+  // (the keys of lc_key plus 1: 0 for -inf)
+  auto score = [&](int i) -> float {
+    const float x = sc[i];
+    return as_type<float>(as_type<uint>(x) >> 31 ? 0u : as_type<uint>(x) + 1u);
+  };
+  for (int i = tid; i < LC_NB; i += NT) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+  if (tid == 0) atomic_store_explicit(&taken[0], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint before = 0;
-  for (uint t = 0; t < tid; t++) before += chunk_eq[t];
-  for (int i = i0; i < i1; i++) {
-    uint k = keyf(i);
-    bool take = k > prefix;
-    if (k == prefix) { take = before < need; before++; }
-    if (take) {
-      uint slot = atomic_fetch_add_explicit(&sh_cnt[0], 1u, memory_order_relaxed);
-      sel[slot] = (ulong(k) << 32) | ulong(0xFFFFFFFFu - uint(i));
-    }
-  }
+  for (int i = tid; i < ng; i += NT)
+    atomic_fetch_add_explicit(&hist[lc_key(score(i)) >> LC_HSHIFT], 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint k = 2; k <= KG; k <<= 1) {
-    for (uint j = k >> 1; j > 0; j >>= 1) {
-      if (tid < KG / 2) {
-        uint i = 2 * j * (tid / j) + (tid % j);
-        uint p = i + j;
-        ulong a = sel[i], c = sel[p];
-        bool desc = (i & k) == 0;
-        if (desc ? (a < c) : (a > c)) { sel[i] = c; sel[p] = a; }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
+  auto bin = [&](int b) -> uint { return atomic_load_explicit(&hist[b], memory_order_relaxed); };
+  lc_find_bin<NT, LC_NB>(bin, uint(KG), scratch, res, tid, sg, lane);
+  const uint bs = res[0], above = res[1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto emit = [&](int g) { sel[atomic_fetch_add_explicit(&taken[0], 1u, memory_order_relaxed)] = g; };
+  lc_select_rest<NT, CAPC>(score, ng, uint(KG), bs, above, emit, cand, cnt, scratch, res, tid, sg, lane);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < KG) {
-    uint gi = 0xFFFFFFFFu - uint(sel[tid] & 0xFFFFFFFFul);
-    // physical rows of the paged KV (kernels/engine_header.metal kv_grp / kv_row): kSdpa reads them directly
-    const int pg = kv_grp<LP>(pt, int(gi));
-    for (int r = 0; r < 4; r++) toks[tid * 4 + r] = pg * 4 + r;
+    const int g = sel[tid];
+    int at = 0;
+    for (int i = 0; i < KG; i++) at += sel[i] < g;
+    for (int r = 0; r < 4; r++) toks[at * 4 + r] = row(g * 4 + r);
   }
-  if (tid < uint(T - ng * 4)) toks[KG * 4 + tid] = kv_row<LP>(pt, ng * 4 + tid);
+  if (int(tid) < T - ng * 4) toks[KG * 4 + tid] = row(ng * 4 + tid);

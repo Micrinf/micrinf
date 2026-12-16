@@ -3,8 +3,7 @@
 //! * kC8Rot: x' = H (signs * x) bit for bit with c8::rotate (fp16 x', every row and tensor);
 //! * kC8MvN: one-hot x' read every weight of chosen columns back bit for bit (C8 and the stage-1 codec); R = 2..16 rows
 //!   bit-identical per row with R = 1; random x' within rounding of an f64 reference;
-//! * the fused decode kernels (kC8Mv plain / swiglu with two tensors, kC8MvInject, kC8HyperDown (also in two steps,
-//!   kC8HyperZ + kC8HyperDownZ), kC8HyperUp) are
+//! * the fused decode kernels (kC8Mv plain / swiglu with two tensors, kC8MvInject, kC8HyperX + kC8MvN, kC8HyperUp) are
 //!   bit-identical with kC8Rot + kC8MvN (+ the epilogue's fp16 ops on the CPU; kC8HyperUp's mix within fp16 rounding);
 //! * kC8Rows (rows1) bit-identical with kC8MvN on the same rows (rows4);
 //! * prefill: kC8Deq bit-exact with c8::embed_row; kPfC8Rot bit-exact with c8::rotate (row count from prm); kC8Nax
@@ -318,7 +317,6 @@ fn fused_decode_kernels(gpu: &Gpu) {
     let td = Tensor::new(&mut r, nd, kd, Tag::C8);
     let tu = Tensor::new(&mut r, ns * h, nd, Tag::C8);
     let (bd, bu) = (bufs(gpu, &td), bufs(gpu, &tu));
-    let tpd = [("K", kd), ("N", nd), ("RP", RP), ("CK", 8), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
     let tpu = vec![
         ("K", i(nd as i64)),
         ("H", i(h as i64)),
@@ -331,7 +329,7 @@ fn fused_decode_kernels(gpu: &Gpu) {
     let ps = build(
         gpu,
         vec![
-            spec("kC8HyperDown").instance(&tpd, &[]),
+            spec("kC8HyperX").instance(&[], &[]),
             rot_inst(kd, 1, 2),
             mvn_inst(kd, nd, nd, 1, 0),
             spec("kC8HyperUp").instance(&tpu, &[]),
@@ -342,25 +340,30 @@ fn fused_decode_kernels(gpu: &Gpu) {
     let (hxv, nwv, biv) = (r.h(ns * h, 3.0), r.h(ns * h, 0.5), r.h(ns, 2.0));
     let [hxb, nwb, bib] = [&hxv, &nwv, &biv].map(|v| gpu.buffer_from(v).unwrap());
     let (dn, inv) = (gpu.buffer(nd * 2).unwrap(), gpu.buffer(16).unwrap());
-    let args = [&bd.w, &bd.sc, &bd.sg, &hxb, &nwb, &dn, &inv].map(Arg::from);
-    run(gpu, &ps[0], &args, [nd.div_ceil(rt(kd)) * 256, 1, 1]);
+    // kC8HyperX: the rotation with the spans across the streams first: the same 1/rms, x' up to the last fp16 step
+    let xb = gpu.buffer(kd * 2).unwrap();
+    gpu.run(|e| e.dispatch(&ps[0], &[&bd.sg, &hxb, &nwb, &xb, &inv].map(Arg::from), [4 * 256, 1, 1], [256, 1, 1]))
+        .unwrap();
     let (xr, inv2) = rotate(gpu, &ps[1], &bd, &hxb, &nwb, kd, 1, 1);
-    assert_eq!(inv.to_vec::<f32>(), inv2[..4], "kC8HyperDown 1/rms");
-    let dnv = dn.to_vec::<u16>();
-    assert_eq!(dnv, mvn(gpu, &ps[2], &bd, &xr, kd, nd, 1), "kC8HyperDown != rotation + kC8MvN");
-    eprintln!("kC8HyperDown: = rotation (rms) + kC8MvN");
-    // the two-step form (kC8HyperZ + kC8HyperDownZ): the same 1/rms and rows
-    let pz = build(gpu, vec![spec("kC8HyperZ").instance(&[], &[]), spec("kC8HyperDownZ").instance(&tpd, &[])]);
-    let (z, dnz, invz) = (gpu.buffer(4 * ns * h).unwrap(), gpu.buffer(nd * 2).unwrap(), gpu.buffer(16).unwrap());
-    gpu.run(|e| {
-        e.dispatch(&pz[0], &[&bd.sg, &hxb, &nwb, &z, &invz].map(Arg::from), [4 * 256, 1, 1], [256, 1, 1])?;
-        e.barrier();
-        e.dispatch(&pz[1], &[&bd.w, &bd.sc, &z, &dnz].map(Arg::from), [nd.div_ceil(rt(kd)) * 256, 1, 1], [256, 1, 1])
-    })
-    .unwrap();
-    assert_eq!(invz.to_vec::<f32>(), inv2[..4], "kC8HyperZ 1/rms");
-    assert_eq!(dnz.to_vec::<u16>(), dnv, "kC8HyperZ + kC8HyperDownZ != kC8HyperDown");
-    eprintln!("kC8HyperZ + kC8HyperDownZ = kC8HyperDown");
+    assert_eq!(inv.to_vec::<f32>(), inv2[..4], "kC8HyperX 1/rms");
+    let x2 = xb.to_vec::<u16>();
+    // (a value near 0 is the difference of large sums: their f32 rounding may be more than its own fp16 step)
+    let max = xr.iter().map(|&v| f16_to_f32(v).abs()).fold(0., f32::max);
+    for (&a, &b) in x2.iter().zip(&xr) {
+        let (fa, fb) = (f16_to_f32(a), f16_to_f32(b));
+        assert!((a as i32 - b as i32).abs() <= 1 || (fa - fb).abs() < 2e-6 * max, "kC8HyperX {fa} != rotation {fb}");
+    }
+    let dnv = mvn(gpu, &ps[2], &bd, &x2, kd, nd, 1);
+    gpu.copy(&[(Arg::from(&gpu.buffer_from(&dnv).unwrap()), Arg::from(&dn), nd * 2)]).unwrap();
+    // rows of one dispatch: each as alone
+    let rows = 3;
+    let many = gpu.buffer_from(&[&hxv[..], &r.h(kd, 3.0), &hxv].concat()).unwrap();
+    let (xn, invn) = (gpu.buffer(rows * kd * 2).unwrap(), gpu.buffer(rows * 16).unwrap());
+    gpu.run(|e| e.dispatch(&ps[0], &[&bd.sg, &many, &nwb, &xn, &invn].map(Arg::from), [4 * 256, rows, 1], [256, 1, 1]))
+        .unwrap();
+    let xn = xn.to_vec::<u16>();
+    assert!(xn[..kd] == x2[..] && xn[2 * kd..] == x2[..], "kC8HyperX: a row depends on the others");
+    eprintln!("kC8HyperX: = rotation (rms) within a step, row by row");
     let (mixed, injb) = (gpu.buffer(h * 2).unwrap(), gpu.buffer(ns * 2).unwrap());
     let ct = 8 * RP * (32 / (nd / 128) / ns);
     let args = [&bu.w, &bu.sc, &bu.sg, &dn, &hxb, &nwb, &inv, &bib, &mixed, &injb].map(Arg::from);

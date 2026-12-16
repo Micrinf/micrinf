@@ -133,24 +133,24 @@ pub static PF_GDN_CHUNK: PfSpec = PfSpec {
     launch: "grid (32, Dv/16, Hv) tg (32, 4, 1); prm = [T]",
 };
 
+/// The delta rule in two parts on the simple tiles, 32 tokens a step: without the state, then with it.
 pub static PF_GDN_PRE: PfSpec = PfSpec {
     name: "pf_gdn_pre",
     inputs: &[("q", F16), ("k", F16), ("g", F32), ("beta", F32), ("prm", I32)],
     outputs: &[("pre", F32)],
-    tparams: &["Dk", "Dv", "Hk", "Hv", "C"],
+    tparams: &["Dk", "Hk", "Hv"],
     body: own::kPfGdnPre,
     constant: &["prm"],
-    launch: "grid (32, ceil(T/C), Hv) tg (32, 1, 1); prm = [T]; pre float [ceil(T/C)][Hv][C Dk + 2 C C + C]",
+    launch: "grid (32, ceil(T / 32), Hv) tg (32, 1, 1)",
 };
-
 pub static PF_GDN_SCAN: PfSpec = PfSpec {
     name: "pf_gdn_scan",
-    inputs: &[("q", F16), ("k", F16), ("v", F16), ("beta", F32), ("pre", F32), ("st", F32), ("prm", I32)],
+    inputs: &[("q", F16), ("k", F16), ("v", F16), ("pre", F32), ("st", F32), ("prm", I32)],
     outputs: &[("y", F16), ("nst", F32)],
-    tparams: &["Dk", "Dv", "Hk", "Hv", "C"],
+    tparams: &["Dk", "Dv", "Hk", "Hv"],
     body: own::kPfGdnScan,
     constant: &["prm"],
-    launch: "grid (32, Dv/16, Hv) tg (32, Dv/16, 1); prm = [T]",
+    launch: "grid (128 Dv / 32, Hv, 1) tg (128, 1, 1)",
 };
 
 pub static PF_GDN_OUT: PfSpec = PfSpec {
@@ -204,16 +204,45 @@ pub static PF_ATTN_TILE: PfSpec = PfSpec {
     launch: "grid (ceil(S / 64) * 256, NH, 1) tg (256, 1, 1); prm = [S, off + S, off]",
 };
 
-/// The sparse attention of 4 tokens at a time over the union of their groups (kPfAttnGroups), and what it reads.
-pub static PF_UNION: PfSpec = PfSpec {
-    name: "pf_union",
-    inputs: &[("rsel", I32), ("prm", I32)],
-    outputs: &[("un", U32), ("cnt", I32)],
-    tparams: &["KG", "STRIDE"],
-    body: own::kPfUnion,
-    constant: &["prm"],
-    launch: "grid (ceil(S / 4) * 512, 1, 1) tg (512, 1, 1); prm = [S, off + S, off]",
+/// The groups of large chunks' sparse attention: the group keys in order, the scores, per token the last of its best
+/// groups, per block of 4 tokens the union of their groups.
+pub static PF_KEY_COPY: PfSpec = PfSpec {
+    name: "pf_key_copy",
+    inputs: &[("kg", F16), ("pt", I32)],
+    outputs: &[("out", F16)],
+    tparams: &["LP"],
+    body: own::kPfKeyCopy,
+    constant: &[],
+    launch: "grid (32, ng, 1) tg (32, 1, 1)",
 };
+pub static PF_SCORES: PfSpec = PfSpec {
+    name: "pf_scores",
+    inputs: &[("iq", F16), ("kg", F16), ("lp", I32)],
+    outputs: &[("sc", F32)],
+    tparams: &[],
+    body: own::kPfScores,
+    constant: &["lp"],
+    launch: "grid (ceil(ng / 128) * 128, ceil(S / 16), 1) tg (128, 1, 1)",
+};
+pub static PF_LIMITS: PfSpec = PfSpec {
+    name: "pf_limits",
+    inputs: &[("sc", F32), ("lp", I32)],
+    outputs: &[("lim", I32)],
+    tparams: &["KG"],
+    body: own::kPfLimits,
+    constant: &["lp"],
+    launch: "grid (S * 1024, 1, 1) tg (1024, 1, 1)",
+};
+pub static PF_BLOCK_GROUPS: PfSpec = PfSpec {
+    name: "pf_block_groups",
+    inputs: &[("sc", F32), ("lim", I32), ("lp", I32)],
+    outputs: &[("un", U32), ("cnt", I32)],
+    tparams: &["STRIDE"],
+    body: own::kPfBlockGroups,
+    constant: &["lp"],
+    launch: "grid (ceil(S / 4) * 1024, 1, 1) tg (1024, 1, 1)",
+};
+/// The sparse attention of 4 tokens at a time over the union of their groups (kPfAttnGroups), and what it reads.
 pub static PF_QUERY_ROWS: PfSpec = PfSpec {
     name: "pf_query_rows",
     inputs: &[("q", F16), ("prm", I32)],

@@ -1,12 +1,14 @@
 //! Paged sparse decode attention for the SSD-tiered KV (engine/longseq.rs): kPageMap (selection -> slot pool rows) + the
-//! unchanged kSdpa over a page-contiguous slot pool (CAP = P, K at the pool, V at pool + 2 P rows)
-//! with the pages in shuffled slots equals kSdpa over the contiguous cache, bit for bit (fp16 and INT8 caches). Random data; needs neither the model nor reference files.
+//! unchanged kAttnKeys over a page-contiguous slot pool (CAP = P, K at the pool, V at pool + 2 P rows)
+//! with the pages in shuffled slots equals kAttnKeys over the contiguous cache, bit for bit (fp16 and INT8 caches). Random data; needs neither the model nor reference files.
 //! Run:  MICRINF_GPU_TESTS=1 cargo test --release --test kvtier_paged -- --nocapture  (GPU: under the bench lock)
+#[path = "common/attn.rs"]
+mod attn;
 mod common;
 
 use micrinf_engine_metal::gpu::Arg;
 use micrinf_engine_metal::npy::f32_to_f16 as h;
-use micrinf_engine_metal::specs::{self, b, i, spec};
+use micrinf_engine_metal::specs::{self, i, spec};
 
 const NH: usize = 16;
 const NKV: usize = 2;
@@ -34,24 +36,10 @@ fn paged_sparse_attention_matches_contiguous() {
     let slots = pages + 37; // pool with spare slots
     for kq in [0usize, 32] {
         let row = if kq == 0 { 2 * D } else { D + 2 * (D / kq) };
-        let sd = |c: usize| {
-            vec![
-                ("NH", i(NH as i64)),
-                ("NKV", i(NKV as i64)),
-                ("D", i(D as i64)),
-                ("CAP", i(c as i64)),
-                ("SPARSE", b(true)),
-                ("KQ", i(kq as i64)),
-                // contiguous addressing (this pool's own page layout goes through kPageMap)
-                ("LP", i(0)),
-            ]
-        };
-        let insts = [
-            spec("kSdpa").instance(&sd(cap), &[]),
-            spec("kSdpa").instance(&sd(P), &[]),
-            spec("kPageMap").instance(&[("P", i(P as i64)), ("SR", i(4 * P as i64))], &[]),
-        ];
+        let insts = [spec("kPageMap").instance(&[("P", i(P as i64)), ("SR", i(4 * P as i64))], &[])];
         let p = specs::build(&gpu, &insts).unwrap();
+        // (contiguous addressing, LP = 0: this pool's own page layout goes through kPageMap)
+        let (whole, paged) = (attn::Attn::new(&gpu, cap, true, kq, 0), attn::Attn::new(&gpu, P, true, kq, 0));
         let mut r = Rng(0xfeed_beef_1234_5678 + kq as u64);
         // cache bytes [NKV][cap][row]: fp16 values, or INT8 values + fp16 scales
         let mut cache = vec![0u8; NKV * cap * row];
@@ -119,37 +107,17 @@ fn paged_sparse_attention_matches_contiguous() {
         let ptab = gpu.buffer_from(perm).unwrap();
         let phys = gpu.buffer(n * 4).unwrap();
         let (o1, o2) = (gpu.buffer(NH * D * 2).unwrap(), gpu.buffer(NH * D * 2).unwrap());
+        let [qa, ta, pa, sa, pt] = [&qb, &tb, &pb, &scb, &ptab].map(Arg::from);
         gpu.run(|e| {
-            let a = [
-                Arg::from(&qb),
-                Arg::from(&kc),
-                Arg::from(&vc),
-                Arg::from(&qgb),
-                Arg::from(&tb),
-                Arg::from(&pb),
-                Arg::from(&scb),
-                Arg::from(&ptab),
-                Arg::from(&o1),
-            ];
-            e.dispatch(&p[0], &a, [NH * 1024, 1, 1], [1024, 1, 1])
+            whole.run(e, [qa, Arg::from(&kc), Arg::from(&vc), ta, pa, sa, pt], Arg::from(&qgb), Arg::from(&o1))
         })
         .unwrap();
         let tm = gpu
             .run(|e| {
                 let a = [Arg::from(&tb), Arg::from(&ptab), Arg::from(&pb), Arg::from(&phys)];
-                e.dispatch(&p[2], &a, [n.div_ceil(256) * 256, 1, 1], [256, 1, 1])?;
-                let a = [
-                    Arg::from(&qb),
-                    Arg::from(&poolb),
-                    Arg { buf: &poolb, offset: 2 * P * row },
-                    Arg::from(&qgb),
-                    Arg::from(&phys),
-                    Arg::from(&pb),
-                    Arg::from(&scb),
-                    Arg::from(&ptab),
-                    Arg::from(&o2),
-                ];
-                e.dispatch(&p[1], &a, [NH * 1024, 1, 1], [1024, 1, 1])
+                e.dispatch(&p[0], &a, [n.div_ceil(256) * 256, 1, 1], [256, 1, 1])?;
+                let (k, v) = (Arg::from(&poolb), Arg { buf: &poolb, offset: 2 * P * row });
+                paged.run(e, [qa, k, v, Arg::from(&phys), pa, sa, pt], Arg::from(&qgb), Arg::from(&o2))
             })
             .unwrap();
         let (a, bb) = (o1.to_vec::<u16>(), o2.to_vec::<u16>());

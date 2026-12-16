@@ -109,7 +109,12 @@ impl DraftConfig {
                 return Err(bad(format!("{k} = {got}, the engine implements {exp}")));
             }
         }
-        if c.layers == 0 || c.inter == 0 || !c.inter.is_multiple_of(128) || c.window == 0 {
+        if c.layers == 0
+            || c.inter == 0
+            || !c.inter.is_multiple_of(128)
+            || !c.window.is_multiple_of(128)
+            || c.window == 0
+        {
             return Err(bad("layers / intermediate_size / sliding_window".into()));
         }
         if !(2..=super::MAX_BLOCK).contains(&c.block) {

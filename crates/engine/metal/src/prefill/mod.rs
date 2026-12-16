@@ -17,7 +17,7 @@
 //! | `kPfHyperAct`, `kPfHyperMix`, `kPfInject` | hyper-connection element-wise ops, `h0 + y * inj` |
 //! | `kPfInjectRms`, `kPfMoeCombineRms` | `h0 + y * inj` (mixer) / the MoE combine, each fused with the `Model::rms` of the hyper-connection that follows (same arithmetic as `kPfInject` / `kPfMoeCombine` + `kPfRms`) |
 //! | `kPfPleGate`, `kPfPleConv` | `Model::ple` (gate, dilated short conv with the 9-row state) |
-//! | `kPfGdnPrep`, `kPfGdnChunk` / `kPfGdnPre` + `kPfGdnScan`, `kPfGdnOut` | DeltaNet (conv + silu, l2norm, `gated_delta_update` = MLX `gated_delta_fused_nax`, RMSNormGated); chunks of >= 256 rows split the delta rule into the state-free per-16-row precomputation (all chunks in parallel) and the sequential state scan, same ops |
+//! | `kPfGdnPrep`, `kPfGdnChunk` / `kPfGdnPre` + `kPfGdnScan`, `kPfGdnOut` | DeltaNet (conv + silu, l2norm, `gated_delta_update` = MLX `gated_delta_fused_nax`, RMSNormGated); large chunks split the delta rule into steps of 32 rows: what needs no state (all steps in parallel), then the walk of the state (other order of the sums) |
 //! | `kPfAttnPrep`, `kPfAttn` | q/k norm, RoPE, KV append, causal SDPA (`attention_nax_dsplit`) + gate |
 //! | `kPfIdxQ`, `kPfIdxGroupKeys` | indexer queries / pooled group keys |
 //! | `kLcPfScoreNax`, `kLcPfSelectList`, `kLcPfGatherAttn` | QSA (T > 2051): scores, per-row top-512, sparse attention (src/longctx; NOT bit-exact: MLX runs a dense masked SDPA and an f32 NAX GEMM for the scores) |
@@ -32,7 +32,8 @@
 //! | `kPfMm` | `kPfF16Gemm` (same bits): one matmul2d tile per simdgroup, operands read straight from device memory |
 //! | `kPfMmDown`, `kPfMmMix` | a hyper-connection's two products with `kPfHyperAct` / `kPfHyperMix` (same bits) |
 //! | `kPfKvCopy` + `kPfAttnTile` | `kPfAttn` (same sums in another order: not bit-exact) |
-//! | `kPfUnion`, `kPfQueryRows`, `kPfAttnGroups` | `kLcPfGatherAttn`: 4 tokens at a time over the union of their groups, each token seeing its own (other order of the sums) |
+//! | `kPfKeyCopy`, `kPfScores`, `kPfLimits`, `kPfBlockGroups` | `kLcPfScoreNax`, `kLcPfSelectList`: the same scores and groups, per token only the last group it takes, per 4 tokens the union |
+//! | `kPfQueryRows`, `kPfAttnGroups` | `kLcPfGatherAttn`: 4 tokens at a time over the union of their groups, each token seeing its own (other order of the sums) |
 //! | `kPfRowsInt8` + `kGroupedNax2` in INT8 | `kGroupedNax2` for part codecs of at most 5 bits (int8.rs; rounds to INT8) |
 //!
 //! # One chunk (S rows at positions off .. off + S), per layer
@@ -41,7 +42,7 @@
 //! [PLE, layer 1]           key / value fp16 GEMMs, rms x 3, gate, conv (+ state) -> hx += ple
 //! attn hyper-connection    [rms(hx), fused into the previous combine unless a PLE comes between] -> q8 down (8192 ->
 //!                          256) | thin inject (8192 -> 4) -> silu(./4) -> q8 up -> mix
-//! DeltaNet (30 layers)     q8 qkvz | thin ba -> prep -> chunked delta rule: pre (all 16-row chunks) -> scan (state in
+//! DeltaNet (30 layers)     q8 qkvz | thin ba -> prep -> chunked delta rule: pre (all 32-row steps) -> scan (state in
 //!                          place) -> out norm -> q8 out_proj
 //! attention (10 layers)    q8 q | f16 kv | f16 indexer qk -> prep (+ indexer q) -> new group keys ->
 //!                          T <= 2051: causal NAX attention; else NAX scores -> per-row top-512 lists -> gather attention
@@ -249,7 +250,7 @@ pub struct ChunkBuffers {
     pub g: Buffer,
     pub beta: Buffer,
     pub yd: Buffer,
-    /// DeltaNet per-chunk precomputation (kPfGdnPre) float [ceil(rows / 16)][NV][16 DK + 2 16 16 + 16]
+    /// what kPfGdnPre leaves for kPfGdnScan: [ceil(rows / 32)][NV][GDN_STEP] f32
     pub gpre: Buffer,
     pub hout: Buffer,
     pub qg: Buffer,
@@ -349,7 +350,7 @@ impl ChunkBuffers {
             g: gpu.buffer(rows * NV * 4)?,
             beta: gpu.buffer(rows * NV * 4)?,
             yd: h(NV * DV)?,
-            gpre: gpu.buffer(rows.div_ceil(16) * NV * (16 * DK + 2 * 16 * 16 + 16) * 4)?,
+            gpre: gpu.buffer(rows.div_ceil(32) * NV * GDN_STEP * 4)?,
             hout: h(NV * DV)?,
             qg: h(NH * 2 * HD)?,
             kv: h(2 * NKV * HD)?,
@@ -466,6 +467,8 @@ pub struct Prefill {
 /// Rows of a large chunk: its dense products run on kPfMm and its attention on kPfAttnTile / kPfAttnGroups, which touch
 /// whole tiles of up to 64 rows, and its experts of few bits in INT8 (int8.rs)
 const LARGE: usize = 256;
+/// f32 values of kPfGdnPre per step of 32 rows and value head: two 32 x 32 matrices in fp16, 2 x 32 values
+const GDN_STEP: usize = 1024 + 64;
 /// Rows from which every trellis projection is dequantized first (measured at 2,048 only)
 const DEQ_ROWS: usize = 2048;
 /// Positions up to which every token attends to every earlier one (the sparse selection starts beyond KG groups of 4)
@@ -569,8 +572,8 @@ impl Prefill {
         let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
         insts.push(PF_GDN_PREP.instance(&[nk, nv, dk, dv]));
         insts.push(PF_GDN_CHUNK.instance(&[dk, dv, nk, nv, 16]));
-        insts.push(PF_GDN_PRE.instance(&[dk, dv, nk, nv, 16]));
-        insts.push(PF_GDN_SCAN.instance(&[dk, dv, nk, nv, 16]));
+        insts.push(PF_GDN_PRE.instance(&[dk, nk, nv]));
+        insts.push(PF_GDN_SCAN.instance(&[dk, dv, nk, nv]));
         insts.push(PF_GDN_OUT.instance(&[nk, nv, dk, dv]));
         insts.extend(Self::cap_instances(cap, kv));
         insts.push(PF_IDX_Q.instance(&[ID as i64, RD as i64, IH as i64]));
@@ -578,7 +581,10 @@ impl Prefill {
         insts.push(PF_LC_SCORE_NAX.instance(&[LPG()]));
         insts.push(PF_LC_SELECT_LIST.instance(&[KG as i64, 16, MAXG as i64, 1]));
         insts.push(PF_LC_GATHER_ATTN.instance(&Self::gather_targs(kq)));
-        insts.push(PF_UNION.instance(&[KG as i64, UNION as i64]));
+        insts.push(PF_KEY_COPY.instance(&[LPG()]));
+        insts.push(PF_SCORES.instance(&[]));
+        insts.push(PF_LIMITS.instance(&[KG as i64]));
+        insts.push(PF_BLOCK_GROUPS.instance(&[UNION as i64]));
         insts.push(PF_QUERY_ROWS.instance(&[NH as i64, NKV as i64, HD as i64]));
         // glue
         let (h, ns) = (H as i64, NS as i64);
@@ -1142,6 +1148,35 @@ impl Prefill {
         Ok(())
     }
 
+    /// The delta rule of rows 0..s: c.q, c.k, c.v, c.g, c.beta -> c.yd, `state` updated. Large chunks go in steps of 32
+    /// rows (whole steps are read), small ones in one kernel.
+    pub fn delta_rule(&self, enc: &dyn Enc, s: usize, state: &Buffer, c: &ChunkBuffers) -> Result<()> {
+        let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
+        if !self.is_large(s) {
+            enc.dispatch(
+                self.pipe(&PF_GDN_CHUNK, &[dk, dv, nk, nv, 16]),
+                &[a(&c.q), a(&c.k), a(&c.v), a(&c.g), a(&c.beta), a(state), prm(c, slot::S), a(&c.yd), a(state)],
+                [32, DV / 16, NV],
+                [32, 4, 1],
+            )?;
+        } else {
+            enc.dispatch(
+                self.pipe(&PF_GDN_PRE, &[dk, nk, nv]),
+                &[a(&c.q), a(&c.k), a(&c.g), a(&c.beta), prm(c, slot::S), a(&c.gpre)],
+                [32, s.div_ceil(32), NV],
+                [32, 1, 1],
+            )?;
+            enc.barrier();
+            enc.dispatch(
+                self.pipe(&PF_GDN_SCAN, &[dk, dv, nk, nv]),
+                &[a(&c.q), a(&c.k), a(&c.v), a(&c.gpre), a(state), prm(c, slot::S), a(&c.yd), a(state)],
+                [128 * DV / 32, NV, 1],
+                [128, 1, 1],
+            )?;
+        }
+        Ok(())
+    }
+
     /// DeltaNet mixer of rows 0..s: c.m -> c.y (state and conv state updated).
     pub fn deltanet(&self, enc: &dyn Enc, l: &LinLayer, s: usize, c: &ChunkBuffers) -> Result<()> {
         let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
@@ -1171,33 +1206,7 @@ impl Prefill {
             [1024, 1, 1],
         )?;
         enc.barrier();
-        // chunked delta rule: the state-free part of every 16-row chunk in parallel (kPfGdnPre), then the sequential scan
-        // over the chunks (kPfGdnScan; each simdgroup reads its 16 state rows at the start and writes them at the end: in
-        // place is safe). Same ops as MLX's gated_delta_fused_nax (kPfGdnChunk), bit for bit.
-        // short chunks (few 16-row chunks to precompute in parallel): the single fused kernel is cheaper
-        if s < 256 {
-            enc.dispatch(
-                self.pipe(&PF_GDN_CHUNK, &[dk, dv, nk, nv, 16]),
-                &[a(&c.q), a(&c.k), a(&c.v), a(&c.g), a(&c.beta), a(l.state), prm(c, slot::S), a(&c.yd), a(l.state)],
-                [32, DV / 16, NV],
-                [32, 4, 1],
-            )?;
-        } else {
-            let nch = s.div_ceil(16);
-            enc.dispatch(
-                self.pipe(&PF_GDN_PRE, &[dk, dv, nk, nv, 16]),
-                &[a(&c.q), a(&c.k), a(&c.g), a(&c.beta), prm(c, slot::S), a(&c.gpre)],
-                [32, nch, NV],
-                [32, 1, 1],
-            )?;
-            enc.barrier();
-            enc.dispatch(
-                self.pipe(&PF_GDN_SCAN, &[dk, dv, nk, nv, 16]),
-                &[a(&c.q), a(&c.k), a(&c.v), a(&c.beta), a(&c.gpre), a(l.state), prm(c, slot::S), a(&c.yd), a(l.state)],
-                [32, DV / 16, NV],
-                [32, DV / 16, 1],
-            )?;
-        }
+        self.delta_rule(enc, s, l.state, c)?;
         enc.barrier();
         enc.dispatch(
             self.pipe(&PF_GDN_OUT, &[nk, nv, dk, dv]),
@@ -1209,24 +1218,36 @@ impl Prefill {
         self.linear_q8(enc, c, s, a(&c.hout), l.out, a(&c.y))
     }
 
-    /// Attention of rows 0..s to their selected groups c.rsel and their own unfinished group: c.qa, the cache (`kc`,
-    /// `vc`, `pt`), the gate in c.qg -> c.og.
-    pub fn sparse_attention(&self, enc: &dyn Enc, [kc, vc, pt]: [Arg; 3], s: usize, c: &ChunkBuffers) -> Result<()> {
+    /// Attention of rows 0..s (positions t - s .. t) to the groups that their indexer queries c.iq score best among the
+    /// group keys `kg`, and to their own unfinished group: c.qa, the cache (`kc`, `vc`, `pt`), the gate in c.qg -> c.og.
+    pub fn sparse_attention(
+        &self,
+        enc: &dyn Enc,
+        [kc, vc, pt]: [Arg; 3],
+        kg: Arg,
+        s: usize,
+        t: usize,
+        c: &ChunkBuffers,
+    ) -> Result<()> {
         let (nh, nkv, hd, cap, kq) = (NH as i64, NKV as i64, HD as i64, self.cap as i64, self.kv.kq() as i64);
+        let (ng, lp) = (t / 4, a(&c.lp));
         let blocks = s.div_ceil(4);
         let (counts, rows) = (blocks * UNION * 4, (blocks * (UNION + 1) * 4).next_multiple_of(256));
         // (whole blocks of 4 rows are read)
-        if let Some(buf) = self.c8.as_ref().filter(|b| self.is_large(s) && rows + blocks * 4 * NH * HD * 2 <= b.len()) {
-            // the projections' scratch is free until the output projection: the blocks' groups, their number, the query
-            // rows by KV head
+        let query = blocks * 4 * NH * HD * 2;
+        let room = |b: &&Buffer| self.is_large(s) && rows + query <= b.len() && ng * ID * 2 <= query;
+        if let Some(buf) = self.c8.as_ref().filter(room) {
+            // the projections' scratch is free until the output projection: the blocks' groups, their number, and the
+            // group keys in order, then in their place the query rows by KV head
             let (un, cnt, qr) = (a(buf), Arg { buf, offset: counts }, Arg { buf, offset: rows });
-            let prm = prm(c, slot::ATT);
-            enc.dispatch(
-                self.pipe(&PF_UNION, &[KG as i64, UNION as i64]),
-                &[a(&c.rsel), prm, un, cnt],
-                [blocks * 512, 1, 1],
-                [512, 1, 1],
-            )?;
+            let (prm, lim) = (prm(c, slot::ATT), a(&c.rsel));
+            enc.dispatch(self.pipe(&PF_KEY_COPY, &[LPG()]), &[kg, pt, qr], [ID / 4, ng, 1], [ID / 4, 1, 1])?;
+            enc.barrier();
+            let grid = [ng.div_ceil(128) * 128, s.div_ceil(16), 1];
+            enc.dispatch(self.pipe(&PF_SCORES, &[]), &[a(&c.iq), qr, lp, a(&c.lsc)], grid, [128, 1, 1])?;
+            enc.barrier();
+            let p = self.pipe(&PF_LIMITS, &[KG as i64]);
+            enc.dispatch(p, &[a(&c.lsc), lp, lim], [s * 1024, 1, 1], [1024, 1, 1])?;
             enc.dispatch(
                 self.pipe(&PF_QUERY_ROWS, &[nh, nkv, hd]),
                 &[a(&c.qa), prm, qr],
@@ -1234,13 +1255,26 @@ impl Prefill {
                 [HD / 4, NH, 1],
             )?;
             enc.barrier();
+            let p = self.pipe(&PF_BLOCK_GROUPS, &[UNION as i64]);
+            enc.dispatch(p, &[a(&c.lsc), lim, lp, un, cnt], [blocks * 1024, 1, 1], [1024, 1, 1])?;
+            enc.barrier();
             let p = self.pipe(&PF_ATTN_GROUPS, &[nh, nkv, hd, cap, UNION as i64, kq, LPG()]);
             let args = [qr, kc, vc, a(&c.qg), un, cnt, prm, Arg { buf: &c.fprm, offset: 6 * 4 }, pt, a(&c.og)];
             return enc.dispatch(p, &args, [blocks * 256, NKV, 1], [256, 1, 1]);
         }
+        enc.dispatch(
+            self.pipe(&PF_LC_SCORE_NAX, &[LPG()]),
+            &[a(&c.iq), kg, lp, pt, a(&c.lsc)],
+            [ng.div_ceil(128) * 256, s.div_ceil(16), 1],
+            [256, 1, 1],
+        )?;
+        enc.barrier();
+        let psl = self.pipe(&PF_LC_SELECT_LIST, &[KG as i64, 16, MAXG as i64, 1]);
+        enc.dispatch(psl, &[a(&c.lsc), lp, a(&c.words), a(&c.rsel)], [s * 1024, 1, 1], [1024, 1, 1])?;
+        enc.barrier();
         let nsg = crate::longctx::GATHER_NSG;
         let p = self.pipe(&PF_LC_GATHER_ATTN, &Self::gather_targs(kq));
-        let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.rsel), a(&c.lp), pt, a(&c.og)];
+        let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.rsel), lp, pt, a(&c.og)];
         enc.dispatch(p, &args, [s * nsg * 32, NKV, 1], [nsg * 32, 1, 1])
     }
 
@@ -1325,20 +1359,7 @@ impl Prefill {
         if !qsa {
             self.dense_attention(enc, [l.kc, l.vc, l.pt], s, t, c)?;
         } else {
-            let ng = t / 4;
-            let lp = a(&c.lp);
-            let psn = self.pipe(&PF_LC_SCORE_NAX, &[LPG()]);
-            enc.dispatch(
-                psn,
-                &[a(&c.iq), l.kg, lp, l.pt, a(&c.lsc)],
-                [ng.div_ceil(128) * 256, s.div_ceil(16), 1],
-                [256, 1, 1],
-            )?;
-            enc.barrier();
-            let psl = self.pipe(&PF_LC_SELECT_LIST, &[KG as i64, 16, MAXG as i64, 1]);
-            enc.dispatch(psl, &[a(&c.lsc), lp, a(&c.words), a(&c.rsel)], [s * 1024, 1, 1], [1024, 1, 1])?;
-            enc.barrier();
-            self.sparse_attention(enc, [l.kc, l.vc, l.pt], s, c)?;
+            self.sparse_attention(enc, [l.kc, l.vc, l.pt], l.kg, s, t, c)?;
         }
         enc.barrier();
         self.linear_q8(enc, c, s, a(&c.og), l.o, a(&c.y))

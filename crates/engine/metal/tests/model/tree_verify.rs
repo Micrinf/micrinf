@@ -2,6 +2,7 @@
 //! dense and sparse attention, every position mod 4) gives exactly the logits and greedy token of plain decoding
 //! along its path, with and without the presence penalty; committing a root path (the main chain, side branches,
 //! the root alone) continues exactly like plain decoding, and the path's captured feature rows move to rows 0..k.
+use micrinf_engine_metal::engine::sums::{set_sums, Sums};
 use micrinf_engine_metal::engine::{Engine, EngineOpts, TREE_MAX_ROWS};
 
 /// rows of the test trees (guard flags cover 16 rows: exact trees stay at most 16)
@@ -53,15 +54,30 @@ fn guards(e: &mut Engine, p: f32, g0: u32) {
 #[test]
 fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
     let Some(model) = crate::model() else { return };
-    let mut e = engine(&model.dir);
-    assert_eq!(PARENTS.len(), ROWS);
     // dense (600..603) and sparse (> 2051 tokens) attention, the tree's root at every position mod 4
-    for (n, salt, p) in [(600, 1, 0.0), (601, 2, 1.5), (602, 3, 0.0), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)] {
+    let all = [(600, 1, 0.0), (601, 2, 1.5), (602, 3, 0.0), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)];
+    rows_and_commits(&mut engine(&model.dir), &all);
+}
+
+/// The same with every sum in value order on the plain cores (engine/sums.rs).
+#[test]
+fn tree_rows_are_decode_steps_on_the_plain_cores() {
+    let Some(model) = crate::model() else { return };
+    set_sums(Sums::Cores);
+    let mut e = engine(&model.dir);
+    rows_and_commits(&mut e, &[(601, 2, 1.5), (2300, 5, 0.0)]);
+    set_sums(Sums::Mixed);
+}
+
+/// `cases`: prompt length, its salt, presence penalty
+fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
+    assert_eq!(PARENTS.len(), ROWS);
+    for &(n, salt, p) in cases {
         e.reset();
         let pr = prompt(n, salt);
         let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
         let snap = e.snapshot();
-        guards(&mut e, p, g0);
+        guards(e, p, g0);
         // the main chain: greedy tokens
         let mut g = vec![g0];
         for _ in 0..8 {
@@ -72,15 +88,15 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
         let ids: Vec<u32> =
             (0..16).map(|r| if r <= 5 { g[r] } else { 1000 + ((r as u32) * 7907 + salt * 31) % 30000 }).collect();
         e.restore(&snap);
-        guards(&mut e, p, g0);
+        guards(e, p, g0);
         let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
         let lg: Vec<Vec<f32>> = (0..16).map(|r| e.spec_logits(r)).collect();
-        let feat = features(&e);
+        let feat = features(e);
         // drop the pass (commit the root) before the reference decoding
         e.spec_commit_tree(&[0]).unwrap();
         for r in 0..16 {
             e.restore(&snap);
-            guards(&mut e, p, g0);
+            guards(e, p, g0);
             let mut tok = 0;
             for (j, &a) in path(r).iter().enumerate() {
                 tok = e.step(ids[a]).unwrap().token;
@@ -105,7 +121,7 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
         ] {
             // reference: plain decoding along the path, its greedy token (the bonus), then 6 more steps
             e.restore(&snap);
-            guards(&mut e, p, g0);
+            guards(e, p, g0);
             let mut cur = 0;
             for (j, &a) in keep_path.iter().enumerate() {
                 cur = e.step(ids[a]).unwrap().token;
@@ -122,7 +138,7 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
             }
             // tree verify + commit, then the same steps
             e.restore(&snap);
-            guards(&mut e, p, g0);
+            guards(e, p, g0);
             let pos0 = e.pos;
             let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
             let last = *keep_path.last().unwrap();
@@ -133,7 +149,7 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
             for &r in &keep_path[1..] {
                 e.penalty_add(ids[r]);
             }
-            let f = features(&e);
+            let f = features(e);
             for (d, &r) in keep_path.iter().enumerate() {
                 assert!(
                     f[d * fw..(d + 1) * fw] == feat[r * fw..(r + 1) * fw],
@@ -187,11 +203,23 @@ fn consecutive_tree_passes() {
         let keep: Vec<usize> = (0..=a).collect();
         e.spec_commit_tree(&keep).unwrap();
         cur += a + 1;
-        let _ = features(&e);
+        // (a snapshot while the commit still runs)
+        if cycle % 3 == 2 {
+            let s = e.snapshot();
+            assert_eq!(e.step(g[cur]).unwrap().token, g[cur + 1], "cycle {cycle}: a step after the snapshot");
+            e.restore(&s);
+        }
     }
     for j in 0..4 {
         let t = e.step(g[cur + j]).unwrap().token;
         assert_eq!(t, g[cur + j + 1], "plain step {j} after the cycles");
     }
+    // a new conversation right after a commit
+    e.restore(&snap);
+    e.spec_verify_tree(&[g0, g[1]], &[-1, 0]).unwrap();
+    e.spec_commit_tree(&[0, 1]).unwrap();
+    e.reset();
+    assert_eq!(e.prefill(&pr, &mut |_, _| {}).unwrap().step.token, g0, "a prompt after a commit and a reset");
+    assert_eq!(e.step(g0).unwrap().token, g[1]);
     eprintln!("6 consecutive tree passes + commits = decode steps");
 }

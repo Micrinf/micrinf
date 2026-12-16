@@ -311,34 +311,30 @@ impl Engine {
             enc.barrier();
         }
         if sparse {
-            let args = [Arg::from(&a.iq), kg, Arg::from(&a.prm), self.fc(3), pt, Arg::from(&a.sc)];
-            // grid for the capacity's groups; threadgroups past ng = prm[3] exit at once (replayable at any length)
-            self.d(enc, "kIdxScore", &t_idx_score(), &args, [(cap / 4).div_ceil(8) * 256, 1, 1], [256, 1, 1])?;
+            self.idx_scores(enc, cap, 1, Arg::from(&a.iq), [kg, pt], None, (Arg::from(&a.prm), 8), Arg::from(&a.sc))?;
             enc.barrier();
             self.d(
                 enc,
-                "kIdxTopk",
-                &t_topk(),
+                "kIdxSel",
+                &t_idx_sel(false),
                 &[Arg::from(&a.sc), Arg::from(&a.prm), pt, Arg::from(&a.toks)],
                 [1024, 1, 1],
                 [1024, 1, 1],
             )?;
             enc.barrier();
         }
-        let tsd = t_sdpa(cap, sparse, self.kv);
-        let args = [
-            Arg::from(&a.q),
-            kc,
-            vc,
-            Arg::from(&a.qg),
-            Arg::from(&a.toks),
-            Arg::from(&a.prm),
-            self.fc(1),
+        let row = AttnRow {
+            q: Arg::from(&a.q),
+            kv: [kc, vc],
             pt,
-            Arg::from(&a.og),
-        ];
-        self.d(enc, "kSdpa", &tsd, &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
-        enc.barrier();
+            sparse,
+            toks: Arg::from(&a.toks),
+            prm: Arg::from(&a.prm),
+            qg: Arg::from(&a.qg),
+            part: Arg::from(&a.part),
+            og: Arg::from(&a.og),
+        };
+        self.attn_rows(enc, &[row])?;
         self.qmv_inject(enc, &w.o, Arg::from(&a.og))?;
         enc.barrier();
         Ok(())
@@ -547,6 +543,8 @@ impl Engine {
         for (li, l) in self.layers.iter().enumerate() {
             let s = &self.state[li];
             if let Some(p) = &l.ple {
+                // (the first reader of the n-gram rows, which the step may still be reading)
+                enc.cut();
                 self.enc_ple(enc, p, v)?;
             }
             self.enc_hyper(enc, &l.attn_hc)?;
@@ -563,22 +561,17 @@ impl Engine {
         self.enc_head(enc)
     }
 
-    /// Consumes `token` at position `pos` (appends it to the context) and returns the greedy next token.
+    /// Consumes `token` at position `pos` (appends it to the context) and returns the greedy next token. After an error
+    /// the context is empty.
     pub fn step(&mut self, token: u32) -> Result<Step> {
         if self.long.is_some() {
             return self.long_step(token);
         }
         let t0 = Instant::now();
         let v = self.prep_step(token)?;
-        let list = &self.lists[&v];
-        let icb = self.icbs.get(&v);
-        let tm = self.gpu.run_concurrent(|enc| {
-            match icb {
-                Some(i) => enc.execute_icb(i),
-                None => enc.replay(list),
-            }
-            Ok(())
-        })?;
+        let (has_ple, ngram, dst) = (self.has_ple(), &mut self.ngram, &self.act.emb);
+        let r = self.gpu.run_icb(&self.icbs[&v], || if has_ple { ngram_row(ngram, token, dst) } else { Ok(()) });
+        let tm = self.or_lost(r)?;
         self.pos += 1;
         self.par ^= 1;
         if self.idx_stride > 0 {
@@ -588,8 +581,13 @@ impl Engine {
         Ok(Step { token: out[1] as u32, index: out[0] as u32, gpu_s: tm.seconds, wall_s: t0.elapsed().as_secs_f64() })
     }
 
-    /// Host side of a decode step (embedding / n-gram rows and parameters written, the variant's command list recorded
-    /// once); returns the variant to run (for [`Engine::step`]).
+    /// Whether a layer reads the n-gram rows.
+    pub(super) fn has_ple(&self) -> bool {
+        self.layers.iter().any(|l| l.ple.is_some())
+    }
+
+    /// Host side of a decode step without the n-gram row (embedding row and parameters written, the variant's command
+    /// list recorded once); returns the variant to run (for [`Engine::step`]).
     fn prep_step(&mut self, token: u32) -> Result<Variant> {
         self.prep_step_v(token, false)
     }
@@ -612,14 +610,6 @@ impl Engine {
         unsafe {
             weights::read_embedding(&self.st, token as usize, H, self.act.emb_row.as_mut_slice::<u16>())?;
         }
-        if self.layers.iter().any(|l| l.ple.is_some()) {
-            let e = self.ngram.embed(token as i64)?;
-            // SAFETY: as above (emb)
-            let dst = unsafe { self.act.emb.as_mut_slice::<u16>() };
-            for (d, v) in dst.iter_mut().zip(e) {
-                *d = f32_to_f16(v);
-            }
-        }
         let t_ = pos + 1;
         let ng = t_ / 4;
         let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
@@ -634,13 +624,23 @@ impl Engine {
             group_done: t_.is_multiple_of(4),
             tier: tier && ng > KG,
         };
-        if !self.lists.contains_key(&v) {
+        if !self.icbs.contains_key(&v) {
             let rec = Recorder::default();
             self.encode(&rec, v)?;
-            let cmds = rec.finish();
-            self.icbs.insert(v, self.gpu.make_icb(&cmds)?);
-            self.lists.insert(v, cmds);
+            self.icbs.insert(v, self.gpu.make_icb(&rec.finish())?);
         }
         Ok(v)
     }
+}
+
+/// The n-gram row of `token` (which joins the context) into `dst` as fp16.
+pub(super) fn ngram_row(ngram: &mut NGram, token: u32, dst: &Buffer) -> Result<()> {
+    let e = ngram.embed(token as i64)?;
+    // SAFETY: no GPU work that reads the buffer is submitted (Gpu::run_icb hands over its readers afterwards); the only
+    // view
+    let dst = unsafe { dst.as_mut_slice::<u16>() };
+    for (d, v) in dst.iter_mut().zip(e) {
+        *d = f32_to_f16(v);
+    }
+    Ok(())
 }

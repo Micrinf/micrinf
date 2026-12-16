@@ -5,16 +5,19 @@
 //! state once into `act.xlm` (shared by both stages when their signs agree) for the stage-1 scan (kC8MvN, 4-bit
 //! codec) and the stage-2 rows (kC8Rows).
 
+use super::sums::Sums;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Accumulation of the trellis GEMVs (kernels/c8.metal `FA`): 0 fp16 blocks of 8 (as the routed experts), 1 f32 in
 /// value order, 2 the A1 canonical order (seg_canon: the multi-row passes may run on the neural accelerators, kC8Can),
-/// 3 f32 in two chains (even / odd values), 4 f32 blocks of 8. Default 1 (the 3.8-bit trellis model's DFlash2 trees
-/// stay at 4-6 rows, where FA 1 verifies faster than A1; A1 gains from 8 rows); `MICRINF_C8_FA` overrides (read
-/// once), [`set_c8_fa`] for tests (before an engine is built: its pipelines carry the value).
+/// 3 f32 in two chains (even / odd values), 4 f32 blocks of 8. Default: 1 or 2 by tensor ([`c8_fa_of`]) and by the
+/// machine's setting (sums.rs); `MICRINF_C8_FA` overrides it for all tensors (read once), [`set_c8_fa`] for tests
+/// (before an engine is built: its pipelines carry the value).
 static C8_FA: AtomicUsize = AtomicUsize::new(usize::MAX);
-const C8_FA_DEFAULT: usize = 1;
+const C8_FA_DEFAULT: usize = BY_TENSOR;
+/// [`c8_fa`]: [`c8_fa_of`] chooses.
+const BY_TENSOR: usize = 5;
 
 /// The accumulation variant of the trellis GEMVs.
 pub(crate) fn c8_fa() -> usize {
@@ -23,24 +26,38 @@ pub(crate) fn c8_fa() -> usize {
         return v;
     }
     let v =
-        std::env::var("MICRINF_C8_FA").ok().and_then(|s| s.parse().ok()).filter(|&v| v <= 4).unwrap_or(C8_FA_DEFAULT);
+        std::env::var("MICRINF_C8_FA").ok().and_then(|s| s.parse().ok()).filter(|&v| v <= 5).unwrap_or(C8_FA_DEFAULT);
     C8_FA.store(v, Ordering::Relaxed);
     v
 }
-/// Sets the accumulation variant (0..=4) for engines built from now on (tests / experiments).
+/// Sets the accumulation variant (0..=5: [`C8_FA`], 5 by tensor) for engines built from now on (tests / experiments).
 pub fn set_c8_fa(v: usize) {
-    assert!(v <= 4, "C8 accumulation variant {v}");
+    assert!(v <= 5, "C8 accumulation variant {v}");
     C8_FA.store(v, Ordering::Relaxed);
 }
 
-/// A1: passes of at least this many rows run their trellis projections on the neural accelerators (kC8Can, the same
-/// sums as the ALU kernels; only with the A1 order, FA 2); MICRINF_C8_NAX (rows; 0: never), default 3.
+/// Passes of at least this many rows compute the trellis projections that sum in the canonical order (FA 2) on the
+/// matrix units of the GPU (kC8Can), with the same result as on its plain cores; MICRINF_C8_NAX (rows; 0: never),
+/// default 3.
 pub(crate) fn c8_nax_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("MICRINF_C8_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
-fn c8_nax(s: usize) -> bool {
-    c8_fa() == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
+fn c8_nax(l: &QLin, s: usize) -> bool {
+    c8_fa_of(l.k, l.n) == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
+}
+/// The accumulation of a K x N tensor, the same for every row count (a decode step and a verify row give the same
+/// numbers). The wide projections of the hidden state (qkvz, query, the lm_head's stage 1) take the canonical order:
+/// from 3 rows on the neural accelerators compute them in the time of the weights' read. The other tensors are faster
+/// in value order up to 8 rows, the size of the draft's trees. M5 Air, 3.8-bit model, GPU ms of a verify pass of 1 / 3
+/// / 4 / 8 / 16 rows: value order 24.6 / 30.6 / 34.2 / 51.7 / 91.9, canonical 25.5 / 33.4 / 35.9 / 46.1 / 63.9, this
+/// choice (with the fp16 linears', pipes.rs a1f16_fits) 24.7 / 30.4 / 32.9 / 44.9 / 74.2.
+pub(crate) fn c8_fa_of(k: usize, n: usize) -> usize {
+    match c8_fa() {
+        BY_TENSOR if k == H && n >= 4 * H && super::sums::sums() == Sums::Mixed => 2,
+        BY_TENSOR => 1,
+        fa => fa,
+    }
 }
 /// kC8Can of a K-column tensor of N rows (split at N0; `ck`: bits per weight, 0 and 1 are the legacy 8- and 4-bit selectors), EPI 0 plain / 1 inject, for `s`
 /// rows: template arguments, grid, threadgroup
@@ -72,6 +89,14 @@ pub(super) fn c8_rp(units: usize, per_sg: usize, split: usize) -> usize {
     rp
 }
 
+/// The accumulation of the lm_head's rescored rows (kC8Rows, kC8RowsM)
+fn c8_fa_rows() -> usize {
+    match c8_fa() {
+        BY_TENSOR => 1,
+        fa => fa,
+    }
+}
+
 fn ta(v: &[(&'static str, usize)]) -> TArgs {
     v.iter().map(|&(n, x)| (n, i(x as i64))).collect()
 }
@@ -81,7 +106,8 @@ pub(super) fn t_c8mv(l: &QLin, xf: usize) -> (TArgs, [usize; 3]) {
     let c = l.c8.unwrap();
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, c.n0);
-    let t = ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]);
+    let t =
+        ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("CK", l.bits), ("FA", c8_fa_of(l.k, l.n))]);
     (t, [l.n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 /// kC8MvInject of `l`
@@ -89,25 +115,9 @@ pub(super) fn t_c8inj(l: &QLin) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, l.n);
     (
-        ta(&[("K", l.k), ("N", l.n), ("NS", 4), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]),
+        ta(&[("K", l.k), ("N", l.n), ("NS", 4), ("RP", rp), ("CK", l.bits), ("FA", c8_fa_of(l.k, l.n))]),
         [l.n.div_ceil(8 * rp * rps) * 256, 1, 1],
     )
-}
-/// kC8HyperDown (or kC8HyperDownZ) of `l`
-pub(super) fn t_c8hdown(l: &QLin) -> (TArgs, [usize; 3]) {
-    let rps = 32 / lanes(l.k);
-    let rp = c8_rp(l.n, rps, l.n);
-    (
-        ta(&[("K", l.k), ("N", l.n), ("RP", rp), ("CK", l.bits), ("FA", c8_fa())]),
-        [l.n.div_ceil(8 * rp * rps) * 256, 1, 1],
-    )
-}
-/// Whether a trellis hyper down of K columns runs in two steps (kC8HyperZ: the rms and the per-stream FWHT once,
-/// kC8HyperDownZ: the cross-stream spans and the rows; ~0.3 ms faster per token over 40 layers than every
-/// threadgroup rotating the 8192 inputs in kC8HyperDown; same values). MICRINF_C8_HDOWN=1 keeps the one kernel.
-pub(super) fn hdown_z(k: usize) -> bool {
-    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    k == HC && !*ONE.get_or_init(|| std::env::var("MICRINF_C8_HDOWN").is_ok_and(|v| v == "1"))
 }
 /// kC8HyperUp of `l` (K = 256 inputs, H channels of NS = 4 rows)
 pub(super) fn t_c8hup(l: &QLin, comb: bool) -> (TArgs, [usize; 3]) {
@@ -120,7 +130,7 @@ pub(super) fn t_c8hup(l: &QLin, comb: bool) -> (TArgs, [usize; 3]) {
         ("COMB", b(comb)),
         ("RP", i(rp as i64)),
         ("CK", i(l.bits as i64)),
-        ("FA", i(c8_fa() as i64)),
+        ("FA", i(c8_fa_of(l.k, 4 * H) as i64)),
     ];
     (t, [H.div_ceil(8 * rp * cps) * 256, 1, 1])
 }
@@ -137,13 +147,13 @@ pub(super) fn t_c8mvn(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
 pub(crate) fn c8_mvn_args(k: usize, n: usize, n0: usize, r: usize, ck: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(k);
     let rp = c8_rp(n, rps, n0);
-    let t = ta(&[("K", k), ("N", n), ("N0", n0), ("R", r), ("RP", rp), ("CK", ck), ("FA", c8_fa())]);
+    let t = ta(&[("K", k), ("N", n), ("N0", n0), ("R", r), ("RP", rp), ("CK", ck), ("FA", c8_fa_of(k, n))]);
     (t, [n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 /// kC8Rows of `m` candidate rows (K = H)
 pub(super) fn t_c8rows(m: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(H);
-    (ta(&[("K", H), ("M", m), ("CK", bits), ("FA", c8_fa())]), [m.div_ceil(8 * rps) * 256, 1, 1])
+    (ta(&[("K", H), ("M", m), ("CK", bits), ("FA", c8_fa_rows())]), [m.div_ceil(8 * rps) * 256, 1, 1])
 }
 
 /// kC8MvNInject of `l` for `r` rows
@@ -154,7 +164,7 @@ pub(super) fn t_c8mvn_inj(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
 pub(crate) fn c8_mvn_inj_args(k: usize, n: usize, r: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(k);
     let rp = c8_rp(n, rps, n);
-    let t = ta(&[("K", k), ("N", n), ("NS", 4), ("R", r), ("RP", rp), ("CK", bits), ("FA", c8_fa())]);
+    let t = ta(&[("K", k), ("N", n), ("NS", 4), ("R", r), ("RP", rp), ("CK", bits), ("FA", c8_fa_of(k, n))]);
     (t, [n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 pub(crate) fn t_c8mix(comb: bool) -> TArgs {
@@ -164,7 +174,7 @@ pub(crate) fn t_c8mix(comb: bool) -> TArgs {
 pub(crate) fn t_c8rows_m(m: usize, mpr: usize, xs: usize, bits: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(H);
     (
-        ta(&[("K", H), ("M", m), ("MPR", mpr), ("XS", xs), ("CK", bits), ("FA", c8_fa())]),
+        ta(&[("K", H), ("M", m), ("MPR", mpr), ("XS", xs), ("CK", bits), ("FA", c8_fa_rows())]),
         [m.div_ceil(8 * rps) * 256, 1, 1],
     )
 }
@@ -215,11 +225,10 @@ impl Reg {
     /// a hyper-connection's down and up (both inject variants of up)
     pub(super) fn add_hyper(&mut self, h: &HyperW) {
         match h.down.c8 {
-            Some(_) if hdown_z(h.down.k) => {
-                self.add("kC8HyperZ", vec![], &[]);
-                self.add("kC8HyperDownZ", t_c8hdown(&h.down).0, &[]);
+            Some(_) => {
+                self.add("kC8HyperX", vec![], &[]);
+                self.add("kC8MvN", t_c8mvn(&h.down, 1).0, &[]);
             }
-            Some(_) => self.add("kC8HyperDown", t_c8hdown(&h.down).0, &[]),
             None => self.add("kQmvHyperDown", t_hdown(h.down.k, h.down.n), &[]),
         }
         for comb in [true, false] {
@@ -242,8 +251,11 @@ impl Reg {
         if l.c8.is_none() {
             return;
         }
-        self.add("kC8Rot", t_c8rot(l.k, nt(l), xf), &[]);
-        if c8_fa() == 2 && c8_nax_min() > 0 {
+        match xf {
+            2 => self.add("kC8HyperX", vec![], &[]),
+            _ => self.add("kC8Rot", t_c8rot(l.k, nt(l), xf), &[]),
+        }
+        if c8_fa_of(l.k, l.n) == 2 && c8_nax_min() > 0 {
             let c = l.c8.unwrap();
             self.add("kC8Can", t_c8can(l.k, l.n, c.n0, l.bits, inject as usize, 1).0, &[]);
         }
@@ -261,7 +273,7 @@ impl Reg {
     }
     /// the multi-row trellis lm_head kernels for up to `rows` rows (`mpr` candidates per row; x' rows `xs` apart)
     pub(super) fn add_multi_lm(&mut self, s1: &QLin, lm8: &QLin, rows: usize, mpr: usize, xs: usize) {
-        if c8_fa() == 2 && c8_nax_min() > 0 {
+        if c8_fa_of(s1.k, s1.n) == 2 && c8_nax_min() > 0 {
             self.add("kC8Can", t_c8can(s1.k, s1.n, s1.n, s1.bits, 0, 1).0, &[]);
         }
         for r in 1..=c8_chunk() {
@@ -290,29 +302,19 @@ impl Engine {
         self.lm_s1.is_some() || self.lm8.c8.is_some()
     }
 
-    /// x' of `s` rows of `x` for the trellis projection `l` (input transform `xf`, kC8Rot) into `xr` ([s][NT][K];
-    /// with xf 2 the 1/rms per row into `inv` [s][4]); ends with a barrier.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn c8_rot_rows(
-        &self,
-        enc: &Recorder,
-        l: &QLin,
-        xf: usize,
-        x: Arg,
-        nw: Arg,
-        xr: Arg,
-        inv: Arg,
-        s: usize,
-    ) -> Result<()> {
-        let sg = self.wa(l.c8.unwrap().sg);
-        self.d(enc, "kC8Rot", &t_c8rot(l.k, nt(l), xf), &[x, sg, nw, xr, inv], [nt(l) * 256, s, 1], [256, 1, 1])?;
+    /// x' of `s` rows of `x` for the trellis projection `l` (input transform `xf`, kC8Rot) into `xr` ([s][NT][K]); ends
+    /// with a barrier.
+    pub(super) fn c8_rot_rows(&self, enc: &Recorder, l: &QLin, xf: usize, x: Arg, xr: Arg, s: usize) -> Result<()> {
+        // (the norm weights and the inverse rms belong to the kernel's rms input, which no caller here has)
+        let (sg, dm) = (self.wa(l.c8.unwrap().sg), Arg::from(&self.vf.as_ref().unwrap().dummy));
+        self.d(enc, "kC8Rot", &t_c8rot(l.k, nt(l), xf), &[x, sg, dm, xr, dm], [nt(l) * 256, s, 1], [256, 1, 1])?;
         enc.barrier();
         Ok(())
     }
 
     /// y [s][N] = W x'_r for the `s` rows of x' in `xr` (kC8Rot output), in dispatches of up to [`c8_chunk`] rows
     pub(super) fn c8_mv_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, y: Arg, s: usize) -> Result<()> {
-        if c8_nax(s) {
+        if c8_nax(l, s) {
             let (t, g, tg) = t_c8can(l.k, l.n, l.c8.unwrap().n0, l.bits, 0, s);
             let dm = self.vrows(0);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), dm, dm, y], g, tg);
@@ -328,7 +330,7 @@ impl Engine {
 
     /// out_proj / o_proj of `s` rows of x' + inject into the bus rows hx [s][4 N] with inj [s][4]
     pub(super) fn c8_inject_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, hx: Arg, inj: Arg, s: usize) -> Result<()> {
-        if c8_nax(s) {
+        if c8_nax(l, s) {
             let (t, g, tg) = t_c8can(l.k, l.n, l.n, l.bits, 1, s);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), hx, inj, hx], g, tg);
         }
@@ -375,9 +377,25 @@ impl Engine {
         self.d(enc, "kC8MvInject", &t, &[w, s, sg, x, h0, inj, hx], g, [256, 1, 1])
     }
 
-    /// hyper-connection down (rms of hx with `norm`): dn, 1/rms -> inv. Two steps ([`hdown_z`]): kC8HyperZ, then
-    /// `between` (encoded before the barrier, e.g. the inject GEMV reading hx), kC8HyperDownZ; else one kernel and
-    /// `between` after it.
+    /// x' of the hyper-connection down `l` for `s` rows hx [s][4 H] (rms with `norm`) into `xr` [s][K], 1/rms into `inv` [s][4]
+    /// (kC8HyperX). A barrier before their readers is the caller's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn c8_hyper_x(
+        &self,
+        enc: &Recorder,
+        l: &QLin,
+        hx: Arg,
+        norm: Arg,
+        xr: Arg,
+        inv: Arg,
+        s: usize,
+    ) -> Result<()> {
+        let sg = self.wa(l.c8.unwrap().sg);
+        self.d(enc, "kC8HyperX", &[], &[sg, hx, norm, xr, inv], [4 * 256, s, 1], [256, 1, 1])
+    }
+
+    /// hyper-connection down (rms of hx with `norm`): dn, 1/rms -> inv; `between`: encoded beside the first of the two
+    /// steps (the inject GEMV reading hx).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn c8_hdown(
         &self,
@@ -389,18 +407,12 @@ impl Engine {
         inv: Arg,
         between: impl FnOnce(&Recorder) -> Result<()>,
     ) -> Result<()> {
-        let [w, s, sg] = self.c8w(l);
-        if hdown_z(l.k) {
-            let z = Arg::from(&self.act.c8z);
-            self.d(enc, "kC8HyperZ", &[], &[sg, hx, norm, z, inv], [4 * 256, 1, 1], [256, 1, 1])?;
-            between(enc)?;
-            enc.barrier();
-            let (t, g) = t_c8hdown(l);
-            return self.d(enc, "kC8HyperDownZ", &t, &[w, s, z, dn], g, [256, 1, 1]);
-        }
-        let (t, g) = t_c8hdown(l);
-        self.d(enc, "kC8HyperDown", &t, &[w, s, sg, hx, norm, dn, inv], g, [256, 1, 1])?;
-        between(enc)
+        let xr = Arg::from(&self.act.c8h);
+        self.c8_hyper_x(enc, l, hx, norm, xr, inv, 1)?;
+        between(enc)?;
+        enc.barrier();
+        let (t, g) = t_c8mvn(l, 1);
+        self.d(enc, "kC8MvN", &t, &[self.wa(l.w), self.wa(l.s), xr, dn], g, [256, 1, 1])
     }
 
     /// hyper-connection up + mix (+ inj)

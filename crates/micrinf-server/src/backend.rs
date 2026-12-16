@@ -257,6 +257,11 @@ pub trait Backend: Send {
     fn swap_out(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// The backend's setting that changes the last digits of its results ("": it has none): a conversation saved under
+    /// another one is not restored.
+    fn arithmetic(&self) -> &str {
+        ""
+    }
     /// Persistent prefix cache: saves the selected sequence's conversation (KV rows + state) under `path` (files
     /// `path.*`). Ok(None): not supported or nothing to save.
     fn persist(&mut self, _path: &std::path::Path) -> Result<Option<u64>> {
@@ -451,6 +456,9 @@ impl Backend for MetalEngine {
     }
     fn swap_out(&mut self) -> Result<bool> {
         self.0.swap_out().map_err(|e| anyhow!("metal engine: {e}"))
+    }
+    fn arithmetic(&self) -> &str {
+        self.0.arithmetic()
     }
     fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
         self.0.persist(path).map_err(|e| anyhow!("metal engine: {e}"))

@@ -13,9 +13,7 @@
 //   kC8Dot         the segment dot (c8_seg) and the fused single-row GEMV row (decode library only)
 //   kC8Mv          decode GEMV, rotation fused per threadgroup (plain / swiglu input)
 //   kC8MvInject    out_proj / o_proj + hyper-connection inject
-//   kC8HyperDown   hyper-connection down (rms of the streams fused)
-//   kC8HyperZ      hyper-connection down step 1: per-stream 2048-point FWHT of the rms input (f32)
-//   kC8HyperDownZ  hyper-connection down step 2: the cross-stream spans of x', then the rows
+//   kC8HyperX      x' of the hyper-connection's down projection for R rows (rms of the streams fused)
 //   kC8HyperUp     hyper-connection up + mix
 //   kC8Rot         rotation of R input rows into device memory (x', for the multi-row and prefill kernels)
 //   kC8MvN         GEMV of R rows of x' (verify / merged passes / MTP), per row bit-identical with kC8Mv
@@ -26,7 +24,7 @@
 //   kC8Deq         a rows4 tensor dequantized to fp16 in the original domain (prefill: fp16 GEMMs on the input)
 //   kPfC8Rot       prefill: x' of the chunk's rows for one or two tensors (row count from prm), kC8Nax's column order
 //   kC8Nax         prefill: NAX GEMM of a rows4 tensor on x', W tiles decoded into threadgroup memory (MLX staged qmm)
-//   kC8Can         A1: kC8MvN / kC8MvNInject (FA 2) of R rows on the neural accelerators, bit-identical per row
+//   kC8Can         kC8MvN / kC8MvNInject (FA 2, the canonical order) of R rows on the matrix units, bit-identical per row
 //
 // Every rotation is the FWHT of c8_fwht (spans 1, 2, 4, ... in f32, a + b / a - b: bit-identical with src/c8.rs
 // `fwht`), the input rounded to fp16 after the sign, x' rounded to fp16. A GEMV row is the sum over its segments of
@@ -286,83 +284,39 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
       }
     }
   }
-// ===== kC8HyperDown
-  // hyper-connection down: dn = W hn (K = NS * 2048) with hn = rms(hx, hc_norm, group 2048) on the fly (q4_x_hn, the
-  // 1/rms of q4_hyper_inv as kQmvHyperDown); threadgroup 0 also writes the 1/rms to inv_out (kC8HyperUp).
-  // Grid / threadgroup as kC8Mv (N0 = N).
-  constexpr uint S = K / 128, L = S < 32 ? S : 32, RPS = 32 / L, RT = 8 * RP * RPS;
-  threadgroup half2 xs[S * 65];
-  threadgroup float tmp[K < 2048 ? K : 2048];
-  threadgroup float part[64];
-  threadgroup float inv[4];
-  const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  q4_hyper_inv<8>(hx, part, inv, sg, lane);
-  if (threadgroup_position_in_grid.x == 0 && tid < 4) inv_out[tid] = inv[tid];
-  const uint row0 = threadgroup_position_in_grid.x * RT;
-  c8_rotate<K, 256>(q4_x_hn{hx, nw, inv}, (const device char*)sg_, xs, tmp, tid);
-  for (uint pass = 0; pass < RP; ++pass) {
-    const uint row = row0 + (pass * 8 + sg) * RPS + lane / L;
-    const bool live = row < N;
-    float acc = c8_row_dot<DenseCodec<CK>, K, FA>(w, row, live, xs, lane);
-    if (live && lane % L == 0) y[row] = half(acc * sc[row]);
-  }
-// ===== kC8HyperZ
-  // hyper-connection down, step 1 of 2 (kC8HyperDownZ): z[s] = the 2048-point FWHT (f32) of signs * hn of stream s
-  // (hn = rms(hx) as kC8HyperDown), i.e. the 8192-point transform of c8_rotate up to span 1024 (bit-identical
-  // intermediate). Threadgroup s writes stream s; threadgroup 0 the 1/rms per stream. Grid (4 * 256, 1, 1),
-  // threadgroup (256, 1, 1).
+// ===== kC8HyperX
+  // x' of a hyper-connection's down projection for R rows: the 8192-point FWHT of signs * hn (hn = rms(hx) per stream of 2048)
+  // into xr [R][8192] fp16, 1 / rms into inv_out [R][4]. The spans across the streams come first (f32, every thread has
+  // the 4 streams' values at its 8 places), so threadgroup (a, r) then makes the 2048 values of part a of row r
+  // alone, with the spans inside a stream. Grid (4 * 256, R, 1), threadgroup (256, 1, 1).
   threadgroup float part[64];
   threadgroup float inv[4];
   threadgroup float tmp[2048];
   const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  const uint s = threadgroup_position_in_grid.x;
-  q4_hyper_inv<8>(hx, part, inv, sg, lane);
-  if (s == 0 && tid < 4) inv_out[tid] = inv[tid];
-  const q4_x_hn xf{hx, nw, inv};
+  const uint a = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
+  const device half* x = hx + size_t(r) * 8192;
+  q4_hyper_inv<8>(x, part, inv, sg, lane);
+  if (a == 0 && tid < 4) inv_out[r * 4 + tid] = inv[tid];
+  const q4_x_hn xf{x, nw, inv};
   const device char* sgn = (const device char*)sg_;
   float v[8];
   _Pragma("clang loop unroll(full)")
   for (uint j = 0; j < 8; ++j) {
-    const uint i = s * 2048 + tid * 8 + j;
-    v[j] = float(half(xf(i))) * float(sgn[i]);
+    const uint b = tid * 8 + j;
+    float h[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint s = 0; s < 4; ++s) h[s] = float(half(xf(s * 2048 + b))) * float(sgn[s * 2048 + b]);
+    const float u0 = (a & 1) ? h[0] - h[1] : h[0] + h[1], u1 = (a & 1) ? h[2] - h[3] : h[2] + h[3];
+    v[j] = (a & 2) ? u0 - u1 : u0 + u1;
   }
   c8_fwht<2048, 256>(v, tmp, tid);
   _Pragma("clang loop unroll(full)")
-  for (uint j = 0; j < 8; ++j) z[s * 2048 + tid * 8 + j] = v[j];
-// ===== kC8HyperDownZ
-  // hyper-connection down, step 2: x' = the spans 2048 and 4096 of the FWHT over the 4 streams of z (kC8HyperZ),
-  // rounded to fp16 (bit-identical with kC8HyperDown's rotation), then kC8HyperDown's rows. Grid / threadgroup as
-  // kC8Mv (K = 8192).
-  constexpr uint S = K / 128, L = S < 32 ? S : 32, RPS = 32 / L, RT = 8 * RP * RPS;
-  static_assert(K == 8192, "4 streams of 2048");
-  threadgroup half2 xs[S * 65];
-  const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  threadgroup half* xh = (threadgroup half*)xs;
-  _Pragma("clang loop unroll(full)")
-  for (uint j = 0; j < 8; ++j) {
-    const uint b = tid * 8 + j;
-    const float z0 = z[b], z1 = z[2048 + b], z2 = z[4096 + b], z3 = z[6144 + b];
-    const float u0 = z0 + z1, u1 = z0 - z1, u2 = z2 + z3, u3 = z2 - z3;
-    const float o[4] = {u0 + u2, u1 + u3, u0 - u2, u1 - u3};
-    _Pragma("clang loop unroll(full)")
-    for (uint a = 0; a < 4; ++a) {
-      const uint i = a * 2048 + b, p = i / 2;
-      xh[2 * ((p / 64) * 65 + p % 64) + (i & 1)] = half(o[a]);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint row0 = threadgroup_position_in_grid.x * RT;
-  for (uint pass = 0; pass < RP; ++pass) {
-    const uint row = row0 + (pass * 8 + sg) * RPS + lane / L;
-    const bool live = row < N;
-    float acc = c8_row_dot<DenseCodec<CK>, K, FA>(w, row, live, xs, lane);
-    if (live && lane % L == 0) y[row] = half(acc * sc[row]);
-  }
+  for (uint j = 0; j < 8; ++j) xr[size_t(r) * 8192 + a * 2048 + tid * 8 + j] = half(v[j]);
 // ===== kC8HyperUp
   // hyper-connection up + mix (as kQmvHyperUp) for one token: the GEMV input w = t * sigmoid(t), t = dn / NS (K = 256
   // values, rotated per threadgroup); up = W w with the NS rows s H + c of channel c in one simdgroup; mixed[c] =
   // mean_s(sigmoid(fp16(up[s H + c])) * hn[s H + c]) (fp16 products, fp16 sum from 0 in stream order, * 1 / NS) with
-  // hn = fp16(hx / rms * (1 + nw)) from inv (kC8HyperDown's 1/rms); COMB: inj[s] = 2 sigmoid(bi[s] / NS).
+  // hn = fp16(hx / rms * (1 + nw)) from inv (kC8HyperX's 1/rms); COMB: inj[s] = 2 sigmoid(bi[s] / NS).
   // A simdgroup: 32 / L rows = 32 / (L NS) channels; a threadgroup 8 RP simdgroup passes. Grid (ceil(H / CT) * 256, 1,
   // 1), CT = 8 RP 32 / (L NS) channels per threadgroup, threadgroup (256, 1, 1).
   constexpr uint S = K / 128, L = S < 32 ? S : 32, RPS = 32 / L, CPS = RPS / NS, CT = 8 * RP * CPS;

@@ -92,6 +92,8 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 
 On 16 GB and 24 GB Macs, Micrinf leaves routed expert weights pageable by default. It still tries to lock fixed weights, shared experts, KV buffers and CPU data within the system limits. This does not reduce the GPU memory required to run the model. Set `MICRINF_MLOCK=non-experts` to select this policy on another Mac or `MICRINF_MLOCK=all` to include routed experts.
 
+The first start with DFlash2 times two ways of checking its drafts (about one second), keeps the faster one for this Mac and saves it in `cache/verify-sums.txt` in the state directory. It is timed again when the Micrinf version, the model, the macOS build or the GPU changes. `MICRINF_VERIFY=cores` (plain GPU cores) or `MICRINF_VERIFY=mixed` (with the matrix units) picks one without timing. DFlash2 also drafts text that repeats the conversation, from 8 matching tokens on: `MICRINF_TREE_LOOKUP=<n>` (3 or more) sets that number and `MICRINF_TREE_LOOKUP=0` turns it off.
+
 Chat requests from the app, OpenAI Chat Completions and Anthropic Messages can recover once from repetitive
 reasoning or a repeated sentence in prose. Recovery skips tools and structured output. A correction uses the
 live KV state and counts toward the token limit. The instruction stays private, so the next turn may need to

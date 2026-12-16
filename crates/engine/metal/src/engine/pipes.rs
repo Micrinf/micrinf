@@ -167,14 +167,21 @@ pub(crate) fn a1q8a_grid_kn(k: usize, n: usize) -> ([usize; 3], [usize; 3]) {
 }
 /// A1: the fp16 linears (HLin: PLE key / value, ba, kv, indexer q, router; K % 128 == 0, N % 16 == 0) of decode steps
 /// and verify / merged / tree passes on kA1Q8 W16 (the neural accelerators in the canonical order; 1 row: its ALU twin
-/// kA1Q8A W16, see [`a1f16_alu`]); MICRINF_A1F16 (0 / 1, default 0: opt-in)
+/// kA1Q8A W16, see [`a1f16_alu`]). Default: those of 640 outputs or more; the router (256) and ba (64) are faster on
+/// their old kernels up to 8 rows. With the plain cores' setting (sums.rs): none. MICRINF_A1F16: 0 none, 1 all.
 pub(crate) fn a1f16_fits(k: usize, n: usize) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let g = k / 128;
-    *ON.get_or_init(|| std::env::var("MICRINF_A1F16").is_ok_and(|v| v == "1"))
-        && k.is_multiple_of(128)
-        && n.is_multiple_of(16)
-        && (g <= 32 || g.is_multiple_of(32))
+    let forced = *MIN.get_or_init(|| match std::env::var("MICRINF_A1F16").as_deref() {
+        Ok("0") => Some(usize::MAX),
+        Ok("1") => Some(0),
+        _ => None,
+    });
+    let min = forced.unwrap_or(match sums::sums() {
+        sums::Sums::Mixed => 640,
+        sums::Sums::Cores => usize::MAX,
+    });
+    n >= min && k.is_multiple_of(128) && n.is_multiple_of(16) && (g <= 32 || g.is_multiple_of(32))
 }
 /// kA1Q8A W16 for a 1-row pass of an fp16 linear (MICRINF_A1F16_ALU: 0 / 1, default 1: 2-bit step 23.4-23.6 ms with
 /// the neural accelerators at 1 row, 23.0-23.4 with the ALU twin)
@@ -351,9 +358,57 @@ pub(super) fn t_attn_prep(cap: usize, kv: KvCache) -> TArgs {
         ("WR", b(false)),
     ]
 }
-pub(super) fn t_sdpa(cap: usize, sparse: bool, kv: KvCache) -> TArgs {
-    let kq = ("KQ", i(kv.kq() as i64));
-    vec![("NH", i(16)), ("NKV", i(2)), ("D", i(256)), ("CAP", i(cap as i64)), ("SPARSE", b(sparse)), kq, t_lp()]
+/// Parts of a KV head's keys in the decode attention (kAttnKeys, one threadgroup each)
+const ATTN_PARTS: usize = 5;
+/// Bytes of the parts of one query row (kAttnKeys -> kAttnJoin)
+pub(super) const ATTN_PART_BYTES: usize = 2 * ATTN_PARTS * (16 + 8 * 256) * 4;
+
+fn t_attn_keys(cap: usize, sparse: bool, kv: KvCache) -> TArgs {
+    vec![
+        ("NH", i(16)),
+        ("NKV", i(2)),
+        ("D", i(256)),
+        ("CAP", i(cap as i64)),
+        ("SPARSE", b(sparse)),
+        ("KQ", i(kv.kq() as i64)),
+        t_lp(),
+        ("SEG", i(ATTN_PARTS as i64)),
+    ]
+}
+/// kAttnJoin template arguments
+pub(super) fn t_attn_join() -> TArgs {
+    vec![("D", i(256)), ("SEG", i(ATTN_PARTS as i64))]
+}
+
+/// One query row of the decode attention ([`Engine::attn_rows`]): q after the prep, its keys (`toks` with `sparse`),
+/// the gate input `qg`, the output `og` and [`ATTN_PART_BYTES`] of scratch.
+pub(super) struct AttnRow<'a> {
+    pub q: Arg<'a>,
+    pub kv: [Arg<'a>; 2],
+    pub pt: Arg<'a>,
+    pub sparse: bool,
+    pub toks: Arg<'a>,
+    pub prm: Arg<'a>,
+    pub qg: Arg<'a>,
+    pub part: Arg<'a>,
+    pub og: Arg<'a>,
+}
+
+impl Engine {
+    /// The decode attention of `rows` (kAttnKeys, kAttnJoin); ends with a barrier.
+    pub(super) fn attn_rows(&self, enc: &Recorder, rows: &[AttnRow]) -> Result<()> {
+        for r in rows {
+            let args = [r.q, r.kv[0], r.kv[1], r.toks, r.prm, self.fc(1), r.pt, r.part];
+            let t = t_attn_keys(self.capacity, r.sparse, self.kv);
+            self.d(enc, "kAttnKeys", &t, &args, [ATTN_PARTS * 256, 2, 1], [256, 1, 1])?;
+        }
+        enc.barrier();
+        for r in rows {
+            self.d(enc, "kAttnJoin", &t_attn_join(), &[r.part, r.qg, r.og], [16 * 64, 1, 1], [64, 1, 1])?;
+        }
+        enc.barrier();
+        Ok(())
+    }
 }
 /// KV page template argument (`LP` = log2 of the page size, crate::kv::page_log)
 pub(crate) fn t_lp() -> (&'static str, TArg) {
@@ -363,15 +418,66 @@ pub(crate) fn t_lp() -> (&'static str, TArg) {
 pub(crate) fn t_group_key() -> TArgs {
     vec![("ID", i(128)), ("RD", i(64)), t_lp()]
 }
-/// kIdxTopk template arguments (it writes the selected tokens' physical rows)
-pub(crate) fn t_topk() -> TArgs {
-    vec![("KG", i(KG as i64)), t_lp()]
+/// kIdxSel template arguments (it writes the physical rows of a query row's keys; `tree`: a row of a tree pass)
+pub(crate) fn t_idx_sel(tree: bool) -> TArgs {
+    vec![("KG", i(KG as i64)), t_lp(), ("TREE", b(tree))]
 }
-/// kIdxScore template arguments
-pub(crate) fn t_idx_score() -> TArgs {
-    vec![("ID", i(128)), ("IH", i(4)), t_lp()]
+/// kIdxScores template arguments for score rows of `cap` / 4 groups and parameter rows `ps` ints apart (`tree`: rows
+/// of a tree pass)
+pub(crate) fn t_idx_scores(cap: usize, ps: usize, tree: bool) -> TArgs {
+    let (ss, ps) = (i(cap as i64 / 4), i(ps as i64));
+    vec![("ID", i(128)), ("KG", i(KG as i64)), ("PS", ps), ("SS", ss), t_lp(), ("TREE", b(tree))]
+}
+/// Query rows of one kIdxScores dispatch.
+pub(crate) const SCORE_ROWS: usize = 8;
+
+/// `a` moved on by `bytes`.
+fn moved(a: Arg<'_>, bytes: usize) -> Arg<'_> {
+    Arg { offset: a.offset + bytes, ..a }
+}
+
+impl Engine {
+    /// Indexer scores of `rows` query rows (kIdxScores) for contexts of up to `cap` tokens: the queries `iq` [rows][512] (buffer rows up to a multiple of
+    /// [`SCORE_ROWS`]), the parameter rows `prm` `ps` ints apart, the keys `kg` (in a tree pass also `kgt`) -> `sc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn idx_scores(
+        &self,
+        enc: &Recorder,
+        cap: usize,
+        rows: usize,
+        iq: Arg,
+        [kg, pt]: [Arg; 2],
+        kgt: Option<Arg>,
+        (prm, ps): (Arg, usize),
+        sc: Arg,
+    ) -> Result<()> {
+        let t = t_idx_scores(cap, ps, kgt.is_some());
+        for r0 in (0..rows).step_by(SCORE_ROWS) {
+            let nr = Arg { buf: &self.act.counts, offset: 4 * SCORE_ROWS.min(rows - r0) };
+            let args = [
+                moved(iq, r0 * 1024),
+                kg,
+                kgt.unwrap_or(kg),
+                moved(prm, r0 * 4 * ps),
+                nr,
+                self.fc(3),
+                pt,
+                moved(sc, r0 * cap),
+            ];
+            // (the capacity's groups; threadgroups past the rows' groups exit at once: replayable at any length)
+            self.d(enc, "kIdxScores", &t, &args, [(cap / 4).next_multiple_of(32), 1, 1], [32, 1, 1])?;
+        }
+        Ok(())
+    }
 }
 /// The decode kernels compiled for a KV capacity (`CAP` template argument; engine/resize.rs adds them for a new one)
-pub(super) fn cap_kernels(cap: usize, kv: KvCache) -> [(&'static str, TArgs); 3] {
-    [("kAttnPrep", t_attn_prep(cap, kv)), ("kSdpa", t_sdpa(cap, false, kv)), ("kSdpa", t_sdpa(cap, true, kv))]
+pub(super) fn cap_kernels(cap: usize, kv: KvCache) -> [(&'static str, TArgs); 6] {
+    [
+        ("kAttnPrep", t_attn_prep(cap, kv)),
+        ("kAttnKeys", t_attn_keys(cap, false, kv)),
+        ("kAttnKeys", t_attn_keys(cap, true, kv)),
+        ("kIdxScores", t_idx_scores(cap, 8, false)),
+        ("kIdxScores", t_idx_scores(cap, 64, false)),
+        ("kIdxScores", t_idx_scores(cap, 64, true)),
+    ]
 }

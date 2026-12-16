@@ -493,194 +493,6 @@ METAL_FUNC static constexpr void mman(
   }
   S_tile.store(o_state, Dk);
 
-// ===== kPfGdnPre
-  // kPfGdnChunk split in two (same ops, same order, so bit-identical): this kernel does the parts that do not depend
-  // on the state, for every chunk in parallel; kPfGdnScan then walks the chunks with the state. Per (chunk c, v head
-  // hv): gamma = prefix sum of log g, Tinv = (I + tril(beta K K^T, -1))^-1 by MLX's 15-step iteration, W =
-  // exp(gamma) * Tinv (beta K), Tinv scaled by exp(gamma_i - gamma_j) (lower triangle), QKt = tril(Q K^T) scaled the
-  // same way. Output pre float [nchunks][Hv][PREN], PREN = C Dk (W) + C C (Tinv) + C C (QKt) + C (gamma).
-  // Grid (32, nchunks, Hv), threadgroup (32, 1, 1).
-  constexpr int PREN = C * Dk + 2 * C * C + C;
-  const int T = prm[0];
-  const int ci = threadgroup_position_in_grid.y;
-  const int hv_idx = threadgroup_position_in_grid.z;
-  const int hk_idx = hv_idx / (Hv / Hk);
-  const int t0 = ci * C;
-  if (t0 >= T) return;
-  const short valid_rows = short(min(C, T - t0));
-  const ushort simd_lane_id = __metal_get_thread_index_in_simdgroup(ushort());
-  const short qid = simd_lane_id >> 2;
-  const short fm = ((qid & 4) | ((simd_lane_id >> 1) & 3));
-  const device float* g_ = g + size_t(t0) * Hv;
-  const device float* beta_ = beta + size_t(t0) * Hv;
-  const device half* q_ = q + size_t(t0) * Hk * Dk + hk_idx * Dk;
-  const device half* k_ = k + size_t(t0) * Hk * Dk + hk_idx * Dk;
-  device float* o_ = pre + (size_t(ci) * Hv + hv_idx) * PREN;
-  threadgroup float gamma[C];
-  float beta_fm[2];
-  mlx::steel::NAXTile<float, 1, 2> K_tile, Q_tile;
-  mlx::steel::NAXTile<float, 1, Dk / 16> W_tile;
-  mlx::steel::NAXTile<float, 1, 1> QKt_tile, Tinv_tile, KKtK_tile, KKt_tile, I_tile, TMP_tile;
-  STEEL_PRAGMA_UNROLL
-  for (short _i = 0; _i < decltype(I_tile)::kElemsPerFrag; _i++) {
-    const short2 _c = mlx::steel::BaseNAXFrag::get_coord(_i);
-    AT_NAX(I_tile, _i) = (_c.x == _c.y) ? 1.0f : 0.0f;
-  }
-  auto run = [&](auto bounded_tag) __attribute__((always_inline)) {
-    constexpr bool B = decltype(bounded_tag)::value;
-    auto load_seq = [&](thread auto& tile, auto src, int ld) {
-      if constexpr (B) {
-        tile.load_rows(src, ld, valid_rows);
-      } else {
-        tile.load(src, ld);
-      }
-    };
-    float g_val = (thread_index_in_simdgroup < (uint)valid_rows)
-        ? metal::fast::log(metal::max(float(g_[thread_index_in_simdgroup * Hv + hv_idx]), 1e-6))
-        : 0.0f;
-    auto gamma_val = simd_prefix_inclusive_sum(g_val);
-    if (thread_index_in_simdgroup < C) {
-      gamma[thread_index_in_simdgroup] = static_cast<float>(gamma_val);
-      o_[C * Dk + 2 * C * C + thread_index_in_simdgroup] = static_cast<float>(gamma_val);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    beta_fm[0] = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;
-    const short fm1 = fm + mlx::steel::BaseNAXFrag::kElemRowsJump;
-    beta_fm[1] = (fm1 < valid_rows) ? beta_[fm1 * Hv + hv_idx] : 0.0f;
-    KKt_tile.clear();
-    for (int kk = 0; kk < Dk; kk += 32) {
-      load_seq(K_tile, k_ + kk, Dk * Hk);
-      MMA16x16x32(KKt_tile, 0, K_tile, false, 0, K_tile, true, 0);
-    }
-    KKtK_tile = KKt_tile;
-    SCALE_TRIEQ_NAX1(KKtK_tile, beta_fm);
-    SUB_NAX(Tinv_tile, I_tile, KKtK_tile);
-    STEEL_PRAGMA_UNROLL
-    for (int step = 0; step < 15; step++) {
-      MM16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
-      SUB_NAX(Tinv_tile, I_tile, TMP_tile);
-    }
-    STEEL_PRAGMA_UNROLL
-    for (short nn = 0; nn < Dk / 16; nn += 2) {
-      load_seq(K_tile, k_ + nn * 16, Dk * Hk);
-      SCALE_BETA_NAX(K_tile, beta_fm);
-      MM16x32x16(W_tile, nn, Tinv_tile, false, 0, K_tile, false, 0);
-    }
-    SCALE_ROW_NAX(W_tile, gamma)
-    SCALE_TRI_NAX(Tinv_tile, gamma)
-    QKt_tile.clear();
-    for (int kk = 0; kk < Dk; kk += 32) {
-      load_seq(Q_tile, q_ + kk, Hk * Dk);
-      load_seq(K_tile, k_ + kk, Hk * Dk);
-      MMA16x16x32(QKt_tile, 0, Q_tile, false, 0, K_tile, true, 0);
-    }
-    SCALE_TRI_NAX(QKt_tile, gamma)
-  };
-  if (valid_rows == C) {
-    run(metal::false_type{});
-  } else {
-    run(metal::true_type{});
-  }
-  W_tile.store(o_, Dk);
-  Tinv_tile.store(o_ + C * Dk, C);
-  QKt_tile.store(o_ + C * Dk + C * C, C);
-
-// ===== kPfGdnScan
-  // The state-dependent half of kPfGdnChunk (see kPfGdnPre): per (v head, 16 value columns) one simdgroup walks the
-  // chunks: U = Tinv (beta V), delta = U - W S^T, y = (exp(gamma) Q) S^T + QKt delta, S = exp(gamma_last) S +
-  // delta^T (exp(gamma_last - gamma) K). Same ops in the same order as kPfGdnChunk. pre from kPfGdnPre; st -> nst
-  // as kPfGdnChunk (may alias). Grid (32, Dv / 16, Hv), threadgroup (32, Dv / 16, 1): one threadgroup per v head.
-  constexpr int PREN = C * Dk + 2 * C * C + C;
-  constexpr int NSG = Dv / 16;
-  const int T = prm[0];
-  auto n = thread_position_in_grid.z;
-  auto hv_idx = n % Hv;
-  auto hk_idx = hv_idx / (Hv / Hk);
-  auto dv_idx = thread_position_in_grid.y * 16;
-  const short sg_id = thread_position_in_threadgroup.y;
-  const ushort simd_lane_id = __metal_get_thread_index_in_simdgroup(ushort());
-  const short qid = simd_lane_id >> 2;
-  const short fm = ((qid & 4) | ((simd_lane_id >> 1) & 3));
-  auto q_ = q + hk_idx * Dk;
-  auto k_ = k + hk_idx * Dk;
-  auto y_ = y + hv_idx * Dv;
-  auto v_ = v + hv_idx * Dv;
-  auto beta_ = beta;
-  const device float* p_ = pre + size_t(hv_idx) * PREN;
-  auto i_state = st + (n * Dv + dv_idx) * Dk;
-  auto o_state = nst + (n * Dv + dv_idx) * Dk;
-  threadgroup float gamma_all[C * NSG];
-  threadgroup float* gamma = gamma_all + sg_id * C;
-  float beta_fm[2];
-  mlx::steel::NAXTile<float, 1, Dk / 16> S_tile;
-  S_tile.load(i_state, Dk);
-  mlx::steel::NAXTile<float, 1, 2> K_tile, Q_tile;
-  mlx::steel::NAXTile<float, 1, Dk / 16> W_tile;
-  mlx::steel::NAXTile<float, 1, 1> V_tile, U_tile, WS_tile, delta_tile, tmp_tile, out_tile, Tinv_tile, QKt_tile;
-  auto process_chunk = [&](const short valid_rows, auto bounded_tag) __attribute__((always_inline)) {
-    constexpr bool B = decltype(bounded_tag)::value;
-    auto load_seq = [&](thread auto& tile, auto src, int ld) {
-      if constexpr (B) {
-        tile.load_rows(src, ld, valid_rows);
-      } else {
-        tile.load(src, ld);
-      }
-    };
-    if (thread_index_in_simdgroup < C) gamma[thread_index_in_simdgroup] = p_[C * Dk + 2 * C * C + thread_index_in_simdgroup];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    beta_fm[0] = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;
-    const short fm1 = fm + mlx::steel::BaseNAXFrag::kElemRowsJump;
-    beta_fm[1] = (fm1 < valid_rows) ? beta_[fm1 * Hv + hv_idx] : 0.0f;
-    W_tile.load(p_, Dk);
-    Tinv_tile.load(p_ + C * Dk, C);
-    QKt_tile.load(p_ + C * Dk + C * C, C);
-    load_seq(V_tile, v_ + dv_idx, Dv * Hv);
-    SCALE_BETA_NAX(V_tile, beta_fm);
-    MM16x16x16(U_tile, 0, Tinv_tile, false, 0, V_tile, false, 0)
-    WS_tile.clear();
-    STEEL_PRAGMA_UNROLL
-    for (short kk = 0; kk < Dk / 16; kk += 2) {
-      MMA16x16x32(WS_tile, 0, W_tile, false, kk, S_tile, true, kk)
-    }
-    SUB_NAX(delta_tile, U_tile, WS_tile)
-    tmp_tile.clear();
-    for (int kk = 0; kk < Dk; kk += 32) {
-      load_seq(Q_tile, q_ + kk, Hk * Dk);
-      SCALE_ROW_NAX(Q_tile, gamma);
-      MMA16x16x32(tmp_tile, 0, Q_tile, false, 0, S_tile, true, kk / 16);
-    }
-    out_tile = tmp_tile;
-    MMA16x16x16(out_tile, 0, QKt_tile, false, 0, delta_tile, false, 0);
-    STEEL_PRAGMA_UNROLL
-    for (short _i = 0; _i < decltype(out_tile)::kElemsPerFrag; _i++) {
-      const short2 _c = mlx::steel::BaseNAXFrag::get_coord(_i);
-      if (_c.y < valid_rows) {
-        y_[_c.y * Hv * Dv + dv_idx + _c.x] = static_cast<half>(AT_NAX(out_tile, _i));
-      }
-    }
-    SCALE_NAX(S_tile, metal::fast::exp(gamma[C - 1]));
-    for (int kk = 0; kk < Dk; kk += 32) {
-      load_seq(K_tile, k_ + kk, Hk * Dk);
-      SCALE2_NAX(K_tile, gamma);
-      MMA16x32x16(S_tile, kk / 16, delta_tile, true, 0, K_tile, false, 0);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-  };
-  int t = 0;
-  for (; t + C <= T; t += C) {
-    process_chunk(C, metal::false_type{});
-    q_ += C * Hk * Dk;
-    k_ += C * Hk * Dk;
-    v_ += C * Hv * Dv;
-    beta_ += C * Hv;
-    y_ += C * Hv * Dv;
-    p_ += Hv * PREN;
-  }
-  if (t < T) {
-    process_chunk(short(T - t), metal::true_type{});
-  }
-  S_tile.store(o_state, Dk);
-
 // ===== kPfGdnPrep
   // Everything between in_proj and the delta rule for S = prm[0] tokens (reference Model::deltanet, S > 1 path), one
   // threadgroup of 1024 threads per token t:
@@ -758,3 +570,171 @@ METAL_FUNC static constexpr void mman(
     half hn = wr[i] * half(vv[i] * rr);
     o[i] = half(float(hn) * pf_sigmoid(float(zr[i])));
   }
+
+// ===== kPfGdnPre
+  // The delta rule over T = prm[0] tokens in steps of 32 on the simple tiles, part 1: what does not depend on the state.
+  // Per (step c, v head h), with gamma_i = the sum of log g up to token i of the step: T'_ij = exp(gamma_i - gamma_j) X_ij,
+  // X = (I + tril(beta K K^T, -1))^-1 by forward substitution (lane = column), and M_ij = exp(gamma_i - gamma_j)
+  // q_i . k_j for j <= i. Tokens past T: beta 0, g 1. pre [c][Hv]: T' and M [32][32] fp16, then gamma and beta [32] f32.
+  // q, k fp16 [T][Hk][Dk], read in place (whole steps of rows); g, beta float [T][Hv].
+  // Grid (32, ceil(T / 32), Hv), threadgroup (32, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using Sd = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  const int T = prm[0], l = thread_index_in_simdgroup, h = threadgroup_position_in_grid.z;
+  const int t0 = threadgroup_position_in_grid.y * 32, hk = h / (Hv / Hk);
+  const bool live = t0 + l < T;
+  const float gl = live ? metal::fast::log(metal::max(g[size_t(t0 + l) * Hv + h], 1e-6f)) : 0.0f;
+  const float be = live ? beta[size_t(t0 + l) * Hv + h] : 0.0f;
+  threadgroup float gm[32], bt[32], L[32 * 32];
+  gm[l] = simd_prefix_inclusive_sum(gl);
+  bt[l] = be;
+  device half* out = (device half*)(pre + (size_t(t0 / 32) * Hv + h) * (1024 + 64));
+  device float* tail = pre + (size_t(t0 / 32) * Hv + h) * (1024 + 64) + 1024;
+  tail[l] = gm[l];
+  tail[32 + l] = be;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const size_t at = (size_t(t0) * Hk + hk) * Dk;
+  Tn q_((device half*)q + at, E(Dk, 32), Sd{1, Hk * Dk}), k_((device half*)k + at, E(Dk, 32), Sd{1, Hk * Dk});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using Ts = decltype(k_.template slice<64, 32>(0, 0));
+  // element i of a 32 x 32 result: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >> 3) & 1) + fc + (i & 3)
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  auto c = op.template get_destination_cooperative_tensor<Ts, Ts, float>();
+  for (ushort i = 0; i < 32; i++) c[i] = 0.0f;
+  for (int x = 0; x < Dk; x += 64) {
+    auto a = k_.template slice<64, 32>(x, 0), b = k_.template slice<64, 32>(x, 0);
+    op.run(a, b, c);
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++) {
+    const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, n = 16 * ((i >> 3) & 1) + fc + (i & 3);
+    L[r * 32 + n] = c[i] * bt[r];
+    c[i] = 0.0f;
+  }
+  for (int x = 0; x < Dk; x += 64) {
+    auto a = q_.template slice<64, 32>(x, 0), b = k_.template slice<64, 32>(x, 0);
+    op.run(a, b, c);
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++) {
+    const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, n = 16 * ((i >> 3) & 1) + fc + (i & 3);
+    out[1024 + r * 32 + n] = n <= r ? half(c[i] * metal::fast::exp(gm[r] - gm[n])) : 0.0h;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  // (the rows of L in groups of 4 values: those not yet known are 0)
+  float4 X[8];
+  _Pragma("clang loop unroll(full)")
+  for (int j = 0; j < 8; j++) X[j] = 0.0f;
+  const threadgroup float4* L4 = (const threadgroup float4*)L;
+  const float mine = gm[l];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++) {
+    float x = i == l ? 1.0f : 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j <= i / 4; j++) x -= dot(L4[i * 8 + j], X[j]);
+    X[i / 4][i % 4] = x;
+    out[i * 32 + l] = i < l ? 0.0h : half(x * metal::fast::exp(gm[i] - mine));
+  }
+// ===== kPfGdnScan
+  // Part 2 (kPfGdnPre): threadgroup (w, h) walks the steps of v head h for its value columns 32 w ..; simdgroup sg holds
+  // the state's key columns 32 sg .. [32][32] in registers (f32, the result of its running product). Per step:
+  // D = T' (beta (V - exp(gamma) K S^T)), y = exp(gamma) Q S^T + M D, S = exp(gamma_31) S + (exp(gamma_31 - gamma) D)^T
+  // K, with the state rounded to fp16 where it is an operand. v, y fp16 [T][Hv][Dv]; st -> nst float [Hv][Dv][Dk] (may alias).
+  // Grid (128 Dv / 32, Hv, 1), threadgroup (128, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using Sd = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  using Tg = metal::tensor<threadgroup half, E, metal::tensor_inline>;
+  static_assert(Dk == 128, "4 simdgroups x 32 key columns");
+  const int T = prm[0], l = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const int w = threadgroup_position_in_grid.x * 32, h = threadgroup_position_in_grid.y, hk = h / (Hv / Hk);
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  threadgroup half Sh[32 * Dk], R[32 * 32], D[32 * 32], Dt[32 * 32];
+  constexpr auto d1 = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto d2 = mpp::tensor_ops::matmul2d_descriptor(
+      32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d1, metal::execution_simdgroup> o1;
+  mpp::tensor_ops::matmul2d<d2, metal::execution_simdgroup> o2;
+  Tg s_(Sh, E(Dk, 32), Sd{1, Dk}), r_(R, E(32, 32), Sd{1, 32});
+  Tg dl(D, E(32, 32), Sd{1, 32}), dt(Dt, E(32, 32), Sd{1, 32});
+  Tn k0((device half*)k, E(Dk, 32), Sd{1, Hk * Dk});
+  using Ks = decltype(k0.template slice<64, 32>(0, 0));
+  using Kt = decltype(k0.template slice<32, 32>(0, 0));
+  using Ss = decltype(s_.template slice<64, 32>(0, 0));
+  using Dd = decltype(dt.template slice<32, 32>(0, 0));
+  auto S = o2.template get_destination_cooperative_tensor<Dd, Kt, float>();
+  auto P = o1.template get_destination_cooperative_tensor<Ks, Ss, float>();
+  auto C = o2.template get_destination_cooperative_tensor<Kt, Dd, float>();
+  const device float* st0 = st + (size_t(h) * Dv + w) * Dk + sg * 32;
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++)
+    S[i] = st0[(16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) * Dk + 16 * ((i >> 3) & 1) + fc + (i & 3)];
+  for (int t0 = 0; t0 < T; t0 += 32) {
+    const device float* pr = pre + (size_t(t0 / 32) * Hv + h) * (1024 + 64);
+    const device float* gm = pr + 1024;
+    const device float* bt = gm + 32;
+    const size_t at = (size_t(t0) * Hk + hk) * Dk;
+    const size_t vy = (size_t(t0) * Hv + h) * Dv + w;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 32; i++)
+      Sh[(16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) * Dk + sg * 32 + 16 * ((i >> 3) & 1) + fc + (i & 3)] = half(S[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 2) {
+      Tn x_((sg == 0 ? (device half*)k : (device half*)q) + at, E(Dk, 32), Sd{1, Hk * Dk});
+      for (ushort i = 0; i < 32; i++) P[i] = 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int x = 0; x < Dk; x += 64) {
+        auto a = x_.template slice<64, 32>(x, 0);
+        auto b = s_.template slice<64, 32>(x, 0);
+        o1.run(a, b, P);
+      }
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < 32; i++) {
+        const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, n = 16 * ((i >> 3) & 1) + fc + (i & 3);
+        P[i] *= metal::fast::exp(gm[r]);
+        if (sg == 0) R[r * 32 + n] = t0 + r < T ? half(bt[r] * (float(v[vy + size_t(r) * Hv * Dv + n]) - P[i])) : 0.0h;
+      }
+    }
+    if (sg == 0) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      Tn t_((device half*)pr, E(32, 32), Sd{1, 32});
+      for (ushort i = 0; i < 32; i++) C[i] = 0.0f;
+      auto a = t_.template slice<32, 32>(0, 0);
+      auto b = r_.template slice<32, 32>(0, 0);
+      o2.run(a, b, C);
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < 32; i++) {
+        const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, n = 16 * ((i >> 3) & 1) + fc + (i & 3);
+        D[r * 32 + n] = half(C[i]);
+        Dt[n * 32 + r] = half(C[i] * metal::fast::exp(gm[31] - gm[r]));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 1) {
+      Tn m_((device half*)pr + 1024, E(32, 32), Sd{1, 32});
+      for (ushort i = 0; i < 32; i++) C[i] = P[i];
+      auto a = m_.template slice<32, 32>(0, 0);
+      auto b = dl.template slice<32, 32>(0, 0);
+      o2.run(a, b, C);
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < 32; i++) {
+        const int r = 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr, n = 16 * ((i >> 3) & 1) + fc + (i & 3);
+        if (t0 + r < T) y[vy + size_t(r) * Hv * Dv + n] = half(C[i]);
+      }
+    }
+    const float all = metal::fast::exp(gm[31]);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 32; i++) S[i] *= all;
+    Tn k_((device half*)k + at, E(Dk, 32), Sd{1, Hk * Dk});
+    auto a = dt.template slice<32, 32>(0, 0);
+    auto b = k_.template slice<32, 32>(sg * 32, 0);
+    o2.run(a, b, S);
+  }
+  device float* o = nst + (size_t(h) * Dv + w) * Dk + sg * 32;
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 32; i++)
+    o[(16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) * Dk + 16 * ((i >> 3) & 1) + fc + (i & 3)] = S[i];

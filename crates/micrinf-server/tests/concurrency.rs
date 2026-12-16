@@ -584,6 +584,33 @@ async fn conversation_of_another_model_is_not_restored() {
     assert!(!s2.state_dir.join("kvcache").exists());
 }
 
+/// A conversation computed with another setting of the engine's sums is not continued (the setting is part of what the
+/// index names); with the same setting it is.
+#[tokio::test]
+async fn conversation_of_another_setting_is_not_restored() {
+    for (next, restored) in [("cores", false), ("mixed", true)] {
+        let env = |a: &'static str| {
+            [
+                ("MICRINF_FAKE_TOKEN_DELAY_MS", "2"),
+                ("MICRINF_PERSIST_MIN_TOKENS", "100"),
+                ("MICRINF_FAKE_ARITHMETIC", a),
+            ]
+        };
+        let name = format!("persist-setting-{next}");
+        let mut s1 = Server::start(&name, &["--max-concurrency", "2"], &env("mixed"));
+        let t0 = Instant::now();
+        let a = generate(&s1, ids_for("a</think>long answer here", 600), 100, None, None, t0).await;
+        assert_eq!(a.end["reason"], "eos", "{:?}", a.end);
+        reqwest::Client::new().post(s1.url("/engine/v1/shutdown")).send().await.unwrap();
+        assert!(s1.child.wait().unwrap().success());
+        let s2 = Server::start(&name, &["--max-concurrency", "2"], &env(next));
+        let c = generate(&s2, ids_for("c</think>d", 10), 50, None, None, t0).await;
+        assert_eq!(c.end["reason"], "eos", "{:?}", c.end);
+        let log = s2.log();
+        assert_eq!(log.iter().any(|c| c["cmd"] == "load_persisted"), restored, "{next}: {log:?}");
+    }
+}
+
 /// A second agent session with the same system prompt + tools, while the first one's sequence is busy: it starts on
 /// another sequence from the first one's checkpoint, the KV rows copied (only the rest is prefilled).
 #[tokio::test]

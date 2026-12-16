@@ -54,7 +54,6 @@ impl Engine {
         }
         self.verify_set_capacity(cap)?;
         // recorded lists retain the old buffers
-        self.lists.clear();
         self.icbs.clear();
         // pages in use move below the new capacity first (shrinking), then rows [0, end of the highest used page)
         // are kept

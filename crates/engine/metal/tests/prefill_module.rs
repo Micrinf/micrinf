@@ -6,7 +6,7 @@ mod common;
 use micrinf_engine_metal::{
     gpu::{Arg, Buffer},
     kv::KvCache,
-    npy::f16_to_f32,
+    npy::{f16_to_f32, f32_to_f16},
     prefill::{ChunkBuffers, HyperArgs, Prefill, FW, QW},
     store,
 };
@@ -92,6 +92,57 @@ fn simple_tiles_match_the_staged_ones() {
     }
 }
 
+/// The delta rule in steps of 32 rows (kPfGdnPre, kPfGdnScan) gives the outputs and the state of kPfGdnChunk up to fp16
+/// rounding: whole and cut steps, the state carried over several chunks.
+#[test]
+fn delta_rule_matches_the_old_kernel() {
+    let Some(gpu) = common::gpu() else { return };
+    let mut p = Prefill::new(&gpu, 4096, 2048, KvCache::Int8, store::trellis_codecs()).unwrap();
+    let c = ChunkBuffers::new(&gpu, 2048, 4096).unwrap();
+    let mut next = words(5);
+    let mut uniform = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
+        (0..n).map(|_| lo + (hi - lo) * (next() >> 8) as f32 / (1 << 24) as f32).collect()
+    };
+    // unit keys and queries on average, neighbours alike (the steps' inner terms matter), gates and betas in (0, 1)
+    let mut unit = |n: usize| -> Vec<u16> {
+        let mut v = uniform(n, -0.15, 0.15);
+        for i in 2048..n {
+            v[i] = 0.7 * v[i - 2048] + 0.7 * v[i];
+        }
+        v.into_iter().map(f32_to_f16).collect()
+    };
+    let (q, k) = (unit(2048 * 2048), unit(2048 * 2048));
+    let v: Vec<u16> = uniform(2048 * 4096, -1.0, 1.0).into_iter().map(f32_to_f16).collect();
+    let (g, beta, st) =
+        (uniform(2048 * 32, 0.9, 1.0), uniform(2048 * 32, 0.05, 0.95), uniform(32 * 128 * 128, -0.3, 0.3));
+    for (to, from) in [(&c.q, q), (&c.k, k), (&c.v, v)] {
+        gpu.copy(&[(a(&gpu.buffer_from(&from).unwrap()), a(to), from.len() * 2)]).unwrap();
+    }
+    for (to, from) in [(&c.g, g), (&c.beta, beta)] {
+        gpu.copy(&[(a(&gpu.buffer_from(&from).unwrap()), a(to), from.len() * 4)]).unwrap();
+    }
+    let apart = |x: &[f32], y: &[f32]| {
+        let e: f64 = x.iter().zip(y).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        (e / y.iter().map(|y| (*y as f64).powi(2)).sum::<f64>()).sqrt()
+    };
+    for s in [2048, 1000, 257] {
+        p.set_params(&c, s, 0, (0, 0));
+        let mut run = |large: bool| {
+            p.large = large;
+            let state = gpu.buffer_from(&st).unwrap();
+            for _ in 0..3 {
+                gpu.run_concurrent(|e| p.delta_rule(e, s, &state, &c)).unwrap();
+            }
+            let y: Vec<f32> = c.yd.to_vec::<u16>()[..s * 4096].iter().map(|&h| f16_to_f32(h)).collect();
+            (y, state.to_vec::<f32>())
+        };
+        let (old, new) = (run(false), run(true));
+        let (y, state) = (apart(&new.0, &old.0), apart(&new.1, &old.1));
+        println!("{s} rows: outputs {:.3} %, state {:.3} % apart", y * 100., state * 100.);
+        assert!(y < 5e-3 && state < 5e-3, "{s} rows: outputs {y}, state {state}");
+    }
+}
+
 /// kPfAttnTile and kPfAttnGroups give the attention of the kernels they replace (kPfAttn, kLcPfGatherAttn) up to fp16 rounding: whole and cut
 /// chunks, at the start and later in the cache, aligned to a group or not, INT8 and fp16.
 #[test]
@@ -119,6 +170,7 @@ fn attention_tiles_match_the_old_kernels() {
         };
         let (kc, vc) = (rows(small(2 * CAP * 272, 12)), rows(small(2 * CAP * 272, 12)));
         let pt = gpu.buffer_from(&(0..CAP as i32).collect::<Vec<_>>()).unwrap();
+        let kg = gpu.buffer_from(&small(CAP / 4 * 128, 13)).unwrap();
         gpu.copy(&[
             (a(&gpu.buffer_from(&small(2048 * 4096, 13)).unwrap()), a(&c.qa), 2048 * 4096 * 2),
             (a(&gpu.buffer_from(&small(2048 * 8192, 13)).unwrap()), a(&c.qg), 2048 * 8192 * 2),
@@ -130,26 +182,14 @@ fn attention_tiles_match_the_old_kernels() {
             p.set_params(&c, s, off, (0, 0));
             let sparse = off + s > 2051;
             if sparse {
-                // 512 ascending groups a token, many of them shared by its neighbours
-                let mut sel = vec![0i32; 2048 * 512];
-                for (t, row) in sel.chunks_mut(512).take(s).enumerate() {
-                    let nv = (off + t + 1) / 4;
-                    let n = nv.min(512);
-                    let mut all: Vec<(u32, i32)> = (0..nv as i32)
-                        .map(|g| (((g as u32 * 2654435761) >> 8) % 1000 + small(1, 0)[0] as u32 % 300, g))
-                        .collect();
-                    all.sort();
-                    row[..n].iter_mut().zip(&all).for_each(|(o, x)| *o = x.1);
-                    row[..n].sort();
-                }
-                let b = gpu.buffer_from(&sel).unwrap();
-                gpu.copy(&[(a(&b), a(&c.rsel), 2048 * 512 * 4)]).unwrap();
+                // each token's own queries: every one takes other groups
+                gpu.copy(&[(a(&gpu.buffer_from(&small(2048 * 512, 13)).unwrap()), a(&c.iq), 2048 * 512 * 2)]).unwrap();
             }
             let run = |p: &Prefill| {
                 let l = [a(&kc), a(&vc), a(&pt)];
                 gpu.run_concurrent(|e| {
                     if sparse {
-                        p.sparse_attention(e, l, s, &c)
+                        p.sparse_attention(e, l, a(&kg), s, off + s, &c)
                     } else {
                         p.dense_attention(e, l, s, off + s, &c)
                     }

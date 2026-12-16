@@ -100,6 +100,11 @@ pub fn recommended_working_set() -> Option<u64> {
     MTLCreateSystemDefaultDevice().map(|d| d.recommendedMaxWorkingSetSize())
 }
 
+/// The default Metal device's name ("Apple M5").
+pub fn default_name() -> Option<String> {
+    MTLCreateSystemDefaultDevice().map(|d| d.name().to_string())
+}
+
 impl Gpu {
     pub fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| Error("no Metal device".into()))?;
@@ -548,6 +553,8 @@ pub enum Cmd {
         tg: [usize; 3],
     },
     Barrier,
+    /// Everything after it may be handed to the GPU later ([`Gpu::run_icb`])
+    Cut,
 }
 
 impl Cmd {
@@ -555,7 +562,7 @@ impl Cmd {
     pub fn label(&self) -> String {
         match self {
             Cmd::Dispatch { pso, .. } => pso.label().map(|l| l.to_string()).unwrap_or_default(),
-            Cmd::Barrier => String::new(),
+            Cmd::Barrier | Cmd::Cut => String::new(),
         }
     }
 }
@@ -565,6 +572,8 @@ impl Cmd {
 pub struct Icb {
     icb: Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>,
     n: usize,
+    /// commands before [`Cmd::Cut`] (0: no cut)
+    cut: usize,
     resources: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
 
@@ -595,10 +604,14 @@ impl Gpu {
         let size = |v: [usize; 3]| MTLSize { width: v[0], height: v[1], depth: v[2] };
         let mut resources: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let (mut i, mut barrier) = (0, false);
+        let (mut i, mut barrier, mut cut) = (0, false, None);
         for c in cmds {
             match c {
                 Cmd::Barrier => barrier = true,
+                // (the first one: everything from the first reader of the late inputs on waits for them)
+                Cmd::Cut => {
+                    cut.get_or_insert(i);
+                }
                 Cmd::Dispatch { pso, bufs, grid, tg } => {
                     // SAFETY: i < n, the ICB's command count (n counts the dispatches)
                     let cmd = unsafe { icb.indirectComputeCommandAtIndex(i) };
@@ -620,7 +633,28 @@ impl Gpu {
                 }
             }
         }
-        Ok(Icb { icb, n, resources })
+        Ok(Icb { icb, n, cut: cut.unwrap_or(0), resources })
+    }
+
+    /// Runs `icb` while the CPU still prepares inputs of its later commands: the GPU gets the commands before the cut
+    /// ([`Recorder::cut`]) at once, the others after `late`, which writes what only they read. After an error the first
+    /// commands may have run: the caller drops the state they advance (`Engine::or_lost`).
+    pub fn run_icb(&self, icb: &Icb, late: impl FnOnce() -> Result<()>) -> Result<GpuTime> {
+        let part = |r: std::ops::Range<usize>| {
+            self.encode_concurrent(|enc| {
+                enc.execute_icb_range(icb, r);
+                Ok(())
+            })
+        };
+        if icb.cut == 0 {
+            late()?;
+            return part(0..icb.n)?.commit().wait();
+        }
+        let first = part(0..icb.cut)?.commit();
+        let rest = part(icb.cut..icb.n).and_then(|e| late().map(|()| e.commit()));
+        let a = first.wait();
+        let b = rest?.wait()?;
+        Ok(GpuTime { seconds: a?.seconds + b.seconds })
     }
 }
 
@@ -643,6 +677,10 @@ impl Recorder {
     }
     pub fn barrier(&self) {
         self.cmds.borrow_mut().push(Cmd::Barrier);
+    }
+    /// See [`Gpu::run_icb`]; the commands after the cut must follow a barrier.
+    pub fn cut(&self) {
+        self.cmds.borrow_mut().push(Cmd::Cut);
     }
     pub fn finish(self) -> Vec<Cmd> {
         self.cmds.into_inner()
@@ -675,6 +713,10 @@ impl Encoder<'_> {
 
     /// Executes a baked command list.
     pub fn execute_icb(&self, icb: &Icb) {
+        self.execute_icb_range(icb, 0..icb.n);
+    }
+
+    fn execute_icb_range(&self, icb: &Icb, r: std::ops::Range<usize>) {
         let ptrs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = icb
             .resources
             .iter()
@@ -692,7 +734,7 @@ impl Encoder<'_> {
                 ptrs.len(),
                 MTLResourceUsage::Read | MTLResourceUsage::Write,
             );
-            self.enc.executeCommandsInBuffer_withRange(&icb.icb, objc2_foundation::NSRange::new(0, icb.n));
+            self.enc.executeCommandsInBuffer_withRange(&icb.icb, objc2_foundation::NSRange::new(r.start, r.len()));
         }
     }
 
@@ -711,6 +753,7 @@ impl Encoder<'_> {
                     self.enc.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*tg));
                 }
                 Cmd::Barrier => self.enc.memoryBarrierWithScope(MTLBarrierScope::Buffers),
+                Cmd::Cut => {}
             }
         }
     }

@@ -707,9 +707,8 @@ impl Engine {
     /// large as the decode allows. Every recorded list that binds them is dropped.
     fn long_pool_drop(&mut self) -> Result<()> {
         self.settle()?;
-        self.lists.clear();
         self.icbs.clear();
-        self.verify_drop_lists();
+        self.forget_lists();
         for li in attn_states(self) {
             let st = &mut self.state[li];
             for b in [&mut st.kc, &mut st.vc] {

@@ -132,7 +132,7 @@ pub(crate) struct Verify {
     ng: Buffer,
     prm: Buffer,
     ntab: Buffer,
-    dummy: Buffer,
+    pub(super) dummy: Buffer,
     /// trellis projections (engine/trellis_dense.rs): x' of the rows [MMAX][2][8192] and the hyper up rows
     /// [MMAX][8192] (fp16)
     c8x: Buffer,
@@ -166,6 +166,8 @@ pub(crate) struct Verify {
     qk: Buffer,
     q: Buffer,
     og: Buffer,
+    /// the parts of the attention sums (kAttnKeys) per row
+    part: Buffer,
     iq: Buffer,
     sc: Buffer,
     toks: Buffer,
@@ -190,7 +192,6 @@ pub(crate) struct Verify {
     exact: Buffer,
     out: Buffer,
     mpr: usize,
-    lists: HashMap<VKey, Vec<Cmd>>,
     icbs: HashMap<VKey, crate::gpu::Icb>,
     /// merged passes (rows of several sequences, engine/multi.rs)
     mlists: HashMap<multi::MKey, crate::gpu::Icb>,
@@ -485,7 +486,9 @@ impl Engine {
             qk: f16b(TMAX * 640)?,
             q: f16b(TMAX * 4096)?,
             og: f16b(TMAX * 4096)?,
-            iq: f16b(TMAX * 512)?,
+            part: g.buffer(TMAX * ATTN_PART_BYTES)?,
+            // (a score dispatch reads whole groups of rows)
+            iq: f16b((TMAX + SCORE_ROWS) * 512)?,
             sc: g.buffer(TMAX * (cap / 4) * 4)?,
             toks: g.buffer(TMAX * (KG * 4 + 4) * 4)?,
             rl: f16b(TMAX * 256)?,
@@ -507,7 +510,6 @@ impl Engine {
             out: g.buffer(TMAX * 2 * 4)?,
             mpr,
             k,
-            lists: HashMap::new(),
             icbs: HashMap::new(),
             mlists: HashMap::new(),
             mpend: Vec::new(),
@@ -580,8 +582,8 @@ impl Engine {
             }
             // (the barrier first: the x' scratch is shared by every trellis projection of the pass)
             enc.barrier();
-            let (xr, dm) = (Arg::from(&v.c8x), Arg::from(&v.dummy));
-            self.c8_rot_rows(enc, l, xm, x, x, xr, dm, s)?;
+            let xr = Arg::from(&v.c8x);
+            self.c8_rot_rows(enc, l, xm, x, xr, s)?;
             return self.c8_mv_rows(enc, l, xr, y, s);
         }
         let dm = Arg::from(&v.dummy);
@@ -757,10 +759,10 @@ impl Engine {
         // chunks of at most SMAX rows (a block verify pass has up to VMAX)
         let ch = SMAX.min(s);
         if d.c8.is_some() {
-            // (x' and 1/rms of every row by kC8Rot XF 2; the barrier first: the x' scratch is shared)
-            enc.barrier();
+            // (x' and 1/rms of every row, beside the inject GEMVs; the x' scratch is free since the caller's barrier)
             let xr = Arg::from(&v.c8x);
-            self.c8_rot_rows(enc, d, 2, Arg::from(&v.hx), self.wa(h.norm), xr, Arg::from(&v.hinv), s)?;
+            self.c8_hyper_x(enc, d, Arg::from(&v.hx), self.wa(h.norm), xr, Arg::from(&v.hinv), s)?;
+            enc.barrier();
             self.c8_mv_rows(enc, d, xr, Arg::from(&v.hact), s)?;
         }
         for c0 in (0..s).step_by(ch).filter(|_| d.c8.is_none()) {
@@ -776,8 +778,8 @@ impl Engine {
         let comb = h.inject.is_some();
         let u = &h.up;
         if u.c8.is_some() {
-            let (xr, up, dm) = (Arg::from(&v.c8x), Arg::from(&v.c8y), Arg::from(&v.dummy));
-            self.c8_rot_rows(enc, u, 3, Arg::from(&v.hact), dm, xr, dm, s)?;
+            let (xr, up) = (Arg::from(&v.c8x), Arg::from(&v.c8y));
+            self.c8_rot_rows(enc, u, 3, Arg::from(&v.hact), xr, s)?;
             self.c8_mv_rows(enc, u, xr, up, s)?;
             enc.barrier();
             let a = [
@@ -836,8 +838,8 @@ impl Engine {
         let v = self.vf.as_ref().unwrap();
         if o.c8.is_some() {
             enc.barrier();
-            let (xr, dm) = (Arg::from(&v.c8x), Arg::from(&v.dummy));
-            self.c8_rot_rows(enc, o, 0, x, x, xr, dm, s)?;
+            let xr = Arg::from(&v.c8x);
+            self.c8_rot_rows(enc, o, 0, x, xr, s)?;
             return self.c8_inject_rows(enc, o, xr, Arg::from(&v.hx), Arg::from(&v.inj), s);
         }
         if a1q8_fits(o) {
@@ -991,23 +993,15 @@ impl Engine {
         let scs = (cap / 4) * 4;
         let tks = (KG * 4 + 4) * 4;
         if k.sparse_from < s {
-            for r in k.sparse_from..s {
-                let args = [at(&v.iq, r * 512 * 2), kg, self.vprm(r), self.fc(3), pt, at(&v.sc, r * scs)];
-                self.d(
-                    enc,
-                    "kIdxScore",
-                    &super::t_idx_score(),
-                    &args,
-                    [(cap / 4).div_ceil(8) * 256, 1, 1],
-                    [256, 1, 1],
-                )?;
-            }
+            let r = k.sparse_from;
+            let (iq, sc) = (at(&v.iq, r * 512 * 2), at(&v.sc, r * scs));
+            self.idx_scores(enc, cap, s - r, iq, [kg, pt], None, (self.vprm(r), PRM_STRIDE / 4), sc)?;
             enc.barrier();
             for r in k.sparse_from..s {
                 self.d(
                     enc,
-                    "kIdxTopk",
-                    &super::t_topk(),
+                    "kIdxSel",
+                    &super::t_idx_sel(false),
                     &[at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)],
                     [1024, 1, 1],
                     [1024, 1, 1],
@@ -1015,23 +1009,20 @@ impl Engine {
             }
             enc.barrier();
         }
-        for r in 0..s {
-            let sparse = r >= k.sparse_from;
-            let tsd = super::t_sdpa(cap, sparse, self.kv);
-            let args = [
-                at(&v.q, r * 4096 * 2),
-                kc,
-                vc,
-                at(&v.qg, r * 8192 * 2),
-                at(&v.toks, r * tks),
-                self.vprm(r),
-                self.fc(1),
+        let rows: Vec<AttnRow> = (0..s)
+            .map(|r| AttnRow {
+                q: at(&v.q, r * 4096 * 2),
+                kv: [kc, vc],
                 pt,
-                at(&v.og, r * 4096 * 2),
-            ];
-            self.d(enc, "kSdpa", &tsd, &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
-        }
-        enc.barrier();
+                sparse: r >= k.sparse_from,
+                toks: at(&v.toks, r * tks),
+                prm: self.vprm(r),
+                qg: at(&v.qg, r * 8192 * 2),
+                part: at(&v.part, r * ATTN_PART_BYTES),
+                og: at(&v.og, r * 4096 * 2),
+            })
+            .collect();
+        self.attn_rows(enc, &rows)?;
         let o = &w.o;
         self.vinject(enc, o, Arg::from(&v.og), s)?;
         enc.barrier();
@@ -1309,7 +1300,7 @@ impl Engine {
             let x2 = Arg { buf: &vf.c8x, offset: TMAX * H * 2 };
             self.d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, self.wa(c.sg), x, x2, dm], [256, s, 1], [256, 1, 1])?;
         }
-        self.c8_rot_rows(enc, s1, 0, x, x, xr, dm, s)?;
+        self.c8_rot_rows(enc, s1, 0, x, xr, s)?;
         self.c8_mv_rows(enc, s1, xr, Arg::from(&vf.logits), s)
     }
 
@@ -1385,6 +1376,8 @@ impl Engine {
         enc.barrier();
         for (li, l) in self.layers.iter().enumerate() {
             if let Some(p) = &l.ple {
+                // (the first reader of the n-gram rows, which the pass's caller may still be reading)
+                enc.cut();
                 if k.tree {
                     self.tple(enc, p, k)?;
                 } else {
@@ -1448,21 +1441,11 @@ impl Engine {
             self.ngram.ctx = vec![self.cfg.eos; self.cfg.ngram - 1];
         }
         let ctx0 = self.ngram.ctx.clone();
-        let has_ple = self.layers.iter().any(|l| l.ple.is_some());
         {
             let v = self.vf.as_ref().unwrap();
             // SAFETY: the GPU is idle between passes
             let emb = unsafe { v.emb.as_mut_slice::<u16>() };
             v.memb.rows(ids, H, emb, |m, o| weights::read_embeddings(&self.st, m, H, o))?;
-        }
-        if has_ple {
-            let e = self.ngram.embed_batch(ids)?;
-            let v = self.vf.as_ref().unwrap();
-            // SAFETY: GPU idle
-            let dst = unsafe { v.ng.as_mut_slice::<u16>() };
-            for (d, x) in dst.iter_mut().zip(e) {
-                *d = f32_to_f16(x);
-            }
         }
         let mut sparse_from = s;
         {
@@ -1486,7 +1469,7 @@ impl Engine {
         let grouped = s >= self.grouped_min.max(2);
         let key =
             VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % 4, sparse_from, block, grouped, tree: false };
-        if !self.vf.as_ref().unwrap().lists.contains_key(&key) {
+        if !self.vf.as_ref().unwrap().icbs.contains_key(&key) {
             // a block verify pass (3+ rows, `Engine::set_block_min`) runs the merged passes' multi-row kernels
             // (engine/multi.rs: the INT8 linears over up to MMAX rows per weight pass, per row bit-identical to a
             // decode step): beyond SMAX rows instead of SMAX-row chunks that read every weight twice, at 3-4 rows
@@ -1501,22 +1484,18 @@ impl Engine {
             let r = self.encode_verify(&rec, key);
             self.vf.as_ref().unwrap().merged.set(false);
             r?;
-            let cmds = rec.finish();
-            let icb = self.gpu.make_icb(&cmds)?;
-            let v = self.vf.as_mut().unwrap();
-            v.icbs.insert(key, icb);
-            v.lists.insert(key, cmds);
+            let icb = self.gpu.make_icb(&rec.finish())?;
+            self.vf.as_mut().unwrap().icbs.insert(key, icb);
         }
         let v = self.vf.as_ref().unwrap();
-        let list = &v.lists[&key];
-        let icb = v.icbs.get(&key);
-        self.gpu.run_concurrent(|enc| {
-            match icb {
-                Some(i) => enc.execute_icb(i),
-                None => enc.replay(list),
+        let (has_ple, ngram) = (self.has_ple(), &mut self.ngram);
+        let r = self.gpu.run_icb(&v.icbs[&key], || {
+            if has_ple {
+                ngram_rows(&v.ng, ngram.embed_batch(ids)?);
             }
             Ok(())
-        })?;
+        });
+        self.or_lost(r)?;
         let v = self.vf.as_ref().unwrap();
         let out = v.out.to_vec::<i32>();
         let toks: Vec<u32> = (0..s).map(|r| out[2 * r + 1] as u32).collect();
@@ -1690,17 +1669,16 @@ impl Engine {
         ])
     }
 
-    /// The verify pass at KV capacity `cap` (engine/resize.rs): the capacity's kernel, the score rows; the recorded
-    /// lists are dropped (they hold the old buffers).
-    /// Drops the recorded verify / merged lists (they bind the KV buffers).
-    pub(super) fn verify_drop_lists(&mut self) {
+    /// Drops the recorded verify and merged passes (they bind the KV buffers); re-recorded on first use.
+    pub(super) fn forget_lists(&mut self) {
         if let Some(v) = self.vf.as_mut() {
-            v.lists.clear();
             v.icbs.clear();
             v.mlists.clear();
         }
     }
 
+    /// The verify pass at KV capacity `cap` (engine/resize.rs): the capacity's kernel, the score rows; the recorded
+    /// passes are dropped.
     pub(super) fn verify_set_capacity(&mut self, cap: usize) -> Result<()> {
         let mut insts = vec![self.mtp_kv_prep(cap)];
         if self.vf.as_ref().is_some_and(|v| v.tree.is_some()) {
@@ -1708,9 +1686,8 @@ impl Engine {
         }
         let Some(v) = self.vf.as_mut() else { return Ok(()) };
         v.k.extend(&self.gpu, &insts)?;
-        v.lists.clear();
-        v.icbs.clear();
-        v.mlists.clear();
+        self.forget_lists();
+        let v = self.vf.as_mut().unwrap();
         if let Some(n) = self.gpu.regrow(&v.sc, TMAX, cap / 4, 4, 0, crate::mlock::Prio::Hot)? {
             v.sc = n;
         }
@@ -1928,5 +1905,15 @@ impl Engine {
     /// The embedding table behind its own file handle.
     pub fn embedding_table(&self) -> Result<EmbTable> {
         EmbTable::of(&self.st)
+    }
+}
+
+/// The n-gram rows `e` into the buffer `ng` of a pass as fp16.
+pub(super) fn ngram_rows(ng: &Buffer, e: Vec<f32>) {
+    // SAFETY: no GPU work that reads the buffer is submitted (Gpu::run_icb hands over its readers afterwards, and the
+    // pending commit command buffers do not touch it); the only view
+    let dst = unsafe { ng.as_mut_slice::<u16>() };
+    for (d, x) in dst.iter_mut().zip(e) {
+        *d = f32_to_f16(x);
     }
 }
