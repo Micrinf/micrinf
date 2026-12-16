@@ -416,8 +416,9 @@ impl Engine {
         }
         reg.add("kIdxGroupKey", t_group_key(), &[]);
         reg.add("kIdxQ", vec![("ID", i(128)), ("RD", i(64))], &[]);
-        reg.add("kIdxScore", t_idx_score(), &[]);
-        reg.add("kIdxTopk", t_topk(), &[]);
+        reg.add("kAttnJoin", t_attn_join(), &[]);
+        reg.add("kIdxSel", t_idx_sel(false), &[]);
+        reg.add("kIdxSel", t_idx_sel(true), &[]);
         reg.add("kPleGate", vec![("H", i(H as i64)), ("NS", i(4))], &[]);
         reg.add("kPleConv", vec![("HC", i(HC as i64))], &[]);
         reg.add(
@@ -509,7 +510,7 @@ impl Engine {
             bi: f16b(8)?,
             mixed: f16b(H)?,
             xlm: f16b(2 * H)?,
-            c8z: gpu.buffer(4 * HC)?,
+            c8h: gpu.buffer(2 * HC)?,
             inj: f16b(8)?,
             qkvz: f16b(12288)?,
             ba: f16b(64)?,
@@ -519,7 +520,8 @@ impl Engine {
             qk: f16b(640)?,
             q: f16b(4096)?,
             og: f16b(4096)?,
-            iq: f16b(512)?,
+            part: gpu.buffer(ATTN_PART_BYTES)?,
+            iq: f16b(SCORE_ROWS * 512)?,
             sc: gpu.buffer(cap / 4 * 4)?,
             toks: gpu.buffer((KG * 4 + 4) * 4)?,
             rl: f16b(256)?,
@@ -552,6 +554,7 @@ impl Engine {
             spprm: gpu.buffer_from(&spprm)?,
             dh: gpu.buffer(16)?,
             one: gpu.buffer_from(&[1i32])?,
+            counts: gpu.buffer_from(&std::array::from_fn::<i32, { SCORE_ROWS + 1 }, _>(|i| i as i32))?,
             vmap: gpu.buffer_from(&vocab_map)?,
         };
         let pidx = reg.index.clone();
@@ -581,7 +584,6 @@ impl Engine {
             pos: 0,
             par: 0,
             vocab_a,
-            lists: HashMap::new(),
             icbs: HashMap::new(),
             pf: None,
             vf: None,

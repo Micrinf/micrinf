@@ -1,7 +1,8 @@
 //! Qwen4-35B-A3B decode engine: one token = one command buffer with a concurrent compute encoder and buffer barriers
-//! between dependent stages. Every kernel reproduces the MLX op sequence of the reference
-//! decode path (`Model::hidden`, `lm_head_two_stage`: the model as MLX ops, used to validate the engine) bit for bit, except the indexer
-//! scores at > 2051 tokens of context (see kIdxScore).
+//! between dependent stages. The kernels follow the op sequence of the reference decode path
+//! (`Model::hidden`, `lm_head_two_stage`: the model as MLX ops, used to validate the engine). Some add up in another
+//! order than MLX, so the results differ in the last digits: the wide trellis projections, the attention and the
+//! indexer scores. Decode steps and verify passes use the same order.
 //!
 //! Prompts: [`Engine::prefill`] (src/engine/prefill.rs, chunked S-row kernels of src/prefill) for > 4 tokens, decode
 //! steps otherwise.
@@ -23,6 +24,7 @@ mod resize;
 pub(crate) mod script;
 pub mod seq;
 mod state;
+pub mod sums;
 mod swap;
 pub mod tiered;
 mod trellis_dense;
@@ -45,7 +47,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::gpu::{Arg, Buffer, Cmd, Error, Gpu, Pipeline, Recorder, Result};
+use crate::gpu::{Arg, Buffer, Error, Gpu, Pipeline, Recorder, Result};
 pub use crate::kv::{kv_bytes_per_token, KvCache};
 use crate::loader::Plan;
 use crate::mlx_kernel::{Dtype, TArg};
@@ -232,9 +234,7 @@ pub struct Engine {
     /// conv-state ping-pong parity
     par: usize,
     pub vocab_a: usize,
-    /// recorded command lists per step variant (replayed every token)
-    lists: HashMap<Variant, Vec<Cmd>>,
-    /// the same baked into indirect command buffers (executed every token)
+    /// the recorded commands per step variant as indirect command buffers (executed every token)
     icbs: HashMap<Variant, crate::gpu::Icb>,
     /// chunked prefill (None: prompts as decode steps)
     pf: Option<prefill::Pf>,

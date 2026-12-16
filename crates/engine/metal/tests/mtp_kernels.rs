@@ -36,6 +36,8 @@ fn all_head_instances_compile() {
                     ("CAP", _) => i(4096),
                     ("NH", _) => i(16),
                     ("NKV", _) => i(2),
+                    // (the DFlash2 draft has heads of 128)
+                    ("D", _) if s.source.starts_with("kDf") => i(128),
                     ("HD" | "D", _) => i(256),
                     ("RD", _) => i(64),
                     ("AXIS" | "XS" | "YS", _) => i(8192),
@@ -63,6 +65,7 @@ fn all_head_instances_compile() {
                     ("KG", _) => i(64),
                     ("LP", _) => i(4),
                     ("WIN", _) => i(2048),
+                    ("SEG", _) => i(16),
                     _ => i(0),
                 };
                 (*n, v)

@@ -126,6 +126,8 @@ pub(super) struct Act {
     pub(super) qk: Buffer,
     pub(super) q: Buffer,
     pub(super) og: Buffer,
+    /// the parts of the attention sums (kAttnKeys)
+    pub(super) part: Buffer,
     pub(super) iq: Buffer,
     pub(super) sc: Buffer,
     pub(super) toks: Buffer,
@@ -153,8 +155,8 @@ pub(super) struct Act {
     pub(super) logits: Buffer,
     /// x' of the final hidden state for a trellis lm_head (stage 1, then stage 2 when its signs differ) [2][H]
     pub(super) xlm: Buffer,
-    /// the per-stream FWHT of a trellis hyper down's input (kC8HyperZ) [4][2048] f32
-    pub(super) c8z: Buffer,
+    /// x' of a trellis hyper down (kC8HyperX) [8192] fp16
+    pub(super) c8h: Buffer,
     pub(super) cand: Buffer,
     pub(super) out: Buffer,
     /// per-token int params: [pos, attention keys, group to finish, groups, T, 0, 0, 0]
@@ -168,6 +170,8 @@ pub(super) struct Act {
     pub(super) dh: Buffer,
     /// the row count 1 (kA1Q8's nr in decode steps)
     pub(super) one: Buffer,
+    /// 0 ..= SCORE_ROWS (the row counts of kIdxScores)
+    pub(super) counts: Buffer,
     pub(super) vmap: Buffer,
 }
 

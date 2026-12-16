@@ -316,7 +316,7 @@
   // i), MLX sdpa_vector (BN = BD = 32, 1024 threads) per row — with a causal mask MLX skips the masked keys, so each row
   // equals the unmasked one-query kernel over its visible keys — then the output gate of reference Model::attention:
   // og[m][h, d] = fp16(o) * sigmoid(qg[m][h 2 D + D + d]) (fp16 ops). scale = sc[0]. KQ > 0: INT8 cache rows,
-  // dequantized on load as kSdpa. Grid (NH * 1024, R, 1), threadgroup (1024, 1, 1).
+  // dequantized on load. Grid (NH * 1024, R, 1), threadgroup (1024, 1, 1).
   constexpr int BN = 32;
   constexpr int BD = 32;
   constexpr int qk_per_thread = D / BD;
@@ -342,7 +342,7 @@
   U max_score = mq_finite_min;
   U sum_exp_score = 0;
   if constexpr (KQ == 0) {
-  int pc = 0;  // paged: the pages of the simdgroup's next 32 keys, one per lane (as kSdpa)
+  int pc = 0;  // paged: the pages of the simdgroup's next 32 keys, one per lane
   int pnx = 0;
   if (LP > 0) {
     const int j = int(simd_gid) + BN * int(simd_lid);
@@ -378,7 +378,7 @@
   static_assert(qk_per_thread == 8 && v_per_thread == 8, "8 values per lane");
   const device char* kb8 = (const device char*)kc + size_t(kv_head) * CAP * ROW;
   const device char* vb8 = (const device char*)vc + size_t(kv_head) * CAP * ROW;
-  int pc = 0;  // paged: the pages of the simdgroup's next 32 keys, one per lane (as kSdpa)
+  int pc = 0;  // paged: the pages of the simdgroup's next 32 keys, one per lane
   int pnx = 0;
   if (LP > 0) {
     const int j = int(simd_gid) + BN * int(simd_lid);

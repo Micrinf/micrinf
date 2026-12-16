@@ -131,7 +131,7 @@ impl<B: SpecBase + ?Sized> Drafter<B> for DFlashDrafter<'_> {
             return Err(Error(format!("DFlash2 update over {rows} rows, the base captured {}", f.rows)));
         }
         let fr = FeatRows { buf: f.buf, offset: f.offset, rows };
-        self.model.set_block(self.slot, Vec::new());
+        self.model.forget(self.slot);
         if !draft || self.drafts == 0 {
             self.model.append(self.gpu, self.slot, fr, f.pos0)?;
             return Ok(None);
@@ -140,17 +140,15 @@ impl<B: SpecBase + ?Sized> Drafter<B> for DFlashDrafter<'_> {
         let (pos, k) = (f.pos0 + rows, self.drafts);
         let (m, g) = (&mut *self.model, self.gpu);
         let block = m.append_propose(g, self.slot, fr, f.pos0, anchor, pos, k, self.emb, &self.lm, self.vmap)?;
-        let first = block.first().copied();
-        self.model.set_block(self.slot, block);
-        Ok(first)
+        Ok(block.first().copied())
     }
 
     fn drafts(&mut self, first: u32, k: usize) -> Result<Vec<u32>> {
-        let block = self.model.block(self.slot);
+        let block = self.model.drafts(self.slot, k)?;
         if block.first() != Some(&first) {
             return Err(Error("DFlash2: drafts requested for another block".into()));
         }
-        Ok(block[..k.min(block.len())].to_vec())
+        Ok(block)
     }
 
     fn chain(&mut self, _token: u32) -> Result<u32> {

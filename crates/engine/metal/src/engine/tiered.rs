@@ -2,11 +2,11 @@
 //! that are either resident in its KV region (a slot pool: page -> slot, row = slot * p + t % p) or not (on the SSD,
 //! engine/longseq.rs). One ordinary command buffer per token, no GPU -> CPU hand-off ("relaxed" mode):
 //!
-//! - `kIdxScoreRes` scores every complete group (the group keys stay in RAM, all of them) and writes the raw scores
-//!   per attention layer (`raw`, read after the step to find the pages the exact selection wanted) and, for
-//!   `kIdxTopk`, -inf for the groups whose page is not resident: the top-512 is taken among resident groups;
+//! - `kIdxScores`, as on the normal path, scores every complete group (the group keys stay in RAM, all of them) per
+//!   attention layer (`raw`, read after the step to find the pages the exact selection wanted); `kIdxMask` copies the
+//!   scores for `kIdxSel` with -inf for the groups whose page is not resident: the top-512 is taken among resident ones;
 //! - `kPageMap` maps the selected positions (and the tail of the incomplete group) to slot rows;
-//! - `kSdpa` (SPARSE, unchanged) reads them; `kAttnPrep` (WR) writes the new token's K / V at slot row prm[5].
+//! - `kAttnKeys` (SPARSE) reads them; `kAttnPrep` (WR) writes the new token's K / V at slot row prm[5].
 //!
 //! With every page resident and the identity table (slot = page) the step computes exactly what [`Engine::step`]
 //! computes (logits bit for bit), so a simulated residency on an in-RAM context measures what the
@@ -28,17 +28,17 @@ pub struct TierGpu {
     ptab: Buffer,
     /// [ATTN_LAYERS][lcap / 4] f32: raw indexer scores of the last step
     raw: Buffer,
-    /// [lcap / 4] f32: masked scores (kIdxTopk input, shared by the layers)
+    /// [lcap / 4] f32: masked scores (kIdxSel input, shared by the layers)
     sc: Buffer,
     /// [ATTN_LAYERS][TOKS_STRIDE] i32: the logical selection (+ tail) of the last step
     toks: Buffer,
-    /// [TOKS_STRIDE] i32: the same as slot rows (kSdpa input)
+    /// [TOKS_STRIDE] i32: the same as slot rows (kAttnKeys input)
     ptoks: Buffer,
     /// own pooled group keys per attention layer ([lcap / 4][128] fp16), when the logical context exceeds the
     /// region (None: the region's group keys)
     kg: Option<Vec<Buffer>>,
     /// the identity KV page table over `lcap` (paged KV, engine/seq.rs): what the kernels bind for the contiguous
-    /// buffers of the tier (own group keys, the prefill window) and for the logical selection of kIdxTopk
+    /// buffers of the tier (own group keys, the prefill window) and for the logical selection of kIdxSel
     ident: Buffer,
 }
 
@@ -74,8 +74,9 @@ impl Engine {
         let lcap = lcap.div_ceil(BLOCK) * BLOCK;
         let want: Vec<(&'static str, TArgs)> = vec![
             ("kAttnPrep", t_attn_prep_wr(self.capacity, self.kv)),
-            ("kIdxScoreRes", vec![("ID", i(128)), ("IH", i(4)), ("P", i(p as i64))]),
-            ("kIdxTopk", t_topk()),
+            ("kIdxScores", t_idx_scores(lcap, 8, false)),
+            ("kIdxMask", vec![("P", i(p as i64))]),
+            ("kIdxSel", t_idx_sel(false)),
             ("kPageMap", vec![("P", i(p as i64)), ("SR", i(p as i64))]),
         ];
         let missing: Vec<(&'static str, TArgs)> =
@@ -129,7 +130,6 @@ impl Engine {
     }
 
     fn drop_tier_lists(&mut self) {
-        self.lists.retain(|v, _| !v.tier);
         self.icbs.retain(|v, _| !v.tier);
     }
 
@@ -178,6 +178,9 @@ impl Engine {
             return Err(Error("step_tiered: tier off".into()));
         }
         let v = self.prep_step_v(token, true)?;
+        if self.has_ple() {
+            encode::ngram_row(&mut self.ngram, token, &self.act.emb)?;
+        }
         if !v.tier {
             return Err(Error("step_tiered: the context is not sparse yet".into()));
         }
@@ -241,22 +244,16 @@ impl Engine {
             enc.barrier();
         }
         let pages = t.pages();
-        let args = [
-            Arg::from(&a.iq),
-            kg,
-            Arg::from(&a.prm),
-            self.fc(3),
-            Arg { buf: &t.ptab, offset: ai * pages * 4 },
-            Arg::from(&t.sc),
-            Arg { buf: &t.raw, offset: ai * c4 * 4 },
-        ];
-        let tp = [("ID", i(128)), ("IH", i(4)), ("P", i(t.p as i64))];
-        self.d(enc, "kIdxScoreRes", &tp, &args, [c4.div_ceil(8) * 256, 1, 1], [256, 1, 1])?;
+        let raw = Arg { buf: &t.raw, offset: ai * c4 * 4 };
+        self.idx_scores(enc, t.lcap, 1, Arg::from(&a.iq), [kg, ptg], None, (Arg::from(&a.prm), 8), raw)?;
+        enc.barrier();
+        let args = [raw, Arg::from(&a.prm), Arg { buf: &t.ptab, offset: ai * pages * 4 }, Arg::from(&t.sc)];
+        self.d(enc, "kIdxMask", &[("P", i(t.p as i64))], &args, [c4, 1, 1], [256, 1, 1])?;
         enc.barrier();
         self.d(
             enc,
-            "kIdxTopk",
-            &t_topk(),
+            "kIdxSel",
+            &t_idx_sel(false),
             // (the identity table: logical positions, for kPageMap)
             &[Arg::from(&t.sc), Arg::from(&a.prm), ident, toks],
             [1024, 1, 1],
@@ -267,19 +264,18 @@ impl Engine {
         let tp = [("P", i(t.p as i64)), ("SR", i(t.p as i64))];
         self.d(enc, "kPageMap", &tp, &args, [TOKS_STRIDE.div_ceil(256) * 256, 1, 1], [256, 1, 1])?;
         enc.barrier();
-        let args = [
-            Arg::from(&a.q),
-            kc,
-            vc,
-            Arg::from(&a.qg),
-            Arg::from(&t.ptoks),
-            Arg::from(&a.prm),
-            self.fc(1),
+        let row = AttnRow {
+            q: Arg::from(&a.q),
+            kv: [kc, vc],
             pt,
-            Arg::from(&a.og),
-        ];
-        self.d(enc, "kSdpa", &t_sdpa(cap, true, self.kv), &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
-        enc.barrier();
+            sparse: true,
+            toks: Arg::from(&t.ptoks),
+            prm: Arg::from(&a.prm),
+            qg: Arg::from(&a.qg),
+            part: Arg::from(&a.part),
+            og: Arg::from(&a.og),
+        };
+        self.attn_rows(enc, &[row])?;
         self.qmv_inject(enc, &w.o, Arg::from(&a.og))?;
         enc.barrier();
         Ok(())

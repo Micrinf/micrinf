@@ -16,10 +16,14 @@ mod longseq;
 mod merged;
 #[path = "model/paged.rs"]
 mod paged;
+#[path = "model/read_ahead.rs"]
+mod read_ahead;
 #[path = "model/resize.rs"]
 mod resize;
 #[path = "model/sequences.rs"]
 mod sequences;
+#[path = "model/sums.rs"]
+mod sums;
 #[path = "model/swap.rs"]
 mod swap;
 #[path = "model/tree_verify.rs"]

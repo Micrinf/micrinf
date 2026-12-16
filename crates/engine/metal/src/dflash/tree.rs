@@ -75,19 +75,21 @@ impl Default for Shape {
 pub struct AcceptModel {
     tries: [[f64; QB]; DEPTH],
     accepts: [[f64; QB]; DEPTH],
-    /// prompt-lookup chain children (lookup.rs), by depth: decayed (tries, accepts)
-    chain: [(f64, f64); CHAIN_DEPTH],
+    /// prompt-lookup chain children (lookup.rs), at any depth: decayed (tries, accepts)
+    chain: (f64, f64),
 }
 
 impl Default for AcceptModel {
     fn default() -> Self {
-        AcceptModel { tries: [[0.0; QB]; DEPTH], accepts: [[0.0; QB]; DEPTH], chain: [(0.0, 0.0); CHAIN_DEPTH] }
+        AcceptModel { tries: [[0.0; QB]; DEPTH], accepts: [[0.0; QB]; DEPTH], chain: (0.0, 0.0) }
     }
 }
 
-/// Deepest prompt-lookup chain row (the tree passes' depth limit) and the chain's prior chance per row.
+/// Deepest prompt-lookup chain row (the tree passes' depth limit), the chain's prior chance per token and what a label
+/// keeps of its weight with each later one: the last hundred tokens count.
 pub const CHAIN_DEPTH: usize = 15;
-const CHAIN_PRIOR: f64 = 0.5;
+const CHAIN_PRIOR: f64 = 0.9;
+const CHAIN_DECAY: f64 = 0.99;
 
 fn bin(q: f32) -> usize {
     ((q.clamp(0.0, 1.0) * QB as f32) as usize).min(QB - 1)
@@ -102,17 +104,17 @@ impl AcceptModel {
         (self.accepts[d][b] + PRIOR_W * prior) / (self.tries[d][b] + PRIOR_W)
     }
 
-    /// Estimated chance that a prompt-lookup chain child at `depth` (1..) is the target's token.
-    pub fn p_chain(&self, depth: usize) -> f64 {
-        let (t, a) = self.chain[depth.clamp(1, CHAIN_DEPTH) - 1];
+    /// Estimated chance that a prompt-lookup chain child is the target's token, given that its parent was: one for all
+    /// depths, because a copy that held for a few tokens mostly goes on, and rows that are never tried teach nothing.
+    pub fn p_chain(&self) -> f64 {
+        let (t, a) = self.chain;
         (a + PRIOR_W * CHAIN_PRIOR) / (t + PRIOR_W)
     }
 
-    /// One label of a chain child.
-    pub fn observe_chain(&mut self, depth: usize, accepted: bool) {
-        let c = &mut self.chain[depth.clamp(1, CHAIN_DEPTH) - 1];
-        c.0 += 1.0;
-        c.1 += accepted as u8 as f64;
+    /// One label of a chain child: the chance `x` that it is the target's token (0 or 1 in a greedy walk).
+    pub fn observe_chain(&mut self, x: f64) {
+        let (t, a) = self.chain;
+        self.chain = (t * CHAIN_DECAY + 1.0, a * CHAIN_DECAY + x.clamp(0.0, 1.0));
     }
 
     /// One soft label (sampled trees): the child's chance `x` to be emitted (its target probability).
@@ -121,13 +123,6 @@ impl AcceptModel {
         let b = bin(q);
         self.tries[d][b] += 1.0;
         self.accepts[d][b] += x.clamp(0.0, 1.0);
-    }
-
-    /// One soft label of a chain child (sampled trees).
-    pub fn observe_chain_p(&mut self, depth: usize, x: f64) {
-        let c = &mut self.chain[depth.clamp(1, CHAIN_DEPTH) - 1];
-        c.0 += 1.0;
-        c.1 += x.clamp(0.0, 1.0);
     }
 
     /// One label.
@@ -148,10 +143,6 @@ impl AcceptModel {
                 self.accepts[d][b] *= DECAY;
             }
         }
-        for c in &mut self.chain {
-            c.0 *= DECAY;
-            c.1 *= DECAY;
-        }
     }
 }
 
@@ -164,6 +155,7 @@ pub struct TreeCost {
     pub verify: Vec<f64>,
     pub draft: f64,
     prior: Vec<f64>,
+    draft_prior: f64,
     /// per rows: (running mean ms, weight)
     obs: Vec<(f64, f64)>,
     /// running mean of ms per table step, of the draft's ms
@@ -176,13 +168,12 @@ pub struct TreeCost {
 const COST_ALPHA: f64 = 0.1;
 const COST_FULL: f64 = 8.0;
 
-/// Exact tree verify cost of the default (pre-A1) arithmetic (verify pass + commit, in decode steps; rows 1..=16) on an
-/// M5 Air (measured with the earlier 3.8-bit model; the online costs of [`TreeCost::observe`] take over from it):
-/// chain-shaped tree passes of greedy tokens, interleaved with decode steps (step 25.9 ms): passes 25.2 / 29.9 / 34.6 /
-/// 40.1 / 48.3 / 54.5 / 62.8 / 72.9 / 90.9 / 96.0 / 101.4 / 107.3 / 114.6 / 121.7 / 125.9 / 133.4 ms for 1..16 rows,
-/// commit 1.2-1.6 ms. Rows 9+ pay a second weight pass of the 8-row linears.
+/// Tree verify cost of the default arithmetic (verify pass + commit, in decode steps of 25 ms; rows 1..=16) on an M5
+/// Air with the 3.8-bit model, from real answers with a forced row count: passes of 24.7 / 30.5 / 32.9 / 39.2 / 44.9 /
+/// 74.2 ms at 1 / 3 / 4 / 6 / 8 / 16 rows, linear in between; the online costs of [`TreeCost::observe`] take over from
+/// it.
 pub const TREE_COST: [f64; 16] =
-    [1.02, 1.20, 1.38, 1.59, 1.91, 2.15, 2.47, 2.86, 3.55, 3.76, 3.97, 4.19, 4.48, 4.75, 4.91, 5.21];
+    [1.02, 1.15, 1.26, 1.36, 1.48, 1.61, 1.72, 1.84, 1.98, 2.13, 2.28, 2.42, 2.57, 2.72, 2.86, 3.01];
 
 /// Exact tree verify cost with A1 (`MICRINF_C8_FA=2`, see [`TreeCost::new`]; verify pass + commit, in decode steps) on
 /// an M5 Air with the 3.8-bit trellis model (trellis experts in the half2 order, dense tensors in the A1 canonical
@@ -226,7 +217,7 @@ impl TreeCost {
             _ => crate::engine::c8_fa() == 2,
         };
         if !a1 {
-            return TreeCost::fixed(TREE_COST.to_vec(), 0.4);
+            return TreeCost::fixed(TREE_COST.to_vec(), 0.25);
         }
         let k: &[(usize, f64)] = &TREE_COST_A1;
         let verify = (1..=k[k.len() - 1].0)
@@ -250,6 +241,7 @@ impl TreeCost {
             obs: vec![(0.0, 0.0); verify.len()],
             verify,
             draft,
+            draft_prior: draft,
             unit: None,
             draft_ms: None,
             online: true,
@@ -257,14 +249,16 @@ impl TreeCost {
     }
 
     /// One cycle's measured times: a verify (+ commit) pass of `rows` rows took `verify_ms`, the draft's proposal
-    /// `draft_ms`. Updates the costs (no-op with `MICRINF_TREE_ONLINE=0`).
-    pub fn observe(&mut self, rows: usize, verify_ms: f64, draft_ms: f64) {
+    /// `draft_ms` (None: skipped). Updates the costs (no-op with `MICRINF_TREE_ONLINE=0`).
+    pub fn observe(&mut self, rows: usize, verify_ms: f64, draft_ms: Option<f64>) {
         if !self.online || rows == 0 || rows > self.prior.len() || verify_ms.is_nan() || verify_ms <= 0.0 {
             return;
         }
         let ewma = |m: Option<f64>, x: f64| Some(m.map_or(x, |m| m + COST_ALPHA * (x - m)));
         self.unit = ewma(self.unit, verify_ms / self.prior[rows - 1]);
-        self.draft_ms = ewma(self.draft_ms, draft_ms.max(0.0));
+        if let Some(x) = draft_ms {
+            self.draft_ms = ewma(self.draft_ms, x.max(0.0));
+        }
         let o = &mut self.obs[rows - 1];
         o.0 = if o.1 == 0.0 { verify_ms } else { o.0 + COST_ALPHA * (verify_ms - o.0) };
         o.1 += 1.0;
@@ -276,7 +270,8 @@ impl TreeCost {
             run = run.max(w * m + (1.0 - w) * self.prior[r] * unit);
             *v = run;
         }
-        self.draft = self.draft_ms.unwrap();
+        // (before the first proposal: the table's, in the same unit)
+        self.draft = self.draft_ms.unwrap_or(self.draft_prior * unit);
     }
 }
 
@@ -294,7 +289,7 @@ impl TreeCost {
         let num =
             |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0);
         if let Some(d) = num("MICRINF_TREE_DRAFT") {
-            c.draft = d;
+            (c.draft, c.draft_prior) = (d, d);
         }
         c.online = std::env::var("MICRINF_TREE_ONLINE").map_or(true, |v| v != "0");
         if let Some(s) = num("MICRINF_TREE_SCALE") {
@@ -394,7 +389,7 @@ impl TreeDraft {
                 acc.observe(self.depth[r] + 1, q, tok == toks[r]);
             }
             if let Some(c) = self.chain.get(r).copied().flatten() {
-                acc.observe_chain(self.depth[r] + 1, c == toks[r]);
+                acc.observe_chain((c == toks[r]) as u8 as f64);
             }
         }
     }
@@ -496,7 +491,7 @@ impl TreeDraft {
                 acc.observe_p(self.depth[r] + 1, q, pr(tok));
             }
             if let Some(c) = self.chain.get(r).copied().flatten() {
-                acc.observe_chain_p(self.depth[r] + 1, pr(c));
+                acc.observe_chain(pr(c));
             }
         }
     }
@@ -620,6 +615,13 @@ pub fn build_shaped(
     build_with_shape(scores, lat.anchor, acc, max_rows, cost, chain, shape)
 }
 
+/// Whether copied tokens (the prompt-lookup chain `chain`) are worth at least three quarters of the rows of a pass on
+/// their own: they are then nearly always right, and the draft's proposal for that cycle costs more than it adds.
+pub fn chain_fills(acc: &AcceptModel, max_rows: usize, cost: &TreeCost, chain: &[u32]) -> Result<bool> {
+    let max_rows = max_rows.min(crate::engine::TREE_MAX_ROWS);
+    Ok(4 * build_with(|_, _| Ok(None), 0, acc, max_rows, cost, chain)?.ids.len() >= 3 * max_rows)
+}
+
 /// [`build`] over a scoring function: `scores(prev, depth)` = the candidates of position `depth` (0-based below the
 /// root) and their selector scores after the token `prev` (None: no such position). `chain`: tokens predicted after
 /// the anchor by prompt lookup (lookup.rs): chain token i is offered as a child of the node that holds chain token
@@ -665,7 +667,7 @@ pub fn build_with_shape(
         };
         // this node's chain child, if the chain continues here and fits the depth limit
         let ct = ci.filter(|&i| i < chain.len() && depth < CHAIN_DEPTH).map(|i| (i, chain[i]));
-        let pc = acc.p_chain(depth + 1);
+        let pc = acc.p_chain();
         let me = nodes.len();
         for &(t, _, p) in &k {
             let on = ct.filter(|&(_, c)| c == t);
@@ -846,7 +848,7 @@ mod tests {
         let prior = c.verify.clone();
         // cycles of 4 rows at 2 x the table's step-relative cost (in ms: 20 ms per table step)
         for _ in 0..40 {
-            c.observe(4, 20.0 * prior[3] * 1.1, 6.0);
+            c.observe(4, 20.0 * prior[3] * 1.1, Some(6.0));
         }
         // the seen row count is its own mean, the others the table scaled by the observed ms per step (22 ms)
         assert!((c.verify[3] - 22.0 * prior[3]).abs() < 1e-6 * c.verify[3]);
@@ -854,7 +856,7 @@ mod tests {
         assert!((c.draft - 6.0).abs() < 1e-9);
         // a cheaper-than-the-table row count does not make larger trees cheaper than smaller ones
         for _ in 0..40 {
-            c.observe(8, 1.0, 6.0);
+            c.observe(8, 1.0, None);
         }
         assert!(c.verify.windows(2).all(|w| w[0] <= w[1]));
     }
@@ -920,11 +922,7 @@ mod tests {
         let mut acc = AcceptModel::default();
         // a reliable chain: 110 continues the draft's best (100) and runs past the lattice (3 positions) with 55 66
         for _ in 0..40 {
-            acc.observe_chain(1, true);
-            acc.observe_chain(2, true);
-            acc.observe_chain(3, true);
-            acc.observe_chain(4, true);
-            acc.observe_chain(5, true);
+            acc.observe_chain(1.0);
         }
         let cost = TreeCost::fixed(vec![1.0; 16], 0.0);
         let t = build_with(lattice, 7, &acc, 16, &cost, &[100, 999, 120, 55, 66]).unwrap();
@@ -937,16 +935,40 @@ mod tests {
         let r120 = t.children(r999).find(|&c| t.ids[c] == 120).expect("chain continues");
         let r55 = t.children(r120).find(|&c| t.ids[c] == 55).expect("past the lattice");
         assert!(t.children(r55).any(|c| t.ids[c] == 66));
-        // labels: the chain child of row 0's chain path
+        // labels: every chain child on the walk
         let mut a2 = AcceptModel::default();
-        let before = a2.p_chain(2);
+        let before = a2.p_chain();
         let mut toks = vec![0u32; t.ids.len()];
         toks[0] = 100;
         let r100 = t.parents[r999] as usize;
         toks[r100] = 999;
+        (toks[r999], toks[r120], toks[r55]) = (120, 55, 66);
         let (path, _) = t.walk(&toks, |_| false);
         t.observe(&mut a2, &path, &toks);
-        assert!(a2.p_chain(2) > before);
+        assert!(a2.p_chain() > before);
+    }
+
+    #[test]
+    fn a_reliable_chain_fills_the_pass() {
+        let chain: Vec<u32> = (0..CHAIN_DEPTH as u32).collect();
+        let cost = TreeCost::fixed(TREE_COST.to_vec(), 0.25);
+        let rows = |acc: &AcceptModel| build_with(|_, _| Ok(None), 7, acc, 16, &cost, &chain).unwrap().ids.len();
+        let mut acc = AcceptModel::default();
+        assert!(rows(&acc) >= 8, "before any label");
+        // two copies that held to the end: also the rows that were not tried before count on it
+        for _ in 0..16 {
+            acc.observe_chain(1.0);
+        }
+        assert_eq!(rows(&acc), 16);
+        assert!(chain_fills(&acc, 16, &cost, &chain).unwrap());
+        assert!(!chain_fills(&acc, 16, &cost, &chain[..10]).unwrap(), "too short");
+        // copies that break after a token or two: a few rows, and the draft is wanted again
+        for _ in 0..12 {
+            acc.observe_chain(1.0);
+            acc.observe_chain(0.0);
+        }
+        assert!(rows(&acc) < 8);
+        assert!(!chain_fills(&acc, 16, &cost, &chain).unwrap());
     }
 
     #[test]

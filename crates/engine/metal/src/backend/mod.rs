@@ -227,7 +227,65 @@ pub struct MetalBackend {
     chunk: usize,
 }
 
+/// The engine and its drafter, with the machine's setting for the sums (crate::engine::sums): the forced or the saved
+/// one, else the default; a first start with trees measures, and opens the engine again if the other one is faster.
+fn open(opts: &EngineOpts) -> Result<(Engine, Option<Mtp>, Option<Dfl>)> {
+    use crate::engine::sums::{self, Sums};
+    let load = || {
+        let mut e = Engine::open(opts, opts.mtp > 0)?;
+        let m = if opts.mtp > 0 { Some(Mtp::new(&mut e, opts)?) } else { None };
+        let d = match &opts.dflash {
+            Some(o) if opts.mtp == 0 => Some(Dfl::new(&mut e, o)?),
+            Some(_) => return Err(Error("DFlash2 and MTP speculation are exclusive (mtp must be 0)".into())),
+            None => None,
+        };
+        Ok((e, m, d))
+    };
+    let dir = opts.cache_dir.as_deref().filter(|_| Sums::forced().is_none());
+    let key = sums::key(&opts.model_dir);
+    let known = Sums::forced().or_else(|| sums::load(dir?, &key));
+    sums::set_sums(known.unwrap_or(Sums::Mixed));
+    let mut r = load()?;
+    let (None, Some(dir), Some(_)) = (known, dir, opts.dflash.as_ref().filter(|o| o.tree > 0)) else { return Ok(r) };
+    let t = std::time::Instant::now();
+    let ms = match r.0.measure_sums() {
+        Ok(Some(ms)) => ms,
+        Ok(None) => return Ok(r),
+        Err(e) => {
+            eprintln!("verify passes not measured ({e}): the default setting");
+            return Ok(r);
+        }
+    };
+    let pick = ms.choice();
+    eprintln!(
+        "verify passes of 4 / 8 rows: {:.1} / {:.1} ms on the plain cores, {:.1} / {:.1} ms with the matrix units: {} \
+         (measured once, {:.1} s)",
+        ms.cores[0],
+        ms.cores[1],
+        ms.mixed[0],
+        ms.mixed[1],
+        if pick == Sums::Mixed { "matrix units" } else { "plain cores" },
+        t.elapsed().as_secs_f64()
+    );
+    // (a start without DFlash2 takes the saved choice: one that it cannot know would give it other sums than DFlash2's)
+    let saved = sums::save(dir, &key, pick);
+    if !saved {
+        eprintln!("the choice could not be saved in {}: matrix units", dir.display());
+    }
+    if pick != Sums::Mixed && saved {
+        drop(r);
+        sums::set_sums(pick);
+        r = load()?;
+    }
+    Ok(r)
+}
+
 impl MetalBackend {
+    /// The setting of the engine's sums: a conversation computed with another one is not continued.
+    pub fn arithmetic(&self) -> &'static str {
+        crate::engine::sums::sums().name()
+    }
+
     /// Loads the engine on its own thread; returns once it is ready (or failed to load).
     /// With `opts.mtp > 0` the MTP head (mtp/mtp-int8.safetensors) is loaded too and every generation runs
     /// speculative decoding with `opts.mtp` drafts per cycle.
@@ -240,17 +298,7 @@ impl MetalBackend {
         let thread = std::thread::Builder::new()
             .name("micrinf-engine".into())
             .spawn(move || {
-                let r = Engine::open(&opts, opts.mtp > 0).and_then(|mut e| {
-                    let m = if opts.mtp > 0 { Some(Mtp::new(&mut e, &opts)?) } else { None };
-                    let d = match &opts.dflash {
-                        Some(o) if opts.mtp == 0 => Some(Dfl::new(&mut e, o)?),
-                        Some(_) => {
-                            return Err(Error("DFlash2 and MTP speculation are exclusive (mtp must be 0)".into()))
-                        }
-                        None => None,
-                    };
-                    Ok((e, m, d))
-                });
+                let r = open(&opts);
                 match r {
                     Ok((e, m, d)) => {
                         // the model is loaded: lock what the wiring limit allows now (crate::mlock; the GPU buffers

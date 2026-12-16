@@ -1,6 +1,6 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: rope.metal, arg_reduce (argpartition order)) and the Gated
+// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: rope.metal) and the Gated
 // DeltaNet step (mx::fast::gated_delta_update semantics, utils.h log1p) through the engine kernels they are tree
 // variants of (kernels/norm.metal kAttnPrep, kernels/attn.metal kIdx*, kernels/verify.metal kVDeltaStep)
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
@@ -171,121 +171,6 @@
     }
     kgt[size_t(prm[7]) * ID + d] = o;
   }
-// ===== kTIdxScore
-  // kIdxScore (kernels/attn.metal) of a tree row: groups g < gc = prm[9] from kg (committed), the groups completed on
-  // the row's path from the tree slots kgt[prm[16 + g - gc]]. Dense rows (ng <= KG: no selection) return at once.
-  // Grid (32 * ceil(ng / 8) * 8, 1, 1), threadgroup (256, 1, 1).
-  uint lane = thread_index_in_simdgroup;
-  uint g = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
-  const int ng = prm[3];
-  if (ng <= KG || int(g) >= ng) return;
-  const int gc = prm[9];
-  float tot = 0;
-  const device half* kgr = int(g) < gc ? kg + size_t(kv_grp<LP>(pt, int(g))) * ID : kgt + size_t(prm[16 + int(g) - gc]) * ID;
-  for (int h = 0; h < IH; h++) {
-    float d = 0;
-    for (int j = 0; j < 4; j++) {
-      uint c = lane * 4 + j;
-      d += float(iq[h * ID + c]) * float(kgr[c]);
-    }
-    d = simd_sum(d);
-    float rl = metal::max(d, 0.0f);
-    tot = rl + tot;
-  }
-  if (lane == 0) sc[g] = tot / isq[0];
-// ===== kTIdxTopk
-  // The attended keys of a tree row as physical cache rows (for the SPARSE kSdpa, which reads key i at row toks[i]
-  // with the dense path's loop and arithmetic): logical position q < pos0 = prm[8] -> its own row, q >= pos0 -> the
-  // slot pos0 + prm[24 + q - pos0] of the row's ancestor at that depth. Dense rows (ng = prm[3] <= KG): every key
-  // 0 .. T - 1 (T = prm[4]). Sparse rows: kIdxTopk's selection (kernels/attn.metal, same code: the scores are plain
-  // decoding's), the selected groups and the tail ng * 4 .. T - 1 mapped the same way.
-  // Grid (1024, 1, 1), threadgroup (1024, 1, 1). KG <= 1024, a power of two.
-  threadgroup atomic_uint hist[256];
-  threadgroup atomic_uint sh_cnt[1];
-  threadgroup uint sh_prefix[1], sh_need[1];
-  threadgroup uint chunk_eq[1024];
-  threadgroup ulong sel[KG];
-  uint tid = thread_position_in_threadgroup.x;
-  const int ng = prm[3];
-  const int T = prm[4];
-  const int pos0 = prm[8];
-  const int gc = prm[9];
-  auto trow = [&](int q) -> int { return q < pos0 ? kv_row<LP>(pt, q) : kv_row<LP>(pt, pos0 + prm[24 + q - pos0]); };
-  if (ng <= KG) {
-    for (int q = tid; q < T; q += 1024) toks[q] = trow(q);
-    return;
-  }
-  auto keyf = [&](int i) -> uint {
-    uint b = as_type<uint>(sc[i]);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-  };
-  uint prefix = 0, pmask = 0;
-  uint need = KG;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (uint i = tid; i < 256; i += 1024) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = tid; i < ng; i += 1024) {
-      uint k = keyf(i);
-      if ((k & pmask) == prefix) atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFF], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-      uint acc = 0;
-      int bsel = 0;
-      for (int bkt = 255; bkt >= 0; bkt--) {
-        uint hb = atomic_load_explicit(&hist[bkt], memory_order_relaxed);
-        if (acc + hb >= need) { bsel = bkt; break; }
-        acc += hb;
-      }
-      sh_prefix[0] = prefix | (uint(bsel) << shift);
-      sh_need[0] = need - acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    prefix = sh_prefix[0];
-    need = sh_need[0];
-    pmask |= 0xFFu << shift;
-  }
-  const int per = (ng + 1023) / 1024;
-  int i0 = tid * per, i1 = min(ng, i0 + per);
-  uint neq = 0;
-  for (int i = i0; i < i1; i++) neq += keyf(i) == prefix ? 1u : 0u;
-  chunk_eq[tid] = neq;
-  if (tid == 0) atomic_store_explicit(&sh_cnt[0], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint before = 0;
-  for (uint t = 0; t < tid; t++) before += chunk_eq[t];
-  for (int i = i0; i < i1; i++) {
-    uint k = keyf(i);
-    bool take = k > prefix;
-    if (k == prefix) { take = before < need; before++; }
-    if (take) {
-      uint slot = atomic_fetch_add_explicit(&sh_cnt[0], 1u, memory_order_relaxed);
-      sel[slot] = (ulong(k) << 32) | ulong(0xFFFFFFFFu - uint(i));
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint k = 2; k <= KG; k <<= 1) {
-    for (uint j = k >> 1; j > 0; j >>= 1) {
-      if (tid < KG / 2) {
-        uint i = 2 * j * (tid / j) + (tid % j);
-        uint p = i + j;
-        ulong a = sel[i], c = sel[p];
-        bool desc = (i & k) == 0;
-        if (desc ? (a < c) : (a > c)) { sel[i] = c; sel[p] = a; }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
-  if (tid < KG) {
-    uint gi = 0xFFFFFFFFu - uint(sel[tid] & 0xFFFFFFFFul);
-    if (int(gi) < gc) {
-      const int pg = kv_grp<LP>(pt, int(gi));
-      for (int r = 0; r < 4; r++) toks[tid * 4 + r] = pg * 4 + r;
-    } else {
-      for (int r = 0; r < 4; r++) toks[tid * 4 + r] = trow(int(gi) * 4 + r);
-    }
-  }
-  if (tid < uint(T - ng * 4)) toks[KG * 4 + tid] = trow(ng * 4 + tid);
 // ===== kTPleConv
   // kPleConv (kernels/misc.metal) of a tree row: the input state is the parent's output state (scr slot prm[10]) or,
   // for the root, the committed one; the output state goes to the row's own slot. Grid (HC, 1, 1).

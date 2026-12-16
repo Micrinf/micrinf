@@ -9,7 +9,7 @@
 //! | `kLcPfSelect` (LIST) | per-row top-512 (or all nv <= 512 valid groups) -> per-row sorted group ids | S x 1024 |
 //! | `kLcPfGatherAttn` | per-(query, kv head) gather of exactly its tokens (2048 + tail), output gate | (S, 2) x 64 |
 //!
-//! Decode uses the engine's own sparse kernels (kIdxScore, kIdxTopk, kSdpa with SPARSE, kernels/attn.metal).
+//! Decode uses the engine's own sparse kernels (kIdxScores, kIdxSel, kAttnKeys with SPARSE, kernels/attn.metal).
 //!
 //! Selection order: descending score, exact ties by lower group index (what MLX argpartition does: a stable sort of
 //! -score). Scores are float32 dots in a different order than MLX's matmul, so groups whose scores differ by a few ulps

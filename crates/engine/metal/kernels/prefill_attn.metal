@@ -653,74 +653,174 @@
     for (int j = 0; j < 4; j++) y[j] = half(o[i + j] * w) * pf_sigmoid(g[j]);
   }
 
-// ===== kPfUnion
-  // The groups that the 4 tokens of a block attend to, together: token s = 4 b + j has its selected groups rsel[s][0 ..
-  // min(nv, KG)) (ascending, kLcPfSelect LIST) and, when position p = off + s is not the last of its group, its own
-  // unfinished group nv = (p + 1) / 4. un[b][..] = group | (bit j per token that has it) << 28, ascending, padded with
-  // 0 to a multiple of 8 groups; cnt[b] = their number with the padding. prm = [S, T, off]. Grid (ceil(S / 4) * 512, 1,
-  // 1), threadgroup (512, 1, 1).
-  constexpr int LN = KG + 1, NT = 512;
-  static_assert(KG == 512, "one element a thread, one thread two");
-  threadgroup int ls[4][LN];
-  threadgroup ushort own[4][LN + 1];
-  threadgroup ushort blocks[4][LN / 32 + 2];
-  const int tid = thread_position_in_threadgroup.x, b = threadgroup_position_in_grid.x, S = prm[0], off = prm[2];
-  int len[4];
+// ===== kPfScores
+  // Indexer scores of S query rows: sc[s][g] = sum over the heads of relu(iq[s][h] . kg[g]) / sqrt(128), both operands
+  // read in place (kg: the group keys in logical order, kPfKeyCopy). One tile of 64 rows (16 queries x 4 heads) x 32 groups a
+  // simdgroup. Rows are rounded up to 16 queries. lp: src/longctx Params. Grid (ceil(ng / 128) * 128, ceil(S / 16), 1),
+  // threadgroup (128, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using Sd = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device half, E, metal::tensor_inline>;
+  constexpr int ID = 128;
+  const int S = lp[8], ng = lp[1], l = thread_index_in_simdgroup;
+  const int m0 = threadgroup_position_in_grid.y * 64;
+  const int n0 = (threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup) * 32;
+  if (n0 >= ng) return;
+  Tn a((device half*)iq + size_t(m0) * ID, E(ID, 64), Sd{1, ID});
+  Tn b((device half*)kg + size_t(n0) * ID, E(ID, 32), Sd{1, ID});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      64, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using A = decltype(a.template slice<64, 64>(0, 0));
+  using B = decltype(b.template slice<64, 32>(0, 0));
+  auto c = op.template get_destination_cooperative_tensor<A, B, float>();
+  for (ushort i = 0; i < 64; i++) c[i] = 0.0f;
+  for (int k = 0; k < ID; k += 64) {
+    auto s = a.template slice<64, 64>(k, 0);
+    auto t = b.template slice<64, 32>(k, 0);
+    op.run(s, t, c);
+  }
+  // element i: row 16 (i >> 4) + 8 ((i >> 2) & 1) + fr, column 16 ((i >> 3) & 1) + fc + (i & 3); the 4 heads of a query
+  // are the lanes that differ in bits 1 and 2
+  const int fr = ((l >> 1) & 3) | ((l >> 4) << 2), fc = 4 * ((l & 1) | (((l >> 3) & 1) << 1));
+  for (int i = 0; i < 64; i += 4) {
+    float4 v = max(float4(c[i], c[i + 1], c[i + 2], c[i + 3]), 0.0f);
+    const float4 v1 = simd_shuffle_xor(v, ushort(2)), v2 = simd_shuffle_xor(v, ushort(4));
+    const float4 v3 = simd_shuffle_xor(v, ushort(6));
+    v = ((v + v1) + v2) + v3;
+    const int s = (m0 + 16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) >> 2, g = n0 + 16 * ((i >> 3) & 1) + fc;
+    // (the row stride is a multiple of 4 groups, so the last group's neighbours have their places)
+    if ((l & 6) == 0 && s < S && g < ng) *(device float4*)(sc + size_t(s) * lp[12] + g) = v / 11.313708498984761f;
+  }
+// ===== kPfKeyCopy
+  // The ng = lp[1] pooled group keys [128] in logical order (the KV pages hold them in pieces). Grid (32, ng, 1),
+  // threadgroup (32, 1, 1).
+  const uint g = thread_position_in_grid.y, i = thread_position_in_grid.x;
+  ((device half4*)(out + size_t(g) * 128))[i] = ((const device half4*)(kg + size_t(kv_grp<LP>(pt, int(g))) * 128))[i];
+// ===== kPfLimits
+  // Per query row s the last of its KG best groups (score descending, ties: the lower group first): lim[s] = [key, g];
+  // group g' is selected if its key is above, or equal and g' <= g. A row with nv = floor((off + s + 1) / 4) <= KG groups has
+  // all of them: [0, 2^31 - 1]. Grid (S * 1024, 1, 1), threadgroup (1024, 1, 1).
+  constexpr int NT = 1024, CAPC = 1024;
+  threadgroup atomic_uint hist[LC_NB];
+  threadgroup ulong cand[CAPC];
+  threadgroup uint scratch[32], res[4];
+  threadgroup atomic_uint cnt[1];
+  const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const int s = threadgroup_position_in_grid.x, nv = min(lp[1], (lp[9] + s + 1) >> 2);
+  device int* out = lim + 2 * s;
+  if (nv <= KG) {
+    if (tid == 0) { out[0] = 0; out[1] = 0x7fffffff; }
+    return;
+  }
+  const device float* row = sc + size_t(s) * lp[12];
+  for (int i = tid; i < LC_NB; i += NT) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+  if (tid == 0) atomic_store_explicit(&cnt[0], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = tid; i < nv; i += NT)
+    atomic_fetch_add_explicit(&hist[lc_key(row[i]) >> LC_HSHIFT], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto h1 = [&](int b) -> uint { return atomic_load_explicit(&hist[b], memory_order_relaxed); };
+  lc_find_bin<NT, LC_NB>(h1, uint(KG), scratch, res, tid, sg, lane);
+  const uint bs = res[0];
+  uint need = KG - res[1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint all = atomic_load_explicit(&hist[bs], memory_order_relaxed);
+  if (all <= uint(CAPC)) {
+    // the bin's groups: the one with need - 1 better ones is the last
+    for (int i = tid; i < nv; i += NT) {
+      const uint k = lc_key(row[i]);
+      if ((k >> LC_HSHIFT) == bs)
+        cand[atomic_fetch_add_explicit(&cnt[0], 1u, memory_order_relaxed)] = (ulong(k) << 32) | ulong(~uint(i));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = tid; c < all; c += NT) {
+      const ulong v = cand[c];
+      uint r = 0;
+      for (uint j = 0; j < all; j++) r += cand[j] > v ? 1u : 0u;
+      if (r + 1 == need) { out[0] = int(v >> 32); out[1] = int(~uint(v & 0xFFFFFFFFul)); }
+    }
+    return;
+  }
+  // many (nearly) equal scores: two more radix levels give the exact key, the equal ones count in group order
+  threadgroup atomic_uint* h2 = (threadgroup atomic_uint*)cand;
+  uint prefix = bs << LC_HSHIFT, pmask = uint(LC_NB - 1) << LC_HSHIFT;
+  for (int level = 0; level < 2; level++) {
+    const int shift = level == 0 ? 10 : 0, nb = level == 0 ? 512 : 1024;
+    for (int i = tid; i < nb; i += NT) atomic_store_explicit(&h2[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < nv; i += NT) {
+      const uint k = lc_key(row[i]);
+      if ((k & pmask) == prefix) atomic_fetch_add_explicit(&h2[(k >> shift) & uint(nb - 1)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto h3 = [&](int b) -> uint { return b < nb ? atomic_load_explicit(&h2[b], memory_order_relaxed) : 0u; };
+    lc_find_bin<NT, 1024>(h3, need, scratch, res, tid, sg, lane);
+    prefix |= res[0] << shift;
+    pmask |= uint(nb - 1) << shift;
+    need -= res[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int per = (nv + NT - 1) / NT, i0 = int(tid) * per, i1 = min(nv, i0 + per);
+  uint eq = 0;
+  for (int i = i0; i < i1; i++) eq += lc_key(row[i]) == prefix ? 1u : 0u;
+  uint total;
+  uint before = lc_tg_exclusive_sum<NT>(eq, scratch, sg, lane, total);
+  for (int i = i0; i < i1; i++)
+    if (lc_key(row[i]) == prefix && ++before == need) { out[0] = int(prefix); out[1] = i; }
+// ===== kPfBlockGroups
+  // The groups that the 4 tokens of a block attend to, together: token s = 4 b + j has its selected groups (kPfLimits)
+  // and, when position p = off + s is not the last of its group, its own unfinished group nv = (p + 1) / 4. un[b][..] = group |
+  // (bit j per token that has it) << 28, ascending, padded with 0 to a multiple of 8 groups; cnt[b] = their number with
+  // the padding. Grid (ceil(S / 4) * 1024, 1, 1), threadgroup (1024, 1, 1).
+  constexpr int NT = 1024;
+  threadgroup uint scratch[32];
+  const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+  const int b = threadgroup_position_in_grid.x, S = lp[8], off = lp[9];
+  int nv[4], tail[4], last[4], n = 0;
+  uint key[4];
   for (int j = 0; j < 4; j++) {
-    const int s = 4 * b + j, nv = (off + s + 1) >> 2, n = s < S ? min(nv, KG) : 0;
-    const bool tail = s < S && ((off + s + 1) & 3) != 0;
-    len[j] = n + tail;
-    for (int i = tid; i < LN; i += NT) ls[j][i] = i < n ? rsel[size_t(s) * KG + i] : (i == n && tail ? nv : 0x7fffffff);
+    const int s = 4 * b + j;
+    nv[j] = s < S ? min(lp[1], (off + s + 1) >> 2) : 0;
+    tail[j] = s < S && ((off + s + 1) & 3) != 0 ? (off + s + 1) >> 2 : -1;
+    key[j] = s < S ? uint(lim[2 * s]) : 0u;
+    last[j] = s < S ? lim[2 * s + 1] : 0;
+    n = max(n, max(nv[j], tail[j] + 1));
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // the first place in list j that is not below x
-  auto at = [&](int j, int x) {
-    int lo = 0, hi = len[j];
-    while (lo < hi) {
-      const int m = (lo + hi) >> 1;
-      if (ls[j][m] < x) lo = m + 1;
-      else hi = m;
+  const device float* rows = sc + size_t(4 * b) * lp[12];
+  const int per = (n + NT - 1) / NT, g0 = int(tid) * per, g1 = min(n, g0 + per);
+  auto mask = [&](int g) -> uint {
+    uint m = 0;
+    for (int j = 0; j < 4; j++) {
+      bool in = g == tail[j];
+      if (g < nv[j]) {
+        const uint k = lc_key(rows[size_t(j) * lp[12] + g]);
+        in = k > key[j] || (k == key[j] && g <= last[j]);
+      }
+      m |= uint(in) << j;
     }
-    return lo;
+    return m;
   };
-  auto has = [&](int j, int x) {
-    const int i = at(j, x);
-    return i < len[j] && ls[j][i] == x;
-  };
-  // a group counts for the first token that has it; own = how many of a list's groups before i count
-  for (int j = 0; j < 4; j++)
-    for (int i = tid; i < LN + 31; i += NT) {
-      bool mine = i < len[j];
-      for (int k = 0; k < j && mine; k++) mine = !has(k, ls[j][i]);
-      const ushort before = simd_prefix_exclusive_sum(ushort(mine));
-      if (i <= LN) own[j][i] = before;
-      const ushort all = simd_sum(ushort(mine));
-      if (i % 32 == 0 && i / 32 < LN / 32 + 2) blocks[j][i / 32] = all;
-    }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  auto before = [&](int j, int i) {
-    int n = own[j][i];
-    for (int k = 0; k < i / 32; k++) n += blocks[j][k];
-    return n;
-  };
+  // the masks of a thread's groups, 8 to a word (any more are worked out again)
+  uint bits[4] = {0, 0, 0, 0};
+  uint c = 0;
+  for (int g = g0; g < g1; g++) {
+    const uint m = mask(g), i = g - g0;
+    c += m != 0;
+    if (i < 32) bits[i >> 3] |= m << (4 * (i & 7));
+  }
+  uint total;
+  uint at = lc_tg_exclusive_sum<NT>(c, scratch, sg, lane, total);
   device uint* out = un + size_t(b) * STRIDE;
-  for (int j = 0; j < 4; j++)
-    for (int i = tid; i < len[j]; i += NT) {
-      const int x = ls[j][i];
-      uint mask = 0;
-      for (int k = 0; k < 4; k++) mask |= uint(has(k, x)) << k;
-      if (mask & ((1u << j) - 1)) continue;
-      int n = 0;
-      for (int k = 0; k < 4; k++) n += before(k, at(k, x));
-      out[n] = uint(x) | mask << 28;
-    }
-  if (tid == 0) {
-    int n = 0;
-    for (int j = 0; j < 4; j++) n += before(j, len[j]);
-    for (; n % 8 != 0; n++) out[n] = 0;
-    cnt[b] = n;
+  for (int g = g0; g < g1; g++) {
+    const uint i = g - g0, m = i < 32 ? (bits[i >> 3] >> (4 * (i & 7))) & 15u : mask(g);
+    if (m != 0) out[at++] = uint(g) | m << 28;
   }
-
+  if (tid == 0) {
+    uint e = total;
+    for (; e % 8 != 0; e++) out[e] = 0;
+    cnt[b] = e;
+  }
 // ===== kPfQueryRows
   // The query rows ordered by KV head: o [NKV][S][NH / NKV][D] = q [S][NH][D]. Grid (D / 4, NH, S), threadgroup (D / 4,
   // NH, 1).
@@ -731,7 +831,7 @@
 // ===== kPfAttnGroups
   // The sparse prefill attention of 4 tokens x 8 heads (the heads of one KV head) at once, the result of
   // kLcPfGatherAttn up to rounding (other order of the sums; fp16 weights): the keys are the union of the 4 tokens'
-  // groups (kPfUnion), each token sees exactly its own. Per step of 8 groups = 32 keys: their fp16 rows into
+  // groups (kPfBlockGroups), each token sees exactly its own. Per step of 8 groups = 32 keys: their fp16 rows into
   // threadgroup memory, the scores (one simdgroup), running maximum and weights, the values' rows into the same memory,
   // then every simdgroup accumulates 32 channels. A key row is read once for the tokens that share it, and both
   // products run on the matrix units (18K tokens back on the M5: about 16 against 30 ms a layer). qr = kPfQueryRows.

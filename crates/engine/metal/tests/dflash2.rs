@@ -260,10 +260,12 @@ fn ring(d: &DraftModel, seq: usize, positions: &[usize], layers: usize, w: usize
         .collect()
 }
 
-// Tolerances: both sides use the BF16 weights exactly; the GPU sums in float32 in another order than the f64
-// reference. Over K <= 10240 terms and 5 layers that is ~1e-5 relative to a tensor's largest value; 2e-4 leaves margin
-// while catching any semantic error (a wrong tap, mask, rope pair or norm moves the outputs by >1e-2).
-const TOL: f64 = 2e-4;
+// Tolerances, relative to a tensor's largest value (both sides use the BF16 weights exactly). The context K / V are
+// float linears as before, then rounded to fp16 once (relative 2^-11 at most).
+const TOL_KV: f64 = 5e-4;
+// The block: its attention reads those K / V and takes its operands and weights in fp16, 1.0e-3 measured over 5 layers.
+// 2e-3 still catches any semantic error (a wrong tap, mask, rope pair or norm moves the outputs by > 1e-2).
+const TOL: f64 = 2e-3;
 /// The neural-accelerator linears round weights and inputs to fp16 (relative 2^-11 per operand): ~1.5e-3 measured.
 const TOL_NAX: f64 = 4e-3;
 
@@ -274,8 +276,8 @@ fn draft_forward_matches_cpu_reference() {
     let mut d = DraftModel::load(&gpu, &dir, 1, 16, Some(148104)).unwrap();
     let cpu = Cpu::new(&dir);
     let w = d.cfg.window;
-    // float operands (simdgroup matrices / ALU), then the neural-accelerator linears (fp16 operands)
-    for (nax, tol, ctol) in [(0, TOL, 1e-6), (3, TOL_NAX, 1e-5)] {
+    // the linears with float operands (simdgroup matrices / ALU), then the neural-accelerator linears (fp16 operands)
+    for (nax, kv, tol, ctol) in [(0, TOL_KV, TOL, 1e-6), (3, TOL_NAX, TOL_NAX, 1e-5)] {
         d.set_nax(nax);
         d.clear(0);
         let mut rng = Rng(7);
@@ -287,14 +289,14 @@ fn draft_forward_matches_cpu_reference() {
         let ctx = cpu.ctx(&feat, 100);
         let got = ring(&d, 0, &cpos, cpu.layers, w);
         for l in 0..cpu.layers {
-            close_c(&format!("nax {nax}: context K layer {l}"), &got[l].0, &ctx[l].0, tol, ctol);
-            close_c(&format!("nax {nax}: context V layer {l}"), &got[l].1, &ctx[l].1, tol, ctol);
+            close_c(&format!("nax {nax}: context K layer {l}"), &got[l].0, &ctx[l].0, kv, ctol);
+            close_c(&format!("nax {nax}: context V layer {l}"), &got[l].1, &ctx[l].1, kv, ctol);
         }
         let x: Vec<f32> = (0..d.cfg.block * H).map(|_| 0.02 * rng.n()).collect();
         d.forward(&gpu, 0, &x, 140).unwrap();
         let (hn, proj) = cpu.block(&x, 140, &ctx, &cpos);
-        close_c(&format!("nax {nax}: block hidden"), &d.hidden(), &hn, tol, ctol);
-        close_c(&format!("nax {nax}: selector projection"), &d.proj(), &proj, tol, ctol);
+        close_c(&format!("nax {nax}: block hidden"), &d.hidden(), &hn, tol, 1e-5);
+        close_c(&format!("nax {nax}: selector projection"), &d.proj(), &proj, tol, 1e-5);
     }
 }
 
@@ -361,8 +363,8 @@ fn draft_matches_pytorch_oracle_fixture() {
     let cpos: Vec<usize> = (start..start + c).collect();
     let got = ring(&d, 0, &cpos, d.cfg.layers, d.cfg.window);
     for (l, (k, v)) in got.iter().enumerate() {
-        close(&format!("oracle context K layer {l}"), k, &npy_f32(&fx, &format!("ctx_k{l}.npy")), TOL);
-        close(&format!("oracle context V layer {l}"), v, &npy_f32(&fx, &format!("ctx_v{l}.npy")), TOL);
+        close(&format!("oracle context K layer {l}"), k, &npy_f32(&fx, &format!("ctx_k{l}.npy")), TOL_KV);
+        close(&format!("oracle context V layer {l}"), v, &npy_f32(&fx, &format!("ctx_v{l}.npy")), TOL_KV);
     }
     d.forward(&gpu, 0, &npy_f32(&fx, "block_emb.npy"), start + c).unwrap();
     close("oracle block hidden", &d.hidden(), &npy_f32(&fx, "hidden.npy"), TOL);
@@ -376,6 +378,10 @@ fn draft_matches_pytorch_oracle_fixture() {
         })
         .collect();
     let path: Vec<u32> = npy_i32(&fx, "path.npy").iter().map(|&t| t as u32).collect();
-    assert_eq!(d.walk(anchor, &cands).unwrap(), path, "selector walk");
-    let _ = RANK;
+    let (proj, mut walk) = (d.proj(), vec![anchor]);
+    for (c, p) in cands.iter().zip(proj.chunks(RANK)) {
+        let s = d.edge_scores(*walk.last().unwrap(), c, p).unwrap();
+        walk.push(c.tokens[(0..s.len()).fold(0, |b, j| if s[j] > s[b] { j } else { b })]);
+    }
+    assert_eq!(walk[1..], path, "selector walk");
 }

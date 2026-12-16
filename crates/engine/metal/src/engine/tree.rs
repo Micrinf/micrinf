@@ -5,11 +5,11 @@
 //!
 //! Row r has depth d(r) (root 0) and the logical position pos0 + d(r) (RoPE, indexer, attention length); it writes
 //! its K / V and raw indexer key at the slot pos0 + r, so rows at the same depth never collide.
-//! - Attention: every row runs the SPARSE kSdpa over a token list of physical cache rows (kTIdxTopk): logical
+//! - Attention: every row runs the SPARSE kAttnKeys over a token list of physical cache rows (kIdxSel TREE): logical
 //!   positions before pos0 as themselves, positions pos0 + d as the slot of the row's ancestor at depth d. Dense
 //!   rows list every key, sparse rows the indexer's selection (plain decoding's: same scores, same order) expanded
 //!   the same way; the attention loop and its arithmetic are the dense one's.
-//! - Indexer group keys completed inside the tree go to a per-row tree slot (kTIdxGroupKey); kTIdxScore reads them
+//! - Indexer group keys completed inside the tree go to a per-row tree slot (kTIdxGroupKey); kIdxScores reads them
 //!   along the row's path. The commit writes the accepted path's into the group-key cache.
 //! - DeltaNet: kTDeltaStep (rows in order, a row that does not continue the previous one refolds its path from the
 //!   committed state through the per-row "tape" of k, v, beta, g); the commit folds the accepted path into the
@@ -38,6 +38,8 @@ pub(crate) struct Tree {
     /// staging rows of the commit's moves (a path row's slot can be another path row's destination)
     stage: Buffer,
     pend: Option<TPend>,
+    /// GPU time of the last pass
+    gpu_ms: f64,
 }
 
 impl Tree {
@@ -130,8 +132,6 @@ impl Engine {
         insts.push(sp("kTDeltaFold").instance(&t_fold()));
         insts.push(sp("kTAttnPrep").instance(&self.t_tprep(self.capacity)));
         insts.push(sp("kTIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64))]));
-        insts.push(sp("kTIdxScore").instance(&t_tscore()));
-        insts.push(sp("kTIdxTopk").instance(&t_ttopk()));
         insts.push(sp("kTPleConv").instance(&[("HC", i(HC as i64))]));
         let mpr = self.vf.as_ref().unwrap().mpr;
         for s in 1..=TMAX {
@@ -163,12 +163,16 @@ impl Engine {
         let na = c.linear.iter().filter(|&&l| !l).count();
         let stage = g.buffer(TMAX * (na * (4 * 512 + 256) + crate::dflash::FEAT * 2 + HC * 2))?;
         let ple = g.buffer(TMAX * 9 * HC * 2)?;
-        let tr = Tree { tape, conv, kgt, ple, pr: g.buffer((TMAX + 1) * 4)?, stage, pend: None };
+        let tr = Tree { tape, conv, kgt, ple, pr: g.buffer((TMAX + 1) * 4)?, stage, pend: None, gpu_ms: 0.0 };
         let v = self.vf.as_mut().unwrap();
         v.k.extend(&self.gpu, &insts)?;
         v.tree = Some(tr);
         eprintln!("tree verify pass: kernels + buffers in {:.1} s", t0.elapsed().as_secs_f64());
         Ok(())
+    }
+
+    pub(in crate::engine) fn tree_gpu_ms(&self) -> f64 {
+        self.vf.as_ref().and_then(|v| v.tree.as_ref()).map_or(0.0, |t| t.gpu_ms)
     }
 
     /// kTAttnPrep template arguments at KV capacity `cap`
@@ -259,7 +263,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Attention layer `li` of the tree rows: every row's keys through its token list (kTIdxTopk), SPARSE kSdpa
+    /// Attention layer `li` of the tree rows: every row's keys through its token list (kIdxSel, SPARSE kAttnKeys)
     pub(super) fn tattn(&self, enc: &Recorder, li: usize, w: &AttnW, k: VKey) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
@@ -300,33 +304,28 @@ impl Engine {
         enc.barrier();
         let scs = (cap / 4) * 4;
         let tks = (KG * 4 + 4) * 4;
-        for r in 0..s {
-            let args = [at(&v.iq, r * 512 * 2), kg, kgt, self.vprm(r), self.fc(3), pt, at(&v.sc, r * scs)];
-            let grid = [(cap / 4).div_ceil(8) * 256, 1, 1];
-            self.vd(enc, "kTIdxScore", &t_tscore(), &args, grid, [256, 1, 1])?;
-        }
+        let (iq, sc) = (Arg::from(&v.iq), Arg::from(&v.sc));
+        self.idx_scores(enc, cap, s, iq, [kg, pt], Some(kgt), (self.vprm(0), PI), sc)?;
         enc.barrier();
         for r in 0..s {
             let args = [at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)];
-            self.vd(enc, "kTIdxTopk", &t_ttopk(), &args, [1024, 1, 1], [1024, 1, 1])?;
+            self.d(enc, "kIdxSel", &super::super::t_idx_sel(true), &args, [1024, 1, 1], [1024, 1, 1])?;
         }
         enc.barrier();
-        let tsd = super::super::t_sdpa(cap, true, self.kv);
-        for r in 0..s {
-            let args = [
-                at(&v.q, r * 4096 * 2),
-                kc,
-                vc,
-                at(&v.qg, r * 8192 * 2),
-                at(&v.toks, r * tks),
-                self.vprm(r),
-                self.fc(1),
+        let rows: Vec<AttnRow> = (0..s)
+            .map(|r| AttnRow {
+                q: at(&v.q, r * 4096 * 2),
+                kv: [kc, vc],
                 pt,
-                at(&v.og, r * 4096 * 2),
-            ];
-            self.d(enc, "kSdpa", &tsd, &args, [16 * 1024, 1, 1], [1024, 1, 1])?;
-        }
-        enc.barrier();
+                sparse: true,
+                toks: at(&v.toks, r * tks),
+                prm: self.vprm(r),
+                qg: at(&v.qg, r * 8192 * 2),
+                part: at(&v.part, r * ATTN_PART_BYTES),
+                og: at(&v.og, r * 4096 * 2),
+            })
+            .collect();
+        self.attn_rows(enc, &rows)?;
         self.vinject(enc, &w.o, Arg::from(&v.og), s)?;
         enc.barrier();
         Ok(())
@@ -371,23 +370,6 @@ impl Engine {
             // SAFETY: no pass is running; the pending commit command buffers (Engine::pending_copy) do not touch emb
             let emb = unsafe { v.emb.as_mut_slice::<u16>() };
             v.memb.rows(ids, H, emb, |m, o| weights::read_embeddings(&self.st, m, H, o))?;
-        }
-        if self.layers.iter().any(|l| l.ple.is_some()) {
-            // n-gram context of row r: the last n - 1 tokens before it on its path
-            let rows: Vec<(Vec<i64>, u32)> = (0..s)
-                .map(|r| {
-                    let mut h: Vec<i64> = ctx0.clone();
-                    h.extend(shape.path[r][..shape.depth[r]].iter().map(|&a| ids[a] as i64));
-                    (h[h.len() - n1..].to_vec(), ids[r])
-                })
-                .collect();
-            let e = self.ngram.lookup_rows::<f32>(&rows)?;
-            let v = self.vf.as_ref().unwrap();
-            // SAFETY: no pass is running; the pending commit command buffers do not touch ng
-            let dst = unsafe { v.ng.as_mut_slice::<u16>() };
-            for (d, x) in dst.iter_mut().zip(e) {
-                *d = f32_to_f16(x);
-            }
         }
         {
             let v = self.vf.as_ref().unwrap();
@@ -446,34 +428,37 @@ impl Engine {
         let block = s > SMAX || s >= self.block_min;
         let grouped = s >= self.grouped_min.max(2);
         let key = VKey { slot: self.selected(), s, par: self.par, pmod: 0, sparse_from: 0, block, grouped, tree: true };
-        if !self.vf.as_ref().unwrap().lists.contains_key(&key) {
+        if !self.vf.as_ref().unwrap().icbs.contains_key(&key) {
             let rec = Recorder::default();
             let v = self.vf.as_ref().unwrap();
             v.merged.set(block);
             let r = self.encode_verify(&rec, key);
             self.vf.as_ref().unwrap().merged.set(false);
             r?;
-            let cmds = rec.finish();
-            let icb = self.gpu.make_icb(&cmds)?;
-            let v = self.vf.as_mut().unwrap();
-            v.icbs.insert(key, icb);
-            v.lists.insert(key, cmds);
+            let icb = self.gpu.make_icb(&rec.finish())?;
+            self.vf.as_mut().unwrap().icbs.insert(key, icb);
         }
         let v = self.vf.as_ref().unwrap();
-        let list = &v.lists[&key];
-        let icb = v.icbs.get(&key);
-        self.gpu.run_concurrent(|enc| {
-            match icb {
-                Some(i) => enc.execute_icb(i),
-                None => enc.replay(list),
-            }
+        let ngram = || {
+            // n-gram context of row r: the last n - 1 tokens before it on its path
+            let rows: Vec<(Vec<i64>, u32)> = (0..s)
+                .map(|r| {
+                    let mut h: Vec<i64> = ctx0.clone();
+                    h.extend(shape.path[r][..shape.depth[r]].iter().map(|&a| ids[a] as i64));
+                    (h[h.len() - n1..].to_vec(), ids[r])
+                })
+                .collect();
+            verify::ngram_rows(&v.ng, self.ngram.lookup_rows::<f32>(&rows)?);
             Ok(())
-        })?;
+        };
+        let r = self.gpu.run_icb(&v.icbs[&key], || if self.has_ple() { ngram() } else { Ok(()) });
+        let gpu = self.or_lost(r)?;
         let v = self.vf.as_ref().unwrap();
         let out = v.out.to_vec::<i32>();
         let toks: Vec<u32> = (0..s).map(|r| out[2 * r + 1] as u32).collect();
         let par0 = self.par;
         let v = self.vf.as_mut().unwrap();
+        v.tree.as_mut().unwrap().gpu_ms = gpu.seconds * 1e3;
         v.last_rows = s;
         v.last_key = Some(key);
         v.tree.as_mut().unwrap().pend = Some(TPend { pos0, ctx0, ids: ids.to_vec(), shape, par0 });
@@ -627,10 +612,4 @@ impl Engine {
 
 fn t_fold() -> TA {
     vec![("NV", i(32)), ("DK", i(128)), ("DV", i(128))]
-}
-fn t_tscore() -> TA {
-    vec![("ID", i(128)), ("IH", i(4)), ("KG", i(KG as i64)), super::super::t_lp()]
-}
-fn t_ttopk() -> TA {
-    vec![("KG", i(KG as i64)), super::super::t_lp()]
 }

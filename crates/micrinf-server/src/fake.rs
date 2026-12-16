@@ -102,6 +102,8 @@ pub struct FakeConfig {
     /// engine/longseq.rs): a generation that does not fit the KV pool (`kv_tokens`) turns the selected sequence long,
     /// which needs every other sequence to hold no KV; no other sequence can be selected until it is released
     pub long_tokens: usize,
+    /// `Backend::arithmetic` (MICRINF_FAKE_ARITHMETIC)
+    pub arithmetic: String,
 }
 
 impl FakeConfig {
@@ -125,6 +127,7 @@ impl FakeConfig {
                 "MICRINF_FAKE_KV_TOKENS" => c.kv_tokens = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_SWAP" => c.swap = v == "1",
                 "MICRINF_FAKE_LONG_TOKENS" => c.long_tokens = v.parse().unwrap_or(0),
+                "MICRINF_FAKE_ARITHMETIC" => c.arithmetic = v.to_string(),
                 _ => {}
             }
         }
@@ -668,6 +671,10 @@ impl Backend for FakeBackend {
         self.res[self.sel] = 0;
         self.swapped[self.sel] = true;
         Ok(true)
+    }
+
+    fn arithmetic(&self) -> &str {
+        &self.cfg.arithmetic
     }
 
     fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {

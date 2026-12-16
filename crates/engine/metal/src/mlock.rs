@@ -210,6 +210,16 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     (r == 0).then_some(v)
 }
 
+/// A string value of sysctl (None: no such name).
+pub(crate) fn sysctl_string(name: &str) -> Option<String> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let mut v = [0u8; 256];
+    let mut n = v.len();
+    // SAFETY: `c` is NUL-terminated; oldp / oldlenp describe the bytes of `v`; no new value
+    let r = unsafe { sysctlbyname(c.as_ptr(), v.as_mut_ptr() as *mut _, &mut n, std::ptr::null_mut(), 0) };
+    (r == 0).then(|| String::from_utf8_lossy(&v[..n]).trim_end_matches('\0').to_string())
+}
+
 fn init() {
     INIT.call_once(|| {
         // SAFETY: getrlimit / setrlimit on this process with pointers to live RLimit values (the C struct rlimit:

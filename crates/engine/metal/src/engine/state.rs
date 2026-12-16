@@ -32,6 +32,15 @@ impl Engine {
         self.clear_spec();
     }
 
+    /// The result `r` of a pass; after an error the context is empty: a part of the pass may have advanced the states
+    /// (Gpu::run_icb).
+    pub(super) fn or_lost<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.reset();
+        }
+        r
+    }
+
     /// Forgets a pending verify pass and the bus rows (after reset / restore).
     pub(super) fn clear_spec(&mut self) {
         if let Some(v) = self.vf.as_mut() {

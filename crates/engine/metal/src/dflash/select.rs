@@ -1,8 +1,11 @@
 //! The draft's candidates and the candidate selector's walk (CPU): per draft position the top-k tokens of the target
 //! lm_head's logits (unary logits), then one path through them from the anchor token, scored with the selector's
 //! low-rank codebooks (SGLang `CandidateSelector.build_lattice` / `sample_path`, greedy rows).
+use std::collections::HashMap;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::sync::Mutex;
 
 use super::checkpoint::Dt;
 use crate::gpu::{Error, Result};
@@ -32,9 +35,27 @@ pub struct Candidates {
     pub unary: Vec<f32>,
 }
 
+/// a . b, summed in 8 lanes
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0f32; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for i in 0..8 {
+            s[i] += x[i] * y[i];
+        }
+    }
+    let k = a.len() / 8 * 8;
+    s.iter().sum::<f32>() + a[k..].iter().zip(&b[k..]).map(|(x, y)| x * y).sum::<f32>()
+}
+
+/// Rows that [`Codebooks`] keeps (1 KB each); all are forgotten when they are full.
+const ROWS: usize = 4096;
+
 /// The selector's predecessor / successor codebooks ([vocab, rank] BF16 each), read row by row from the checkpoint
-/// (a cycle reads at most (block - 1) (top-k + 1) rows of each: no copy of the 2 x 127 MB tables is kept).
+/// (a cycle reads at most (block - 1) (top-k + 1) rows of each: no copy of the 2 x 127 MB tables is kept, only of the
+/// rows used last, [`ROWS`]).
 pub struct Codebooks {
+    /// file offset of a row -> its values
+    seen: Mutex<HashMap<u64, Box<[f32]>>>,
     file: File,
     pred: u64,
     succ: u64,
@@ -46,18 +67,47 @@ pub struct Codebooks {
 impl Codebooks {
     /// Codebooks [vocab][rank] of dtype `dt` at file offsets `pred` / `succ`.
     pub fn new(file: File, pred: u64, succ: u64, vocab: usize, rank: usize, dt: Dt) -> Codebooks {
-        Codebooks { file, pred, succ, vocab, rank, dt }
+        Codebooks { seen: Mutex::default(), file, pred, succ, vocab, rank, dt }
     }
 
-    fn row(&self, base: u64, token: u32, out: &mut [f32]) -> Result<()> {
+    /// Starts the reads of the candidates' successor rows that are not kept: they come from the SSD together, not
+    /// one after the other when their scores are asked for.
+    pub fn expect(&self, cands: &[Candidates]) {
+        let len = self.dt.size() * self.rank;
+        let seen = self.seen.lock().unwrap();
+        for &t in cands.iter().flat_map(|c| &c.tokens) {
+            let at = self.succ + t as u64 * len as u64;
+            if !seen.contains_key(&at) {
+                let r = libc::radvisory { ra_offset: at as i64, ra_count: len as i32 };
+                // SAFETY: an open file and a valid argument; the call only fills the file cache
+                unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &r) };
+            }
+        }
+    }
+
+    /// `f` on the row of `token` in the table at `base`.
+    fn row<R>(&self, base: u64, token: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
         if token as usize >= self.vocab {
             return Err(Error(format!("selector: token {token} outside the codebook")));
         }
-        let row = self.dt.size() * self.rank;
-        let mut raw = vec![0u8; row];
-        self.file.read_exact_at(&mut raw, base + token as u64 * row as u64)?;
-        self.dt.decode(&raw, &mut out[..self.rank]);
-        Ok(())
+        let len = self.dt.size() * self.rank;
+        let at = base + token as u64 * len as u64;
+        let mut seen = self.seen.lock().unwrap();
+        if let Some(r) = seen.get(&at) {
+            return Ok(f(r));
+        }
+        let (mut raw, mut row) = (vec![0u8; len], vec![0f32; self.rank].into_boxed_slice());
+        self.file.read_exact_at(&mut raw, at)?;
+        self.dt.decode(&raw, &mut row);
+        if seen.len() >= ROWS {
+            seen.clear();
+        }
+        Ok(f(seen.entry(at).or_insert(row)))
+    }
+
+    /// pred[prev] * proj
+    fn after(&self, prev: u32, proj: &[f32]) -> Result<Vec<f32>> {
+        self.row(self.pred, prev, |p| p.iter().zip(proj).map(|(a, b)| a * b).collect())
     }
 
     /// Scores of the candidates `c` after `prev` with projection row `proj` (len rank): `unary[c] + sum_r pred[prev][r]
@@ -67,17 +117,8 @@ impl Codebooks {
         if proj.len() < r {
             return Err(Error("selector: projection row".into()));
         }
-        let (mut pa, mut sb) = (vec![0f32; r], vec![0f32; r]);
-        self.row(self.pred, prev, &mut pa)?;
-        for (a, p) in pa.iter_mut().zip(&proj[..r]) {
-            *a *= p;
-        }
-        let mut out = Vec::with_capacity(c.tokens.len());
-        for (&t, &u) in c.tokens.iter().zip(&c.unary) {
-            self.row(self.succ, t, &mut sb)?;
-            out.push(u + pa.iter().zip(&sb).map(|(a, b)| a * b).sum::<f32>());
-        }
-        Ok(out)
+        let pa = self.after(prev, &proj[..r])?;
+        c.tokens.iter().zip(&c.unary).map(|(&t, &u)| Ok(u + self.row(self.succ, t, |s| dot(&pa, s))?)).collect()
     }
 
     /// Greedy walk: `prev = anchor`; at position i every candidate c scores `unary[i][c] + sum_r pred[prev][r] *
@@ -88,21 +129,14 @@ impl Codebooks {
         if proj.len() < cands.len() * r {
             return Err(Error("selector: projection rows".into()));
         }
-        let (mut pa, mut sb) = (vec![0f32; r], vec![0f32; r]);
         let mut prev = anchor;
         let mut path = Vec::with_capacity(cands.len());
         for (i, c) in cands.iter().enumerate() {
             if c.tokens.is_empty() {
                 return Err(Error("selector: no candidates".into()));
             }
-            self.row(self.pred, prev, &mut pa)?;
-            for (a, p) in pa.iter_mut().zip(&proj[i * r..(i + 1) * r]) {
-                *a *= p;
-            }
             let mut best = (f32::NEG_INFINITY, c.tokens[0]);
-            for (&t, &u) in c.tokens.iter().zip(&c.unary) {
-                self.row(self.succ, t, &mut sb)?;
-                let s = u + pa.iter().zip(&sb).map(|(a, b)| a * b).sum::<f32>();
+            for (&t, s) in c.tokens.iter().zip(self.scores(prev, c, &proj[i * r..(i + 1) * r])?) {
                 if s > best.0 {
                     best = (s, t);
                 }

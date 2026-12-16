@@ -179,16 +179,18 @@ pub(super) fn decode_unit(
             let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy, probe };
             let (t0, p0) = (Instant::now(), dr.model.prof);
             let (d0, a0) = (t.st.drafted, t.st.accepted);
-            // prompt lookup for trees (MICRINF_TREE_LOOKUP=0: off): the prompt, then every token generated, from the
-            // first (`cur` of the first decode unit; the later ones are pushed as they are emitted, here and in merged
-            // passes)
-            if tree > 0 && t.lookup.is_none() && std::env::var("MICRINF_TREE_LOOKUP").map_or(true, |v| v != "0") {
-                let mut l = crate::dflash::lookup::Lookup::new(&t.ids);
+            // prompt lookup for trees: the prompt, then every token generated, from the first (`cur` of the first
+            // decode unit; the later ones are pushed as they are emitted, in the tree cycles and in merged passes)
+            if let (true, true, Some(min)) = (tree > 0, t.lookup.is_none(), crate::dflash::lookup::min_match()) {
+                let mut l = crate::dflash::lookup::Lookup::new(&t.ids, min);
                 l.push(cur);
                 t.lookup = Some(l);
             }
-            let c = if tree > 0 && dlast.is_some() {
-                let chain = t.lookup.as_ref().map_or(Vec::new(), |l| l.chain(cur, crate::dflash::tree::CHAIN_DEPTH));
+            let c = if tree > 0 {
+                if dlast.is_none() {
+                    // (no proposal was made, or a merged pass has moved on since)
+                    dr.model.forget(slot);
+                }
                 let (c, depth) = tree_cycle(
                     e,
                     &mut dr,
@@ -200,7 +202,7 @@ pub(super) fn decode_unit(
                     tree_cost,
                     &mut t.st,
                     &mut t.tree_stats,
-                    &chain,
+                    &mut t.lookup,
                     &shape,
                 )?;
                 t.tree_depth = depth;
@@ -222,9 +224,6 @@ pub(super) fn decode_unit(
         // a loop found inside the cycle's tokens ends the generation after all of them (the engine state holds
         // them: live = ids + generated[..-1] stays true)
         let mut looped = false;
-        if let Some(l) = &mut t.lookup {
-            c.emitted.iter().for_each(|&tok| l.push(tok));
-        }
         for &tok in &c.emitted {
             e.penalty_add(tok);
             let _ = ev.send(Ev::E(GenEvent::Token(tok)));
@@ -330,8 +329,9 @@ fn spec_cycle<D: mtp::Drafter<Engine>>(
 /// speculative sampling with recursive residual rejection over each row's children, from the target's sampling
 /// distribution of each row reached; stopping where plain decoding would: EOS, the budget `left`, the loop stop), the
 /// commit of the walked path, the acceptance model's labels, then the draft's update (the path's features and the
-/// next proposal). Without a lattice for `cur` a cycle without drafts. Returns the cycle and the positions of the
-/// next proposal.
+/// next proposal, unless copied tokens fill the next pass). `lookup` takes the emitted tokens. Without a lattice for
+/// `cur` the tree holds copied tokens only, without those either a cycle without drafts. Returns the cycle and the
+/// positions of the next proposal.
 #[allow(clippy::too_many_arguments)]
 fn tree_cycle(
     e: &mut Engine,
@@ -344,18 +344,26 @@ fn tree_cycle(
     cost: &mut crate::dflash::tree::TreeCost,
     st: &mut SpecStats,
     ts: &mut crate::dflash::tree::TreeStats,
-    chain: &[u32],
+    lookup: &mut Option<crate::dflash::lookup::Lookup>,
     shape: &crate::dflash::tree::Shape,
 ) -> Result<(mtp::CycleOut, usize)> {
-    use crate::dflash::tree::{build_shaped, DEPTH};
-    let Some(lat) = dr.model.lattice(dr.slot).filter(|l| l.anchor == cur).cloned() else {
-        let d = dr.drafts;
-        return Ok((spec_cycle(e, dr, pol, cur, None, 1, left, st)?, d));
+    use crate::dflash::tree::{build_shaped, chain_fills, CHAIN_DEPTH, DEPTH};
+    let chain = lookup.as_ref().map_or(Vec::new(), |l| l.chain(CHAIN_DEPTH));
+    let lat = match dr.model.lattice(dr.slot).filter(|l| l.anchor == cur) {
+        Some(l) => l.clone(),
+        None if !chain.is_empty() => crate::dflash::Lattice { anchor: cur, ..Default::default() },
+        None => {
+            let (d, c) = (dr.drafts, spec_cycle(e, dr, pol, cur, None, 1, left, st)?);
+            if let Some(l) = lookup {
+                c.emitted.iter().for_each(|&t| l.push(t));
+            }
+            return Ok((c, d));
+        }
     };
     // no more rows than tokens may still be emitted (as a chain cycle's k <= max_emit): the rows then stay inside the
     // context the generation was admitted with (backend/task.rs), also in the last cycles before it is full
-    let max_rows = max_rows.min(left + 1);
-    let tree = build_shaped(dr.model, &lat, acc, max_rows, cost, chain, shape)?;
+    let rows = max_rows.min(left + 1);
+    let tree = build_shaped(dr.model, &lat, acc, rows, cost, &chain, shape)?;
     let tv = Instant::now();
     let toks = e.spec_verify_tree(&tree.ids, &tree.parents)?;
     let mut ended = false;
@@ -414,12 +422,19 @@ fn tree_cycle(
     // the next proposal: one position past the deepest row of this tree
     let depth = (tree.depth.iter().copied().max().unwrap_or(0) + 1).clamp(2, DEPTH);
     dr.drafts = depth;
-    let td = Instant::now();
-    let nd = mtp::Drafter::update(dr, e, &emitted, more)?;
-    if more {
-        cost.observe(tree.ids.len(), verify_ms, td.elapsed().as_secs_f64() * 1e3);
+    // no proposal where the next pass is full of copied tokens (the draft's context still takes the path's features)
+    let mut propose = more;
+    if let Some(l) = lookup {
+        emitted.iter().for_each(|&t| l.push(t));
+        let rows = max_rows.min(left - emitted.len() + 1);
+        propose = more && !chain_fills(acc, rows, cost, &l.chain(CHAIN_DEPTH))?;
     }
-    Ok((mtp::CycleOut { emitted, next_draft: if more { nd } else { None } }, depth))
+    let td = Instant::now();
+    let nd = mtp::Drafter::update(dr, e, &emitted, propose)?;
+    if more {
+        cost.observe(tree.ids.len(), verify_ms, propose.then(|| td.elapsed().as_secs_f64() * 1e3));
+    }
+    Ok((mtp::CycleOut { emitted, next_draft: if propose { nd } else { None } }, depth))
 }
 
 /// The repetition guard of a generation: none in a constrained one (JSON repeats its keys, and an array such as
