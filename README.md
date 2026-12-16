@@ -61,7 +61,7 @@
 
    </details>
 
-2. **Get the model** — Choose 2.5-bit (37.8 GB), 3.8-bit (default, 44.8 GB) or 5.2-bit (50.5 GB) and click **Download**. [Compare Mac speeds](#mac-speeds-en)
+2. **Get the model** — Choose 1.9-bit (23.7 GB), 2.5-bit (37.8 GB), 3.8-bit (default, 44.8 GB) or 5.2-bit (50.5 GB) and click **Download**. [Compare Mac speeds](#mac-speeds-en)
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 > Support for Apple silicon M4 and earlier is coming soon.
@@ -87,7 +87,7 @@
 
 ## Mac Performance · Mac 성능
 
-**3.8-bit** is the default. The 2.5-bit and 5.2-bit editions are selectable in v0.3.1 and later. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
+**3.8-bit** is the default. The 2.5-bit and 5.2-bit editions are selectable in v0.3.1 and later, the 1.9-bit edition in the first version after v0.3.2. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
 
 ![Micrinf generation speed and GPU memory usage by Mac model](assets/micrinf-speed-history-en.png)
 
@@ -126,11 +126,13 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 KLD-11 compares next-token distributions against vLLM BF16 on 382 documents across 11 domains with the full vocabulary. The table pairs each Micrinf Mac edition with the evaluated GGUF closest in base weight size.
 
-![Weight size and KLD for all 13 evaluated models](assets/micrinf-kld-size-en.png)
+![Weight size and KLD for all 14 evaluated models](assets/micrinf-kld-size-en.png)
 
 | Model | Base weights¹ | KLD-11 `global` ↓ | Top-1 agreement ↑ | KMMLU-Pro ↑ | MMLU-Pro ↑ |
 |:--|--:|--:|--:|--:|--:|
 | vLLM BF16 | — | — | — | 339/500 (67.8%) | 406/500 (81.2%) |
+| **[1.9bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac)** | **9.8 GB** | **0.3421** | **79.8%** | — | — |
+| [Unsloth UD-IQ1_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ1_S) | 9.8 GB | 0.4079 | 77.8% | — | — |
 | **[2.5bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac)** | **12.6 GB** | **0.1991** | **85.1%** | 64.8% | 81.4% |
 | [ISTA GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#available-files) | 12.90 GB | 0.2837 | 81.5% | — | — |
 | **[3.8bit-Mac](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac)** | **20.2 GB** | **0.0915** | **90.8%** | 65.8% | 81.8% |
@@ -140,11 +142,11 @@ KLD-11 compares next-token distributions against vLLM BF16 on 382 documents acro
 
 Top-1 agreement is the share of positions where the most likely next token matches BF16.
 
-¹ Base model weights exclude the n-gram table. See the [full KLD-11 results](docs/kld-11.md) for all 13 models, top-1 agreement, and the weight-size definitions.
+¹ Base model weights exclude the n-gram table. See the [full KLD-11 results](docs/kld-11.md) for all 14 models, top-1 agreement, and the weight-size definitions.
 
 The vLLM BF16 row uses the earlier reference run on the same 500 questions per benchmark. The app settings below apply to Micrinf.
 
-Task scores are one run of 500 questions per benchmark in Micrinf v0.3.1 with `korean` mode, default app sampling and guards, thinking off, and no fixed seed. The 2.5bit-Mac and 3.8bit-Mac runs used 64K context. The 5.2bit-Mac run used an evaluation-only 36K context and 256-row prefill buffer. The GGUF dashes indicate missing task data under the same protocol.
+Task scores are one run of 500 questions per benchmark in Micrinf v0.3.1 with `korean` mode, default app sampling and guards, thinking off, and no fixed seed. The 2.5bit-Mac and 3.8bit-Mac runs used 64K context. The 5.2bit-Mac run used an evaluation-only 36K context and 256-row prefill buffer. Dashes indicate missing task data under the same protocol.
 
 ## By Platform
 
@@ -186,7 +188,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 
 ## Mac App and Integrations
 
-- **Models and generation settings.** Choose the 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
+- **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
 - **Live status.** Chat shows prompt-processing speed, cached tokens, and generation speed. The menu bar shows server status and active requests. By default, the server releases memory locks after ten idle minutes and resumes on demand.
 - **Connect coding tools.** Set up Claude Code and Zed in the app. Other clients can use the [OpenAI- and Anthropic-compatible API](docs/api.md).
 
@@ -202,7 +204,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
   ```
   The first question takes about 20 s while Claude Code's system prompt (about 20K tokens) is read; later ones start in 2–8 s.
   Shell commands run in the macOS sandbox without a prompt (writes inside the project, network only to package registries); project edits are accepted, and a command that has to leave the sandbox asks. Auto mode and web search need a Claude model, so they are off.
-- **Model choice** — All three models support both korean and global modes. We recommend 48 GB or more for 5.2-bit. See **Settings › Model** or `micrinf download --help`.
+- **Model choice** — All four models support both korean and global modes. 1.9-bit is the smallest and gives up the most quality. We recommend 48 GB or more for 5.2-bit. See **Settings › Model** or `micrinf download --help`.
 - **Update notice:** once a day the app and `micrinf` ask api.github.com whether a newer release exists (sending only the version) and, if so, show how to upgrade (`brew upgrade --cask micrinf`). Nothing is downloaded or installed. Turn it off in **Settings › Updates** or with `MICRINF_NO_UPDATE_CHECK=1`.
 - **The `micrinf` terminal command:** chat `micrinf`, ask once `micrinf -p "question"`, server `micrinf start | stop`, get the model `micrinf download`. Ready after a brew install; after a dmg install, link it once: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 

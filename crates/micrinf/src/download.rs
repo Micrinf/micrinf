@@ -809,7 +809,11 @@ mod tests {
             assert!(T::try_parse_from(["t", "--repo", "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac"]).is_err());
             assert!(T::try_parse_from(["t", "--repo", "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Mac"]).is_err());
             // All known names parse. Only released sizes can be downloaded.
-            for r in ["Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac", "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac"] {
+            for r in [
+                "Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac",
+                "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
+                "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
+            ] {
                 assert_eq!(T::parse_from(["t", "--repo", r]).a.repo, r);
                 assert_eq!(not_published(r), None);
             }

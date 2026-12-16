@@ -69,15 +69,13 @@ pub(crate) struct MPending {
 }
 
 /// A sequence's per-sequence buffers (the selected one's live in the engine fields, the others are parked).
-struct SeqView<'a> {
+pub(super) struct SeqView<'a> {
     /// DeltaNet + conv state per layer (attention layers: see `kv`)
-    state: &'a [LayerState],
-    ple: &'a [Buffer; 2],
-    pen: &'a penalty::Penalty,
-    /// region base (token rows) in the KV pool
-    base: usize,
-    /// sequence slot (its raw indexer key ring)
-    slot: usize,
+    pub(super) state: &'a [LayerState],
+    pub(super) ple: &'a [Buffer; 2],
+    pub(super) pen: &'a penalty::Penalty,
+    /// sequence slot (its page table and raw indexer key ring)
+    pub(super) slot: usize,
 }
 
 /// One group of a merged pass.
@@ -92,15 +90,13 @@ struct G<'a> {
 }
 
 impl Engine {
-    fn seq_view(&self, slot: usize) -> Result<SeqView<'_>> {
-        // (paged KV: rows are reached through the sequence's page table; no base offset)
-        let base = 0;
+    pub(super) fn seq_view(&self, slot: usize) -> Result<SeqView<'_>> {
         if slot == self.slot {
-            return Ok(SeqView { state: &self.state, ple: &self.act.ple, pen: &self.pen, base, slot });
+            return Ok(SeqView { state: &self.state, ple: &self.act.ple, pen: &self.pen, slot });
         }
         let p =
             self.parked[slot].as_ref().ok_or_else(|| Error(format!("merged pass: sequence {slot} has no state")))?;
-        Ok(SeqView { state: &p.state, ple: &p.ple, pen: &p.pen, base, slot })
+        Ok(SeqView { state: &p.state, ple: &p.ple, pen: &p.pen, slot })
     }
 
     /// (position, parity) of sequence `slot`.
@@ -112,7 +108,16 @@ impl Engine {
         }
     }
 
-    fn slot_par(&self, slot: usize) -> usize {
+    /// Moves sequence `slot` to position `pos`, its conv / PLE states in the buffers of parity `par`.
+    pub(super) fn set_slot_pos(&mut self, slot: usize, pos: usize, par: usize) {
+        if slot == self.slot {
+            (self.pos, self.par) = (pos, par);
+        } else if let Some(p) = self.parked[slot].as_mut() {
+            (p.pos, p.par) = (pos, par);
+        }
+    }
+
+    pub(super) fn slot_par(&self, slot: usize) -> usize {
         if slot == self.slot {
             self.par
         } else {
@@ -122,7 +127,7 @@ impl Engine {
 
     /// K, V, indexer keys, group keys of attention layer `li` (pool buffers), raw indexer keys in sequence `slot`'s
     /// ring, sequence `slot`'s page table.
-    fn kv_at(&self, li: usize, _base: usize, slot: usize) -> [Arg<'_>; 5] {
+    pub(super) fn kv_at(&self, li: usize, slot: usize) -> [Arg<'_>; 5] {
         let s = &self.state[li];
         [
             Arg { buf: s.kc.as_ref().unwrap(), offset: 0 },
@@ -220,14 +225,12 @@ impl Engine {
         self.vgemv(enc, &w.kv, Arg::from(&v.mixed), Arg::from(&v.kv), s)?;
         self.vgemv(enc, &w.iqk, Arg::from(&v.mixed), Arg::from(&v.qk), s)?;
         enc.barrier();
-        // (row, its sequence's region base, sparse, its slot)
-        let rows: Vec<(usize, usize, bool, usize)> = gs
-            .iter()
-            .flat_map(|g| (0..g.n).map(move |t| (g.r0 + t, g.seq.base, t >= g.sparse_from, g.seq.slot)))
-            .collect();
+        // (row, sparse, its sequence)
+        let rows: Vec<(usize, bool, usize)> =
+            gs.iter().flat_map(|g| (0..g.n).map(move |t| (g.r0 + t, t >= g.sparse_from, g.seq.slot))).collect();
         let tprep = super::t_attn_prep(cap, self.kv);
-        for &(r, base, sparse, slot) in &rows {
-            let [kc, vc, ik, _, pt] = self.kv_at(li, base, slot);
+        for &(r, sparse, slot) in &rows {
+            let [kc, vc, ik, _, pt] = self.kv_at(li, slot);
             let args = [
                 at(&v.qg, r * 8192 * 2),
                 at(&v.kv, r * 1024 * 2),
@@ -251,23 +254,23 @@ impl Engine {
         enc.barrier();
         // group keys: every row (the kernel exits when the row completes no group, prm[2] < 0), so the list does not
         // depend on the positions mod 4
-        for &(r, base, _, slot) in &rows {
-            let [_, _, ik, kg, pt] = self.kv_at(li, base, slot);
+        for &(r, _, slot) in &rows {
+            let [_, _, ik, kg, pt] = self.kv_at(li, slot);
             let args = [ik, self.wa(w.ikn), self.vprm(r), self.fc(4), pt, kg];
             self.d(enc, "kIdxGroupKey", &super::t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
         }
         enc.barrier();
         let scs = (cap / 4) * 4;
         let tks = (KG * 4 + 4) * 4;
-        if rows.iter().any(|x| x.2) {
-            for &(r, base, _, slot) in rows.iter().filter(|x| x.2) {
-                let [_, _, _, kg, pt] = self.kv_at(li, base, slot);
+        if rows.iter().any(|x| x.1) {
+            for &(r, _, slot) in rows.iter().filter(|x| x.1) {
+                let [_, _, _, kg, pt] = self.kv_at(li, slot);
                 let (iq, sc) = (at(&v.iq, r * 512 * 2), at(&v.sc, r * scs));
                 self.idx_scores(enc, cap, 1, iq, [kg, pt], None, (self.vprm(r), PRM_STRIDE / 4), sc)?;
             }
             enc.barrier();
-            for &(r, base, _, slot) in rows.iter().filter(|x| x.2) {
-                let [_, _, _, _, pt] = self.kv_at(li, base, slot);
+            for &(r, _, slot) in rows.iter().filter(|x| x.1) {
+                let [_, _, _, _, pt] = self.kv_at(li, slot);
                 self.d(
                     enc,
                     "kIdxSel",
@@ -281,8 +284,8 @@ impl Engine {
         }
         let rows: Vec<AttnRow> = rows
             .iter()
-            .map(|&(r, base, sparse, slot)| {
-                let [kc, vc, _, _, pt] = self.kv_at(li, base, slot);
+            .map(|&(r, sparse, slot)| {
+                let [kc, vc, _, _, pt] = self.kv_at(li, slot);
                 AttnRow {
                     q: at(&v.q, r * 4096 * 2),
                     kv: [kc, vc],
@@ -299,44 +302,6 @@ impl Engine {
         self.attn_rows(enc, &rows)?;
         self.vinject(enc, &w.o, Arg::from(&v.og), s)?;
         enc.barrier();
-        Ok(())
-    }
-
-    fn mlm(&self, enc: &Recorder, gs: &[G], s: usize) -> Result<()> {
-        let vf = self.vf.as_ref().unwrap();
-        let v = self.vocab_a;
-        self.lm_stage1_rows(enc, s)?;
-        enc.barrier();
-        let nb = v.div_ceil(BLOCK);
-        let tb: TA = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
-        for g in gs {
-            let args = [at(&vf.logits, g.r0 * v * 2), Arg::from(&g.seq.pen.buf), at(&vf.cand, g.r0 * vf.mpr * 4)];
-            self.vd(enc, "kPenTopk", &tb, &args, [nb * 256, g.n, 1], [256, 1, 1])?;
-        }
-        enc.barrier();
-        let m = s * vf.mpr;
-        self.lm_stage2_rows(enc, m)?;
-        enc.barrier();
-        let tsc: TA = vec![("MPR", i(vf.mpr as i64)), ("VP", i(v as i64))];
-        self.vd(
-            enc,
-            "kMtpScatter",
-            &tsc,
-            &[Arg::from(&vf.exact), Arg::from(&vf.cand), Arg::from(&vf.logits)],
-            [m, 1, 1],
-            [256, 1, 1],
-        )?;
-        enc.barrier();
-        let ta: TA = vec![("V", i(v as i64)), ("VP", i(v as i64))];
-        for g in gs {
-            let args = [
-                Arg::from(&self.act.vmap),
-                Arg::from(&g.seq.pen.buf),
-                at(&vf.logits, g.r0 * v * 2),
-                at(&vf.out, g.r0 * 8),
-            ];
-            self.vd(enc, "kPenArgmax", &ta, &args, [1024, g.n, 1], [1024, 1, 1])?;
-        }
         Ok(())
     }
 
@@ -361,7 +326,7 @@ impl Engine {
         // (canonical NAX tiles for experts several rows picked, across sequences): bit-identical with the per-sequence
         // kernels, since every expert kernel sums in the canonical order
         let a1g = super::verify::a1nax().0 && s >= GROUPED_MIN;
-        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: a1g, tree: false };
+        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: a1g };
         if !a1g {
             *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
         }
@@ -379,11 +344,12 @@ impl Engine {
         }
         self.vhyper(enc, &self.mixer, s)?;
         v.mgrp.borrow_mut().clear();
-        self.mlm(enc, gs, s)
+        let pens: Vec<_> = gs.iter().map(|g| (g.r0, g.n, g.seq.pen)).collect();
+        self.vlm(enc, &pens, s)
     }
 
     /// n-gram context of sequence `slot` (selected: the engine's, else its parked one).
-    fn slot_ctx_mut(&mut self, slot: usize) -> &mut Vec<i64> {
+    pub(super) fn slot_ctx_mut(&mut self, slot: usize) -> &mut Vec<i64> {
         if slot == self.slot {
             &mut self.ngram.ctx
         } else {
@@ -392,7 +358,7 @@ impl Engine {
     }
 
     /// Runs `f` with sequence `slot`'s penalty state as the engine's.
-    fn with_slot_pen<R>(&mut self, slot: usize, f: impl FnOnce(&mut Engine) -> R) -> R {
+    pub(super) fn with_slot_pen<R>(&mut self, slot: usize, f: impl FnOnce(&mut Engine) -> R) -> R {
         if slot == self.slot {
             return f(self);
         }
@@ -406,6 +372,11 @@ impl Engine {
     /// emitted token after a merged pass.
     pub fn penalty_add_slot(&mut self, slot: usize, token: u32) {
         self.with_slot_pen(slot, |e| e.penalty_add(token));
+    }
+
+    /// [`Engine::loop_probe`] of sequence `slot`.
+    pub fn loop_probe_slot(&mut self, slot: usize) -> Option<LoopProbe> {
+        self.with_slot_pen(slot, |e| e.loop_probe())
     }
 
     /// [`Engine::looped`] of sequence `slot`.

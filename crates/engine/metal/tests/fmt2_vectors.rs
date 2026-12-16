@@ -2,7 +2,7 @@
 //! INT8 embedding rows against the reference encoder's fmt2 test vectors (fmt2_ref.py, bit-exact numpy). No GPU.
 //!
 //! * always: tests/data/fmt2_vectors_small.npz, the vectors' small arrays copied unchanged (in C order) from
-//!   fmt2_testvectors.npz and its extended draft: `seg_*` (random segments of all ten tail-biting rates with their
+//!   fmt2_testvectors.npz and its extended draft: `seg_*` (random segments of the ten tail-biting rates 0..9 with their
 //!   states; mul1, QTIP and C5 values at the rates 0..7, C8 values at 8 and 9), `inst_*` / `c5_*` (3INST edge states:
 //!   inexact sums, round-half-even ties, extremes), the constant tables, `embed_*` (INT8 embedding rows), `t8_*` (a
 //!   small C8 tensor, tests/c8_tensors.rs);
@@ -11,6 +11,12 @@
 //!   and as the 3INST id + 128 with the default rule, all-3INST and all-C5 where the vectors list its rows; the
 //!   extended records `rec_ext_<id>` with the extended table; `rec7` read as format 6 in older vectors): every listed
 //!   row bit for bit.
+//!
+//! The rate codes 10 and 11 (1 and 1.25 bits per weight; N = 128 and 160 stream bits per segment): always
+//! tests/data/fmt2_rates_10_11/ (raw little-endian arrays of the reference decoder: 8 random segments of each code, their states,
+//! the C5 values, the twelve constant sets); with MICRINF_FMT2_RATES_10_11=<folder of the reference's vectors> also whole
+//! records of the extended ids that use them (`rec_<id>.bin` with the rows `rec_<id>.rows.gu.f32` / `.dn.f32`, the ids
+//! in `list.txt`), bit for bit.
 //!
 //! The INT8 embedding (dense-remote.safetensors `model.embed_tokens` as U32 + F16 scales / biases): the vectors' 8 rows
 //! dequantized bit for bit (f32), and looked up through engine::weights::EmbedTable from a safetensors file holding
@@ -42,7 +48,7 @@ fn table(z: &Npz, name: &str) -> Vec<Inst3Consts> {
 fn segments_all_rates() {
     let z = small();
     let (c5, c8) = (Codebook::Inst3(Inst3Consts::C5), Codebook::Inst3(Inst3Consts::C8));
-    for (c, &n) in RATE_BITS.iter().enumerate() {
+    for (c, &n) in RATE_BITS.iter().enumerate().take(10) {
         let (shape, words) = z.get::<u32>(&format!("seg_words_c{c}"), "'<u4'").unwrap();
         assert_eq!(shape, [4, n / 32]);
         let (_, states) = z.get::<u16>(&format!("seg_states_c{c}"), "'<u2'").unwrap();
@@ -76,6 +82,84 @@ fn segments_all_rates() {
     // the constant tables: C5 at the codes 0..7, C8 at 8 and 9
     assert_eq!(table(&z, "inst3_table_c5"), [Inst3Consts::C5; 8]);
     assert_eq!(table(&z, "inst3_table_ext"), [[Inst3Consts::C5; 8].as_slice(), &[Inst3Consts::C8; 2]].concat());
+}
+
+fn raw<T: Copy>(path: &Path, from: impl Fn(&[u8]) -> T, size: usize) -> Vec<T> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).chunks_exact(size).map(from).collect()
+}
+fn raw_u32(path: &Path) -> Vec<u32> {
+    raw(path, |b| u32::from_le_bytes(b.try_into().unwrap()), 4)
+}
+fn raw_u16(path: &Path) -> Vec<u16> {
+    raw(path, |b| u16::from_le_bytes(b.try_into().unwrap()), 2)
+}
+
+/// The rate codes 10 (N = 128) and 11 (N = 160): the segments' states and C5 values, bit for bit, and the constant
+/// table (all twelve codes C5).
+#[test]
+fn segments_rate_codes_10_11() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fmt2_rates_10_11");
+    let c5 = Codebook::Inst3(Inst3Consts::C5);
+    assert_eq!([RATE_BITS[10], RATE_BITS[11]], [128, 160]);
+    for c in [10, 11] {
+        let n = RATE_BITS[c];
+        let words = raw_u32(&dir.join(format!("seg_c{c}.u32")));
+        let states = raw_u16(&dir.join(format!("seg_c{c}.u16")));
+        let want = raw_u16(&dir.join(format!("seg_c5_c{c}.f16")));
+        assert_eq!((words.len(), states.len(), want.len()), (8 * n / 32, 8 * 128, 8 * 128));
+        let codec = Codec::tail(c, c5);
+        assert_eq!((codec.nb, codec.nw), (n, n / 32));
+        for (si, seg) in words.chunks(n / 32).enumerate() {
+            let st = codec.states(seg);
+            for t in 0..128 {
+                assert_eq!(st[t], states[si * 128 + t] as u32, "rate {c} segment {si} state {t}");
+                assert_eq!(codec.value(st[t]), want[si * 128 + t], "rate {c} segment {si} value {t}");
+            }
+        }
+    }
+    // the steps: N = 128 reads one bit further each state; N = 160 steps 1, 1, 1, 2 (the wrap step at 127 is 1)
+    let (a, b) = (Codec::tail(10, c5), Codec::tail(11, c5));
+    assert!((0..128).all(|t| a.offset(t) == t));
+    assert_eq!((0..8).map(|t| b.offset(t)).collect::<Vec<_>>(), [0, 1, 2, 4, 5, 6, 7, 9]);
+    assert_eq!((b.offset(127), b.nb - b.offset(127)), (159, 1));
+    // the table: twelve sets, all C5
+    let t = raw_u32(&dir.join("inst3_c5_table.u32"));
+    assert_eq!(t.len(), 12 * 4);
+    assert!(t
+        .chunks(4)
+        .all(|k| k == [Inst3Consts::C5.mult, Inst3Consts::C5.add, Inst3Consts::C5.mask, Inst3Consts::C5.xor]));
+}
+
+/// Whole records of the extended ids with the rate codes 10 / 11 (and mixed with other codes) against the reference
+/// decoder's rows (MICRINF_FMT2_RATES_10_11: the reference's vectors folder; not in the repository).
+#[test]
+fn records_rate_codes_10_11() {
+    let Ok(dir) = std::env::var("MICRINF_FMT2_RATES_10_11") else {
+        eprintln!("skipped: MICRINF_FMT2_RATES_10_11 (folder of the rate code 10 / 11 vectors) not set");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut t = Inst3Table::uniform(Inst3Consts::C5);
+    t.max_rate_code = Some(11);
+    let ids: Vec<i32> =
+        std::fs::read_to_string(dir.join("list.txt")).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(ids.len() >= 8);
+    for id in ids {
+        let rec = std::fs::read(dir.join(format!("rec_{id}.bin"))).unwrap();
+        let f = Format::of_table(id, &t).unwrap();
+        assert_eq!(rec.len(), f.bytes(), "record size of format {id}");
+        let (gu, dn) = f.layout().unwrap();
+        let (gw, gs) = gu.decode(&rec);
+        let (dw, ds) = dn.decode(&rec);
+        let bits = |p: String| -> Vec<u32> { raw_u32(&dir.join(p)) };
+        assert_eq!(
+            rows_f32(&gw, &gs, 2048, &GU_ROWS),
+            bits(format!("rec_{id}.rows.gu.f32")),
+            "format {id} gate_up rows"
+        );
+        assert_eq!(rows_f32(&dw, &ds, 512, &DN_ROWS), bits(format!("rec_{id}.rows.dn.f32")), "format {id} down rows");
+        eprintln!("format {id}: {} bytes, rows bit-exact", rec.len());
+    }
 }
 
 /// Rows `rows` of a decoded matrix as the reference computes them: f32(codebook value) * f32 row scale.
@@ -377,6 +461,61 @@ fn write_safetensors_meta(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u
     f.extend_from_slice(hdr.as_bytes());
     f.extend_from_slice(&data);
     std::fs::write(path, f).unwrap();
+}
+
+/// The version 3 table of the dense file with the 3-bit pairs (c5 at 384 bits: the hyper-connection down projections;
+/// s1 at 384: the stage-1 heads): every pair of the table parses to its codec, the others are refused.
+#[test]
+fn dense_table_384() {
+    use micrinf_engine_metal::c8::{C8Table, Tag};
+    let dir = std::env::temp_dir().join(format!("micrinf-t384-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dense.safetensors");
+    let c5 = "[936265119,888060807,2415894527,820322888]";
+    let c8 = "[293839371,3955853116,2684329983,545596238]";
+    let try_parse = |tag: &str, rate: usize, consts: &str| {
+        // 8 rows x 256 columns (2 segments), rows4: words [2, NW, 4, 2]
+        let nw = rate / 32;
+        let meta = format!(
+            r#"{{"version":3,"segment":128,"tail_biting":true,"tensors":{{"a.{tag}":{{"rate_bits":{rate},"layout":"rows4","consts":{consts}}}}}}}"#
+        );
+        write_safetensors_meta(
+            &path,
+            &[
+                (&format!("a.{tag}_words"), "U32", vec![2, nw, 4, 2], vec![0; 2 * nw * 4 * 2 * 4]),
+                (&format!("a.{tag}_scales"), "F32", vec![8], vec![0; 32]),
+                (&format!("a.{tag}_signs"), "I8", vec![256], vec![1; 256]),
+            ],
+            Some(&meta),
+        );
+        C8Table::parse(&SafeTensors::open(&path).unwrap()).map(|t| {
+            t.unwrap()
+                .get(
+                    "a",
+                    match tag {
+                        "c8" => Tag::C8,
+                        "c5" => Tag::C5,
+                        _ => Tag::S1,
+                    },
+                )
+                .unwrap()
+                .codec
+        })
+    };
+    let c5cb = Codebook::Inst3(Inst3Consts::C5);
+    for (tag, rate, code) in
+        [("c5", 384, 3), ("c5", 512, 5), ("c5", 640, 6), ("c5", 768, 7), ("s1", 384, 3), ("s1", 512, 5)]
+    {
+        assert_eq!(try_parse(tag, rate, c5).unwrap(), Codec::tail(code, c5cb), "{tag} {rate}");
+    }
+    assert_eq!(try_parse("c8", 896, c8).unwrap(), Codec::tail(8, Codebook::Inst3(Inst3Consts::C8)));
+    assert_eq!(try_parse("c8", 1024, c8).unwrap(), Codec::tail(9, Codebook::Inst3(Inst3Consts::C8)));
+    // outside the table: other rates, other constants
+    for (tag, rate, consts) in [("c5", 448, c5), ("c5", 256, c5), ("s1", 640, c5), ("s1", 768, c5), ("c5", 384, c8)] {
+        let e = try_parse(tag, rate, consts).unwrap_err().0;
+        assert!(e.contains("this engine reads"), "{tag} {rate}: {e}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; MICRINF_FMT2_VECTORS = the extended draft

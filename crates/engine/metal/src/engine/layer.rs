@@ -23,9 +23,18 @@ pub(super) struct C8Lin {
     pub(super) sg: usize,
     /// rows of the first tensor (fused pairs: rows n0.. read the second tensor's x'); n for one tensor
     pub(super) n0: usize,
-
+    /// bits per weight of the second tensor of a fused pair whose tensors have different rates (0: the same as the
+    /// first's `QLin::bits`)
+    pub(super) bits2: usize,
     /// a fused pair whose tensors share their signs (`signs_shared_with`): one x' serves both
     pub(super) one_x: bool,
+}
+impl QLin {
+    /// The `CK` of the trellis dense kernels (kernels/c8.metal DenseCodec): the bits per weight of the tensor; a fused
+    /// pair of two rates: the first tensor's, and the second's shifted left by 4.
+    pub(super) fn ck(&self) -> usize {
+        self.bits | self.c8.map_or(0, |c| c.bits2 << 4)
+    }
 }
 impl QLin {
     /// the 4-bit lm_head copy's view (lm4 buffers bound separately)

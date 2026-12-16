@@ -45,7 +45,7 @@ fn a(buf: &Buffer) -> Arg<'_> {
 fn simple_tiles_match_the_staged_ones() {
     let Some(gpu) = common::gpu() else { return };
     let mut p = Prefill::new(&gpu, 4096, 2048, KvCache::Int8, store::trellis_codecs()).unwrap();
-    p.enable_c8(&gpu).unwrap();
+    p.enable_c8(&gpu, &[]).unwrap();
     let mut next = words(1);
     let mut half = |n: usize| gpu.buffer_from(&halves(&mut next, n, 7, 9)).unwrap();
     let weights = half(8192 * 256 / 2);
@@ -153,7 +153,7 @@ fn attention_tiles_match_the_old_kernels() {
     const CAP: usize = 8192;
     for kv in [KvCache::Int8, KvCache::F16] {
         let mut p = Prefill::new(&gpu, CAP, 2048, kv, store::trellis_codecs()).unwrap();
-        p.enable_c8(&gpu).unwrap();
+        p.enable_c8(&gpu, &[]).unwrap();
         let c = ChunkBuffers::new(&gpu, 2048, CAP).unwrap();
         // the cache rows: fp16, or 256 INT8 values and 8 fp16 scales
         let rows = |v: Vec<u16>| match kv {

@@ -39,17 +39,18 @@ overrides the choice.
 
 | Model | `micrinf download --repo` | Memory at 64K | On disk |
 |---|---|---|---|
+| 1.9-bit | `Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac` | about 13 GB | 23.7 GB |
 | 2.5-bit | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15 GB | 37.8 GB |
 | 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | 44.8 GB |
 | 5.2-bit | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | 50.5 GB |
 
-Use Micrinf 0.3.1 or later for the new 2.5-bit and 5.2-bit Mac editions. We recommend at least 48 GB of
+Use Micrinf 0.3.1 or later for the 2.5-bit and 5.2-bit Mac editions, and a version after 0.3.2 for 1.9-bit. We recommend at least 48 GB of
 memory for 5.2-bit. Update models from 0.2.x in Settings or with `micrinf download --repo` and the repository
 name above. The 3.8-bit model from 0.3.0 still works.
 
 ### Language mode
 
-All three Mac editions offer two language modes. Only the selected
+All four Mac editions offer two language modes. Only the selected
 head is loaded:
 
 | Mode | |
@@ -124,8 +125,9 @@ For example `micrinf start -- --speculate mtp` uses the MTP head even when the m
 
 With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
 that many requests are answered side by side and the rest wait in a queue. Prompts are read in turns, so a short
-question no longer waits for a long one to finish, and answers being written are computed together in one pass: the
-total speed is higher than one at a time, but each answer is slower while several run. Each request may use up to
+question no longer waits for a long one to finish, and answers being written are computed together in one pass, each
+with its own DFlash 2 drafts: the total speed is higher than one at a time, but each answer is slower while several
+run. On the Mac, an answer without sampling is the same as when it is written alone. Each request may use up to
 `--max-context` tokens; together they share room for `--max-context` tokens, at least 128K when several run at once.
 Requests that start with the same text (Claude Code's subagents and side requests share a ~20K-token system prompt)
 share that part instead of holding a copy each. When the room is full, a new request waits, and an idle conversation

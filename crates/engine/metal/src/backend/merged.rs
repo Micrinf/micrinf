@@ -99,6 +99,19 @@ pub(super) fn merged_unit(
     if slots.is_empty() {
         return Ok(out.into_iter().map(|o| o.unwrap_or(RunOut::Yield)).collect());
     }
+    if let Some(d) = sq.dflash.as_mut().filter(|_| tree_merged()) {
+        if slots.iter().all(|&q| sq.tasks[q].as_ref().is_some_and(|t| t.dflash && d.tree_rows(&t.s) > 0)) {
+            // DFlash2: every stream verifies its draft tree in one pass
+            let t0 = Instant::now();
+            let mut ts: Vec<Task> = slots.iter().map(|&q| sq.tasks[q].take().unwrap()).collect();
+            let r = tree_pass(e, d, &mut slots.iter().copied().zip(&mut ts).collect::<Vec<_>>());
+            for (&q, t) in slots.iter().zip(ts) {
+                sq.tasks[q] = Some(t);
+            }
+            let (ems, next): (Vec<_>, Vec<_>) = r?.into_iter().map(|c| (c.emitted, c.next_draft)).unzip();
+            return streams_after(e, m, sq, (&slots, &gi), &ems, &next, t0, ev, out);
+        }
+    }
     // drafts when every stream of the pass fits 2 rows
     let drafts = m.is_some() && 2 * slots.len() <= merged_budget();
     let mut ids: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
@@ -265,7 +278,37 @@ pub(super) fn merged_unit(
         }
         sq.last_mtp = None;
     }
-    let dt = tm.elapsed().as_secs_f64();
+    for (&q, em) in slots.iter().zip(&ems) {
+        if let Some(l) = sq.tasks[q].as_mut().and_then(|t| t.lookup.as_mut()) {
+            em.iter().for_each(|&tok| l.push(tok));
+        }
+    }
+    streams_after(e, m, sq, (&slots, &gi), &ems, &next, tm, ev, out)
+}
+
+/// DFlash2 trees of several streams in one pass (`MICRINF_TREE_MERGED=0`: one token per stream without drafts, to
+/// compare).
+fn tree_merged() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("MICRINF_TREE_MERGED").map_or(true, |v| v != "0"))
+}
+
+/// After a pass (begun at `t0`) of the streams `slots` (entry `gi[j]` of the request's list `out`): emits their tokens
+/// `ems`, keeps their next drafts, and ends those that are done.
+#[allow(clippy::too_many_arguments)]
+fn streams_after(
+    e: &mut Engine,
+    m: &mut Option<Mtp>,
+    sq: &mut Seqs,
+    (slots, gi): (&[usize], &[usize]),
+    ems: &[Vec<u32>],
+    next: &[Option<u32>],
+    t0: Instant,
+    ev: &Sender<Ev>,
+    mut out: Vec<Option<RunOut>>,
+) -> Result<Vec<RunOut>> {
+    let eos = [e.cfg.eos as u32, 248046];
+    let dt = t0.elapsed().as_secs_f64();
     for (j, &q) in slots.iter().enumerate() {
         let mut looped = false;
         for &tok in &ems[j] {
@@ -274,9 +317,6 @@ pub(super) fn merged_unit(
             let _ = ev.send(Ev::Seq(q, GenEvent::Token(tok)));
         }
         let t = sq.tasks[q].as_mut().unwrap();
-        if let Some(l) = &mut t.lookup {
-            ems[j].iter().for_each(|&tok| l.push(tok));
-        }
         let tok = *ems[j].last().unwrap();
         t.end.n_gen += ems[j].len();
         t.phase = Phase::Decode { cur: tok, dlast: next[j] };

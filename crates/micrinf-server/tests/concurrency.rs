@@ -205,7 +205,7 @@ fn text(r: &Run) -> String {
 /// waits for the first.
 #[tokio::test]
 async fn two_requests_interleave() {
-    let s = Server::start("interleave", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
+    let s = Server::start("interleave", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")]);
     let (ra, rb) = (format!("a</think>{}", "x ".repeat(60)), format!("b</think>{}", "y ".repeat(60)));
     let (ia, ib) = (ids_for(&ra, 0), ids_for(&rb, 3));
     let (a, b) = tokio::join!(generate(&s, ia.clone(), 500, None, None), async {
@@ -230,7 +230,7 @@ async fn two_requests_interleave() {
     assert_eq!(st["sequences"].as_array().unwrap().len(), 2, "{st}");
 
     // the same at concurrency 1: the second starts after the first ended
-    let s1 = Server::start("serial", &["--max-concurrency", "1"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")]);
+    let s1 = Server::start("serial", &["--max-concurrency", "1"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")]);
     let (a, b) = tokio::join!(generate(&s1, ids_for(&ra, 0), 500, None, None), async {
         s1.works(2).await;
         generate(&s1, ib.clone(), 500, None, None).await
@@ -243,7 +243,7 @@ async fn two_requests_interleave() {
 /// Queued jobs start by priority (interactive before side), and a running interactive job gets most of the time.
 #[tokio::test]
 async fn priorities_order_the_queue_and_share_the_time() {
-    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "30")];
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "10")];
     let s = Server::start("prio", &["--max-concurrency", "1"], &env);
     let main = ids_for(&format!("m</think>{}", "z ".repeat(40)), 0);
     let (side, inter) = (ids_for("side</think>s", 1), ids_for("inter</think>i", 2));
@@ -266,7 +266,7 @@ async fn priorities_order_the_queue_and_share_the_time() {
     let s2 = Server::start(
         "share",
         &["--max-concurrency", "2"],
-        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "15"), ("MICRINF_MERGED", "0")],
+        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "6"), ("MICRINF_MERGED", "0")],
     );
     let side = ids_for(&format!("s</think>{}", "q ".repeat(200)), 1);
     let inter = ids_for(&format!("i</think>{}", "r ".repeat(60)), 2);
@@ -289,11 +289,11 @@ async fn priorities_order_the_queue_and_share_the_time() {
 /// ~600 on the real model), and the answer keeps coming meanwhile.
 #[tokio::test]
 async fn long_prompt_keeps_half_speed_beside_an_answer() {
-    // a 2048-row chunk takes 200 ms (16K tokens alone: 8 chunks), a token 10 ms
+    // a 2048-row chunk takes 60 ms (16K tokens alone: 8 chunks), a token 3 ms: about the proportion on a Mac
     let s = Server::start(
         "starve",
         &["--max-concurrency", "2", "--max-context", "65536"],
-        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "200")],
+        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "3"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "60")],
     );
     let answer = format!("a</think>{}", "x ".repeat(600));
     let (ask, prompt) = (ids_for(&answer, 0), ids_for("z</think>read it", 16000));
@@ -345,7 +345,7 @@ async fn status_follows_a_request_alone() {
     let s = Server::start(
         "follow",
         &["--max-concurrency", "2", "--max-context", "65536"],
-        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "20"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "250")],
+        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "8"), ("MICRINF_FAKE_CHUNK_DELAY_MS", "90")],
     );
     let prompt = ids_for(&format!("a</think>{}", "x ".repeat(60)), 16000);
     let n = prompt.len() as u64;
@@ -362,7 +362,7 @@ async fn status_follows_a_request_alone() {
                 let st: Value = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
                 let q = st["sequences"].as_array().unwrap().iter().find(|q| q["req_id"].is_u64()).cloned();
                 seen.extend(q);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
             seen
         }
@@ -385,7 +385,7 @@ async fn status_follows_a_request_alone() {
 /// cache's save used to wait for another message, then its 30 s timeout).
 #[tokio::test]
 async fn shutdown_while_busy_exits_promptly() {
-    let mut s = Server::start("shutdown", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "20")]);
+    let mut s = Server::start("shutdown", &["--max-concurrency", "2"], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "8")]);
     let reply = format!("a</think>{}", "x ".repeat(500));
     let (a, _) = tokio::join!(generate(&s, ids_for(&reply, 0), 1000, None, None), async {
         s.works(5).await;
@@ -412,7 +412,7 @@ async fn beyond_ram_request_runs_alone() {
         "long",
         &["--max-concurrency", "3", "--max-context", "65536"],
         &[
-            ("MICRINF_FAKE_TOKEN_DELAY_MS", "20"),
+            ("MICRINF_FAKE_TOKEN_DELAY_MS", "8"),
             ("MICRINF_FAKE_CHUNK_DELAY_MS", "100"),
             ("MICRINF_FAKE_KV_TOKENS", "4000"),
             ("MICRINF_FAKE_LONG_TOKENS", "60000"),
@@ -489,7 +489,7 @@ async fn beyond_ram_request_runs_alone() {
 /// conversation.
 #[tokio::test]
 async fn cancel_during_interleave() {
-    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "30")];
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "10")];
     let s = Server::start("cancel", &["--max-concurrency", "2"], &env);
     let rb = format!("b</think>{}", "y ".repeat(50));
     let (ia, ib) = (ids_for(&format!("a</think>{}", "x ".repeat(200)), 0), ids_for(&rb, 3));
@@ -711,7 +711,7 @@ async fn shared_prefix_is_copied_from_a_busy_sequence() {
     let s = Server::start(
         "shared",
         &["--max-concurrency", "2", "--checkpoint-min-tokens", "10", "--default-effort", "low"],
-        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "30")],
+        &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")],
     );
     let c = reqwest::Client::new();
     let system = "You are an interactive CLI tool. ".repeat(20);

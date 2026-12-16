@@ -604,15 +604,9 @@ pub fn build_shaped(
     chain: &[u32],
     shape: &Shape,
 ) -> Result<TreeDraft> {
-    let scores = |prev: u32, depth: usize| -> Result<Option<(Vec<u32>, Vec<f32>)>> {
-        let Some(c) = lat.cands.get(depth) else { return Ok(None) };
-        if c.tokens.is_empty() || lat.proj.len() < (depth + 1) * RANK {
-            return Ok(None);
-        }
-        let s = model.edge_scores(prev, c, &lat.proj[depth * RANK..(depth + 1) * RANK])?;
-        Ok(Some((c.tokens.clone(), s)))
-    };
-    build_with_shape(scores, lat.anchor, acc, max_rows, cost, chain, shape)
+    let g = Grown::new(model, lat, acc, max_rows.min(cost.verify.len()), chain, shape)?;
+    let n = share(&[&g], max_rows, cost)[0];
+    g.tree(n)
 }
 
 /// Whether copied tokens (the prompt-lookup chain `chain`) are worth at least three quarters of the rows of a pass on
@@ -648,9 +642,77 @@ pub fn build_with_shape(
     chain: &[u32],
     shape: &Shape,
 ) -> Result<TreeDraft> {
-    let max_rows = max_rows.clamp(1, crate::engine::TREE_MAX_ROWS).min(cost.verify.len());
-    // nodes in the order taken: (token, parent, depth, score, kids)
-    type Node = (u32, i32, usize, f64, Vec<(u32, f32)>, Option<u32>);
+    let g = grow(scores, anchor, acc, max_rows.min(cost.verify.len()), chain, shape)?;
+    let n = share(&[&g], max_rows, cost)[0];
+    g.tree(n)
+}
+
+/// (token, parent, depth, score, candidate children, chain child)
+type Node = (u32, i32, usize, f64, Vec<(u32, f32)>, Option<u32>);
+
+/// The nodes a tree may have in the order taken, best first: every prefix is a tree.
+pub struct Grown {
+    nodes: Vec<Node>,
+}
+
+impl Grown {
+    /// The candidates of the lattice `lat` (see [`build_with`]), at most `max_rows`.
+    pub fn new(
+        model: &DraftModel,
+        lat: &Lattice,
+        acc: &AcceptModel,
+        max_rows: usize,
+        chain: &[u32],
+        shape: &Shape,
+    ) -> Result<Grown> {
+        let scores = |prev: u32, depth: usize| -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+            let Some(c) = lat.cands.get(depth) else { return Ok(None) };
+            if c.tokens.is_empty() || lat.proj.len() < (depth + 1) * RANK {
+                return Ok(None);
+            }
+            let s = model.edge_scores(prev, c, &lat.proj[depth * RANK..(depth + 1) * RANK])?;
+            Ok(Some((c.tokens.clone(), s)))
+        };
+        grow(scores, lat.anchor, acc, max_rows, chain, shape)
+    }
+}
+
+/// The rows each of `trees` gets in a pass they share (at least its root): the rows of all of them are taken best
+/// first, up to `max_rows` in all, as many as give the most expected tokens per unit of `cost` (the pass of all rows
+/// and one proposal per tree).
+pub fn share(trees: &[&Grown], max_rows: usize, cost: &TreeCost) -> Vec<usize> {
+    let k = trees.len();
+    let max_rows = max_rows.clamp(k, crate::engine::TREE_MAX_ROWS.max(k)).min(cost.verify.len().max(k));
+    let mut n = vec![1usize; k];
+    let mut sum = k as f64;
+    let per = |rows: usize, sum: f64| sum / (cost.verify[rows.min(cost.verify.len()) - 1] + k as f64 * cost.draft);
+    let mut best = (per(k, sum), n.clone());
+    for rows in k + 1..=max_rows {
+        // (a node's score is at most its parent's and the one's taken before it: the next one of a tree is its best)
+        let next =
+            (0..k)
+                .filter_map(|g| trees[g].nodes.get(n[g]).map(|x| (g, x.3)))
+                .reduce(|a, b| if b.1 > a.1 { b } else { a });
+        let Some((g, p)) = next else { break };
+        n[g] += 1;
+        sum += p;
+        let r = per(rows, sum);
+        if r > best.0 {
+            best = (r, n.clone());
+        }
+    }
+    best.1
+}
+
+fn grow(
+    scores: impl Fn(u32, usize) -> Result<Option<(Vec<u32>, Vec<f32>)>>,
+    anchor: u32,
+    acc: &AcceptModel,
+    max_rows: usize,
+    chain: &[u32],
+    shape: &Shape,
+) -> Result<Grown> {
+    let max_rows = max_rows.clamp(1, crate::engine::TREE_MAX_ROWS);
     let mut nodes: Vec<Node> = Vec::with_capacity(max_rows);
     let mut heap = BinaryHeap::new();
     let mut seq = 0;
@@ -688,50 +750,46 @@ pub fn build_with_shape(
         let d = nodes[e.parent].2 + 1;
         take(&mut nodes, &mut heap, e.tok, e.parent as i32, d, e.score, e.chain)?;
     }
-    // row count: expected tokens 1 + sum of the scores of the rows below the root, per unit of time
-    let mut best = (0.0, 1);
-    let mut sum = 1.0;
-    for n in 1..=nodes.len() {
-        if n > 1 {
-            sum += nodes[n - 1].3;
+    Ok(Grown { nodes })
+}
+
+impl Grown {
+    /// The tree of the first `n` nodes.
+    pub fn tree(&self, n: usize) -> Result<TreeDraft> {
+        let nodes = &self.nodes;
+        let n = n.clamp(1, nodes.len());
+        // preorder, the earlier-taken (better) child first
+        let mut kid_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, nd) in nodes.iter().enumerate().take(n).skip(1) {
+            kid_rows[nd.1 as usize].push(i);
         }
-        let r = sum / (cost.verify[n - 1] + cost.draft);
-        if r > best.0 {
-            best = (r, n);
+        let mut order = Vec::with_capacity(n);
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            order.push(i);
+            for &c in kid_rows[i].iter().rev() {
+                stack.push(c);
+            }
         }
-    }
-    let n = best.1;
-    // preorder, the earlier-taken (better) child first
-    let mut kid_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, nd) in nodes.iter().enumerate().take(n).skip(1) {
-        kid_rows[nd.1 as usize].push(i);
-    }
-    let mut order = Vec::with_capacity(n);
-    let mut stack = vec![0usize];
-    while let Some(i) = stack.pop() {
-        order.push(i);
-        for &c in kid_rows[i].iter().rev() {
-            stack.push(c);
+        let mut row_of = vec![0usize; n];
+        for (r, &i) in order.iter().enumerate() {
+            row_of[i] = r;
         }
+        let mut t = TreeDraft::default();
+        for &i in &order {
+            let nd = &nodes[i];
+            t.ids.push(nd.0);
+            t.parents.push(if nd.1 < 0 { -1 } else { row_of[nd.1 as usize] as i32 });
+            t.depth.push(nd.2);
+            t.est.push(nd.3);
+            t.kids.push(nd.4.clone());
+            t.chain.push(nd.5);
+        }
+        if t.parents.iter().enumerate().any(|(r, &p)| p >= r as i32) {
+            return Err(Error("tree draft: rows out of order".into()));
+        }
+        Ok(t)
     }
-    let mut row_of = vec![0usize; n];
-    for (r, &i) in order.iter().enumerate() {
-        row_of[i] = r;
-    }
-    let mut t = TreeDraft::default();
-    for &i in &order {
-        let nd = &nodes[i];
-        t.ids.push(nd.0);
-        t.parents.push(if nd.1 < 0 { -1 } else { row_of[nd.1 as usize] as i32 });
-        t.depth.push(nd.2);
-        t.est.push(nd.3);
-        t.kids.push(nd.4.clone());
-        t.chain.push(nd.5);
-    }
-    if t.parents.iter().enumerate().any(|(r, &p)| p >= r as i32) {
-        return Err(Error("tree draft: rows out of order".into()));
-    }
-    Ok(t)
 }
 
 #[cfg(test)]

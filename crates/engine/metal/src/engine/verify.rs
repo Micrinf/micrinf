@@ -108,10 +108,10 @@ const XTILES: usize = 256 + 8 * TMAX / 8;
 
 /// What differs between recorded verify command lists.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct VKey {
+pub(super) struct VKey {
     /// sequence (engine/seq.rs)
     slot: usize,
-    s: usize,
+    pub(super) s: usize,
     par: usize,
     /// position of row 0 mod 4 (which rows complete an indexer group)
     pmod: usize,
@@ -121,8 +121,6 @@ struct VKey {
     block: bool,
     /// routed experts grouped by expert (kVExpAG / kVExpBG)
     grouped: bool,
-    /// a tree pass (engine/tree.rs: the rows' paths in their parameters)
-    tree: bool,
 }
 
 /// Buffers and pipelines of the verify pass.
@@ -195,6 +193,8 @@ pub(crate) struct Verify {
     icbs: HashMap<VKey, crate::gpu::Icb>,
     /// merged passes (rows of several sequences, engine/multi.rs)
     mlists: HashMap<multi::MKey, crate::gpu::Icb>,
+    /// tree passes (engine/tree.rs)
+    pub(super) tlists: HashMap<tree::TKey, crate::gpu::Icb>,
     /// pending merged pass per sequence (engine/multi.rs)
     mpend: Vec<Option<multi::MPending>>,
     /// rows (r0, n) of each sequence in the last merged pass (its logits / bus rows stay until the next pass)
@@ -512,6 +512,7 @@ impl Engine {
             k,
             icbs: HashMap::new(),
             mlists: HashMap::new(),
+            tlists: HashMap::new(),
             mpend: Vec::new(),
             mlast: Vec::new(),
             memb: Default::default(),
@@ -1073,8 +1074,6 @@ impl Engine {
             [256 * s, 1, 1],
             [256, 1, 1],
         )?;
-        let sd = &m.sdown;
-        self.vqmv(enc, sd, self.qw(sd), 1, 0, Arg::from(&v.sgu), None, None, Arg::from(&v.sh), s)?;
         enc.barrier();
         // decode kernel over the 8 S (row, expert) pairs (XDIV 8: pair k reads input row k / 8)
         let args = [
@@ -1158,6 +1157,10 @@ impl Engine {
             }
         }
         enc.barrier();
+        // the shared expert's down projection: beside the routed experts' second half, which are the pass's longest
+        // stages, instead of before their first (2 to 8 rows about 2 % faster)
+        let sd = &m.sdown;
+        self.vqmv(enc, sd, self.qw(sd), 1, 0, Arg::from(&v.sgu), None, None, Arg::from(&v.sh), s)?;
         let args = [
             Arg::from(&v.h),
             Arg::from(&bk.sdn),
@@ -1326,21 +1329,18 @@ impl Engine {
         self.vd(enc, "kQ8Rows", &tq, &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])
     }
 
-    fn vlm(&self, enc: &Recorder, s: usize) -> Result<()> {
+    /// The lm_head over the pass's `s` rows; `pens`: (first row, rows, guards) of each sequence.
+    pub(super) fn vlm(&self, enc: &Recorder, pens: &[(usize, usize, &penalty::Penalty)], s: usize) -> Result<()> {
         let vf = self.vf.as_ref().unwrap();
         let v = self.vocab_a;
         self.lm_stage1_rows(enc, s)?;
         enc.barrier();
         let nb = v.div_ceil(BLOCK);
         let tb: TA = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
-        self.vd(
-            enc,
-            "kPenTopk",
-            &tb,
-            &[Arg::from(&vf.logits), Arg::from(&self.pen.buf), Arg::from(&vf.cand)],
-            [nb * 256, s, 1],
-            [256, 1, 1],
-        )?;
+        for &(r0, n, pen) in pens {
+            let args = [at(&vf.logits, r0 * v * 2), Arg::from(&pen.buf), at(&vf.cand, r0 * vf.mpr * 4)];
+            self.vd(enc, "kPenTopk", &tb, &args, [nb * 256, n, 1], [256, 1, 1])?;
+        }
         enc.barrier();
         let m = s * vf.mpr;
         self.lm_stage2_rows(enc, m)?;
@@ -1356,11 +1356,31 @@ impl Engine {
         )?;
         enc.barrier();
         let ta: TA = vec![("V", i(v as i64)), ("VP", i(v as i64))];
-        let args = [Arg::from(&self.act.vmap), Arg::from(&self.pen.buf), Arg::from(&vf.logits), Arg::from(&vf.out)];
-        self.vd(enc, "kPenArgmax", &ta, &args, [1024, s, 1], [1024, 1, 1])
+        for &(r0, n, pen) in pens {
+            let args =
+                [Arg::from(&self.act.vmap), Arg::from(&pen.buf), at(&vf.logits, r0 * v * 2), at(&vf.out, r0 * 8)];
+            self.vd(enc, "kPenArgmax", &ta, &args, [1024, n, 1], [1024, 1, 1])?;
+        }
+        Ok(())
     }
 
     fn encode_verify(&self, enc: &Recorder, k: VKey) -> Result<()> {
+        self.encode_rows(enc, k, &[(0, k.s, &self.pen)], &|p| self.vple(enc, p, k), &|li, m| match m {
+            Mixer::Lin(w) => self.vlin(enc, li, w, k),
+            Mixer::Attn(w) => self.vattn(enc, li, w, k),
+        })
+    }
+
+    /// A pass of `k.s` rows with the stages that depend on the rows' sequences and paths given: the PLE, the mixer of
+    /// a layer, the guards (`pens`, as [`Engine::vlm`]).
+    pub(super) fn encode_rows(
+        &self,
+        enc: &Recorder,
+        k: VKey,
+        pens: &[(usize, usize, &penalty::Penalty)],
+        ple: &dyn Fn(&PleW) -> Result<()>,
+        mixer: &dyn Fn(usize, &Mixer) -> Result<()>,
+    ) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let s = k.s;
         for r in 0..s {
@@ -1378,11 +1398,7 @@ impl Engine {
             if let Some(p) = &l.ple {
                 // (the first reader of the n-gram rows, which the pass's caller may still be reading)
                 enc.cut();
-                if k.tree {
-                    self.tple(enc, p, k)?;
-                } else {
-                    self.vple(enc, p, k)?;
-                }
+                ple(p)?;
             }
             self.vhyper(enc, &l.attn_hc, s)?;
             if let Some(j) = self.capture_slot(li) {
@@ -1390,12 +1406,7 @@ impl Engine {
                 let dst = Arg { buf: v.feat.as_ref().unwrap(), offset: j * H * 2 };
                 self.vd(enc, "kDfCapture", &t_capture(), &[Arg::from(&v.mixed), dst], [H, s, 1], [256, 1, 1])?;
             }
-            match &l.mixer {
-                Mixer::Lin(w) if k.tree => self.tlin(enc, li, w, k)?,
-                Mixer::Attn(w) if k.tree => self.tattn(enc, li, w, k)?,
-                Mixer::Lin(w) => self.vlin(enc, li, w, k)?,
-                Mixer::Attn(w) => self.vattn(enc, li, w, k)?,
-            }
+            mixer(li, &l.mixer)?;
             self.vhyper(enc, &l.mlp_hc, s)?;
             // routed experts of GROUPED_MIN+ rows grouped by expert (kVExpAG / kVHad / kVExpBG: one decode per chunk
             // of up to 8 rows that picked an expert, inputs read from device memory, so the occupancy of the pairs
@@ -1407,7 +1418,7 @@ impl Engine {
             self.vmoe(enc, li, &l.moe, k, if dedupe { Some(true) } else { None })?;
         }
         self.vhyper(enc, &self.mixer, s)?;
-        self.vlm(enc, s)
+        self.vlm(enc, pens, s)
     }
 
     /// Verify passes of at least `rows` rows run their routed experts grouped by expert (kVExpAG / kVExpBG: one
@@ -1467,8 +1478,7 @@ impl Engine {
         }
         let block = s > SMAX || s >= self.block_min;
         let grouped = s >= self.grouped_min.max(2);
-        let key =
-            VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % 4, sparse_from, block, grouped, tree: false };
+        let key = VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % 4, sparse_from, block, grouped };
         if !self.vf.as_ref().unwrap().icbs.contains_key(&key) {
             // a block verify pass (3+ rows, `Engine::set_block_min`) runs the merged passes' multi-row kernels
             // (engine/multi.rs: the INT8 linears over up to MMAX rows per weight pass, per row bit-identical to a
@@ -1554,6 +1564,7 @@ impl Engine {
 
     /// Waits for an outstanding commit copy (before the CPU reads or writes state buffers).
     pub fn settle(&self) -> Result<()> {
+        self.forest_commit_states()?;
         let ps: Vec<crate::gpu::Pending> = self.pending_copy.borrow_mut().drain(..).collect();
         for p in ps {
             p.wait()?;
@@ -1674,6 +1685,7 @@ impl Engine {
         if let Some(v) = self.vf.as_mut() {
             v.icbs.clear();
             v.mlists.clear();
+            v.tlists.clear();
         }
     }
 
@@ -1853,6 +1865,7 @@ impl SharedHead {
             s1: self.lm_s1.as_ref().and_then(tr),
             c8: tr(&self.lm8),
             rescore_bits: self.lm8.bits,
+            s1_bits: self.lm_s1.map_or(4, |l| l.bits),
             share: self.lm_share,
             w8: a(self.lm8.w),
             s8: a(self.lm8.s),

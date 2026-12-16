@@ -277,6 +277,8 @@ pub struct HeadOpts {
     pub kv: KvCache,
     /// the lm_head passed to the steps has trellis stages ([`LmHead::s1`] / [`LmHead::c8`]): their kernels are built
     pub lm_c8: bool,
+    /// bits per weight of the trellis stage 1 ([`LmHead::s1_bits`]); 4 without one
+    pub lm_s1_bits: usize,
 }
 
 /// Result of one step.
@@ -478,7 +480,7 @@ impl MtpHead {
             let sp8 = crate::specs::spec;
             ci.push(sp8("kC8Rot").instance(&t_c8rot(H, 1, 0), &[]));
             for r in 1..=C8_ROWS {
-                ci.push(sp8("kC8MvN").instance(&c8_mvn_args(H, v, v, r, 1).0, &[]));
+                ci.push(sp8("kC8MvN").instance(&c8_mvn_args(H, v, v, r, opts.lm_s1_bits).0, &[]));
             }
             for nl in 1..=MAXR {
                 for bits in 4..=8 {
@@ -784,7 +786,7 @@ impl MtpHead {
         };
         for c0 in (0..nl).step_by(C8_ROWS) {
             let r = C8_ROWS.min(nl - c0);
-            let (t, g) = c8_mvn_args(H, v, v, r, 1);
+            let (t, g) = c8_mvn_args(H, v, v, r, lm.s1_bits);
             let args = [s1[0], s1[1], at(&a.c8l, c0 * H * 2), at(&a.logits, c0 * v * 2)];
             self.c8d(enc, "kC8MvN", &t, &args, g)?;
         }

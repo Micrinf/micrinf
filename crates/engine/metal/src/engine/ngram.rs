@@ -4,9 +4,9 @@
 //!
 //! Three row formats ([`Store::locate`]): FP8 E4M3 with one table-wide scale (ngram-fp8/ + ngram-tiers/, 128 bytes per
 //! row); the trellis store (ngram-trellis/: shards, format.json, resident.bin + resident-ids.npy; 100 bytes per row
-//! at 6 bits), used when ngram-trellis/format.json exists; the C8 table (fmt2 spec 8.2 Part C: ngram-c8b/ shards of 132-byte
-//! records in 4 KB blocks, format.json; resident tier ngram-c8b-tiers/), used when ngram-c8b/format.json exists
-//! (first). MICRINF_NGRAM_FORMAT=fp8 forces the FP8
+//! at 6 bits), used when ngram-trellis/format.json exists; the tail-biting table (fmt2 spec 8.2 Part C: ngram-c8b/ shards
+//! in 4 KB blocks, of 132-byte records at 8 bits per value or 68-byte records at 4 bits, as its format.json says;
+//! resident tier ngram-c8b-tiers/), used when ngram-c8b/format.json exists (first). MICRINF_NGRAM_FORMAT=fp8 forces the FP8
 //! table. Rows stay in their stored format in RAM and on disk and are decoded on the CPU when a token looks them up
 //! ([`RowFmt::decode`]).
 use std::{
@@ -60,22 +60,21 @@ pub enum RowFmt {
     /// symbols of k bits, MSB first, zero-padded to a byte; state_t = (symbol_t << (16 - k)) | (state_{t-1} >> k),
     /// value_t = cb[state_t] * scale (float32)
     Trellis { k: u32, cb: Box<[f32; 1 << 16]> },
-    /// C8 record (one 128-value segment, 132 bytes): 32 words (128 bytes, LE), the fp16 row scale (LE), 2 zero bytes;
-    /// state t = the 16-bit
-    /// window at byte t of the cyclic word stream, value_t = CB_C8[state_t] * scale (f32), row = signs * H (values)
-    /// (unnormalized 128-point Hadamard; no table-wide scale)
+    /// tail-biting record (one 128-value segment of k = 8 or 4 bits per value): 4 k words (16 k bytes, LE), the fp16 row
+    /// scale (LE), 2 zero bytes; state t = the 16-bit window at bit k t of the cyclic word stream, value_t =
+    /// CB[state_t] * scale (f32), row = signs * H (values) (unnormalized 128-point Hadamard; no table-wide scale)
     C8(Box<C8Rows>),
 }
 
-/// The constants of [`RowFmt::C8`]: the C8 codebook (3INST, C8 constants) as float32 and the table's signs.
+/// The constants of [`RowFmt::C8`]: bits per value (8 or 4), their codebook (3INST, the C8 or the C5 constants) as
+/// float32 and the table's signs.
 pub struct C8Rows {
+    k: usize,
     cb: Box<[f32; 1 << 16]>,
     signs: [f32; 128],
 }
 
-/// Bytes of the words of a C8 record
-const C8_WORDS: usize = 128;
-/// Bytes of a C8 record (words, fp16 scale, 2 zero bytes)
+/// Bytes of an 8-bit record (words, fp16 scale, 2 zero bytes)
 pub const C8_RECORD: usize = 132;
 /// Format id of the C8 table (ngram-c8b/format.json `format`)
 pub const C8_FORMAT: &str = "fmt2-ngram-c8-block-v1";
@@ -140,9 +139,15 @@ impl RowFmt {
 
     /// C8 rows (fmt2 spec 8.2 Part C) with the table's sign vector (128 values of +-1).
     pub fn c8(signs: &[i8; 128]) -> RowFmt {
-        let codec = crate::c8::Tag::C8.codec();
+        RowFmt::tail(8, signs)
+    }
+
+    /// Tail-biting rows of `k` bits per value: 8 (the C8 constants) or 4 (C5).
+    pub fn tail(k: usize, signs: &[i8; 128]) -> RowFmt {
+        let codec = tail_codec(k);
         let cb: Vec<f32> = (0..1u32 << 16).map(|s| npy::f16_to_f32(codec.value(s))).collect();
         RowFmt::C8(Box::new(C8Rows {
+            k,
             cb: cb.into_boxed_slice().try_into().expect("65536 codebook values"),
             signs: signs.map(|v| v as f32),
         }))
@@ -152,7 +157,7 @@ impl RowFmt {
     pub fn row_bytes(&self, dim: usize) -> usize {
         match self {
             RowFmt::Fp8(_) => dim,
-            RowFmt::C8(_) => C8_RECORD,
+            RowFmt::C8(c) => 16 * c.k + 4,
             RowFmt::Trellis { k, .. } => 4 + ((dim - 1) * *k as usize).div_ceil(8),
         }
     }
@@ -162,7 +167,8 @@ impl RowFmt {
         match self {
             RowFmt::Fp8(_) => "FP8".into(),
             RowFmt::Trellis { k, .. } => format!("trellis {k}-bit"),
-            RowFmt::C8(_) => "C8 trellis".into(),
+            RowFmt::C8(c) if c.k == 8 => "C8 trellis".into(),
+            RowFmt::C8(c) => format!("{}-bit tail-biting trellis", c.k),
         }
     }
 
@@ -196,25 +202,46 @@ impl RowFmt {
                     *o = T::of(cb[(st & 0xFFFF) as usize] * scale);
                 }
             }
-            RowFmt::C8(c) => c.decode(&row[..C8_WORDS], u16::from_le_bytes([row[C8_WORDS], row[C8_WORDS + 1]]), out),
+            RowFmt::C8(c) => {
+                let n = 16 * c.k;
+                c.decode(&row[..n], u16::from_le_bytes([row[n], row[n + 1]]), out)
+            }
         }
     }
 }
 
 impl C8Rows {
-    /// The 128 values of a C8 row from its words (128 bytes) and fp16 scale bits.
+    /// The 128 values of a row from its words (16 k bytes) and fp16 scale bits.
     #[inline]
     pub fn decode<T: Val>(&self, w: &[u8], scale: u16, out: &mut [T]) {
         let scale = npy::f16_to_f32(scale);
         let mut v = [0f32; 128];
-        for (t, x) in v.iter_mut().enumerate() {
-            let st = w[t] as usize | (w[(t + 1) & 127] as usize) << 8;
-            *x = self.cb[st] * scale;
+        if self.k == 8 {
+            for (t, x) in v.iter_mut().enumerate() {
+                let st = w[t] as usize | (w[(t + 1) & 127] as usize) << 8;
+                *x = self.cb[st] * scale;
+            }
+        } else {
+            // two states per byte: at its bits 0 and 4
+            for (b, x) in v.chunks_exact_mut(2).enumerate() {
+                let z = w[b] as usize | (w[(b + 1) & 63] as usize) << 8 | (w[(b + 2) & 63] as usize) << 16;
+                x[0] = self.cb[z & 0xFFFF] * scale;
+                x[1] = self.cb[(z >> 4) & 0xFFFF] * scale;
+            }
         }
         crate::c8::fwht(&mut v);
         for ((o, x), s) in out.iter_mut().zip(v).zip(self.signs) {
             *o = T::of(x * s);
         }
+    }
+}
+
+/// The codec of a tail-biting table of `k` bits per value.
+fn tail_codec(k: usize) -> crate::codec::Codec {
+    match k {
+        8 => crate::c8::Tag::C8.codec(),
+        4 => crate::c8::Tag::S1.codec(),
+        _ => panic!("n-gram rows of {k} bits"),
     }
 }
 
@@ -244,7 +271,7 @@ pub struct Store {
     pub fmt: RowFmt,
     pub dim: usize,
     /// rows per block of `block` bytes in a shard file (row r at data offset + (r / rpb) block + (r % rpb) row
-    /// bytes): C8 31 rows per 4096 bytes, the other formats 1 row per row bytes
+    /// bytes): the tail-biting tables 31 or 60 rows per 4096 bytes, the other formats 1 row per row bytes
     pub rpb: usize,
     pub block: usize,
 }
@@ -298,15 +325,20 @@ impl Store {
             .map(|k| num(j.get(k), k))
             .into_iter()
             .collect::<Result<Vec<u64>>>()?;
-        if geo != [C8_RECORD as u64, 31, 4096, 4096, 1024] {
-            return Err(bad(&format!(
-                "record_bytes / records_per_block / block_bytes / data_offset / rate_bits {geo:?}, this engine reads \
-                 [132, 31, 4096, 4096, 1024]"
-            )));
-        }
+        let (bits, consts) = match geo[..] {
+            [132, 31, 4096, 4096, 1024] => (8, crate::codec::Inst3Consts::C8),
+            [68, 60, 4096, 4096, 512] => (4, crate::codec::Inst3Consts::C5),
+            _ => {
+                return Err(bad(&format!(
+                    "record_bytes / records_per_block / block_bytes / data_offset / rate_bits {geo:?}, this engine \
+                     reads [132, 31, 4096, 4096, 1024] and [68, 60, 4096, 4096, 512]"
+                )))
+            }
+        };
+        let rpb = geo[1];
         let k = crate::store::inst3_consts(j.get("consts").ok_or_else(|| bad("no consts"))?).map_err(|m| bad(&m))?;
-        if k != crate::codec::Inst3Consts::C8 {
-            return Err(bad(&format!("consts {k:?}: this engine reads the C8 constants only")));
+        if k != consts {
+            return Err(bad(&format!("consts {k:?}, expected {consts:?} at {bits} bits per value")));
         }
         // (the JSON reader keeps non-negative integers only: the signs list is read from the text)
         let signs = signs_of(&text).ok_or_else(|| bad("signs: expected a list of 128 values of +-1"))?;
@@ -322,7 +354,7 @@ impl Store {
             if first != next {
                 return Err(bad(&format!("{name}: first_id {first}, expected {next} (shards in id order)")));
             }
-            let want = 4096 + rows.div_ceil(31) * 4096;
+            let want = 4096 + rows.div_ceil(rpb) * 4096;
             let len = std::fs::metadata(dir.join(name)).map_err(|e| bad(&format!("{name}: {e}")))?.len();
             if len != want {
                 return Err(bad(&format!("{name}: {len} bytes, expected {want} for {rows} rows")));
@@ -346,9 +378,9 @@ impl Store {
             dir,
             shards,
             tiers: wd.join("ngram-c8b-tiers"),
-            fmt: RowFmt::c8(&signs),
+            fmt: RowFmt::tail(bits, &signs),
             dim: 128,
-            rpb: 31,
+            rpb: rpb as usize,
             block: 4096,
         })
     }
@@ -434,10 +466,10 @@ fn signs_of(text: &[u8]) -> Option<[i8; 128]> {
     v.try_into().ok()
 }
 
-/// The resident ids and the stored rows to keep of a C8 tier in `tiers` (resident-ids.npy, resident.bin of 132-byte
-/// records, resident-rank.npy) within a budget of `budget` rows: all rows (read by `plan`) when they fit, else the
+/// The resident ids and the stored rows to keep of a tail-biting table's tier in `tiers` (resident-ids.npy, resident.bin
+/// of `rb`-byte records, resident-rank.npy) within a budget of `budget` rows: all rows (read by `plan`) when they fit, else the
 /// best-ranked `budget` (idx = sort(rank[:budget])), gathered now from resident.bin in sequential chunks.
-fn c8_resident(tiers: &Path, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>, Vec<u8>)> {
+fn c8_resident(tiers: &Path, rb: usize, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>, Vec<u8>)> {
     let (ip, bp, rp) = (tiers.join("resident-ids.npy"), tiers.join("resident.bin"), tiers.join("resident-rank.npy"));
     if !ip.exists() {
         eprintln!("warning: {} missing: every n-gram row is read from the SSD", ip.display());
@@ -446,8 +478,8 @@ fn c8_resident(tiers: &Path, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>
     let (_, ids) = npy::read::<i32>(&ip, "'<i4'")?;
     let n = ids.len();
     let len = std::fs::metadata(&bp).map_err(|e| Error(format!("{}: {e}", bp.display())))?.len() as usize;
-    if len != n * C8_RECORD {
-        return Err(Error(format!("{}: {len} bytes, expected {n} records of {C8_RECORD}", bp.display())));
+    if len != n * rb {
+        return Err(Error(format!("{}: {len} bytes, expected {n} records of {rb}", bp.display())));
     }
     if budget >= n {
         let f = plan.open(&bp)?;
@@ -467,22 +499,22 @@ fn c8_resident(tiers: &Path, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>
     }
     let t = std::time::Instant::now();
     let f = open_nocache(&bp)?;
-    let mut res = vec![0u8; budget * C8_RECORD];
+    let mut res = vec![0u8; budget * rb];
     const CHUNK: usize = 1 << 19; // records per read (66 MB)
-    let mut buf = vec![0u8; CHUNK * C8_RECORD];
+    let mut buf = vec![0u8; CHUNK * rb];
     let (mut k, mut c0) = (0usize, 0usize);
     while k < budget {
         c0 = c0.max(idx[k] / CHUNK * CHUNK);
         let m = CHUNK.min(n - c0);
-        f.read_exact_at(&mut buf[..m * C8_RECORD], (c0 * C8_RECORD) as u64)?;
+        f.read_exact_at(&mut buf[..m * rb], (c0 * rb) as u64)?;
         while k < budget && idx[k] < c0 + m {
-            let o = (idx[k] - c0) * C8_RECORD;
-            res[k * C8_RECORD..(k + 1) * C8_RECORD].copy_from_slice(&buf[o..o + C8_RECORD]);
+            let o = (idx[k] - c0) * rb;
+            res[k * rb..(k + 1) * rb].copy_from_slice(&buf[o..o + rb]);
             k += 1;
         }
         c0 += m;
     }
-    eprintln!("n-gram C8 tier: {budget} of {n} rows in {:.2} s", t.elapsed().as_secs_f64());
+    eprintln!("n-gram tier: {budget} of {n} rows in {:.2} s", t.elapsed().as_secs_f64());
     Ok((idx.iter().map(|&i| ids[i]).collect(), res))
 }
 
@@ -640,7 +672,7 @@ impl NGram {
         let ids_path = tiers.join("resident-ids.npy");
         let (res_ids, res) = if c8 {
             let budget = std::env::var("MICRINF_NGRAM_RESIDENT_ROWS").ok().and_then(|v| v.parse().ok());
-            c8_resident(tiers, budget.unwrap_or(C8_RESIDENT_ROWS), plan)?
+            c8_resident(tiers, rb, budget.unwrap_or(C8_RESIDENT_ROWS), plan)?
         } else if ids_path.exists() {
             let (_, ids) = npy::read::<i32>(&ids_path, "'<i4'")?;
             let f = plan.open(&tiers.join("resident.bin"))?;
@@ -1260,10 +1292,14 @@ ngram_heads 37 41 43 47\n";
         (hit, miss)
     }
 
-    /// A C8 table (fmt2 spec 8.2 Part C: ngram-c8b/ block shards of `rows` random records, format.json; with `res`
+    /// A table of `k` bits per value (fmt2 spec 8.2 Part C: ngram-c8b/ block shards of `rows` random records, format.json; with `res`
     /// the resident tier: resident.bin, resident-ids.npy, resident-rank.npy = the reverse order) in `d`; returns the
-    /// records (132 bytes each) and the signs.
-    fn write_c8(d: &Path, rows: &[usize], res: &[i32], seed: u64) -> (Vec<Vec<u8>>, [i8; 128]) {
+    /// records (132 or 68 bytes each) and the signs.
+    fn write_c8(d: &Path, k: usize, rows: &[usize], res: &[i32], seed: u64) -> (Vec<Vec<u8>>, [i8; 128]) {
+        let (rb, rpb, consts) = match k {
+            8 => (132, 31, "293839371, 3955853116, 2684329983, 545596238"),
+            _ => (68, 60, "936265119, 888060807, 2415894527, 820322888"),
+        };
         let (cd, td) = (d.join("ngram-c8b"), d.join("ngram-c8b-tiers"));
         std::fs::create_dir_all(&cd).unwrap();
         std::fs::create_dir_all(&td).unwrap();
@@ -1271,7 +1307,7 @@ ngram_heads 37 41 43 47\n";
         let n: usize = rows.iter().sum();
         let recs: Vec<Vec<u8>> = (0..n)
             .map(|_| {
-                let mut r: Vec<u8> = (0..128).map(|_| rng.next() as u8).collect();
+                let mut r: Vec<u8> = (0..16 * k).map(|_| rng.next() as u8).collect();
                 r.extend(npy::f32_to_f16(1e-3 + (rng.next() % 1000) as f32 * 1e-5).to_le_bytes());
                 r.extend([0, 0]);
                 r
@@ -1282,12 +1318,12 @@ ngram_heads 37 41 43 47\n";
         for (i, &r) in rows.iter().enumerate() {
             let name = format!("ngram-c8b-{i:03}.bin");
             let mut f = vec![b' '; 4096];
-            for (k, rec) in recs[r0..r0 + r].iter().enumerate() {
-                if k % 31 == 0 {
-                    f.resize(4096 + (k / 31 + 1) * 4096, 0);
+            for (i, rec) in recs[r0..r0 + r].iter().enumerate() {
+                if i % rpb == 0 {
+                    f.resize(4096 + (i / rpb + 1) * 4096, 0);
                 }
-                let o = 4096 + (k / 31) * 4096 + (k % 31) * 132;
-                f[o..o + 132].copy_from_slice(rec);
+                let o = 4096 + (i / rpb) * 4096 + (i % rpb) * rb;
+                f[o..o + rb].copy_from_slice(rec);
             }
             std::fs::write(cd.join(&name), f).unwrap();
             sh.push(format!("{{\"file\": \"{name}\", \"first_id\": {r0}, \"rows\": {r}}}"));
@@ -1295,10 +1331,11 @@ ngram_heads 37 41 43 47\n";
         }
         let sg: Vec<String> = signs.iter().map(|v| v.to_string()).collect();
         let fj = format!(
-            "{{\"rows_total\": {n}, \"cols\": 128, \"rate_bits\": 1024, \"tail_biting\": true, \"consts\": \
-             [293839371, 3955853116, 2684329983, 545596238], \"signs\": [{}], \"record_bytes\": 132, \
-             \"format\": \"fmt2-ngram-c8-block-v1\", \"records_per_block\": 31, \"block_bytes\": 4096, \
+            "{{\"rows_total\": {n}, \"cols\": 128, \"rate_bits\": {}, \"tail_biting\": true, \"consts\": \
+             [{consts}], \"signs\": [{}], \"record_bytes\": {rb}, \
+             \"format\": \"fmt2-ngram-c8-block-v1\", \"records_per_block\": {rpb}, \"block_bytes\": 4096, \
              \"data_offset\": 4096, \"shards\": [{}]}}",
+            128 * k,
             sg.join(", "),
             sh.join(", ")
         );
@@ -1319,10 +1356,11 @@ ngram_heads 37 41 43 47\n";
 
     /// The spec's lookup of a C8 record: states (codec), values * scale, unnormalized Hadamard (f64 matrix), signs.
     fn c8_row_ref(rec: &[u8], signs: &[i8; 128]) -> Vec<f64> {
-        let codec = crate::c8::Tag::C8.codec();
-        let words: Vec<u32> = rec[..128].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let n = rec.len() - 4;
+        let codec = tail_codec(n / 16);
+        let words: Vec<u32> = rec[..n].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let v: Vec<f64> = codec.states(&words).iter().map(|&s| npy::f16_to_f32(codec.value(s)) as f64).collect();
-        let sc = npy::f16_to_f32(u16::from_le_bytes([rec[128], rec[129]])) as f64;
+        let sc = npy::f16_to_f32(u16::from_le_bytes([rec[n], rec[n + 1]])) as f64;
         (0..128usize)
             .map(|i| {
                 let h: f64 = (0..128usize).map(|j| if (i & j).count_ones() % 2 == 0 { v[j] } else { -v[j] }).sum();
@@ -1333,11 +1371,17 @@ ngram_heads 37 41 43 47\n";
 
     #[test]
     fn c8_decode_matches_the_spec() {
-        let d = tmp("c8dec");
-        let (recs, signs) = write_c8(&d, &[40], &[], 3);
-        let fmt = RowFmt::c8(&signs);
-        assert_eq!(fmt.row_bytes(128), 132);
-        let codec = crate::c8::Tag::C8.codec();
+        for (k, rb) in [(8, 132), (4, 68)] {
+            decode_matches_the_spec(k, rb);
+        }
+    }
+
+    fn decode_matches_the_spec(k: usize, rb: usize) {
+        let d = tmp(&format!("c8dec{k}"));
+        let (recs, signs) = write_c8(&d, k, &[70], &[], 3);
+        let fmt = RowFmt::tail(k, &signs);
+        assert_eq!(fmt.row_bytes(128), rb);
+        let codec = tail_codec(k);
         for (r, rec) in recs.iter().enumerate() {
             let mut out = vec![0f32; 128];
             fmt.decode(rec, &mut out);
@@ -1346,10 +1390,15 @@ ngram_heads 37 41 43 47\n";
             let e2: f64 = out.iter().zip(&want).map(|(&a, b)| (a as f64 - b).powi(2)).sum();
             assert!(e2 <= 1e-12 * n2, "row {r}: rel err {}", (e2 / n2).sqrt());
             // fp16 lookups: bit-identical with the embedding row path of the dense C8 tensors
-            let ws: Vec<u32> = rec[..128].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let ws: Vec<u32> = rec[..rb - 4].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let vals: Vec<u16> = codec.states(&ws).iter().map(|&s| codec.value(s)).collect();
             let mut e = vec![0u16; 128];
-            crate::c8::embed_row(&vals, npy::f16_to_f32(u16::from_le_bytes([rec[128], rec[129]])), &signs, &mut e);
+            crate::c8::embed_row(
+                &vals,
+                npy::f16_to_f32(u16::from_le_bytes([rec[rb - 4], rec[rb - 3]])),
+                &signs,
+                &mut e,
+            );
             let mut h = vec![0u16; 128];
             fmt.decode(rec, &mut h);
             assert_eq!(h, e, "row {r}");
@@ -1358,18 +1407,23 @@ ngram_heads 37 41 43 47\n";
 
     #[test]
     fn c8_store_lookups() {
-        let d = tmp("c8store");
+        store_lookups(8, 132, "C8 trellis");
+        store_lookups(4, 68, "4-bit tail-biting trellis");
+    }
+
+    fn store_lookups(bits: usize, rb: usize, name: &str) {
+        let d = tmp(&format!("c8store{bits}"));
         let res: Vec<i32> = (0..300).filter(|r| r % 3 == 1 || r % 7 == 0).collect();
-        let (recs, signs) = write_c8(&d, &[130, 170], &res, 9);
-        let fmt = RowFmt::c8(&signs);
+        let (recs, signs) = write_c8(&d, bits, &[130, 170], &res, 9);
+        let fmt = RowFmt::tail(bits, &signs);
         let want = |r: i64| {
             let mut o = vec![0f32; 128];
             fmt.decode(&recs[r as usize], &mut o);
             o
         };
         let ng = open(&d);
-        assert_eq!((ng.row_bytes(), ng.width(), ng.format()), (132, 512, "C8 trellis".to_string()));
-        assert_eq!(ng.res.len(), res.len() * 132);
+        assert_eq!((ng.row_bytes(), ng.width(), ng.format()), (rb, 512, name.to_string()));
+        assert_eq!(ng.res.len(), res.len() * rb);
         let mut rng = Rng(5);
         let toks = tokens(&mut rng, 700);
         let (hit, miss) = check_lookups(&mut open(&d), &toks, want);
@@ -1377,7 +1431,7 @@ ngram_heads 37 41 43 47\n";
         // a smaller budget: the best-ranked rows (rank = reverse order: the last `k` resident ids)
         let k = 40;
         let mut plan = Plan::new();
-        let (ids, rows) = c8_resident(&d.join("ngram-c8b-tiers"), k, &mut plan).unwrap();
+        let (ids, rows) = c8_resident(&d.join("ngram-c8b-tiers"), rb, k, &mut plan).unwrap();
         assert_eq!(ids, res[res.len() - k..]);
         assert_eq!(rows, ids.iter().map(|&r| recs[r as usize].clone()).collect::<Vec<_>>().concat());
         // without the tier: every row from the shards, same values
@@ -1434,7 +1488,7 @@ ngram_heads 37 41 43 47\n";
     fn read_ahead_inputs() {
         use super::super::{reads::*, verify::EmbTable, H};
         let d = tmp("ahead");
-        write_c8(&d, &[70, 98], &[3, 50, 120], 12);
+        write_c8(&d, 8, &[70, 98], &[3, 50, 120], 12);
         let mut emb = format!(
             r#"{{"model.embed_tokens.weight":{{"dtype":"F16","shape":[1000,{H}],"data_offsets":[0,{}]}}}}"#,
             2000 * H

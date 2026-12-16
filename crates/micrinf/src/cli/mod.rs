@@ -67,7 +67,7 @@ pub enum Cmd {
     },
     #[cfg_attr(
         target_os = "macos",
-        doc = " Download a Mac model (resumable): 2.5-bit (~38 GB), 3.8-bit (default, ~45 GB) or 5.2-bit (~50 GB)"
+        doc = " Download a Mac model (resumable): 1.9-bit (~24 GB), 2.5-bit (~38 GB), 3.8-bit (default, ~45 GB) or 5.2-bit (~50 GB)"
     )]
     #[cfg_attr(
         not(target_os = "macos"),

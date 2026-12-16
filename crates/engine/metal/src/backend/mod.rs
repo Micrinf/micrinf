@@ -40,6 +40,7 @@ use crate::engine::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHe
 use crate::gpu::{Error, Gpu, Result};
 use crate::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
 
+mod forest;
 mod long;
 mod merged;
 mod pick;
@@ -48,6 +49,7 @@ mod task;
 mod units;
 mod worker;
 
+use forest::*;
 use long::*;
 use merged::*;
 use pick::*;
@@ -556,6 +558,7 @@ impl Mtp {
             vocab_a: e.vocab_a,
             kv: e.kv,
             lm_c8: e.has_trellis_lm(),
+            lm_s1_bits: e.lm_s1_bits(),
         };
         let head = match e.take_mtp_weights() {
             Some(w) => MtpHead::with_weights(&gpu, w, None, hopts, e.cfg.rope_theta)?,
@@ -597,7 +600,8 @@ struct Dfl {
     /// children per node
     tree_s: usize,
     kids_s: usize,
-    tree_cost: crate::dflash::tree::TreeCost,
+    /// measured costs of the tree passes, by the number of generations in them (1, 2, ..)
+    tree_cost: Vec<crate::dflash::tree::TreeCost>,
 }
 
 impl Dfl {
@@ -632,7 +636,7 @@ impl Dfl {
         let mut model = DraftModel::load(&gpu, &o.dir, e.seqs(), 256, Some(e.vocab_a))?;
         if e.has_trellis_lm() {
             // the draft's candidates read the target's trellis lm_head (no 4-bit / INT8 copy exists)
-            model.set_trellis_lm(&gpu)?;
+            model.set_trellis_lm(&gpu, e.lm_s1_bits())?;
         }
         let max = cfg.block - 1;
         let k = o.drafts.min(max);
@@ -652,7 +656,7 @@ impl Dfl {
             tree: if tree >= 2 { tree } else { 0 },
             tree_s,
             kids_s,
-            tree_cost: crate::dflash::tree::TreeCost::from_env(),
+            tree_cost: vec![crate::dflash::tree::TreeCost::from_env(); e.seqs().max(1)],
             gpu,
             model,
         };

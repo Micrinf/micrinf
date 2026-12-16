@@ -128,6 +128,19 @@ template <uint NW, uint S> inline const device uint* c8_row4(const device uint* 
   return W + (size_t(row >> 2) * NW * 4 + (row & 3)) * S;
 }
 
+// kC8Deq's values of one row (word 0 of segment 0 at R, S segments of the row, V values per thread): state of value i of
+// the thread's run -> codebook value * scale.
+template <typename C, uint S, uint V>
+inline void c8_deq_vals(const device uint* R, float scl, uint tid, thread float* v) {
+  constexpr uint NW = C::NW;
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < V; ++j) {
+    const uint i = tid * V + j, g = i / 128, p = trellis_off<C>(i % 128), wi = p >> 5;
+    const uint w0 = R[g + (wi % NW) * 4 * S], w1 = R[g + ((wi + 1) % NW) * 4 * S];
+    const uint st = uint(((ulong(w1) << 32) | ulong(w0)) >> (p & 31)) & 0xFFFFu;
+    v[j] = float(trellis_pair<C>(st, st).x) * scl;
+  }
+}
 // ===== kC8Dot
 // One 128-value segment of codec C (word stride WS) against NR input vectors x' (fp16), walked as seg_dot (groups of
 // whole words, compile-time window offsets) with one decode for all vectors. FA 0: per block of 8 values an fp16 fma
@@ -242,6 +255,32 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   for (uint o = L / 2; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, ushort(o));
   return acc;
 }
+// A fused pair (rows N0 .. a second tensor placed right after the first, rows4: its words start N0 S NW words on) whose
+// tensors may have different rates: CK = the first tensor's bits per weight, the second's shifted left by 4 (0: the
+// same rate). The rows of a threadgroup (simdgroup, 16-row tile) lie in one tensor (N0 is a multiple of its row
+// count), so every lane of a simdgroup takes the same branch; one rate is the code of a single tensor (CK < 16).
+// c8_pair_row_dot: c8_row_dot of row `row` of the pair.
+template <uint CK, uint N0, uint K, uint FA>
+inline float c8_pair_row_dot(const device uint* W, uint row, bool live, const threadgroup half2* xs, uint lane) {
+  constexpr uint B1 = CK & 15u, B2 = CK >> 4, S = K / 128;
+  if (B2 == 0 || row < N0) return c8_row_dot<DenseCodec<B1>, K, FA>(W, row, live, xs, lane);
+  return c8_row_dot<DenseCodec<B2>, K, FA>(W + size_t(N0) * S * DenseCodec<B1>::NW, row - N0, live, xs, lane);
+}
+// The row sums of kC8MvN of one row (word 0 of its segment 0 at W, S segments, lane group gl of L; xr = the row's
+// tensor's x' rows, vector m NT K halves further on): the segments gl + q L added in q order into acc[R].
+template <typename C, uint S, uint L, uint R, uint FA, uint NT, uint K>
+inline void c8_mvn_row(const device uint* W, uint gl, const device half* xr, thread float* acc) {
+  constexpr uint SPL = S / L;
+  _Pragma("clang loop unroll(full)")
+  for (uint q = 0; q < SPL; ++q) {
+    const uint g = gl + q * L;
+    const device half2* x0 = (const device half2*)xr + g * 64;
+    float a[R];
+    c8_segn<C, 4 * S, R, FA>(W + g, c8_xs_dev{x0, NT * K / 2}, a);
+    _Pragma("clang loop unroll(full)")
+    for (uint m = 0; m < R; ++m) acc[m] += a[m];
+  }
+}
 // ===== kC8Mv
   // y[N] = W x (decode, one input row; rows N0 .. N - 1 are a second tensor with its own signs, concatenated: qkv + z,
   // shared gate + up). XF 0: x plain; 1: x = silu(gu[0:K]) * gu[K:2K] (shared expert down). Each threadgroup rotates
@@ -260,7 +299,7 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   for (uint pass = 0; pass < RP; ++pass) {
     const uint row = row0 + (pass * 8 + sg) * RPS + lane / L;
     const bool live = row < N;
-    float acc = c8_row_dot<DenseCodec<CK>, K, FA>(w, row, live, xs, lane);
+    float acc = c8_pair_row_dot<CK, N0, K, FA>(w, row, live, xs, lane);
     if (live && lane % L == 0) y[row] = half(acc * sc[row]);
   }
 // ===== kC8MvInject
@@ -379,9 +418,11 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   // y[R][N] = W x'_r for the R rows of x' (xr [R][NT][K]: rows N0 .. N - 1 read tensor 1's x'), one weight decode for
   // all rows per segment pass; per row bit-identical with kC8Mv (any R: the same arithmetic per row). Grid /
   // threadgroup as kC8Mv.
-  // CK 0: the C8 codec; 1: the lm_head stage-1 codec (S1C, 4 bits, C5 constants)
-  using CC = DenseCodec<CK>;
-  constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L, RPS = 32 / L, RT = 8 * RP * RPS, NT = N0 < N ? 2 : 1;
+  // CK 0: the C8 codec; 1: the lm_head stage-1 codec (S1C, 4 bits, C5 constants); else the bits per weight, a fused pair
+  // of two rates: the second's shifted left by 4 (c8_pair_row_dot)
+  using CC = DenseCodec<CK & 15u>;
+  constexpr uint B2 = CK >> 4;
+  constexpr uint S = K / 128, L = S < 32 ? S : 32, RPS = 32 / L, RT = 8 * RP * RPS, NT = N0 < N ? 2 : 1;
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   const uint row0 = threadgroup_position_in_grid.x * RT;
   const uint part = row0 >= N0 ? 1 : 0;
@@ -393,15 +434,11 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
     _Pragma("clang loop unroll(full)")
     for (uint m = 0; m < R; ++m) acc[m] = 0.0f;
     if (live) {
-      const device uint* W = c8_row4<CC::NW, S>(w, row);
-      _Pragma("clang loop unroll(full)")
-      for (uint q = 0; q < SPL; ++q) {
-        const uint g = gl + q * L;
-        const device half2* x0 = (const device half2*)(xr + part * K) + g * 64;
-        float a[R];
-        c8_segn<CC, 4 * S, R, FA>(W + g, c8_xs_dev{x0, NT * K / 2}, a);
-        _Pragma("clang loop unroll(full)")
-        for (uint m = 0; m < R; ++m) acc[m] += a[m];
+      if (B2 == 0 || part == 0) {
+        c8_mvn_row<CC, S, L, R, FA, NT, K>(c8_row4<CC::NW, S>(w, row), gl, xr + part * K, acc);
+      } else {
+        using C2 = DenseCodec<B2>;
+        c8_mvn_row<C2, S, L, R, FA, NT, K>(c8_row4<C2::NW, S>(w + size_t(N0) * S * CC::NW, row - N0), gl, xr + part * K, acc);
       }
     }
     _Pragma("clang loop unroll(full)")
@@ -438,19 +475,20 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   // W[N][K] fp16 = (CB[state] * scale) H diag(signs) of a rows4 C8 tensor (rows N0 .. N - 1: a second tensor with the
   // signs K further on): row r = signs * H (value * scale), f32 then one fp16 rounding (bit-identical with c8.rs
   // `embed_row`). One threadgroup of 256 per row: grid (N * 256, 1, 1), threadgroup (256, 1, 1).
-  constexpr uint S = K / 128, V = K / 256, NW = DenseCodec<CK>::NW;
+  // (CK: the bits per weight; a fused pair of two rates: the second's shifted left by 4, see c8_pair_row_dot)
+  using CC = DenseCodec<CK & 15u>;
+  constexpr uint B2 = CK >> 4;
+  constexpr uint S = K / 128, V = K / 256;
   threadgroup float tmp[K < 2048 ? K : 2048];
   const uint tid = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.x;
   const device char* sgn = (const device char*)sg_ + (row >= N0 ? K : 0);
-  const device uint* R = c8_row4<NW, S>(w, row);
   const float scl = sc[row];
   float v[V];
-  _Pragma("clang loop unroll(full)")
-  for (uint j = 0; j < V; ++j) {
-    const uint i = tid * V + j, g = i / 128, p = trellis_off<DenseCodec<CK>>(i % 128), wi = p >> 5;
-    const uint w0 = R[g + (wi % NW) * 4 * S], w1 = R[g + ((wi + 1) % NW) * 4 * S];
-    const uint st = uint(((ulong(w1) << 32) | ulong(w0)) >> (p & 31)) & 0xFFFFu;
-    v[j] = float(trellis_pair<DenseCodec<CK>>(st, st).x) * scl;
+  if (B2 == 0 || row < N0) {
+    c8_deq_vals<CC, S, V>(c8_row4<CC::NW, S>(w, row), scl, tid, v);
+  } else {
+    using C2 = DenseCodec<B2>;
+    c8_deq_vals<C2, S, V>(c8_row4<C2::NW, S>(w + size_t(N0) * S * CC::NW, row - N0), scl, tid, v);
   }
   c8_fwht<K, 256>(v, tmp, tid);
   _Pragma("clang loop unroll(full)")
@@ -732,8 +770,10 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   // NSG among its own lane groups; the steps d = NSG / 2 .. 1 over the NSG partials in threadgroup memory (lane gl = 0's
   // result). Output rows past N (N % 16 != 0) read row N - 1 and are not stored.
   // Grid (32 NSG, ceil(N / 16), ceil(R / 16)), threadgroup (32 NSG, 1, 1); N0 % 16 == 0.
-  using CC = DenseCodec<CK>;
-  constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L, NSG = L < 8 ? L : 8, KPS = L / NSG;
+  // (CK: the bits per weight; a fused pair of two rates: the second's shifted left by 4, see c8_pair_row_dot)
+  using CC = DenseCodec<CK & 15u>;
+  constexpr uint B2 = CK >> 4;
+  constexpr uint S = K / 128, L = S < 32 ? S : 32, NSG = L < 8 ? L : 8, KPS = L / NSG;
   constexpr uint NT = N0 < N ? 2 : 1;
   threadgroup float part[NSG * 256];
   const uint lane = thread_index_in_simdgroup, s = simdgroup_index_in_threadgroup;
@@ -743,22 +783,18 @@ inline float c8_row_dot(const device uint* W, uint row, bool live, const threadg
   const uint pt = n0 >= N0 ? 1 : 0;
   const device half* x0 = xr + size_t(m0 + min(fm, nm - 1)) * NT * K + pt * K + 32 * j;
   const device half* x1 = xr + size_t(m0 + min(fm + 8, nm - 1)) * NT * K + pt * K + 32 * j;
-  const device uint* wa = c8_row4<CC::NW, S>(w, min(n0 + fm, uint(N) - 1));
-  const device uint* wb = c8_row4<CC::NW, S>(w, min(n0 + fm + 8, uint(N) - 1));
   float v[KPS][8];
-  _Pragma("clang loop unroll(full)")
-  for (uint k = 0; k < KPS; ++k) {
-    const uint gl = s + k * NSG;
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 8; ++i) v[k][i] = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (uint q = 0; q < SPL; ++q) {
-      const uint g = gl + q * L;
-      float d[8];
-      xcan_segr<CC, 4 * S>(wa + g, wb + g, j, x0 + 128 * g, x1 + 128 * g, d);
-      _Pragma("clang loop unroll(full)")
-      for (uint i = 0; i < 8; ++i) v[k][i] += d[i];
-    }
+  if (B2 == 0 || pt == 0) {
+    const device uint* wa = c8_row4<CC::NW, S>(w, min(n0 + fm, uint(N) - 1));
+    const device uint* wb = c8_row4<CC::NW, S>(w, min(n0 + fm + 8, uint(N) - 1));
+    xcan_row_sums<CC, S, L, NSG, KPS>(wa, wb, j, s, x0, x1, &v[0][0]);
+  } else {
+    // the second tensor of a pair of two rates: its rows start N0 S NW words on
+    using C2 = DenseCodec<B2>;
+    const device uint* w2 = w + size_t(N0) * S * CC::NW;
+    const device uint* wa = c8_row4<C2::NW, S>(w2, min(n0 + fm, uint(N) - 1) - N0);
+    const device uint* wb = c8_row4<C2::NW, S>(w2, min(n0 + fm + 8, uint(N) - 1) - N0);
+    xcan_row_sums<C2, S, L, NSG, KPS>(wa, wb, j, s, x0, x1, &v[0][0]);
   }
   _Pragma("clang loop unroll(full)")
   for (uint dd = KPS / 2; dd > 0; dd >>= 1) {

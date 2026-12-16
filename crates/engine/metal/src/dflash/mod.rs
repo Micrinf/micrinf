@@ -76,7 +76,7 @@ pub mod tree;
 pub use adapt::DraftLen;
 pub use checkpoint::Checkpoint;
 pub use config::DraftConfig;
-pub use draft::{DraftModel, FeatRows, Lattice, FEAT};
+pub use draft::{Ask, DraftModel, FeatRows, Lattice, FEAT};
 pub use select::{Candidates, Codebooks};
 
 use crate::gpu::{Error, Gpu, Result};
@@ -121,11 +121,9 @@ impl<'a> DFlashDrafter<'a> {
     ) -> Self {
         DFlashDrafter { gpu, model, slot, lm, emb, vmap, drafts }
     }
-}
 
-impl<B: SpecBase + ?Sized> Drafter<B> for DFlashDrafter<'_> {
-    fn update(&mut self, base: &B, next: &[u32], draft: bool) -> Result<Option<u32>> {
-        let f = base.features().ok_or_else(|| Error("DFlash2: the base captured no target features".into()))?;
+    /// [`Drafter::update`] over the committed rows' features `f`.
+    pub fn follow(&mut self, f: crate::mtp::Features, next: &[u32], draft: bool) -> Result<Option<u32>> {
         let rows = next.len();
         if rows == 0 || rows > f.rows {
             return Err(Error(format!("DFlash2 update over {rows} rows, the base captured {}", f.rows)));
@@ -141,6 +139,13 @@ impl<B: SpecBase + ?Sized> Drafter<B> for DFlashDrafter<'_> {
         let (m, g) = (&mut *self.model, self.gpu);
         let block = m.append_propose(g, self.slot, fr, f.pos0, anchor, pos, k, self.emb, &self.lm, self.vmap)?;
         Ok(block.first().copied())
+    }
+}
+
+impl<B: SpecBase + ?Sized> Drafter<B> for DFlashDrafter<'_> {
+    fn update(&mut self, base: &B, next: &[u32], draft: bool) -> Result<Option<u32>> {
+        let f = base.features().ok_or_else(|| Error("DFlash2: the base captured no target features".into()))?;
+        self.follow(f, next, draft)
     }
 
     fn drafts(&mut self, first: u32, k: usize) -> Result<Vec<u32>> {

@@ -47,7 +47,8 @@ inline uint trellis_state(const device uint* row, uint S, uint s, uint t) {
 // (trellis_wrap); value = codebook CB (0: mul1, 1: 3INST with the store's constants MULT, ADD, MASK, XOR for the
 // part's rate, compile-time like the layout: the decode's instruction sequence is the same for every constant set).
 // Segment walk of seg_dot: groups of GB blocks of 8 values
-// (WPG whole words, every window offset inside a group constant). Blocks of 16 states of kGroupedNax2: BB bits each, at
+// (WPG whole words, every window offset inside a group constant; at 1.25 bits (NB 160) the group is the whole segment,
+// 5 words). Blocks of 16 states of kGroupedNax2: BB bits each, at
 // most BSH bits into their first word, NWB words hold every window of a block.
 template <uint NB_, uint NW_, uint CB_, uint MULT_, uint ADD_, uint MASK_, uint XOR_> struct TrellisCodec {
   enum : uint {
@@ -58,10 +59,10 @@ template <uint NB_, uint NW_, uint CB_, uint MULT_, uint ADD_, uint MASK_, uint 
     ADD = ADD_,
     MASK = MASK_,
     XOR = XOR_,
-    GB = NB_ % 512 == 0 ? 1 : NB_ % 256 == 0 ? 2 : NB_ % 128 == 0 ? 4 : 8,
+    GB = NB_ % 512 == 0 ? 1 : NB_ % 256 == 0 ? 2 : NB_ % 128 == 0 ? 4 : NB_ % 64 == 0 ? 8 : 16,
     WPG = GB * NB_ / 512,
     BB = NB_ / 8,
-    BSH = BB % 32 == 0 ? 0 : BB % 16 == 0 ? 16 : 24,
+    BSH = BB % 32 == 0 ? 0 : BB % 16 == 0 ? 16 : BB % 8 == 0 ? 24 : 28,
     NWB = (BSH + BB - NB_ / 128 + 16 + 31) / 32,
   };
 };
@@ -1445,5 +1446,26 @@ template <uint S> inline void xcan_butterfly(thread float* v) {
     for (uint q = 0; q < S; ++q) nv[q] = v[q] + v[q ^ d];
     _Pragma("clang loop unroll(full)")
     for (uint q = 0; q < S; ++q) v[q] = nv[q];
+  }
+}
+// kC8Can's segment sums of one 16-row tile of a tensor of codec C (S segments per row, L lane groups, KPS = L / NSG groups
+// per simdgroup `sg`): v[k * 8 + i] = the segments gl + q L (gl = sg + k NSG) added in q order from 0, rows wa / wb the
+// words of the tile's rows fm and fm + 8, x0 / x1 their input rows (as xcan_segr).
+template <typename C, uint S, uint L, uint NSG, uint KPS, typename P>
+inline void xcan_row_sums(P wa, P wb, uint j, uint sg, const device half* x0, const device half* x1, thread float* v) {
+  constexpr uint SPL = S / L;
+  _Pragma("clang loop unroll(full)")
+  for (uint k = 0; k < KPS; ++k) {
+    const uint gl = sg + k * NSG;
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) v[k * 8 + i] = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 0; q < SPL; ++q) {
+      const uint g = gl + q * L;
+      float d[8];
+      xcan_segr<C, 4 * S>(wa + g, wb + g, j, x0 + 128 * g, x1 + 128 * g, d);
+      _Pragma("clang loop unroll(full)")
+      for (uint i = 0; i < 8; ++i) v[k * 8 + i] += d[i];
+    }
   }
 }

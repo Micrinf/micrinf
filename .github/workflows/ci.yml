@@ -5,8 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+# a new commit of a pull request ends the run of the one before (the runs of main all finish: they fill the cache)
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # nothing reads the debug information here
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
   # GitHub's macOS runners have no Apple M5 GPU: the kernel tests skip themselves
   MICRINF_GPU_TESTS: "0"
 

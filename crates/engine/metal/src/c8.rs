@@ -1,5 +1,6 @@
 //! Trellis dense tensors. Version 2 uses C8 projections and a C5 first-stage head. Version 3 selects the
-//! codec per tensor (C5 at 4, 5 or 6 bits and C8 at 7 or 8 bits). The embedding words may be stored in
+//! codec per tensor (C5 at 3, 4, 5 or 6 bits and C8 at 7 or 8 bits; the stage-1 head `s1` at 3 or 4 bits). The
+//! embedding words may be stored in
 //! a separate row-addressable file. Scales and signs remain in the dense file.
 //!
 //! Keys of a tensor `<base>` with tag `<tag>` (`c5` or `c8`: the tensor itself; `s1`: the lm_head stage-1 copy):
@@ -19,7 +20,7 @@
 //! tensor); an embedding row t is e = signs * H (CB[states of row t] * scale_t).
 use std::collections::BTreeMap;
 
-use crate::codec::{Codebook, Codec, Inst3Consts};
+use crate::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
 use crate::gpu::{Error, Result};
 use crate::npy::{f16_to_f32, f32_to_f16};
 use crate::safetensors::{parse_json, Json, SafeTensors};
@@ -43,7 +44,7 @@ pub enum Tag {
     C8,
     /// Mixed-rate v3 projections and rescoring rows.
     C5,
-    /// the lm_head stage-1 copy (C5 constants, 512 bits per segment, rows4)
+    /// the lm_head stage-1 copy (C5 constants, 512 bits per segment, or 384 in the version 3 table; rows4)
     S1,
 }
 
@@ -192,8 +193,11 @@ impl C8Table {
                 Some(Json::Num(n)) => *n as usize,
                 _ => 0,
             };
+            // the version 3 pairs of (tag, bits per segment): c5 at 384 .. 768, c8 at 896 (and 1024), s1 at 384 and 512
             let codec = match (tag, rate) {
-                (Tag::C5, 512 | 640 | 768) | (Tag::C8, 896) if mixed => Codec::tail(rate / 128 + 1, tag.codec().cb),
+                (Tag::C5, 384 | 512 | 640 | 768) | (Tag::C8, 896) | (Tag::S1, 384) if mixed => {
+                    Codec::tail(RATE_BITS.iter().position(|&n| n == rate).unwrap(), tag.codec().cb)
+                }
                 _ => tag.codec(),
             };
             if rate != codec.nb || k.map(Codebook::Inst3) != Some(codec.cb) {
@@ -325,18 +329,21 @@ pub fn header_prefill() -> &'static str {
         format!(
             r#"using C8C = {};
 using S1C = {};
+using Dense3 = {};
 using Dense5 = {};
 using Dense6 = {};
 using Dense7 = {};
 // Older callers select C8 with 0 and S1 with 1. New callers pass bits per weight.
 template<uint B> using DenseCodec =
+    metal::conditional_t<B == 3, Dense3,
     metal::conditional_t<B == 5, Dense5,
     metal::conditional_t<B == 6, Dense6,
     metal::conditional_t<B == 7, Dense7,
-    metal::conditional_t<B == 1 || B == 4, S1C, C8C>>>>;
+    metal::conditional_t<B == 1 || B == 4, S1C, C8C>>>>>;
 {}"#,
             Tag::C8.codec().metal_type(),
             Tag::S1.codec().metal_type(),
+            Codec::tail(3, Tag::C5.codec().cb).metal_type(),
             Tag::C5.codec().metal_type(),
             Codec::tail(7, Tag::C5.codec().cb).metal_type(),
             Codec::tail(8, Tag::C8.codec().cb).metal_type(),
