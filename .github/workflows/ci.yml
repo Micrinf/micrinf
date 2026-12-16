@@ -27,10 +27,12 @@ jobs:
           git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --exclude micrinf-engine-cuda --all-targets -- -D warnings
       # cargo test builds every target (lib, bins, examples, tests; no benches); the CUDA engine is Linux-only
       - name: Test
         run: cargo test --release --workspace --exclude micrinf-engine-cuda

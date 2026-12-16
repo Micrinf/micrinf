@@ -18,11 +18,13 @@ micrinf-models = { path = "../micrinf-models" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tao = { version = "0.34", default-features = false, features = ["rwh_06"] }
-wry = { version = "0.53", default-features = false }
+wry = { version = "0.53", default-features = false, features = ["transparent"] }
+raw-window-handle = "0.6"
+block2 = "0.6"
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSColor", "NSAttributedString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSVisualEffectView", "NSWindow", "NSColor", "NSAttributedString"] }
 
 [lints]
 workspace = true

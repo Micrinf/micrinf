@@ -349,6 +349,7 @@ fn poller(s: &Shared, p: Ptrs) {
             w.items.push((it.record, it.format, it.token as usize, it.pair as usize));
             tokens = tokens.max(it.token as usize + 1);
         }
+        // SAFETY: the job names `tokens` rows of H fp16 values at p.hidden, which the GPU wrote before it posted the job
         let hid = unsafe { std::slice::from_raw_parts(p.hidden as *const u16, tokens * H) };
         for (d, &h) in w.x.iter_mut().zip(hid) {
             *d = f16(h);

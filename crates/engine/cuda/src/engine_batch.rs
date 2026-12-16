@@ -670,6 +670,7 @@ impl Engine {
         let s = &self.cuda.stream;
         s.h2d(self.act.inp.ptr, self.inp_h.ptr, INP_EMB_ROW + n * H * 2)?;
         if self.layers.iter().any(|l| l.ple.is_some()) {
+            // SAFETY: INP_EMB and INP_TAB are offsets of regions inside inp_h (INP_BYTES)
             s.h2d(self.act.inp.at(INP_EMB), unsafe { self.inp_h.ptr.add(INP_EMB) }, n * H * 2)?;
         }
         s.h2d(self.act.inp.at(INP_TAB), unsafe { self.inp_h.ptr.add(INP_TAB) }, n * TAB_ROW)?;
@@ -723,6 +724,7 @@ impl Engine {
             }
         }
         if hi > lo {
+            // SAFETY: lo < hi <= BM rows of rw words, the size of words_h
             s.h2d(b.words.at(lo * rw * 4), unsafe { b.words_h.ptr.add(lo * rw * 4) }, (hi - lo) * rw * 4)?;
         }
         Ok(())
@@ -843,6 +845,7 @@ impl Engine {
             }
             let st = &self.cuda.stream;
             st.h2d(b.emb_rows.ptr, pf.inp_h.ptr, s * H * 2)?;
+            // SAFETY: inp_h holds the embedding rows and then the n-gram rows of a chunk of s rows
             st.h2d(b.emb_ng.ptr, unsafe { pf.inp_h.ptr.add(s * H * 2) }, s * H * 2)?;
         }
         let bt = self.batch.as_ref().unwrap();

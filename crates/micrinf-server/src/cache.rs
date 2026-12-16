@@ -607,7 +607,9 @@ impl StateCache {
         let Some(cfg) = &self.cp else { return vec![] };
         let mut at: Vec<usize> = Vec::new();
         if let Some(b) = cfg.boundary {
-            at.extend(ids.iter().enumerate().skip(1).filter(|(_, &t)| t == b).map(|(i, _)| i).take(cfg.boundaries));
+            // the first message starts worth a checkpoint: short messages before a long one do not use them up
+            let starts = ids.iter().enumerate().skip(1).filter(|(_, &t)| t == b).map(|(i, _)| i);
+            at.extend(starts.filter(|&p| p >= cfg.min_tokens).take(cfg.boundaries));
         }
         if cfg.every > 0 {
             // periodic positions, except next to a message boundary (that checkpoint serves the same prompts)
@@ -1014,6 +1016,23 @@ mod tests {
         let (plan, _) = run(&mut c, &d);
         assert_eq!((plan.base, plan.reused), (Base::Checkpoint("c1".into()), 41));
         assert_eq!(plan.checkpoints, vec![(72 - 41, "c3".to_string())]);
+    }
+
+    #[test]
+    fn short_messages_do_not_use_up_the_checkpoints() {
+        let mut c = cp_cache(4, 10);
+        // three short messages (starts 2 and 4 lie below min_tokens = 5), then a long one and a request about it
+        let ask = |q: u32| -> Vec<u32> {
+            let mut v = vec![B, 1, B, 2, B, 3, B];
+            v.extend(100..160);
+            v.extend([B, q]);
+            v
+        };
+        let (plan, _) = run(&mut c, &ask(7));
+        assert_eq!(plan.checkpoints.iter().map(|x| x.0).collect::<Vec<_>>(), vec![6, 67]);
+        // another request about the same text reads only the request
+        let (plan, _) = run(&mut c, &ask(8));
+        assert_eq!(plan.reused, 67);
     }
 
     #[test]

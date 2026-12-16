@@ -22,6 +22,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// # Safety
 /// Implementors have no padding, no invalid bit patterns and no pointers.
 pub unsafe trait Pod: Copy + 'static {}
+// SAFETY (all below): plain integers and floats: no padding, every bit pattern is a value, no pointers
 unsafe impl Pod for u8 {}
 unsafe impl Pod for i8 {}
 unsafe impl Pod for u16 {}

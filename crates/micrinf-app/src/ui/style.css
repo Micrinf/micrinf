@@ -43,6 +43,10 @@ header {
 .spec { font-size: 11px; font-weight: 600; border-radius: 9px; padding: 0 7px; color: var(--accent);
   border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .spec.off { color: var(--dim); border-color: var(--line); background: transparent; font-weight: 500; }
+.spec.heat { margin-left: 5px; background: transparent; border-color: var(--line); }
+.spec.heat.nominal { color: #2e8b57; }
+.spec.heat.fair { color: #b8860b; }
+.spec.heat.serious, .spec.heat.critical { color: var(--danger); }
 .spec-now { font-size: 12.5px; }
 .spec-now b { color: var(--accent); }
 .tools { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
@@ -181,6 +185,18 @@ input:focus, select:focus { border-color: var(--accent); }
 .row > label { font-size: 13px; }
 .row .ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row .ctl input[type=text], .row .ctl input[type=password] { flex: 1; min-width: 200px; }
+/* the quick panel's buttons: name and request of each */
+.qa-row { align-items: start; }
+.qa-row .qa-add { grid-column: 2; gap: 6px; }
+#s-qa-list { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.qa-item { display: grid; grid-template-columns: 96px 1fr auto auto; gap: 6px; align-items: start; }
+.row .ctl .qa-item input[type=text] { min-width: 0; width: 100%; }
+.qa-item button:disabled, .qa-add button:disabled { opacity: .35; }
+.qa-item textarea { font: inherit; font-size: 12.5px; line-height: 1.4; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; outline: none; resize: vertical; min-height: 44px; }
+.qa-item textarea:focus { border-color: var(--accent); }
+.qa-item button { padding: 2px 7px; font-size: 12px; }
+#s-qa-examples { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.qa-add button { font-size: 12px; padding: 2px 9px; }
 .row .hint, .row .err { grid-column: 2; font-size: 12px; color: var(--dim); }
 .row .err { color: var(--danger); }
 .row.sub { grid-template-columns: 170px 1fr; }

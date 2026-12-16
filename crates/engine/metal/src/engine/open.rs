@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The longest a load waits for other apps to leave memory before the first GPU work (`mlock::lock_before_gpu`).
+const MAKE_ROOM: std::time::Duration = std::time::Duration::from_secs(60);
+/// Further tries of the warm-up step when the GPU finds too little memory.
+const WARM_UP_RETRIES: u64 = 4;
+
 impl Engine {
     /// Loads the engine. All large reads (expert banks, dense arena, n-gram resident tiers, lm4 from a file, and with
     /// `with_mtp` the MTP head weights, kept for [`Engine::take_mtp_weights`]) run as one background [`Plan`] while the
@@ -268,6 +273,11 @@ impl Engine {
         let loading = plan.start();
         // ask for residency of the weight buffers now, while they are being filled: requested after the reads (at the
         // warm-up step) it cost 2.5-10 s on a loaded 32 GB machine, now ~0.3 s here + ~0.2 s at the warm-up
+        // Before that, lock the buffers step by step: a request for all of them at once leaves macOS no time to move
+        // other apps out, and the reads then compete with them for the same memory.
+        let tl = Instant::now();
+        let locked = crate::mlock::lock_before_gpu(MAKE_ROOM);
+        eprintln!("{:.2} GB locked during the reads in {:.2} s", locked as f64 / 1e9, tl.elapsed().as_secs_f64());
         gpu.sync_residency();
 
         // ---------------------------------------------------------------- pipelines
@@ -671,10 +681,24 @@ impl Engine {
         }
         // one throw-away step: the first command buffer that references the 20 GB of weight buffers pays the GPU
         // residency / page-table setup (seconds); do it at load instead of during the first prompt
+        crate::mlock::lock_before_gpu(MAKE_ROOM); // what was allocated since
         let tw = Instant::now();
-        e.reserve(1)?;
-        e.step(0)?;
-        e.release();
+        let mut tries = 0;
+        loop {
+            let r = e.reserve(1).and_then(|_| e.step(0));
+            e.release();
+            match r {
+                Ok(_) => break,
+                // other apps still hold the memory: the weights stay read, and each try pushes the others out further
+                Err(x) if tries < WARM_UP_RETRIES && x.to_string().contains("Insufficient Memory") => {
+                    tries += 1;
+                    eprintln!("warm-up: not enough memory yet, try {tries} of {WARM_UP_RETRIES} ({x})");
+                    std::thread::sleep(std::time::Duration::from_secs(2 * tries));
+                    crate::mlock::lock_before_gpu(MAKE_ROOM);
+                }
+                Err(x) => return Err(x),
+            }
+        }
         eprintln!("warm-up step {:.2} s", tw.elapsed().as_secs_f64());
         e.gpu.sync_residency();
         eprintln!(

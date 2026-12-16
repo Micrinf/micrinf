@@ -21,6 +21,8 @@ macro_rules! api {
         struct Api { $($name: unsafe extern "C" fn($($a),*) -> CuResult,)* }
         impl Api {
             fn load(lib: *mut c_void) -> Result<Api> {
+                // SAFETY: `lib` is the handle of libcuda; a symbol found in it has the signature its header declares,
+                // the one the `api!` list repeats
                 Ok(Api { $($name: unsafe {
                     let s = CString::new(stringify!($name)).unwrap();
                     let p = libc::dlsym(lib, s.as_ptr());

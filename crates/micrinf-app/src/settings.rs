@@ -98,6 +98,10 @@ pub struct Settings {
     pub on_quit: String,
     /// `micrinf start` in a terminal opens this app as a menu bar item only (read by the CLI too)
     pub menubar_with_cli: bool,
+    /// the quick panel's global shortcut ([`crate::hotkey`]); empty: off
+    pub quick_shortcut: String,
+    /// the quick panel's buttons
+    pub quick_actions: Vec<crate::quick::Action>,
     /// summarize the conversation before a message that would take it over [`crate::chat::COMPACT_AT`] of the context
     pub auto_compact: bool,
     /// contexts beyond memory with the KV on the SSD (`serve --kv-tier ssd`; experimental, off by default)
@@ -106,6 +110,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// the release the user asked not to be reminded of
     pub update_dismissed: String,
+    /// the version of the app that last looked at its Accessibility permission (see `selection::after_update`)
+    pub accessibility_version: String,
     /// see SETTINGS_VERSION (files without it are older)
     pub settings_version: u32,
 }
@@ -132,10 +138,13 @@ impl Default for Settings {
             max_concurrency: DEFAULT_CONCURRENCY,
             on_quit: "ask".into(),
             menubar_with_cli: true,
+            quick_shortcut: crate::hotkey::DEFAULT.into(),
+            quick_actions: crate::quick::default_actions(),
             auto_compact: true,
             kv_tier: false,
             check_updates: true,
             update_dismissed: String::new(),
+            accessibility_version: String::new(),
             settings_version: SETTINGS_VERSION,
         }
     }
@@ -357,6 +366,12 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
     }
     if !["ask", "keep", "stop"].contains(&s.on_quit.as_str()) {
         err("on_quit", "must be ask, keep or stop".into());
+    }
+    if !crate::hotkey::valid(&s.quick_shortcut) {
+        err("quick_shortcut", "must be a key with ⌘, ⌃ or ⌥, or a function key".into());
+    }
+    if let Some(m) = crate::quick::check(&s.quick_actions) {
+        err("quick_actions", m);
     }
     e
 }
@@ -929,6 +944,8 @@ mod tests {
         let off = Settings { idle_unlock_minutes: 0, ..Settings::default() };
         assert!(serve_args(&off, Path::new("/nonexistent")).windows(2).any(|w| w == ["--idle-unlock-minutes", "0"]));
         assert!(s.menubar_with_cli && s.auto_compact);
+        assert_eq!(s.quick_shortcut, crate::hotkey::DEFAULT);
+        assert_eq!(s.quick_actions, crate::quick::default_actions());
         let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
         assert_eq!(
             serve_args(&s2, Path::new("/nonexistent/m")),
@@ -975,6 +992,7 @@ mod tests {
         assert_eq!(read(r#"{"model_dir": "/x", "effort": "off"}"#).port, DEFAULT_PORT);
         assert_eq!(read(r#"{"port": 8080}"#).port, 8080);
         assert!(!read(r#"{"menubar_with_cli": false}"#).menubar_with_cli);
+        assert_eq!(read(r#"{"quick_shortcut": ""}"#).quick_shortcut, "");
         assert_eq!(read(r#"{"port": 9000}"#).settings_version, SETTINGS_VERSION);
         // which ports were chosen (else the Settings page shows the attached server's)
         let explicit = |text: &str| explicit_port_in(&serde_json::from_str(text).unwrap());

@@ -426,6 +426,7 @@ impl Engine {
             }
             let st = &self.cuda.stream;
             st.h2d(b.emb_rows.ptr, pf.inp_h.ptr, s * H * 2)?;
+            // SAFETY: inp_h holds the embedding rows and then the n-gram rows of a chunk of s rows
             st.h2d(b.emb_ng.ptr, unsafe { pf.inp_h.ptr.add(s * H * 2) }, s * H * 2)?;
         }
         self.pen_sync()?;
