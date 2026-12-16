@@ -1,8 +1,8 @@
 //! Routed-expert trellis kernels on records of the trellis formats of store::FORMATS against the CPU reference decode
 //! (store::TrellisMat::decode, src/codec.rs; bit-exact with the reference encoder's vectors, tests/fmt2_vectors.rs):
 //! the free-first-state formats 2, 3, 5, 6 (4-, 6-, 3-, 2-bit mul1) and fmt2 records (tail-biting, per-part rates;
-//! mul1 ids 64..127 and 3INST ids 192..255 with QTIP's constants and with the C5 table; extended ids 256..409 with
-//! the C5 / C8 table, also with the 7 / 8-bit parts in mul1) covering every part codec in both parts. One-hot inputs
+//! mul1 ids 64..127 and 3INST ids 192..255 with QTIP's constants and with the C5 table; extended ids 256..443 with
+//! the C5 / C8 table, also with the 7 / 8-bit parts in mul1, and the 1- and 1.25-bit parts of the rate codes 10 and 11) covering every part codec in both parts. One-hot inputs
 //! read every weight of a record back through the kernels:
 //! bit for bit through the decode down projection (kExpB) and the prefill grouped GEMM (kPfMoeTiles + kGroupedNax2,
 //! gate_up and down), through the decode gate_up (kExpA) up to the swiglu's exp. The 2-row verify kernels (kVExpA,
@@ -114,9 +114,14 @@ fn fmt2_ids(first: i32) -> Vec<i32> {
     (0..8).map(|c| first + 8 * c + (7 - c)).collect()
 }
 
-/// Extended ids covering the rate codes 0..9 in both parts: 256 + 16 c + (9 - c).
+/// Extended ids covering the rate codes 0..11 in both parts: 256 + 16 c + (11 - c).
 fn ext_ids() -> Vec<i32> {
-    (0..10).map(|c| 256 + 16 * c + (9 - c)).collect()
+    (0..12).map(|c| 256 + 16 * c + (11 - c)).collect()
+}
+
+/// The 3INST table of a store whose rate codes 0..11 all use the C5 constants.
+fn c5_table() -> Inst3Table {
+    Inst3Table::uniform(Inst3Consts::C5)
 }
 
 /// The 3INST table of the final stores: `max` and C5 at the codes 0..7, C8 at 8 and 9.
@@ -739,8 +744,9 @@ fn trellis_formats_against_cpu_decode() {
         ("fmt2", synthetic(&gpu, &fmt2_ids(64), &Inst3Table::DEFAULT, 16)),
         ("3inst", synthetic(&gpu, &fmt2_ids(192), &Inst3Table::DEFAULT, 16)),
         ("3inst C5", synthetic(&gpu, &fmt2_ids(192), &c5c8_table(7), 16)),
-        ("ext C5/C8", synthetic(&gpu, &ext_ids(), &c5c8_table(9), 20)),
-        ("ext mul1 7/8", synthetic(&gpu, &ext_ids(), &c5c8_table(7), 20)),
+        ("ext C5/C8", synthetic(&gpu, &ext_ids(), &c5c8_table(9), 24)),
+        ("ext mul1 7/8", synthetic(&gpu, &ext_ids(), &c5c8_table(7), 24)),
+        ("ext C5 1 / 1.25 bits", synthetic(&gpu, &ext_ids(), &c5_table(), 24)),
     ];
     match std::env::var("MICRINF_TEST_STORE") {
         Ok(dir) => cases.push(("real", real(&gpu, Path::new(&dir)))),

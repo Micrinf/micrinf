@@ -750,7 +750,7 @@ impl Prefill {
 
     /// Compiles the trellis projections' kernels (dequantization of each shape, fp16 GEMMs) and allocates their fp16
     /// scratch (the largest projection). Idempotent.
-    pub fn enable_c8(&mut self, gpu: &Gpu) -> Result<()> {
+    pub fn enable_c8(&mut self, gpu: &Gpu, dense: &[[usize; 4]]) -> Result<()> {
         if self.c8.is_some() {
             return Ok(());
         }
@@ -781,6 +781,8 @@ impl Prefill {
                 insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
             }
         }
+        // the model's own projections (K, N, the first tensor's rows, CK: other rates, pairs of two rates)
+        insts.extend(dense.iter().map(|d| PF_C8_DEQ.instance(&d.map(|x| x as i64))));
         insts.push(PF_MM_DOWN.instance(&[HC as i64, HL as i64]));
         insts.extend([0, 1].map(|inj| PF_MM_MIX.instance(&[HL as i64, inj])));
         let mut seen = std::collections::HashSet::new();

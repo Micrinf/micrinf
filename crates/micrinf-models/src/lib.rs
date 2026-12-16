@@ -210,17 +210,19 @@ pub fn dense_heads(dir: &Path, mode: LangMode) -> Option<DenseHeads> {
 /// `MICRINF_NGRAM_RESIDENT_ROWS` changes it).
 pub const C8_RESIDENT_ROWS: u64 = 3_030_303;
 
-/// Host memory of the resident n-gram tier of a model with a C8 n-gram store (`ngram-c8b/`): the kept rows (132-byte
-/// records) and their ids, at most `ngram-c8b-tiers/`'s rows, and the row index over the whole table (64 bytes per
+/// Host memory of the resident n-gram tier of a model with a C8 n-gram store (`ngram-c8b/`): the kept rows (records
+/// of 132 bytes, or as format.json says) and their ids, at most `ngram-c8b-tiers/`'s rows, and the row index over the whole table (64 bytes per
 /// 448 rows). None: no C8 store.
 pub fn c8_ngram_resident(dir: &Path) -> Option<u64> {
     let format = std::fs::read(dir.join("ngram-c8b/format.json")).ok()?;
-    let total = serde_json::from_slice::<serde_json::Value>(&format).ok()?.get("rows_total")?.as_u64()?;
+    let format: serde_json::Value = serde_json::from_slice(&format).ok()?;
+    let total = format.get("rows_total")?.as_u64()?;
+    let record = format.get("record_bytes").and_then(|v| v.as_u64()).unwrap_or(132);
     // resident-ids.npy: int32 ids after the npy header (128 bytes in the published stores)
     let ids =
         std::fs::metadata(dir.join("ngram-c8b-tiers/resident-ids.npy")).map_or(0, |m| m.len().saturating_sub(128));
     let budget = std::env::var("MICRINF_NGRAM_RESIDENT_ROWS").ok().and_then(|v| v.parse().ok());
-    Some((ids / 4).min(budget.unwrap_or(C8_RESIDENT_ROWS)) * (132 + 4) + total.div_ceil(448) * 64)
+    Some((ids / 4).min(budget.unwrap_or(C8_RESIDENT_ROWS)) * (record + 4) + total.div_ceil(448) * 64)
 }
 
 /// The mode a model in `dir` runs with when `want` is asked for: `want` if the model offers it, else `korean`.
@@ -249,9 +251,19 @@ pub const MODELS: &[Model] = &[
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
         memory_gb: 15.0,
-        note: ("smallest, all languages", "가장 작은 모델 · 모든 언어"),
+        note: ("small, all languages", "작은 모델 · 모든 언어"),
         bytes: 37_802_000_000,
         experts: 10_304_993_792,
+        available: true,
+        heads: BOTH_MODES,
+    },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac",
+        label: "1.9-bit",
+        memory_gb: 13.0,
+        note: ("smallest, lower quality", "가장 작은 모델 · 품질이 낮음"),
+        bytes: 23_727_000_000,
+        experts: 7_803_943_424,
         available: true,
         heads: BOTH_MODES,
     },
@@ -525,7 +537,7 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn edition_files(model: &Model) -> &'static [&'static str] {
     match model.label {
-        "2.5-bit" => &[
+        "1.9-bit" | "2.5-bit" => &[
             "ngram-c8b/format.json",
             "dflash2/config.json",
             "dflash2/model.safetensors",
@@ -731,7 +743,7 @@ mod tests {
         assert_eq!(by_repo(DEFAULT.repo), Some(DEFAULT));
         let labels: Vec<&str> = by_bits().iter().map(|m| m.label).collect();
         #[cfg(target_os = "macos")]
-        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit"]);
+        assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit", "6-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
@@ -742,7 +754,7 @@ mod tests {
             assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
             assert_eq!(
                 by_bits().into_iter().filter(|m| m.available).map(|m| m.label).collect::<Vec<_>>(),
-                ["2.5-bit", "3.8-bit", "5.2-bit"]
+                ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]
             );
             assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").is_none());
         }
@@ -861,7 +873,7 @@ mod tests {
         {
             assert_eq!(DEFAULT.heads, BOTH_MODES);
             let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
-            assert_eq!(both, ["3.8-bit", "2.5-bit", "5.2-bit"]);
+            assert_eq!(both, ["3.8-bit", "2.5-bit", "1.9-bit", "5.2-bit"]);
         }
         #[cfg(not(target_os = "macos"))]
         assert!(MODELS.iter().all(|m| m.heads == KOREAN_ONLY));
@@ -946,6 +958,8 @@ mod tests {
         // 1000 resident rows (all kept) and the index of 10 blocks
         std::fs::write(d.join("ngram-c8b-tiers/resident-ids.npy"), vec![0u8; 128 + 4000]).unwrap();
         assert_eq!(c8_ngram_resident(&d), Some(1000 * 136 + 640));
+        std::fs::write(d.join("ngram-c8b/format.json"), r#"{"rows_total": 4480, "record_bytes": 68}"#).unwrap();
+        assert_eq!(c8_ngram_resident(&d), Some(1000 * 72 + 640));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

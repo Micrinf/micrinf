@@ -44,7 +44,11 @@ pub(crate) fn c8_nax_min() -> usize {
     *V.get_or_init(|| std::env::var("MICRINF_C8_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 fn c8_nax(l: &QLin, s: usize) -> bool {
-    c8_fa_of(l.k, l.n) == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
+    c8_nax_fits(l.k, l.n, s)
+}
+/// Whether `s` rows of a K x N trellis projection run on kC8Can.
+pub(crate) fn c8_nax_fits(k: usize, n: usize, s: usize) -> bool {
+    c8_fa_of(k, n) == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
 }
 /// The accumulation of a K x N tensor, the same for every row count (a decode step and a verify row give the same
 /// numbers). The wide projections of the hidden state (qkvz, query, the lm_head's stage 1) take the canonical order:
@@ -107,7 +111,7 @@ pub(super) fn t_c8mv(l: &QLin, xf: usize) -> (TArgs, [usize; 3]) {
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, c.n0);
     let t =
-        ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("CK", l.bits), ("FA", c8_fa_of(l.k, l.n))]);
+        ta(&[("K", l.k), ("N", l.n), ("N0", c.n0), ("XF", xf), ("RP", rp), ("CK", l.ck()), ("FA", c8_fa_of(l.k, l.n))]);
     (t, [l.n.div_ceil(8 * rp * rps) * 256, 1, 1])
 }
 /// kC8MvInject of `l`
@@ -141,7 +145,7 @@ pub(crate) fn t_c8rot(k: usize, nt: usize, xf: usize) -> TArgs {
 /// kC8MvN of `l` for `r` rows of x'
 pub(super) fn t_c8mvn(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
     let c = l.c8.unwrap();
-    c8_mvn_args(l.k, l.n, c.n0, r, l.bits)
+    c8_mvn_args(l.k, l.n, c.n0, r, l.ck())
 }
 /// kC8MvN of a K-column tensor of N rows (fused pair: split at N0; `ck`: bits per weight, 0 and 1 are the legacy 8- and 4-bit selectors) for `r` rows of x'
 pub(crate) fn c8_mvn_args(k: usize, n: usize, n0: usize, r: usize, ck: usize) -> (TArgs, [usize; 3]) {
@@ -187,12 +191,11 @@ pub(crate) const C8_ROWS: usize = 4;
 
 /// Most rows of one kC8MvN / kC8MvNInject dispatch of the verify / merged passes and the DFlash2 draft's lm_head
 /// stage (one weight decode for all its rows; any row count gives the same arithmetic per row):
-/// MICRINF_C8_ROWS (1..=16), default 16. 3.8-bit model, tree passes of R rows (pass + commit, ms) with 4 / 8 / 16 rows
-/// per dispatch: R 5 50.1 / 41.8 / 41.8, R 8 63.3 / 56.1 / 56.9, R 12 86.0 / 79.7 / 76.5, R 16 109.2 / 96.3 / 100.6
-/// (a second round: R 10 83.0 / 71.9 / 64.8, R 16 113.7 / 97.0 / 95.4); 1-4 rows unchanged.
+/// MICRINF_C8_ROWS (1..=16), default 8. M5 Air, GPU ms of a verify pass with 8 / 16 rows per dispatch: 3.8-bit model
+/// 12 rows 57.8 / 57.6, 16 rows 71.2 / 75.9; 1.9-bit model 12 rows 55.1 / 58.9, 16 rows 65.1 / 68.1; 1 to 8 rows the same.
 pub(crate) fn c8_chunk() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("MICRINF_C8_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 16))
+    *V.get_or_init(|| std::env::var("MICRINF_C8_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 16))
 }
 
 /// `s` rows in dispatches of at most [`c8_chunk`] rows, sizes as even as possible: (first row, rows) per dispatch.
@@ -257,7 +260,7 @@ impl Reg {
         }
         if c8_fa_of(l.k, l.n) == 2 && c8_nax_min() > 0 {
             let c = l.c8.unwrap();
-            self.add("kC8Can", t_c8can(l.k, l.n, c.n0, l.bits, inject as usize, 1).0, &[]);
+            self.add("kC8Can", t_c8can(l.k, l.n, c.n0, l.ck(), inject as usize, 1).0, &[]);
         }
         for r in 1..=c8_chunk() {
             match inject {
@@ -302,6 +305,12 @@ impl Engine {
         self.lm_s1.is_some() || self.lm8.c8.is_some()
     }
 
+    /// Bits per weight of the trellis stage-1 head (3 or 4; 4 without one): the `CK` of its kernels, for the MTP head
+    /// and the DFlash 2 draft that read it.
+    pub fn lm_s1_bits(&self) -> usize {
+        self.lm_s1.map_or(4, |l| l.bits)
+    }
+
     /// x' of `s` rows of `x` for the trellis projection `l` (input transform `xf`, kC8Rot) into `xr` ([s][NT][K]); ends
     /// with a barrier.
     pub(super) fn c8_rot_rows(&self, enc: &Recorder, l: &QLin, xf: usize, x: Arg, xr: Arg, s: usize) -> Result<()> {
@@ -315,7 +324,7 @@ impl Engine {
     /// y [s][N] = W x'_r for the `s` rows of x' in `xr` (kC8Rot output), in dispatches of up to [`c8_chunk`] rows
     pub(super) fn c8_mv_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, y: Arg, s: usize) -> Result<()> {
         if c8_nax(l, s) {
-            let (t, g, tg) = t_c8can(l.k, l.n, l.c8.unwrap().n0, l.bits, 0, s);
+            let (t, g, tg) = t_c8can(l.k, l.n, l.c8.unwrap().n0, l.ck(), 0, s);
             let dm = self.vrows(0);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), dm, dm, y], g, tg);
         }
@@ -342,6 +351,19 @@ impl Engine {
             self.d(enc, "kC8MvNInject", &t, &[self.wa(l.w), self.wa(l.s), xo, ho, io, ho], g, [256, 1, 1])?;
         }
         Ok(())
+    }
+
+    /// The trellis projections of the layers as the prefill binds them: (K, N, the first tensor's rows, CK).
+    pub(super) fn trellis_dense(&self) -> Vec<[usize; 4]> {
+        let mut all = vec![self.mixer.down, self.mixer.up];
+        for l in &self.layers {
+            all.extend([l.attn_hc.down, l.attn_hc.up, l.mlp_hc.down, l.mlp_hc.up, l.moe.sgu, l.moe.sdown]);
+            match &l.mixer {
+                Mixer::Lin(w) => all.extend([w.qkvz, w.out]),
+                Mixer::Attn(w) => all.extend([w.q, w.o]),
+            }
+        }
+        all.iter().filter_map(|l| l.c8.map(|c| [l.k, l.n, c.n0, l.ck()])).collect()
     }
 
     /// Whether any dense projection or the lm_head is a trellis tensor.

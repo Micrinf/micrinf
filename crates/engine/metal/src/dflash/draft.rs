@@ -7,7 +7,7 @@ use super::checkpoint::{Checkpoint, Dt};
 use super::config::DraftConfig;
 use super::select::{top_k, Candidates, Codebooks};
 use super::{H, HD, NF, NH, NKV, RANK, TOPK};
-use crate::engine::{c8_chunk, c8_chunks, c8_mvn_args, t_c8rot, t_c8rows_m};
+use crate::engine::{c8_chunk, c8_chunks, c8_mvn_args, c8_nax_fits, t_c8can, t_c8rot, t_c8rows_m};
 use crate::gpu::{Arg, Buffer, Encoder, Error, Gpu, Result};
 use crate::mlx_kernel::Dtype;
 use crate::mtp::head::C8Kernels;
@@ -88,6 +88,27 @@ pub struct FeatRows<'a> {
     pub rows: usize,
 }
 
+/// What [`DraftModel::propose_all`] does for one sequence.
+#[derive(Clone, Copy)]
+pub struct Ask<'a> {
+    pub slot: usize,
+    /// the committed rows' target features and the position of the first
+    pub f: FeatRows<'a>,
+    pub pos0: usize,
+    /// the last token, at position pos0 + f.rows
+    pub anchor: u32,
+    /// drafts to propose after it (0: only the context rows)
+    pub drafts: usize,
+}
+
+/// The rows of one sequence's block in a forward: r0 .. r0 + n.
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    slot: usize,
+    r0: usize,
+    n: usize,
+}
+
 /// Wall seconds spent in the draft's stages (each stage waits for its GPU pass).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Prof {
@@ -118,8 +139,9 @@ pub struct DraftModel {
     lats: Vec<Option<Lattice>>,
     /// rows per append pass
     app: usize,
-    /// rows of the last forward
-    rows: usize,
+    /// the blocks of the last forward (one per sequence), and the most rows its buffers hold
+    blocks: Vec<Block>,
+    max_rows: usize,
     // block activations (T = block rows), float
     x: Buffer,
     a: Buffer,
@@ -354,7 +376,8 @@ impl DraftModel {
         let books = Codebooks::new(ck.st.file.try_clone()?, pi.begin, si.begin, cfg.vocab, RANK, pd);
         // ---- kernels
         let sp = ms::spec;
-        let tb = cfg.block;
+        // (a block per sequence)
+        let tb = cfg.block * seqs.max(1);
         let lin_shapes = [
             (H, 2 * NKV * HD),
             (H, 4 * H / 16),
@@ -403,12 +426,12 @@ impl DraftModel {
             Some(v) => {
                 let nb = v.div_ceil(LM_BLOCK);
                 let mpr = nb * LM_TOPK;
-                let r = tb - 1;
+                let r = (cfg.block - 1) * seqs.max(1);
                 insts.push(sp("kMtpQmv").instance(&lm4_targs(v)));
                 insts.push(sp("kDfLm4W").instance(&lm4m_targs(v)));
                 insts.push(sp("kDfLm4N").instance(&lm4n_targs(v)));
                 insts.push(sp("kBlockTopkR").instance(&[("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))]));
-                for rows in 1..=r {
+                for rows in 1..cfg.block {
                     insts.push(sp("kQ8Rows").instance(&q8_targs(mpr, rows)));
                 }
                 Some(LmBufs {
@@ -451,7 +474,8 @@ impl DraftModel {
             lats: vec![None; rings.len()],
             rings,
             app,
-            rows: 0,
+            blocks: vec![],
+            max_rows: tb,
             x: f32b(tb * H)?,
             a: f32b(tb * H)?,
             a2: f32b(tb * H)?,
@@ -461,7 +485,7 @@ impl DraftModel {
             kb: f32b(tb * NKV * HD)?,
             vb: f32b(tb * NKV * HD)?,
             o: f32b(tb * NH * HD)?,
-            part: f32b(tb.div_ceil(4) * NKV * ATTN_PARTS * 32 * (HD + 2))?,
+            part: f32b(seqs.max(1) * cfg.block.div_ceil(4) * ATTN_PART_ROW)?,
             att: f32b(tb * H)?,
             gu: f32b(tb * 2 * inter)?,
             act: f32b(tb * inter)?,
@@ -469,7 +493,7 @@ impl DraftModel {
             hh: gpu.buffer(tb * H * 2)?,
             proj: f32b(tb * RANK)?,
             rope_b: f32b(tb * HD)?,
-            prm: gpu.buffer(16)?,
+            prm: gpu.buffer(16 * seqs.max(1))?,
             ntab: gpu.buffer_from(&ntab)?,
             fco: f32b(app * H)?,
             hctx: f32b(app * H)?,
@@ -494,7 +518,7 @@ impl DraftModel {
     /// Builds the candidate stage for a trellis target lm_head (LmHead `s1` stage 1 and / or `c8` stage-2 rows:
     /// kC8Rot, kC8MvN, kC8RowsM of kernels/c8.metal, the target's own kernels and tensors; no copy of the head).
     /// Needs the lm_head stage of [`Self::load`] (`vocab_a`).
-    pub fn set_trellis_lm(&mut self, gpu: &Gpu) -> Result<()> {
+    pub fn set_trellis_lm(&mut self, gpu: &Gpu, s1_bits: usize) -> Result<()> {
         let lm = self.lm.as_mut().ok_or_else(|| Error("draft: lm_head stage not built".into()))?;
         if lm.c8.is_some() {
             return Ok(());
@@ -503,10 +527,11 @@ impl DraftModel {
         let r = lm.logits.len() / (v * 2);
         let sp = crate::specs::spec;
         let mut insts = vec![sp("kC8Rot").instance(&t_c8rot(H, 1, 0), &[])];
+        insts.push(sp("kC8Can").instance(&t_c8can(H, v, v, s1_bits, 0, 1).0, &[]));
         for rows in 1..=c8_chunk().min(r) {
-            insts.push(sp("kC8MvN").instance(&c8_mvn_args(H, v, v, rows, 1).0, &[]));
+            insts.push(sp("kC8MvN").instance(&c8_mvn_args(H, v, v, rows, s1_bits).0, &[]));
         }
-        for rows in 1..=r {
+        for rows in 1..self.cfg.block {
             for bits in 4..=8 {
                 insts.push(sp("kC8RowsM").instance(&t_c8rows_m(rows * mpr, mpr, H, bits).0, &[]));
             }
@@ -611,8 +636,9 @@ impl DraftModel {
 
     fn append_rows_from(&mut self, gpu: &Gpu, slot: usize, f: FeatRows, pos0: usize, mut r0: usize) -> Result<()> {
         while r0 < f.rows {
-            let n = self.append_inputs(slot, f, pos0, r0);
-            gpu.run(|enc| self.enc_append(enc, slot, f, r0, n))?;
+            let n = self.append_inputs(slot, f, pos0, r0, 0);
+            let x = Arg { buf: f.buf, offset: f.offset + r0 * FEAT * 2 };
+            gpu.run(|enc| self.enc_append(enc, x, n, &[(slot, 0, n)]))?;
             r0 += n;
         }
         Ok(())
@@ -629,10 +655,11 @@ impl DraftModel {
         Ok(f.rows.saturating_sub(w))
     }
 
-    /// Host inputs of the append chunk of rows r0.. (returns its row count, at most `app`).
-    fn append_inputs(&mut self, slot: usize, f: FeatRows, pos0: usize, r0: usize) -> usize {
+    /// Host inputs of the append chunk of rows r0.. at row `base` of the append buffers (returns its row count: what
+    /// they still hold at most).
+    fn append_inputs(&mut self, slot: usize, f: FeatRows, pos0: usize, r0: usize, base: usize) -> usize {
         let w = self.cfg.window;
-        let n = (f.rows - r0).min(self.app);
+        let n = (f.rows - r0).min(self.app - base);
         let p = pos0 + r0;
         let ring = &self.rings[slot];
         // SAFETY: host writes between GPU passes (every pass is waited for)
@@ -642,33 +669,37 @@ impl DraftModel {
         for j in 0..n {
             let s = (p + j) % w;
             tags[s] = (p + j) as i32;
-            slots[j] = s as i32;
+            slots[base + j] = s as i32;
         }
-        rope_rows(self.cfg.rope_theta, p, n, rope);
+        rope_rows(self.cfg.rope_theta, p, n, &mut rope[base * HD..]);
         n
     }
 
-    fn enc_append(&self, enc: &Encoder, slot: usize, f: FeatRows, r0: usize, n: usize) -> Result<()> {
+    /// Context rows from the `rows` feature rows `x`: the weights run over all of them, then the rows `base` .. `base` +
+    /// n of every `parts` = (sequence, base, n) go to its ring. (Rows of `x` in no part are computed for nothing.)
+    fn enc_append(&self, enc: &Encoder, x: Arg, rows: usize, parts: &[(usize, usize, usize)]) -> Result<()> {
         let w = self.cfg.window;
-        let x = Arg { buf: f.buf, offset: f.offset + r0 * FEAT * 2 };
-        let ring = &self.rings[slot];
-        self.linear(enc, &self.fc, x, Arg::from(&self.fco), n, true)?;
-        self.rms(enc, Arg::from(&self.fco), self.hidden_norm, Arg::from(&self.hctx), n)?;
+        let a = Arg::from;
+        self.linear(enc, &self.fc, x, a(&self.fco), rows, true)?;
+        self.rms(enc, a(&self.fco), self.hidden_norm, a(&self.hctx), rows)?;
         let lsz = w * NKV * HD * 2;
         for (l, lw) in self.layers.iter().enumerate() {
             // k_proj | v_proj: rows NH HD.. of the fused projection
             let kvw = lw.qkv.rows(NH * HD, 2 * NKV * HD);
-            self.linear(enc, &kvw, Arg::from(&self.hctx), Arg::from(&self.kvb), n, false)?;
-            let args = [
-                Arg::from(&self.kvb),
-                self.wa(lw.kn),
-                Arg::from(&self.rope_c),
-                Arg::from(&self.slots),
-                Arg { buf: &ring.kc, offset: l * lsz },
-                Arg { buf: &ring.vc, offset: l * lsz },
-            ];
-            let ta = [("NKV", i(NKV)), ("D", i(HD))];
-            self.dispatch(enc, "kDfCtxKv", &ta, &args, [HD * 2 * NKV, n, 1], [HD, 1, 1])?;
+            self.linear(enc, &kvw, a(&self.hctx), a(&self.kvb), rows, false)?;
+            for &(slot, base, n) in parts {
+                let ring = &self.rings[slot];
+                let args = [
+                    row_at(&self.kvb, base, 2 * NKV * HD),
+                    self.wa(lw.kn),
+                    row_at(&self.rope_c, base, HD),
+                    row_at(&self.slots, base, 1),
+                    Arg { buf: &ring.kc, offset: l * lsz },
+                    Arg { buf: &ring.vc, offset: l * lsz },
+                ];
+                let ta = [("NKV", i(NKV)), ("D", i(HD))];
+                self.dispatch(enc, "kDfCtxKv", &ta, &args, [HD * 2 * NKV, n, 1], [HD, 1, 1])?;
+            }
         }
         Ok(())
     }
@@ -678,90 +709,120 @@ impl DraftModel {
     /// rest) at positions p0 .. p0 + n over the ring's context; leaves the final normed hidden rows in
     /// [`DraftModel::hidden`] and the selector projections of rows 1.. in [`DraftModel::proj`].
     pub fn forward(&mut self, gpu: &Gpu, slot: usize, x: &[f32], p0: usize) -> Result<()> {
-        let n = self.forward_inputs(slot, x, p0)?;
-        gpu.run(|enc| self.enc_forward(enc, slot, n))?;
+        self.forward_inputs(x, &[(slot, x.len() / H, p0)])?;
+        gpu.run(|enc| self.enc_forward(enc))?;
         Ok(())
     }
 
-    /// Host inputs of a forward of rows `x` at p0 (returns the row count).
-    fn forward_inputs(&mut self, slot: usize, x: &[f32], p0: usize) -> Result<usize> {
-        let n = x.len() / H;
-        if n == 0 || n > self.cfg.block || x.len() != n * H || slot >= self.rings.len() {
+    /// Host inputs of a forward of rows `x`: the blocks `at` = (sequence, rows, position of the first) one after another.
+    fn forward_inputs(&mut self, x: &[f32], at: &[(usize, usize, usize)]) -> Result<()> {
+        let rows: usize = at.iter().map(|a| a.1).sum();
+        let bad = |&(slot, n, _): &(usize, usize, usize)| n == 0 || n > self.cfg.block || slot >= self.rings.len();
+        if at.is_empty() || at.iter().any(bad) || rows > self.max_rows || x.len() != rows * H {
             return Err(Error("draft forward: input rows".into()));
         }
-        self.rows = n;
+        self.blocks.clear();
         // SAFETY: host writes between GPU passes
-        unsafe {
-            self.x.as_mut_slice::<f32>()[..n * H].copy_from_slice(x);
-            self.prm.as_mut_slice::<i32>()[0] = p0 as i32;
-            rope_rows(self.cfg.rope_theta, p0, n, self.rope_b.as_mut_slice::<f32>());
+        let (xb, prm, rope) = unsafe {
+            (self.x.as_mut_slice::<f32>(), self.prm.as_mut_slice::<i32>(), self.rope_b.as_mut_slice::<f32>())
+        };
+        xb[..x.len()].copy_from_slice(x);
+        let mut r0 = 0;
+        for (g, &(slot, n, p0)) in at.iter().enumerate() {
+            prm[4 * g] = p0 as i32;
+            rope_rows(self.cfg.rope_theta, p0, n, &mut rope[r0 * HD..]);
+            self.blocks.push(Block { slot, r0, n });
+            r0 += n;
         }
-        Ok(n)
+        Ok(())
     }
 
-    fn enc_forward(&self, enc: &Encoder, slot: usize, tb: usize) -> Result<()> {
-        let ring = &self.rings[slot];
+    /// Rows of the last forward, and how many of them are drafted positions (all but the anchors).
+    fn rows(&self) -> (usize, usize) {
+        let n: usize = self.blocks.iter().map(|b| b.n).sum();
+        (n, n - self.blocks.len())
+    }
+
+    /// The forward of all blocks: the weights over the rows of all of them at once, the convolutions and the attention
+    /// (which read a row's own block and its sequence's ring) per block. Afterwards `proj` and `hh` hold the drafted
+    /// positions' rows alone, block after block.
+    fn enc_forward(&self, enc: &Encoder) -> Result<()> {
         let w = self.cfg.window;
         let lsz = w * NKV * HD * 2;
         let a = Arg::from;
-        let conv = |enc: &Encoder, x: &Buffer, base: usize, side: usize, res: bool, y: &Buffer| -> Result<()> {
+        let tb = self.rows().0;
+        let conv = |x: &Buffer, base: usize, side: usize, res: bool, y: &Buffer| -> Result<()> {
             let ta = [("H", i(H)), ("SIDE", i(side)), ("RES", ms::b(res))];
-            let args = [Arg::from(x), a(&self.coef), self.wa(base), a(&self.x), Arg::from(y)];
-            self.dispatch(enc, "kDfConv", &ta, &args, [H, tb, 1], [256, 1, 1])
+            for b in &self.blocks {
+                let [x, xr, y] = [x, &self.x, y].map(|v| row_at(v, b.r0, H));
+                let args = [x, row_at(&self.coef, b.r0, 4 * H / 16), self.wa(base), xr, y];
+                self.dispatch(enc, "kDfConv", &ta, &args, [H, b.n, 1], [256, 1, 1])?;
+            }
+            Ok(())
         };
         for (l, lw) in self.layers.iter().enumerate() {
             // attention sublayer
             self.rms(enc, a(&self.x), lw.in_norm, a(&self.a), tb)?;
             self.linear(enc, &lw.akp, a(&self.a), a(&self.coef), tb, false)?;
-            conv(enc, &self.a, lw.abase, 0, false, &self.a2)?;
+            conv(&self.a, lw.abase, 0, false, &self.a2)?;
             self.linear(enc, &lw.qkv, a(&self.a2), a(&self.qkv), tb, false)?;
             let ta = [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD))];
             let args =
                 [a(&self.qkv), self.wa(lw.qn), self.wa(lw.kn), a(&self.rope_b), a(&self.q), a(&self.kb), a(&self.vb)];
             self.dispatch(enc, "kDfQkRope", &ta, &args, [HD * (NH + 2 * NKV), tb, 1], [HD, 1, 1])?;
-            let args = [
-                a(&self.q),
-                Arg { buf: &ring.kc, offset: l * lsz },
-                Arg { buf: &ring.vc, offset: l * lsz },
-                a(&ring.tags),
-                a(&self.prm),
-                self.nr(tb),
-                a(&self.part),
-            ];
-            let grid = [128 * ATTN_PARTS, NKV, tb.div_ceil(4)];
-            self.dispatch(enc, "kDfCtxAttn", &t_ctx_attn(w), &args, grid, [128, 1, 1])?;
-            let args = [a(&self.q), a(&self.kb), a(&self.vb), a(&self.part), a(&self.o)];
-            self.dispatch(enc, "kDfAttn", &t_attn(), &args, [32 * NH, tb, 1], [32, 1, 1])?;
+            for (g, b) in self.blocks.iter().enumerate() {
+                let ring = &self.rings[b.slot];
+                let q = row_at(&self.q, b.r0, NH * HD);
+                let part = row_at(&self.part, g * self.cfg.block.div_ceil(4), ATTN_PART_ROW);
+                let args = [
+                    q,
+                    Arg { buf: &ring.kc, offset: l * lsz },
+                    Arg { buf: &ring.vc, offset: l * lsz },
+                    a(&ring.tags),
+                    row_at(&self.prm, g, 4),
+                    self.nr(b.n),
+                    part,
+                ];
+                let grid = [128 * ATTN_PARTS, NKV, b.n.div_ceil(4)];
+                self.dispatch(enc, "kDfCtxAttn", &t_ctx_attn(w), &args, grid, [128, 1, 1])?;
+                let [kb, vb] = [&self.kb, &self.vb].map(|v| row_at(v, b.r0, NKV * HD));
+                let args = [q, kb, vb, part, row_at(&self.o, b.r0, NH * HD)];
+                self.dispatch(enc, "kDfAttn", &t_attn(), &args, [32 * NH, b.n, 1], [32, 1, 1])?;
+            }
             self.linear(enc, &lw.o, a(&self.o), a(&self.att), tb, false)?;
-            conv(enc, &self.att, lw.abase, 1, true, &self.x)?;
+            conv(&self.att, lw.abase, 1, true, &self.x)?;
             // MLP sublayer
             self.rms(enc, a(&self.x), lw.post_norm, a(&self.a), tb)?;
             self.linear(enc, &lw.mkp, a(&self.a), a(&self.coef), tb, false)?;
-            conv(enc, &self.a, lw.mbase, 0, false, &self.a2)?;
+            conv(&self.a, lw.mbase, 0, false, &self.a2)?;
             self.linear(enc, &lw.gu, a(&self.a2), a(&self.gu), tb, false)?;
             let inter = self.cfg.inter;
             let ta = [("I", i(inter))];
             self.dispatch(enc, "kDfSwiglu", &ta, &[a(&self.gu), a(&self.act)], [inter, tb, 1], [256, 1, 1])?;
             self.linear(enc, &lw.down, a(&self.act), a(&self.att), tb, false)?;
-            conv(enc, &self.att, lw.mbase, 1, true, &self.x)?;
+            conv(&self.att, lw.mbase, 1, true, &self.x)?;
         }
         self.rms(enc, a(&self.x), self.norm, a(&self.hn), tb)?;
-        if tb < 2 {
-            return Ok(());
+        // the drafted positions: rows 1.. of every block
+        let mut to = 0;
+        for b in self.blocks.iter().filter(|b| b.n > 1) {
+            let (h1, n) = (row_at(&self.hn, b.r0 + 1, H), b.n - 1);
+            self.linear(enc, &self.hproj, h1, row_at(&self.proj, to, RANK), n, false)?;
+            let hh = Arg { buf: &self.hh, offset: to * H * 2 };
+            self.dispatch(enc, "kDfHalf", &[], &[h1, hh], [n * H, 1, 1], [256, 1, 1])?;
+            to += n;
         }
-        let h1 = Arg { buf: &self.hn, offset: H * 4 };
-        self.linear(enc, &self.hproj, h1, a(&self.proj), tb - 1, false)?;
-        self.dispatch(enc, "kDfHalf", &[], &[h1, a(&self.hh)], [(tb - 1) * H, 1, 1], [256, 1, 1])
+        Ok(())
     }
 
     /// Final normed hidden rows of the last forward (float [n][H]).
     pub fn hidden(&self) -> Vec<f32> {
-        self.hn.to_vec::<f32>()[..self.rows * H].to_vec()
+        self.hn.to_vec::<f32>()[..self.rows().0 * H].to_vec()
     }
 
-    /// Selector projections of rows 1.. of the last forward (float [n - 1][RANK]).
+    /// Selector projections of the drafted positions of the last forward (float [positions][RANK]).
     pub fn proj(&self) -> Vec<f32> {
-        self.proj.to_vec::<f32>()[..self.rows.saturating_sub(1) * RANK].to_vec()
+        self.proj.to_vec::<f32>()[..self.rows().1 * RANK].to_vec()
     }
 
     /// K / V rows of layer `l` in sequence `slot`'s ring slot `s` (float [NKV HD] each) and the slot's tag.
@@ -772,7 +833,7 @@ impl DraftModel {
         (row(&r.kc), row(&r.vc), r.tags.to_vec::<i32>()[s])
     }
 
-    /// Candidates of the drafted positions 1.. of the last forward: the target lm_head (two-stage: 4-bit scores,
+    /// Candidates of the drafted positions of the last forward: the target lm_head (two-stage: 4-bit scores,
     /// the per-block top 64 rescored with the INT8 head) and the top `TOPK` of each row (token ids via `vmap`).
     pub fn candidates(&self, gpu: &Gpu, head: &LmHead, vmap: &[i32]) -> Result<Vec<Candidates>> {
         gpu.run(|enc| self.enc_candidates(enc, head))?;
@@ -781,35 +842,51 @@ impl DraftModel {
 
     fn enc_candidates(&self, enc: &Encoder, head: &LmHead) -> Result<()> {
         let lm = self.lm.as_ref().ok_or_else(|| Error("draft: lm_head stage not built".into()))?;
-        let (v, mpr, r) = (lm.vocab_a, lm.mpr, self.rows.saturating_sub(1));
+        let (v, mpr) = (lm.vocab_a, lm.mpr);
         if head.vocab_a != v {
             return Err(Error("draft: lm_head vocabulary".into()));
         }
-        if r == 0 {
+        // (the second stage has kernels for the rows of one block)
+        let step = self.cfg.block - 1;
+        let chunks = |r: usize| (0..r).step_by(step).map(move |c| (c, step.min(r - c)));
+        let half = |b, c: usize, w: usize| Arg { buf: b, offset: c * w * 2 };
+        let all = self.rows().1;
+        if all == 0 {
             return Ok(());
         }
-        let nb = v.div_ceil(LM_BLOCK);
-        let a = Arg::from;
         if head.s1.is_some() || head.c8.is_some() {
-            return self.enc_candidates_c8(enc, head, lm, r);
+            return self.enc_candidates_c8(enc, head, lm, all);
         }
-        let args = [head.w4, head.s4, head.b4, a(&self.hh), a(&self.hh), a(&self.hh), self.nr(r), a(&lm.logits)];
-        if self.nax & 2 != 0 && r > LM4_ROWS && r <= 16 {
-            let args = [head.w4, head.s4, head.b4, a(&self.hh), self.nr(r), a(&lm.logits)];
-            self.dispatch(enc, "kDfLm4N", &lm4n_targs(v), &args, [128, v.div_ceil(64), 1], [128, 1, 1])?;
-        } else if r > LM4_ROWS {
-            // one weight pass for 2..8 rows on the matrix units
-            let args = [head.w4, head.s4, head.b4, a(&self.hh), self.nr(r), a(&lm.logits)];
-            let grid = [32, 2 * v.div_ceil(16 * LM4_NT), 1];
-            self.dispatch(enc, "kDfLm4W", &lm4m_targs(v), &args, grid, [32, 2, 1])?;
-        } else {
-            self.dispatch(enc, "kMtpQmv", &lm4_targs(v), &args, [32, v / 4, r.div_ceil(4)], [32, 2, 1])?;
+        for (c, r) in chunks(all) {
+            let (x, y) = (half(&self.hh, c, H), half(&lm.logits, c, v));
+            let args = [head.w4, head.s4, head.b4, x, self.nr(r), y];
+            if self.nax & 2 != 0 && r > LM4_ROWS {
+                self.dispatch(enc, "kDfLm4N", &lm4n_targs(v), &args, [128, v.div_ceil(64), 1], [128, 1, 1])?;
+            } else if r > LM4_ROWS {
+                // one weight pass for 2..8 rows on the matrix units
+                let grid = [32, 2 * v.div_ceil(16 * LM4_NT), 1];
+                self.dispatch(enc, "kDfLm4W", &lm4m_targs(v), &args, grid, [32, 2, 1])?;
+            } else {
+                let args = [head.w4, head.s4, head.b4, x, x, x, self.nr(r), y];
+                self.dispatch(enc, "kMtpQmv", &lm4_targs(v), &args, [32, v / 4, r.div_ceil(4)], [32, 2, 1])?;
+            }
         }
+        self.enc_topk(enc, lm, all)?;
+        for (c, r) in chunks(all) {
+            let (cand, exact) = (Arg { buf: &lm.cand, offset: c * mpr * 4 }, half(&lm.exact, c, mpr));
+            let args = [half(&self.hh, c, H), head.w8, head.s8, head.b8, cand, exact];
+            let grid = [(r * mpr).div_ceil(8) * 256, 1, 1];
+            self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, r), &args, grid, [256, 1, 1])?;
+        }
+        Ok(())
+    }
+
+    /// The best ids of every block of the first stage's scores of `r` rows.
+    fn enc_topk(&self, enc: &Encoder, lm: &LmBufs, r: usize) -> Result<()> {
+        let (v, nb) = (lm.vocab_a, lm.vocab_a.div_ceil(LM_BLOCK));
         let tb = [("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))];
-        self.dispatch(enc, "kBlockTopkR", &tb, &[a(&lm.logits), a(&lm.cand)], [nb * 256, r, 1], [256, 1, 1])?;
-        let m = r * mpr;
-        let args = [a(&self.hh), head.w8, head.s8, head.b8, a(&lm.cand), a(&lm.exact)];
-        self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, r), &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])
+        let args = [Arg::from(&lm.logits), Arg::from(&lm.cand)];
+        self.dispatch(enc, "kBlockTopkR", &tb, &args, [nb * 256, r, 1], [256, 1, 1])
     }
 
     /// [`Self::enc_candidates`] with a trellis target lm_head: x' of the `r` rows of hh (kC8Rot, per stage signs),
@@ -834,8 +911,15 @@ impl DraftModel {
         }
         match head.s1 {
             Some(s1) => {
-                for (c0, rows) in c8_chunks(r) {
-                    let (t, g) = c8_mvn_args(H, v, v, rows, 1);
+                // (on the matrix units from the rows and in the order of sums of the target's own head)
+                let nax = c8_nax_fits(H, v, r);
+                if nax {
+                    let (t, g, tg) = t_c8can(H, v, v, head.s1_bits, 0, r);
+                    let args = [s1[0], s1[1], a(xr), self.nr(r), a(xr), a(xr), a(&lm.logits)];
+                    enc.dispatch(k8.get("kC8Can", &t)?, &args, g, tg)?;
+                }
+                for (c0, rows) in c8_chunks(r).filter(|_| !nax) {
+                    let (t, g) = c8_mvn_args(H, v, v, rows, head.s1_bits);
                     let xo = Arg { buf: xr, offset: c0 * H * 2 };
                     let yo = Arg { buf: &lm.logits, offset: c0 * v * 2 };
                     d("kC8MvN", &t, &[s1[0], s1[1], xo, yo], g)?;
@@ -846,26 +930,31 @@ impl DraftModel {
                 self.dispatch(enc, "kMtpQmv", &lm4_targs(v), &args, [32, v / 4, r.div_ceil(4)], [32, 2, 1])?;
             }
         }
-        let nb = v.div_ceil(LM_BLOCK);
-        let tb = [("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))];
-        self.dispatch(enc, "kBlockTopkR", &tb, &[a(&lm.logits), a(&lm.cand)], [nb * 256, r, 1], [256, 1, 1])?;
-        let m = r * mpr;
-        match head.c8 {
-            Some(c8) => {
-                let x2 = if head.s1.is_some() && head.share { a(xr) } else { x2 };
-                let (t, g) = t_c8rows_m(m, mpr, H, head.rescore_bits);
-                d("kC8RowsM", &t, &[c8[0], c8[1], x2, a(&lm.cand), a(&lm.exact)], g)
-            }
-            None => {
-                let args = [x, head.w8, head.s8, head.b8, a(&lm.cand), a(&lm.exact)];
-                self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, r), &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])
+        self.enc_topk(enc, lm, r)?;
+        let step = self.cfg.block - 1;
+        for c in (0..r).step_by(step) {
+            let n = step.min(r - c);
+            let half = |b, o: usize, w: usize| Arg { buf: b, offset: (o + c * w) * 2 };
+            let (cand, exact) = (Arg { buf: &lm.cand, offset: c * mpr * 4 }, half(&lm.exact, 0, mpr));
+            match head.c8 {
+                Some(c8) => {
+                    let x2 = half(xr, if head.s1.is_some() && head.share { 0 } else { rmax * H }, H);
+                    let (t, g) = t_c8rows_m(n * mpr, mpr, H, head.rescore_bits);
+                    d("kC8RowsM", &t, &[c8[0], c8[1], x2, cand, exact], g)?;
+                }
+                None => {
+                    let args = [half(&self.hh, 0, H), head.w8, head.s8, head.b8, cand, exact];
+                    let grid = [(n * mpr).div_ceil(8) * 256, 1, 1];
+                    self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, n), &args, grid, [256, 1, 1])?;
+                }
             }
         }
+        Ok(())
     }
 
     fn read_candidates(&self, vmap: &[i32]) -> Result<Vec<Candidates>> {
         let lm = self.lm.as_ref().ok_or_else(|| Error("draft: lm_head stage not built".into()))?;
-        let (v, mpr, r) = (lm.vocab_a, lm.mpr, self.rows.saturating_sub(1));
+        let (v, mpr, r) = (lm.vocab_a, lm.mpr, self.rows().1);
         // SAFETY: the pass that wrote them was waited for (the GPU is idle)
         let (cand, exact) = unsafe { (lm.cand.as_slice::<i32>(), lm.exact.as_slice::<u16>()) };
         let mut out = Vec::with_capacity(r);
@@ -910,70 +999,126 @@ impl DraftModel {
         head: &LmHead,
         vmap: &[i32],
     ) -> Result<Vec<u32>> {
-        let t0 = std::time::Instant::now();
-        let r0 = self.append_start(slot, f, pos0)?;
-        if f.rows - r0 > self.app {
-            let r = self.append_rows_from(gpu, slot, f, pos0, r0);
-            self.prof.append += t0.elapsed().as_secs_f64();
-            if r.is_err() {
-                self.clear(slot);
-            }
-            r?;
-            self.propose_with(gpu, slot, None, anchor, p0, drafts, emb, head, vmap)?;
-            return self.drafts(slot, 1);
-        }
-        let pending = (r0 < f.rows).then_some((f, pos0, r0));
-        let r = self.propose_with(gpu, slot, pending, anchor, p0, drafts, emb, head, vmap);
-        if r.is_err() && pending.is_some() {
-            // (the append went into the failed pass: the ring's next position counts rows that may be unwritten)
-            self.clear(slot);
-        }
-        r?;
+        debug_assert_eq!(p0, pos0 + f.rows);
+        self.propose_all(gpu, &[Ask { slot, f, pos0, anchor, drafts: drafts.max(1) }], emb, head, vmap, &|| Ok(()))?;
         self.drafts(slot, 1)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn propose_with(
+    /// [`DraftModel::append_propose`] for several sequences in one GPU pass, whose blocks share the weights' passes.
+    /// The proposals are in [`DraftModel::lattice`] (and [`DraftModel::drafts`]). `queued` runs when the pass is on the GPU
+    /// (the CPU has not waited for it yet).
+    pub fn propose_all(
         &mut self,
         gpu: &Gpu,
-        slot: usize,
-        pending: Option<(FeatRows, usize, usize)>,
-        anchor: u32,
-        p0: usize,
-        drafts: usize,
+        asks: &[Ask],
         emb: &dyn Embeddings,
         head: &LmHead,
         vmap: &[i32],
+        queued: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        let n = drafts.clamp(1, self.cfg.block - 1) + 1;
-        let mut ids = vec![self.cfg.mask_token; n];
-        ids[0] = anchor;
-        let mut rows = vec![0u16; n * H];
+        let r = self.propose_rows(gpu, asks, emb, head, vmap, queued);
+        if r.is_err() {
+            // (the appends went into the failed pass: the rings' next positions count rows that may be unwritten)
+            asks.iter().for_each(|a| self.clear(a.slot));
+        }
+        r
+    }
+
+    fn propose_rows(
+        &mut self,
+        gpu: &Gpu,
+        asks: &[Ask],
+        emb: &dyn Embeddings,
+        head: &LmHead,
+        vmap: &[i32],
+        queued: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        // the context rows: in the same pass when they lie close together in one buffer (the rows of a tree pass), as
+        // the append buffers then hold everything from the first to the last of them
         let t0 = std::time::Instant::now();
-        emb.embed_rows(&ids, &mut rows)?;
-        let x: Vec<f32> = rows.iter().map(|&h| crate::npy::f16_to_f32(h)).collect();
-        let n = self.forward_inputs(slot, &x, p0)?;
-        let app = pending.map(|(f, fpos, r0)| (f, r0, self.append_inputs(slot, f, fpos, r0)));
-        gpu.run(|enc| {
-            if let Some((f, r0, m)) = app {
-                self.enc_append(enc, slot, f, r0, m)?;
+        let mut pending = Vec::with_capacity(asks.len());
+        for a in asks {
+            self.forget(a.slot);
+            let r0 = self.append_start(a.slot, a.f, a.pos0)?;
+            if r0 < a.f.rows {
+                pending.push((a, r0, a.f.offset + r0 * FEAT * 2));
             }
-            self.enc_forward(enc, slot, n)?;
+        }
+        let from = pending.iter().map(|p| p.2).min().unwrap_or(0);
+        let to = pending.iter().map(|p| p.2 + (p.0.f.rows - p.1) * FEAT * 2).max().unwrap_or(0);
+        let one = pending
+            .iter()
+            .all(|p| std::ptr::eq(p.0.f.buf, pending[0].0.f.buf) && (p.2 - from).is_multiple_of(FEAT * 2));
+        let span = (to - from).div_ceil(FEAT * 2);
+        if !one || span > self.app {
+            for &(a, r0, _) in &pending {
+                self.append_rows_from(gpu, a.slot, a.f, a.pos0, r0)?;
+            }
+            pending.clear();
+        }
+        let mut parts = Vec::with_capacity(pending.len());
+        for &(a, r0, at) in &pending {
+            let base = (at - from) / (FEAT * 2);
+            parts.push((a.slot, base, self.append_inputs(a.slot, a.f, a.pos0, r0, base)));
+        }
+        let t1 = std::time::Instant::now();
+        self.prof.append += (t1 - t0).as_secs_f64();
+        let mut ids = Vec::new();
+        let mut at = Vec::new();
+        for a in asks.iter().filter(|a| a.drafts > 0) {
+            let n = a.drafts.min(self.cfg.block - 1) + 1;
+            ids.push(a.anchor);
+            ids.resize(ids.len() + n - 1, self.cfg.mask_token);
+            at.push((a.slot, n, a.pos0 + a.f.rows));
+        }
+        if !at.is_empty() {
+            let mut rows = vec![0u16; ids.len() * H];
+            emb.embed_rows(&ids, &mut rows)?;
+            let x: Vec<f32> = rows.iter().map(|&h| crate::npy::f16_to_f32(h)).collect();
+            self.forward_inputs(&x, &at)?;
+        }
+        if pending.is_empty() && at.is_empty() {
+            return queued();
+        }
+        let pass = gpu.submit(|enc| {
+            if let Some(p) = pending.first() {
+                self.enc_append(enc, Arg { buf: p.0.f.buf, offset: from }, span, &parts)?;
+            }
+            if at.is_empty() {
+                return Ok(());
+            }
+            self.enc_forward(enc)?;
             self.enc_candidates(enc, head)
         })?;
-        let t1 = std::time::Instant::now();
-        let cands = self.read_candidates(vmap)?;
+        let q = queued();
+        pass.wait()?;
+        q?;
         let t2 = std::time::Instant::now();
+        self.prof.forward += (t2 - t1).as_secs_f64();
+        if at.is_empty() {
+            return Ok(());
+        }
+        let mut cands = self.read_candidates(vmap)?;
+        let t3 = std::time::Instant::now();
         self.books.expect(&cands);
         let proj = self.proj();
-        if let Some(l) = self.lats.get_mut(slot) {
-            *l = Some(Lattice { anchor, cands, proj });
+        let mut from = 0;
+        for (b, &(_, n, _)) in self.blocks.iter().zip(&at) {
+            let rest = cands.split_off(n - 1);
+            let anchor = asks.iter().find(|a| a.slot == b.slot).map_or(0, |a| a.anchor);
+            let proj = proj[from * RANK..(from + n - 1) * RANK].to_vec();
+            self.lats[b.slot] = Some(Lattice { anchor, cands: std::mem::replace(&mut cands, rest), proj });
+            from += n - 1;
         }
-        self.prof.forward += (t1 - t0).as_secs_f64();
-        self.prof.cands += (t2 - t1).as_secs_f64();
-        self.prof.walk += t2.elapsed().as_secs_f64();
+        self.prof.cands += (t3 - t2).as_secs_f64();
+        self.prof.walk += t3.elapsed().as_secs_f64();
         Ok(())
     }
+}
+
+/// `buf` (4-byte values) from row `r` of `w` values on.
+fn row_at(buf: &Buffer, r: usize, w: usize) -> Arg<'_> {
+    Arg { buf, offset: r * w * 4 }
 }
 
 /// neox RoPE table of `n` rows at positions p0.. into out[row][HD / 2][cos, sin], the HF / SGLang way: inv_freq =
@@ -1014,6 +1159,8 @@ fn t_lin_n(k: usize, n: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
 
 /// Parts of the ring in the block attention (kDfCtxAttn, one threadgroup each per KV head and 4 query rows)
 const ATTN_PARTS: usize = 8;
+/// Floats of the context parts of 4 query rows
+const ATTN_PART_ROW: usize = NKV * ATTN_PARTS * 32 * (HD + 2);
 
 fn t_ctx_attn(win: usize) -> [(&'static str, crate::mlx_kernel::TArg); 5] {
     [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("WIN", i(win)), ("SEG", i(ATTN_PARTS))]

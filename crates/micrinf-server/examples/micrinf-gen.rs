@@ -165,8 +165,14 @@ fn run_mtp(
     let shared = e.shared_head();
     let emb = e.embedding_table()?;
     e.enable_verify()?;
-    let hopts =
-        HeadOpts { cap: e.capacity, max_rows: e.spec_chunk(), vocab_a: e.vocab_a, kv: e.kv, lm_c8: e.has_trellis_lm() };
+    let hopts = HeadOpts {
+        cap: e.capacity,
+        max_rows: e.spec_chunk(),
+        vocab_a: e.vocab_a,
+        kv: e.kv,
+        lm_c8: e.has_trellis_lm(),
+        lm_s1_bits: e.lm_s1_bits(),
+    };
     let mut head = MtpHead::new(&gpu, &o.weights_dir().join("mtp/mtp-int8.safetensors"), hopts, e.cfg.rope_theta)?;
     let mut cache = MtpCache::new(&gpu, e.capacity, e.kv)?;
     // the head's attention reads the MTP K / V through the selected sequence's page table (as the backend sets it)

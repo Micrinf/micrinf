@@ -66,7 +66,7 @@ impl Engine {
         let t = Instant::now();
         let mut pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv, &self.codecs)?;
         if self.has_trellis_dense() || self.mtp_c8 {
-            pre.enable_c8(&self.gpu)?;
+            pre.enable_c8(&self.gpu, &self.trellis_dense())?;
         }
         let mut c = ChunkBuffers::new(&self.gpu, rows, self.capacity)?;
         if self.idx_stride > 0 {
@@ -87,7 +87,8 @@ impl Engine {
                 w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)],
                 k: l.k,
                 n: l.n,
-                bits: l.bits,
+                // (a fused pair of two rates: the second's bits shifted left by 4, as kernels/c8.metal's CK)
+                bits: l.ck(),
                 c8: Some(c.n0),
                 one_x: c.one_x,
             },

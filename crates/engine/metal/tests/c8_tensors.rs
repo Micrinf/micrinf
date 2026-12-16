@@ -15,6 +15,7 @@ mod common;
 
 use micrinf_engine_metal::{
     c8::{self, Layout, TTensor, Tag},
+    codec::{Codebook, Codec, Inst3Consts, RATE_BITS},
     gpu::{Arg, Buffer, Gpu, Pipeline},
     npy::{f16_to_f32, f32_to_f16},
     specs::{self, b, i, spec, Instance},
@@ -46,9 +47,17 @@ struct Tensor {
     signs: Vec<i8>,
 }
 
+/// The codec of a C5 tensor of `bits` bits per weight (3 .. 6).
+fn c5_codec(bits: usize) -> Codec {
+    Codec::tail(RATE_BITS.iter().position(|&n| n == 128 * bits).unwrap(), Codebook::Inst3(Inst3Consts::C5))
+}
+
 impl Tensor {
     fn new(r: &mut Rng, rows: usize, cols: usize, tag: Tag) -> Tensor {
-        let t = TTensor { base: "t".into(), tag, rows, cols, layout: Layout::Rows4, codec: tag.codec() };
+        Tensor::with_codec(r, rows, cols, tag, tag.codec())
+    }
+    fn with_codec(r: &mut Rng, rows: usize, cols: usize, tag: Tag, codec: Codec) -> Tensor {
+        let t = TTensor { base: "t".into(), tag, rows, cols, layout: Layout::Rows4, codec };
         let words = (0..t.word_bytes() / 4).map(|_| r.next() as u32).collect();
         let scales = (0..rows).map(|_| (0.5 + r.f()) * 1e-3).collect();
         let signs = (0..cols).map(|_| if r.next() & 1 == 0 { 1 } else { -1 }).collect();
@@ -649,4 +658,152 @@ fn c8_canonical_nax_rows() {
     gpu.run(|enc| enc.dispatch(&ps[1], &args, [256, n / 16, rows.div_ceil(16)], [256, 1, 1])).unwrap();
     assert_eq!(hx.to_vec::<u16>(), want, "kC8Can EPI 1 != kC8MvNInject");
     eprintln!("kC8Can inject = kC8MvNInject (FA 2), {rows} rows");
+}
+
+/// The 3-bit dense tensors (hyper-connection down projections, the stage-1 heads: 384 bits per segment) and a fused pair
+/// of two rates (the shared expert's gate_proj at 4 bits and up_proj at 5: CK = the first's bits | the second's << 4):
+/// every kernel that splits a pair (kC8MvN, kC8Mv, kC8Can, kC8Deq) gives each tensor's rows what the single-tensor
+/// kernel gives, bit for bit; the single tensors against the CPU reference's weights.
+#[test]
+fn c8_three_bit_and_mixed_rate_pairs() {
+    use micrinf_engine_metal::prefill::kernels::{build as pf_build, PF_C8_DEQ};
+    let Some(gpu) = common::gpu() else { return };
+    let mut r = Rng(31);
+    let can = |k: usize, n: usize, n0: usize, ck: usize| {
+        let t = [("K", k), ("N", n), ("N0", n0), ("CK", ck), ("EPI", 0), ("NS", 4)].map(|(a, v)| (a, i(v as i64)));
+        spec("kC8Can").instance(&t, &[])
+    };
+    let k = 2048;
+    // single 3-bit tensors (hyper down 256 x 8192, a head with N % 16 != 0) in the dense kernels, one-hot weights
+    for (kk, n, tag) in [(8192, 256, Tag::C5), (2048, 1000, Tag::S1)] {
+        let t = Tensor::with_codec(&mut r, n, kk, tag, c5_codec(3));
+        let bb = bufs(&gpu, &t);
+        FA.with(|c| c.set(2));
+        let ps = build(&gpu, vec![mvn_inst(kk, n, n, 1, 3), can(kk, n, n, 3)]);
+        for c in [0, 127, 128, kk / 2 + 77, kk - 1] {
+            let mut oh = vec![0u16; kk];
+            oh[c] = f32_to_f16(1024.0);
+            let y = mvn(&gpu, &ps[0], &bb, &oh, kk, n, 1);
+            let nsg = (kk / 128).min(32).min(8);
+            let xb = gpu.buffer_from(&oh).unwrap();
+            let nr = gpu.buffer_from(&[1i32]).unwrap();
+            let yc = gpu.buffer(n * 2).unwrap();
+            let args = [&bb.w, &bb.sc, &xb, &nr, &nr, &nr, &yc].map(Arg::from);
+            gpu.run(|enc| enc.dispatch(&ps[1], &args, [32 * nsg, n.div_ceil(16), 1], [32 * nsg, 1, 1])).unwrap();
+            assert_eq!(yc.to_vec::<u16>(), y, "{tag:?} 3 bits {n} x {kk}: kC8Can != kC8MvN, column {c}");
+            for row in 0..n {
+                let want = f32_to_f16(f16_to_f32(t.t.row_values(&t.words, row)[c]) * 1024.0 * t.scales[row]);
+                assert_eq!(y[row], want, "{tag:?} 3 bits {n} x {kk}: one-hot column {c} row {row}");
+            }
+        }
+        eprintln!("{tag:?} 3 bits {n} x {kk}: one-hot weights ok (kC8MvN, kC8Can)");
+    }
+    // the pairs: (first bits, second bits)
+    let (n0, n1) = (512, 512);
+    let n = n0 + n1;
+    for (b1, b2) in [(4, 5), (3, 4), (5, 3), (4, 6)] {
+        let name = format!("pair {b1} + {b2} bits {n} x {k}");
+        let (a, c) = (
+            Tensor::with_codec(&mut r, n0, k, Tag::C5, c5_codec(b1)),
+            Tensor::with_codec(&mut r, n1, k, Tag::C5, c5_codec(b2)),
+        );
+        let t = Tensor {
+            t: TTensor { rows: n, ..a.t.clone() },
+            words: [&a.words[..], &c.words].concat(),
+            scales: [&a.scales[..], &c.scales].concat(),
+            signs: [&a.signs[..], &c.signs].concat(),
+        };
+        let ck = b1 | b2 << 4;
+        let (bm, ba, bc) = (bufs(&gpu, &t), bufs(&gpu, &a), bufs(&gpu, &c));
+        for fa_v in [0, 1, 2] {
+            FA.with(|f| f.set(fa_v));
+            let tp = [("K", k), ("N", n), ("N0", n0), ("XF", 0), ("RP", RP), ("CK", ck), ("FA", fa())]
+                .map(|(a, v)| (a, i(v as i64)));
+            let rows = [1usize, 3, 16];
+            let mut insts = vec![spec("kC8Mv").instance(&tp, &[]), rot_inst(k, 2, 0)];
+            for &rr in &rows {
+                insts.extend([mvn_inst(k, n, n0, rr, ck), mvn_inst(k, n0, n0, rr, b1), mvn_inst(k, n1, n1, rr, b2)]);
+            }
+            let ps = build(&gpu, insts);
+            for (j, &rr) in rows.iter().enumerate() {
+                let xr = r.h(rr * 2 * k, 8.0);
+                let y = mvn(&gpu, &ps[2 + 3 * j], &bm, &xr, k, n, rr);
+                let part =
+                    |p: usize| -> Vec<u16> { (0..rr).flat_map(|m| xr[(m * 2 + p) * k..][..k].to_vec()).collect() };
+                let ya = mvn(&gpu, &ps[3 + 3 * j], &ba, &part(0), k, n0, rr);
+                let yc = mvn(&gpu, &ps[4 + 3 * j], &bc, &part(1), k, n1, rr);
+                for m in 0..rr {
+                    assert_eq!(
+                        y[m * n..m * n + n0],
+                        ya[m * n0..(m + 1) * n0],
+                        "{name} FA {fa_v} R {rr} row {m}: first"
+                    );
+                    assert_eq!(
+                        y[m * n + n0..(m + 1) * n],
+                        yc[m * n1..(m + 1) * n1],
+                        "{name} FA {fa_v} R {rr} row {m}: second"
+                    );
+                }
+            }
+            // kC8Mv = rotation + kC8MvN
+            let x = r.h(k, 3.0);
+            let xb = gpu.buffer_from(&x).unwrap();
+            let yv = gpu.buffer(n * 2).unwrap();
+            run(
+                &gpu,
+                &ps[0],
+                &[Arg::from(&bm.w), Arg::from(&bm.sc), Arg::from(&bm.sg), Arg::from(&xb), Arg::from(&yv)],
+                [n.div_ceil(rt(k)) * 256, 1, 1],
+            );
+            let (xr, _) = rotate(&gpu, &ps[1], &bm, &xb, &xb, k, 2, 1);
+            assert_eq!(
+                yv.to_vec::<u16>(),
+                mvn(&gpu, &ps[2], &bm, &xr, k, n, 1),
+                "{name} FA {fa_v}: kC8Mv != rotation + kC8MvN"
+            );
+        }
+        // the one-hot weights of the pair against the CPU reference (each part's own codec)
+        FA.with(|f| f.set(0));
+        let ps = build(&gpu, vec![mvn_inst(k, n, n0, 1, ck)]);
+        for col in [0, 127, 1000, k - 1] {
+            let mut oh = vec![0u16; 2 * k];
+            oh[col] = f32_to_f16(1024.0);
+            oh[k + col] = f32_to_f16(1024.0);
+            let y = mvn(&gpu, &ps[0], &bm, &oh, k, n, 1);
+            for row in 0..n {
+                let (tt, rr) = if row < n0 { (&a, row) } else { (&c, row - n0) };
+                let want = f32_to_f16(f16_to_f32(tt.t.row_values(&tt.words, rr)[col]) * 1024.0 * tt.scales[rr]);
+                assert_eq!(y[row], want, "{name}: one-hot column {col} row {row}");
+            }
+        }
+        // kC8Can (the matrix units, FA 2) = kC8MvN on the same pair
+        FA.with(|f| f.set(2));
+        let ps = build(&gpu, vec![mvn_inst(k, n, n0, 1, ck), can(k, n, n0, ck)]);
+        let rows = 19;
+        let xr = r.h(rows * 2 * k, 8.0);
+        let nsg = (k / 128).min(32).min(8);
+        let xb = gpu.buffer_from(&xr).unwrap();
+        let nr = gpu.buffer_from(&[rows as i32]).unwrap();
+        let y = gpu.buffer(rows * n * 2).unwrap();
+        let args = [&bm.w, &bm.sc, &xb, &nr, &nr, &nr, &y].map(Arg::from);
+        gpu.run(|enc| enc.dispatch(&ps[1], &args, [32 * nsg, n.div_ceil(16), rows.div_ceil(16)], [32 * nsg, 1, 1]))
+            .unwrap();
+        let yv = y.to_vec::<u16>();
+        for m in 0..rows {
+            let want = mvn(&gpu, &ps[0], &bm, &xr_row(&xr, m, 2, k), k, n, 1);
+            assert_eq!(yv[m * n..(m + 1) * n], want[..], "{name}: kC8Can row {m} != kC8MvN");
+        }
+        // kC8Deq: the fp16 original-domain rows, each part with its own codec
+        let p = pf_build(&gpu, &[PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64, ck as i64])]).unwrap();
+        let out = gpu.buffer(n * k * 2).unwrap();
+        run(&gpu, &p[0], &[Arg::from(&bm.w), Arg::from(&bm.sc), Arg::from(&bm.sg), Arg::from(&out)], [n * 256, 1, 1]);
+        let got = out.to_vec::<u16>();
+        for row in 0..n {
+            let (tt, rr) = if row < n0 { (&a, row) } else { (&c, row - n0) };
+            let mut want = vec![0u16; k];
+            c8::embed_row(&tt.t.row_values(&tt.words, rr), tt.scales[rr], &tt.signs, &mut want);
+            assert_eq!(got[row * k..(row + 1) * k], want[..], "{name}: kC8Deq row {row}");
+        }
+        eprintln!("{name}: kC8MvN, kC8Mv, kC8Can, kC8Deq = the single tensors");
+    }
 }

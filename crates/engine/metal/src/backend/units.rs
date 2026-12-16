@@ -153,65 +153,20 @@ pub(super) fn decode_unit(
             t.last_row = dr.last_row();
             sq.last_mtp = Some(slot);
             c
+        } else if sq.dflash.as_ref().is_some_and(|d| d.tree_rows(&t.s) > 0) {
+            tree_pass(e, sq.dflash.as_mut().unwrap(), &mut [(slot, &mut *t)])?.remove(0)
         } else {
             // the loop stop ahead of the engine: the cycle emits exactly plain decoding's tokens
             let probe = e.loop_probe();
-            let Dfl { gpu, model, shared, emb, vmap, rev, k, max, tree, tree_s, kids_s, tree_cost } =
-                sq.dflash.as_mut().unwrap();
-            let tree = if greedy { *tree } else { *tree_s };
-            let shape = crate::dflash::tree::Shape {
-                kids: if greedy { crate::dflash::tree::KIDS } else { *kids_s },
-                sampled: (!greedy).then_some(crate::dflash::tree::Sampled {
-                    temperature: t.s.temperature,
-                    top_k: t.s.top_k,
-                    top_p: t.s.top_p,
-                }),
-            };
+            let Dfl { gpu, model, shared, emb, vmap, rev, k, max, .. } = sq.dflash.as_mut().unwrap();
             // the drafts of the block proposed at the end of this cycle (the cycle verifies the previous block)
-            let drafts = if tree > 0 {
-                t.tree_depth
-            } else if *k > 0 {
-                *k
-            } else {
-                t.dfl_len.choose()
-            };
+            let drafts = if *k > 0 { *k } else { t.dfl_len.choose() };
             let mut dr = DFlashDrafter::new(gpu, model, slot, shared.lm_head(), emb, vmap, drafts);
             let mut pol = Pick { s: &t.s, rng: &mut t.rng, rev, greedy, probe };
             let (t0, p0) = (Instant::now(), dr.model.prof);
             let (d0, a0) = (t.st.drafted, t.st.accepted);
-            // prompt lookup for trees: the prompt, then every token generated, from the first (`cur` of the first
-            // decode unit; the later ones are pushed as they are emitted, in the tree cycles and in merged passes)
-            if let (true, true, Some(min)) = (tree > 0, t.lookup.is_none(), crate::dflash::lookup::min_match()) {
-                let mut l = crate::dflash::lookup::Lookup::new(&t.ids, min);
-                l.push(cur);
-                t.lookup = Some(l);
-            }
-            let c = if tree > 0 {
-                if dlast.is_none() {
-                    // (no proposal was made, or a merged pass has moved on since)
-                    dr.model.forget(slot);
-                }
-                let (c, depth) = tree_cycle(
-                    e,
-                    &mut dr,
-                    &mut pol,
-                    cur,
-                    left,
-                    tree,
-                    &mut t.tree_acc,
-                    tree_cost,
-                    &mut t.st,
-                    &mut t.tree_stats,
-                    &mut t.lookup,
-                    &shape,
-                )?;
-                t.tree_depth = depth;
-                c
-            } else {
-                let c = spec_cycle(e, &mut dr, &mut pol, cur, dlast, *max, left, &mut t.st)?;
-                t.dfl_len.observe(t.st.drafted - d0, t.st.accepted - a0);
-                c
-            };
+            let c = spec_cycle(e, &mut dr, &mut pol, cur, dlast, *max, left, &mut t.st)?;
+            t.dfl_len.observe(t.st.drafted - d0, t.st.accepted - a0);
             let p1 = dr.model.prof;
             let (cy, dp) = &mut t.dfl_prof;
             *cy += t0.elapsed().as_secs_f64();
@@ -322,119 +277,6 @@ fn spec_cycle<D: mtp::Drafter<Engine>>(
     let end = mtp::SpecBase::is_eos(e, tok) || left <= 1 || pol.ends(e, &[tok]);
     let d = dr.update(e, &[tok], !end)?;
     Ok(mtp::CycleOut { emitted: vec![tok], next_draft: d })
-}
-
-/// One DFlash2 tree cycle after `cur`: the tree over the last proposal's lattice (crate::dflash::tree::build_shaped,
-/// up to `max_rows` rows, shaped by `shape`), its verify pass, the walk (greedy, or for a sampled request
-/// speculative sampling with recursive residual rejection over each row's children, from the target's sampling
-/// distribution of each row reached; stopping where plain decoding would: EOS, the budget `left`, the loop stop), the
-/// commit of the walked path, the acceptance model's labels, then the draft's update (the path's features and the
-/// next proposal, unless copied tokens fill the next pass). `lookup` takes the emitted tokens. Without a lattice for
-/// `cur` the tree holds copied tokens only, without those either a cycle without drafts. Returns the cycle and the
-/// positions of the next proposal.
-#[allow(clippy::too_many_arguments)]
-fn tree_cycle(
-    e: &mut Engine,
-    dr: &mut DFlashDrafter,
-    pol: &mut Pick,
-    cur: u32,
-    left: usize,
-    max_rows: usize,
-    acc: &mut crate::dflash::tree::AcceptModel,
-    cost: &mut crate::dflash::tree::TreeCost,
-    st: &mut SpecStats,
-    ts: &mut crate::dflash::tree::TreeStats,
-    lookup: &mut Option<crate::dflash::lookup::Lookup>,
-    shape: &crate::dflash::tree::Shape,
-) -> Result<(mtp::CycleOut, usize)> {
-    use crate::dflash::tree::{build_shaped, chain_fills, CHAIN_DEPTH, DEPTH};
-    let chain = lookup.as_ref().map_or(Vec::new(), |l| l.chain(CHAIN_DEPTH));
-    let lat = match dr.model.lattice(dr.slot).filter(|l| l.anchor == cur) {
-        Some(l) => l.clone(),
-        None if !chain.is_empty() => crate::dflash::Lattice { anchor: cur, ..Default::default() },
-        None => {
-            let (d, c) = (dr.drafts, spec_cycle(e, dr, pol, cur, None, 1, left, st)?);
-            if let Some(l) = lookup {
-                c.emitted.iter().for_each(|&t| l.push(t));
-            }
-            return Ok((c, d));
-        }
-    };
-    // no more rows than tokens may still be emitted (as a chain cycle's k <= max_emit): the rows then stay inside the
-    // context the generation was admitted with (backend/task.rs), also in the last cycles before it is full
-    let rows = max_rows.min(left + 1);
-    let tree = build_shaped(dr.model, &lat, acc, rows, cost, &chain, shape)?;
-    let tv = Instant::now();
-    let toks = e.spec_verify_tree(&tree.ids, &tree.parents)?;
-    let mut ended = false;
-    let (path, emitted, dists) = if pol.greedy {
-        let (p, o) = tree.walk(&toks, |out| {
-            let t = *out.last().unwrap();
-            if mtp::SpecBase::is_eos(e, t) || out.len() >= left {
-                return true;
-            }
-            ended = pol.ends(e, out);
-            ended
-        });
-        (p, o, None)
-    } else {
-        // the target's sampling distribution of each row reached (its logits after the row's path, every penalty
-        // applied), as plain sampling would draw from
-        let s = pol.s;
-        let rng = &mut *pol.rng;
-        let probe = &mut pol.probe;
-        let ee = &*e;
-        let (p, o, d) = tree.walk_sampled(
-            |r| {
-                let (cand, p) = super::pick::dist(&ee.spec_logits(r), s);
-                cand.iter().zip(p).map(|(&(_, i), x)| (ee.vocab_map[i] as u32, x)).collect()
-            },
-            || rng.f64(),
-            |out| {
-                let t = *out.last().unwrap();
-                if mtp::SpecBase::is_eos(ee, t) || out.len() >= left {
-                    return true;
-                }
-                ended = probe.as_mut().is_some_and(|pr| pr.push(t));
-                ended
-            },
-        );
-        (p, o, Some(d))
-    };
-    e.spec_commit_tree(&path)?;
-    let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
-    match &dists {
-        None => tree.observe(acc, &path, &toks),
-        Some(d) => tree.observe_sampled(acc, &path, d),
-    }
-    ts.add(&tree, &path, emitted.len());
-    let drafted = tree.ids.len() - 1;
-    let accepted = path.len() - 1;
-    st.cycles += 1;
-    st.drafted += drafted;
-    st.accepted += accepted;
-    if st.accept_hist.len() <= accepted {
-        st.accept_hist.resize(accepted + 1, 0);
-    }
-    st.accept_hist[accepted] += 1;
-    let last = *emitted.last().unwrap();
-    let more = !mtp::SpecBase::is_eos(e, last) && emitted.len() < left && !ended;
-    // the next proposal: one position past the deepest row of this tree
-    let depth = (tree.depth.iter().copied().max().unwrap_or(0) + 1).clamp(2, DEPTH);
-    dr.drafts = depth;
-    // no proposal where the next pass is full of copied tokens (the draft's context still takes the path's features)
-    let mut propose = more;
-    if let Some(l) = lookup {
-        emitted.iter().for_each(|&t| l.push(t));
-        let rows = max_rows.min(left - emitted.len() + 1);
-        propose = more && !chain_fills(acc, rows, cost, &l.chain(CHAIN_DEPTH))?;
-    }
-    let td = Instant::now();
-    let nd = mtp::Drafter::update(dr, e, &emitted, propose)?;
-    if more {
-        cost.observe(tree.ids.len(), verify_ms, propose.then(|| td.elapsed().as_secs_f64() * 1e3));
-    }
-    Ok((mtp::CycleOut { emitted, next_draft: if propose { nd } else { None } }, depth))
 }
 
 /// The repetition guard of a generation: none in a constrained one (JSON repeats its keys, and an array such as

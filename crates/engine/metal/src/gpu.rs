@@ -369,6 +369,11 @@ impl Gpu {
         self.submit_with(ty, f)?.wait()
     }
 
+    /// [`Gpu::run`] without the wait.
+    pub fn submit(&self, f: impl FnOnce(&Encoder) -> Result<()>) -> Result<Pending> {
+        self.submit_with(MTLDispatchType::Serial, f)
+    }
+
     /// As [`Gpu::run_concurrent`] but returns right after the commit: the CPU can work while the GPU runs (buffers the
     /// command buffer uses must stay alive and untouched until [`Pending::wait`]). Command buffers of the queue
     /// execute in submission order.

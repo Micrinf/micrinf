@@ -402,6 +402,8 @@ pub struct LmHead<'a> {
     /// trellis stage 2 (rows1, C8): words, f32 scales, signs (then w8 / s8 / b8 are not used)
     pub c8: Option<[Arg<'a>; 3]>,
     pub rescore_bits: usize,
+    /// bits per weight of the trellis stage 1 (4: the 512-bit stage-1 codec, 3: 384 bits)
+    pub s1_bits: usize,
     /// both trellis stages rotate with the same signs (one x' serves both)
     pub share: bool,
     pub w8: Arg<'a>,
@@ -491,6 +493,7 @@ impl BaseHead {
             s1: None,
             c8: None,
             rescore_bits: 8,
+            s1_bits: 4,
             share: false,
             w8: Arg::from(&self.lm8[0]),
             s8: Arg::from(&self.lm8[1]),

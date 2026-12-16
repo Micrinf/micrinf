@@ -174,14 +174,14 @@ mod tests {
         assert!(ask_with("").0.is_err());
         #[cfg(target_os = "macos")]
         {
-            // The recommended model is the second downloadable size.
-            assert_eq!((rows.len(), nums.len()), (3, 3));
+            // The recommended model is the third downloadable size.
+            assert_eq!((rows.len(), nums.len()), (4, 4));
             assert_eq!(text.matches("coming soon").count(), 0);
             assert!(
-                text.contains("  1  2.5-bit") && text.contains("  3  5.2-bit") && text.contains("  2  3.8-bit"),
+                ["  1  1.9-bit", "  2  2.5-bit", "  3  3.8-bit", "  4  5.2-bit"].iter().all(|l| text.contains(l)),
                 "{text}"
             );
-            assert!(pick("4", &rows, models::DEFAULT).is_err());
+            assert!(pick("5", &rows, models::DEFAULT).is_err());
         }
     }
 }

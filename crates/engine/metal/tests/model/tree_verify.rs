@@ -223,3 +223,133 @@ fn consecutive_tree_passes() {
     assert_eq!(e.step(g0).unwrap().token, g[1]);
     eprintln!("6 consecutive tree passes + commits = decode steps");
 }
+
+/// Trees of three sequences in one pass (Engine::forest_verify): tokens, logits and captured features of every row are
+/// those of the sequence's own tree pass, and after the commits every sequence goes on like plain decoding. Dense and
+/// sparse attention, a selected and parked sequences, a presence penalty in one of them, side branches kept.
+#[test]
+fn trees_of_several_sequences() {
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
+    o.capacity = 16384;
+    o.mtp = 0;
+    o.seqs = 3;
+    let mut e = Engine::new(&o).unwrap();
+    e.set_capture(&CAPTURE).unwrap();
+    e.enable_tree().unwrap();
+    let fw = micrinf_engine_metal::dflash::FEAT;
+    let cases = [(601usize, 21u32, 0.0f32), (2302, 22, 1.5), (903, 23, 0.0)];
+    // per pass and sequence: (parents, rows on the greedy path from the root, the path that is kept)
+    type Tree = (&'static [i32], usize, &'static [usize]);
+    let passes: [[Tree; 3]; 4] = [
+        [(&[-1, 0, 1, 0, 3, 0], 2, &[0, 1, 2]), (&[-1, 0, 1, 2, 0, 4], 1, &[0, 4, 5]), (&[-1, 0, 1, 0], 0, &[0])],
+        [
+            (&[-1], 0, &[0]),
+            (&[-1, 0, 1, 2, 3, 4, 5, 6, 0], 7, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            (&[-1, 0, 0, 2], 0, &[0, 2, 3]),
+        ],
+        [(&[-1, 0, 0, 2, 3], 0, &[0, 2, 3, 4]), (&[-1, 0], 1, &[0, 1]), (&[-1, 0, 1, 2, 3, 4, 5, 2], 5, &[0, 1, 2, 7])],
+        [(&[-1, 0, 1], 2, &[0, 1, 2]), (&[-1, 0, 1], 2, &[0, 1]), (&[-1, 0, 1], 2, &[0, 1, 2])],
+    ];
+    let mut snaps = Vec::new();
+    let mut roots = Vec::new();
+    for (q, &(n, salt, _)) in cases.iter().enumerate() {
+        e.select(q).unwrap();
+        assert!(e.reserve(n + 200).unwrap());
+        roots.push(e.prefill(&prompt(n, salt), &mut |_, _| {}).unwrap().step.token);
+        snaps.push(e.snapshot());
+    }
+    // each sequence alone: its tree passes, then plain decoding
+    let mut alone = Vec::new();
+    for (q, &(_, salt, p)) in cases.iter().enumerate() {
+        e.select(q).unwrap();
+        let mut root = roots[q];
+        let mut seen = Vec::new();
+        e.restore(&snaps[q]);
+        guards(&mut e, p, root);
+        for (i, pass) in passes.iter().enumerate() {
+            let (parents, on, keep) = pass[q];
+            // the greedy continuation, for the rows that shall hold it
+            let s = e.snapshot();
+            let mut g = vec![root];
+            for _ in 0..on {
+                let t = e.step(*g.last().unwrap()).unwrap().token;
+                e.penalty_add(t);
+                g.push(t);
+            }
+            e.restore(&s);
+            guards(&mut e, p, roots[q]);
+            seen.iter().flat_map(|x: &Seen| &x.kept).for_each(|&t| e.penalty_add(t));
+            let ids: Vec<u32> = (0..parents.len())
+                .map(|r| if r <= on { g[r] } else { 1000 + (r as u32 * 7907 + salt * 31 + i as u32) % 30000 })
+                .collect();
+            let toks = e.spec_verify_tree(&ids, parents).unwrap();
+            let logits = (0..ids.len()).map(|r| e.spec_logits(r)).collect();
+            e.spec_commit_tree(keep).unwrap();
+            let feat = features(&e)[..keep.len() * fw].to_vec();
+            root = toks[*keep.last().unwrap()];
+            let kept: Vec<u32> = keep[1..].iter().map(|&r| ids[r]).chain([root]).collect();
+            kept.iter().for_each(|&t| e.penalty_add(t));
+            seen.push(Seen { ids, toks, logits, feat, kept });
+        }
+        let mut after = vec![root];
+        for _ in 0..8 {
+            let t = e.step(*after.last().unwrap()).unwrap().token;
+            e.penalty_add(t);
+            after.push(t);
+        }
+        alone.push((seen, after));
+    }
+    // together, with each of the sequences selected once
+    for sel in 0..3 {
+        for q in 0..3 {
+            e.select(q).unwrap();
+            e.restore(&snaps[q]);
+            guards(&mut e, cases[q].2, roots[q]);
+        }
+        e.select(sel).unwrap();
+        // (the order of the trees in the pass is not the sequences')
+        let order = [(sel + 1) % 3, sel, (sel + 2) % 3];
+        for (i, pass) in passes.iter().enumerate() {
+            let x: Vec<_> = order.iter().map(|&q| (q, &alone[q].0[i].ids[..], pass[q].0)).collect();
+            let toks = e.forest_verify(&x).unwrap();
+            for (g, &q) in order.iter().enumerate() {
+                let want = &alone[q].0[i];
+                assert_eq!(toks[g], want.toks, "pass {i}, sequence {q}: tokens");
+                let r0 = e.forest_row(q).unwrap();
+                for (r, w) in want.logits.iter().enumerate() {
+                    let same = e.spec_logits(r0 + r).iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(same, "pass {i}, sequence {q}, row {r}: logits differ from its own pass");
+                }
+            }
+            e.forest_commit(&order.map(|q| pass[q].2)).unwrap();
+            e.settle().unwrap();
+            for &q in &order {
+                let want = &alone[q].0[i];
+                let f = e.forest_features(q).unwrap();
+                let got = &f.buf.to_vec::<u16>()[f.offset / 2..f.offset / 2 + want.feat.len()];
+                assert!(got == &want.feat[..], "pass {i}, sequence {q}: features of the kept path");
+                want.kept.iter().for_each(|&t| e.penalty_add_slot(q, t));
+            }
+        }
+        for q in 0..3 {
+            e.select(q).unwrap();
+            for w in alone[q].1.windows(2) {
+                let t = e.step(w[0]).unwrap().token;
+                e.penalty_add(t);
+                assert_eq!(t, w[1], "sequence {q}: plain decoding after the passes (selected: {sel})");
+            }
+        }
+    }
+    eprintln!("trees of 3 sequences in one pass = their own passes (4 passes, each sequence selected once)");
+}
+
+/// What one tree pass of a sequence gave.
+struct Seen {
+    ids: Vec<u32>,
+    toks: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+    feat: Vec<u16>,
+    /// the tokens emitted: the kept drafts and the one after them
+    kept: Vec<u32>,
+}

@@ -63,7 +63,7 @@ impl Engine {
                 n: t.rows,
                 k: t.cols,
                 bits,
-                c8: Some(C8Lin { sg: arena.off(&t.key("signs"))?, n0: t.rows, one_x: false }),
+                c8: Some(C8Lin { sg: arena.off(&t.key("signs"))?, n0: t.rows, bits2: 0, one_x: false }),
             })
         };
         let ql = |p: &str, bits: usize| -> Result<QLin> {
@@ -93,15 +93,15 @@ impl Engine {
             match (a.c8, b2.c8) {
                 (None, None) => Ok(QLin { n: a.n + b2.n, ..a }),
                 (Some(ca), Some(cb)) => {
-                    let together = a.bits == b2.bits
-                        && b2.w == a.w + a.n * a.k * a.bits / 8
-                        && b2.s == a.s + a.n * 4
-                        && cb.sg == ca.sg + a.k;
+                    // (the two tensors may have different rates: the kernels take the second's bits as CK >> 4)
+                    let together =
+                        b2.w == a.w + a.n * a.k * a.bits / 8 && b2.s == a.s + a.n * 4 && cb.sg == ca.sg + a.k;
                     if !together || a.k != b2.k {
                         return Err(Error(format!("{p1} / {p2}: trellis pair not placed back to back")));
                     }
                     let one_x = c8t.signs_shared(p1, p2, c8t.projection(p1).unwrap().tag);
-                    Ok(QLin { n: a.n + b2.n, c8: Some(C8Lin { n0: a.n, one_x, ..ca }), ..a })
+                    let bits2 = if b2.bits == a.bits { 0 } else { b2.bits };
+                    Ok(QLin { n: a.n + b2.n, c8: Some(C8Lin { n0: a.n, bits2, one_x, ..ca }), ..a })
                 }
                 _ => {
                     Err(Error(format!("{p1} / {p2}: one INT8 and one trellis tensor (a fused pair must be one kind)")))

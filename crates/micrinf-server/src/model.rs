@@ -288,7 +288,7 @@ pub const REQUIRED_FILES: &[(&str, u64)] = &[
     ("cpp-meta.txt", 100),
     ("dense-remote.safetensors", 1 << 30),
     // at least the end of the last record of d4p-rows4/index.npy (expert_store_bytes); this floor when the index
-    // cannot be read (the smallest published store, 2.5bit, is 10.0 GB; all experts at 1.5 bits would be 6.2 GB)
+    // cannot be read (the smallest published store, 1.9bit, is 7.8 GB)
     ("d4p-rows4/experts.bin", 4 << 30),
     ("d4p-rows4/index.npy", 1),
     ("d4p-rows4/store.json", 1),
@@ -358,10 +358,12 @@ fn ngram_files(dir: &Path) -> Vec<(String, u64)> {
         let mut v: Vec<(String, u64)> = NGRAM_C8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
         let j: serde_json::Value =
             std::fs::read_to_string(&cj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // records per block: 31 at 8 bits per value, 60 at 4
+        let per = j["records_per_block"].as_u64().filter(|&n| n > 0).unwrap_or(31);
         for f in j["shards"].as_array().into_iter().flatten() {
             if let (Some(name), Some(rows)) = (f["file"].as_str(), f["rows"].as_u64()) {
-                // a 4096-byte header page, then blocks of 4096 bytes of 31 records
-                v.push((format!("ngram-c8b/{name}"), 4096 + rows.div_ceil(31) * 4096));
+                // a 4096-byte header page, then the blocks of 4096 bytes
+                v.push((format!("ngram-c8b/{name}"), 4096 + rows.div_ceil(per) * 4096));
             }
         }
         return v;

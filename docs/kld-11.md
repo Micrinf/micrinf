@@ -4,13 +4,14 @@ Qwen4-35B-A3B, 382 documents across 11 domains, full vocabulary, with vLLM BF16 
 
 Qwen4-35B-A3B의 11개 영역의 문서 382개 평가 결과입니다. 전체 약 35.7만 토큰을 평가했으며, 전체 어휘를 사용해 vLLM BF16을 기준으로 삼았습니다. 기준 분포의 상위 토큰 63개와 나머지 확률을 합친 항목으로 KLD를 계산하고, 전체 점수는 평가 위치별로 가중 평균했습니다. 1위 일치율은 가장 높은 점수를 받은 다음 토큰이 기준과 같은 위치의 비율입니다.
 
-![Weight size and overall KLD for all 13 evaluated models](../assets/micrinf-kld-size-en.png)
+![Weight size and overall KLD for all 14 evaluated models](../assets/micrinf-kld-size-en.png)
 
 ## Results / 비교표
 
 | Model | Base weights (GB) ↓ | Overall KLD ↓ | Top-1 agreement ↑ |
 |:--|--:|--:|--:|
 | Unsloth UD-IQ1_S | 9.8 | 0.4079 | 77.8% |
+| Micrinf 1.9bit-Mac | 9.8 | 0.3421 | 79.8% |
 | Unsloth UD-IQ1_M | 10.8 | 0.3543 | 79.8% |
 | Unsloth UD-IQ2_XXS | 11.9 | 0.2834 | 81.8% |
 | Micrinf 2.5bit-Mac | 12.6 | 0.1991 | 85.1% |

@@ -7,7 +7,7 @@
 //!   (2 rows per stream, up to 8 rows), and its tokens equal the tokens of the same generation run alone (MTP k = 1
 //!   cycles), greedy and sampled (the same rows, policy and RNG draws).
 use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut, Sampling};
-use micrinf_engine_metal::engine::{Engine, EngineOpts};
+use micrinf_engine_metal::engine::{DraftOpts, Engine, EngineOpts, TREE_MAX_ROWS};
 
 fn sampling(t: f32, seed: u64) -> Sampling {
     Sampling {
@@ -68,8 +68,9 @@ fn prompt(n: usize, salt: u32) -> Vec<u32> {
 }
 
 /// Generations of `prompts` (sampling temperature `t`) alone, one after the other, each on its own sequence: the
-/// reference; then all started together and decoded in merged passes (drafts: 2 rows per stream).
-fn backend_case(b: &mut MetalBackend, prompts: &[Vec<u32>], n: u32, t: f32) {
+/// reference; then all started together and decoded in merged passes (drafts: 2 rows per stream). `same_drafts`: both
+/// runs try the same drafts (not the trees of a DFlash2 draft, whose rows the streams of a pass share).
+fn backend_case(b: &mut MetalBackend, prompts: &[Vec<u32>], n: u32, t: f32, same_drafts: bool) {
     let k = prompts.len();
     let mut want = Vec::new();
     // (drafts, accepted) per stream: equal drafts in both runs (the MTP head's rows and drafts are the same)
@@ -149,8 +150,8 @@ fn backend_case(b: &mut MetalBackend, prompts: &[Vec<u32>], n: u32, t: f32) {
     let tokens: usize = got.iter().map(|g| g.len()).sum();
     eprintln!("t {t}: {passes} merged passes, {tokens} tokens");
     for s in 0..k {
-        assert_eq!(got[s], want[s], "t {t}: stream {s}: merged passes with drafts differ from its own MTP decode");
-        assert_eq!(got_acc[s], want_acc[s], "t {t}: stream {s}: (drafts, accepted) differ");
+        assert_eq!(got[s], want[s], "t {t}: stream {s}: merged passes with drafts differ from its own decode");
+        assert!(!same_drafts || got_acc[s] == want_acc[s], "t {t}: stream {s}: (drafts, accepted) differ");
         eprintln!("t {t}: stream {s}: {} tokens equal, (drafts, accepted) {:?}", got[s].len(), got_acc[s]);
     }
 }
@@ -166,10 +167,31 @@ fn merged_drafts_match_own_mtp_decode() {
     let mut b = MetalBackend::spawn(o).unwrap();
     // 2600 tokens: sparse attention; the others dense
     let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
-    backend_case(&mut b, &prompts, 40, 0.0);
-    backend_case(&mut b, &prompts, 40, 0.7);
+    backend_case(&mut b, &prompts, 40, 0.0, true);
+    backend_case(&mut b, &prompts, 40, 0.7, true);
     // three streams (6 rows)
-    backend_case(&mut b, &prompts[..3], 24, 0.7);
+    backend_case(&mut b, &prompts[..3], 24, 0.7, true);
+}
+
+/// The same with the trees of a DFlash2 draft (the model folder's `dflash2`): greedy streams of a merged pass give the
+/// tokens they give alone, also when one ends before the others.
+#[test]
+fn merged_trees_match_own_decode() {
+    let Some(model) = crate::model() else { return };
+    let dir = model.dir.join("dflash2");
+    if !dir.is_dir() {
+        eprintln!("skipped: no dflash2 in the model folder");
+        return;
+    }
+    let mut o = EngineOpts::new(&model.dir);
+    o.capacity = 16384;
+    o.mtp = 0;
+    o.seqs = 4;
+    o.dflash = Some(DraftOpts { dir, drafts: 0, tree: TREE_MAX_ROWS });
+    let mut b = MetalBackend::spawn(o).unwrap();
+    let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
+    backend_case(&mut b, &prompts, 60, 0.0, false);
+    backend_case(&mut b, &prompts[1..3], 90, 0.0, false);
 }
 
 #[test]

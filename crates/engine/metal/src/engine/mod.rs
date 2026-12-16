@@ -35,7 +35,7 @@ pub use prefill::{PrefillStats, READ_AHEAD};
 pub(crate) use trellis_dense::c8_fa;
 pub use trellis_dense::set_c8_fa;
 pub(crate) use trellis_dense::{
-    c8_chunk, c8_chunks, c8_mvn_args, c8_mvn_inj_args, t_c8mix, t_c8rot, t_c8rows_m, C8_ROWS,
+    c8_chunk, c8_chunks, c8_mvn_args, c8_mvn_inj_args, c8_nax_fits, t_c8can, t_c8mix, t_c8rot, t_c8rows_m, C8_ROWS,
 };
 pub use verify::tree::TreeShape;
 pub use verify::{

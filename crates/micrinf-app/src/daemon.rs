@@ -604,8 +604,8 @@ mod tests {
             assert_eq!(c[0]["modes"][0], "korean");
         }
         assert_eq!(c[1]["heads"], serde_json::json!(["korean", "global"]));
-        assert_eq!(c[2]["available"], true);
-        assert_eq!(c.as_array().unwrap().len(), 3);
+        assert_eq!(c[3]["available"], true);
+        assert_eq!(c.as_array().unwrap().len(), 4);
         assert_eq!(c[2]["heads"], serde_json::json!(["korean", "global"]));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));
