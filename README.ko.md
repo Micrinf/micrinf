@@ -39,7 +39,7 @@
 
 ### Mac
 
-**준비물** · Apple M5+ · macOS 26 · 기본 모델 기준 메모리 32 GB, 여유 공간 약 46 GB
+**준비물** · Apple M5+ · macOS 26 · 기본 모델 기준 메모리 32 GB, 여유 공간 약 46 GB. v0.3.3 다음 버전부터는 메모리가 더 적어도 작은 모델이 들어가면 실행됩니다(32 GB 미만의 실제 Mac에서는 아직 시험하지 않았습니다).
 
 1. **앱 설치** — 터미널에 아래 명령을 입력하거나 [Releases](https://github.com/Micrinf/micrinf/releases)에서 **Micrinf.dmg**를 받습니다.
    ```sh

@@ -17,11 +17,22 @@ impl App {
     /// Attach to the running server or start one (unless `may_start` is false: then "stopped"), then wait until the
     /// model is ready, then keep polling.
     pub(super) fn connect(self: &Arc<Self>, may_start: bool) {
+        if let Some((server, epoch)) = self.attach(may_start) {
+            self.watch(server, epoch);
+        }
+    }
+
+    /// The running server, or one started now (`may_start`), with the epoch [`App::watch`] follows it in; None: there
+    /// is none, and the page says why.
+    fn attach(self: &Arc<Self>, may_start: bool) -> Option<(Server, u64)> {
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.conn("checking", json!({"text": "looking for the Micrinf server…"}));
         let (server, started) = match daemon::find_running() {
             Some((s, _)) => (s, false),
-            None if !may_start => return self.conn("stopped", json!({})),
+            None if !may_start => {
+                self.conn("stopped", json!({}));
+                return None;
+            }
             None => {
                 let Some(cli) = self.cli.clone() else {
                     let text = format!(
@@ -29,10 +40,12 @@ impl App {
                          (the .app bundle includes it) or set MICRINF_CLI.",
                         daemon::CLI
                     );
-                    return self.fail("micrinf not found", text, false);
+                    self.fail("micrinf not found", text, false);
+                    return None;
                 };
                 let Some(model) = daemon::model_dir() else {
-                    return self.conn("setup", setup_info());
+                    self.conn("setup", setup_info());
+                    return None;
                 };
                 self.log_from.store(daemon::log_len(), Ordering::SeqCst);
                 let set = settings::load();
@@ -54,21 +67,23 @@ impl App {
                 let _ = watcher.join(); // no stale "starting" after the result
                 if let Err(e) = r {
                     let log: Vec<&str> = e.raw.lines().collect();
-                    return self.conn(
+                    self.conn(
                         "error",
                         json!({"title": "The server could not start", "text": e.text, "log": log, "can_pick": true}),
                     );
+                    return None;
                 }
                 let applied = Applied::from_settings(&set, &model);
                 self.state.lock().unwrap().applied = Some(applied);
                 match daemon::find_running() {
                     Some((s, _)) => (s, true),
                     None => {
-                        return self.fail(
+                        self.fail(
                             "The server could not start",
                             "`micrinf start` succeeded but the server does not answer.",
                             true,
-                        )
+                        );
+                        return None;
                     }
                 }
             }
@@ -84,6 +99,11 @@ impl App {
             st.last_url = Some(server.url.clone());
             st.server = Some(server.clone());
         }
+        Some((server, epoch))
+    }
+
+    /// Polls the server's status for the page until another connection or a stop begins a new epoch.
+    fn watch(self: &Arc<Self>, server: Server, epoch: u64) {
         let t0 = Instant::now();
         let mut misses = 0;
         let (mut ready, mut reading) = (false, false);
@@ -187,14 +207,13 @@ impl App {
             .unwrap_or_else(|| settings::load().max_context)
     }
 
-    /// The context choices of Settings: the app's estimate, with the running server's own figures when it has the
-    /// plan endpoint and the same KV format (older servers: the estimate alone).
-    pub(super) fn context_plan(&self, s: &Settings, model: Option<&std::path::Path>, custom: &str) -> Value {
-        let mut plan = local_context_plan(s, model, Some(custom));
+    /// The context slider of Settings: the app's estimate, up to what the running server can grow to when it has the
+    /// plan endpoint and the same KV format.
+    pub(super) fn context_plan(&self, s: &Settings, model: Option<&std::path::Path>) -> Value {
+        let mut plan = local_context_plan(s, model);
         let ready = self.conn_state.lock().unwrap().as_str() == "ready";
         let server = self.state.lock().unwrap().server.clone().filter(|_| ready);
-        let n = settings::parse_context(custom).filter(|n| (4096..=settings::MAX_CONTEXT_LIMIT).contains(n));
-        if let Some(sp) = server.and_then(|x| daemon::context_plan(&x, n)) {
+        if let Some(sp) = server.and_then(|x| daemon::context_plan(&x)) {
             if sp["kv_cache"].as_str().is_none_or(|k| k == s.kv_cache) {
                 settings::merge_server_plan(&mut plan, &sp);
             }
@@ -269,23 +288,32 @@ impl App {
         emit(json!({"ok": false, "kind": kind, "can_restart": can, "started_by_app": ours}));
     }
 
+    /// Settings > Context size > Advanced settings: the share of the routed experts to keep locked (None: by the Mac),
+    /// saved and set on the running server. `live` false: there is none, or an older one that starts with it next time.
+    pub(super) fn change_lock_experts(&self, share: Option<u8>) {
+        settings::update(|s| s.lock_experts = share);
+        let server = self.state.lock().unwrap().server.clone();
+        let live = server.is_some_and(|s| daemon::set_lock_experts(&s, share));
+        self.emit(json!({"ev": "lock_experts", "share": share, "live": live}));
+    }
+
     /// Stops the server (the page shows "stopping" meanwhile) and connects again, starting it with the saved
     /// settings. One restart at a time: one asked for while another runs follows it (with the settings saved by then).
     pub(super) fn restart_server(self: &Arc<Self>) {
-        if self.restarting.swap(true, Ordering::SeqCst) {
-            self.restart_again.store(true, Ordering::SeqCst);
+        if !self.restarts.ask() {
             return;
         }
         let me = self.clone();
-        std::thread::spawn(move || loop {
-            me.restart_again.store(false, Ordering::SeqCst);
-            me.conn("stopping", json!({}));
-            me.stop_server();
-            me.state.lock().unwrap().applied = None;
-            me.connect(true);
-            me.restarting.store(false, Ordering::SeqCst);
-            if !me.restart_again.load(Ordering::SeqCst) || me.restarting.swap(true, Ordering::SeqCst) {
-                return;
+        std::thread::spawn(move || {
+            // (watching the new server is not part of the restart: it goes on until the next one)
+            let attached = me.restarts.run(|| {
+                me.conn("stopping", json!({}));
+                me.stop_server();
+                me.state.lock().unwrap().applied = None;
+                me.attach(true)
+            });
+            if let Some((server, epoch)) = attached {
+                me.watch(server, epoch);
             }
         });
     }
@@ -329,15 +357,8 @@ pub(super) fn current_model(s: &Settings) -> Option<PathBuf> {
     s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir)
 }
 
-/// The context choices of Settings for these settings' KV format and model (and a custom size as typed), from the
-/// app's estimate.
-pub(super) fn local_context_plan(s: &Settings, model: Option<&std::path::Path>, custom: Option<&str>) -> Value {
-    settings::context_plan_tier(
-        &s.kv_cache,
-        s.max_concurrency,
-        &settings::Files::for_settings(s, model),
-        settings::Mac::this(),
-        custom,
-        s.kv_tier,
-    )
+/// The context slider of Settings for these settings and the model, from the app's estimate.
+pub(super) fn local_context_plan(s: &Settings, model: Option<&std::path::Path>) -> Value {
+    let files = settings::Files::for_settings(s, model);
+    settings::context_plan(&s.kv_cache, s.max_concurrency, &files, settings::Mac::this(), s.kv_tier)
 }

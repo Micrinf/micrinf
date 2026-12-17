@@ -103,6 +103,8 @@ pub struct Settings {
     pub api_key: String,
     /// requests answered at once (1..=MAX_CONCURRENCY; files without it get the default)
     pub max_concurrency: u16,
+    /// share of the routed experts to keep locked in memory, in percent (`serve --lock-experts`); None: by the Mac
+    pub lock_experts: Option<u8>,
     /// on quit, for a server the app started: "ask", "keep" or "stop"
     pub on_quit: String,
     /// `micrinf start` in a terminal opens this app as a menu bar item only (read by the CLI too)
@@ -145,6 +147,7 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             api_key: String::new(),
             max_concurrency: DEFAULT_CONCURRENCY,
+            lock_experts: None,
             on_quit: "ask".into(),
             menubar_with_cli: true,
             quick_shortcut: crate::quick::hotkey::DEFAULT.into(),
@@ -216,6 +219,7 @@ fn from_json_with(v: &Value, system_mode: &str) -> Settings {
     s.settings_version = SETTINGS_VERSION;
     // a server would refuse to start with a value out of range
     s.max_concurrency = s.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    s.lock_experts = s.lock_experts.map(|p| p.min(100));
     if !EFFORTS.contains(&s.last_effort.as_str()) {
         s.last_effort.clear();
     }
@@ -469,7 +473,14 @@ impl Applied {
                 d.push("model_dir");
             }
         }
-        if self.max_context.is_some_and(|c| c != s.max_context) {
+        // (the server shrinks the default to what fits: no difference then)
+        let shrunk = |c: usize| {
+            let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
+            s.max_context == DEFAULT_CONTEXT
+                && c < DEFAULT_CONTEXT
+                && !Files::for_settings(s, dir).fits(DEFAULT_CONTEXT, &s.kv_cache, working_set())
+        };
+        if self.max_context.is_some_and(|c| c != s.max_context && !shrunk(c)) {
             d.push("max_context");
         }
         if self.kv_cache.as_ref().is_some_and(|k| *k != s.kv_cache) {
@@ -513,7 +524,9 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
         a.push(o.to_string());
         a.push(v);
     };
-    push("--max-context", s.max_context.to_string());
+    // (0: the default, which the server shrinks to what fits; a size somebody chose is taken as it is)
+    let context = if s.max_context == DEFAULT_CONTEXT { 0 } else { s.max_context };
+    push("--max-context", context.to_string());
     push("--kv-cache", s.kv_cache.clone());
     if effective_mode(s, Some(model)) == "global" {
         push("--mode", "global".into());
@@ -532,6 +545,9 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
         push("--api-key", s.api_key.clone());
     }
     push("--max-concurrency", s.max_concurrency.to_string());
+    if let Some(share) = s.lock_experts {
+        push("--lock-experts", share.to_string());
+    }
     if s.kv_tier {
         push("--kv-tier", "ssd".into());
     }

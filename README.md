@@ -41,7 +41,7 @@
 
 ### Mac
 
-**Requirements** · Apple M5+ · macOS 26 · 32 GB of memory and about 46 GB of free disk space for the default model
+**Requirements** · Apple M5+ · macOS 26 · 32 GB of memory and about 46 GB of free disk space for the default model. Versions after v0.3.3 also start with less memory when a smaller model fits (not yet tried on a real Mac with less than 32 GB).
 
 1. **Install the app** — run the commands below, or download **Micrinf.dmg** from [Releases](https://github.com/Micrinf/micrinf/releases).
    ```sh

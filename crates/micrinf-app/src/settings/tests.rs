@@ -6,7 +6,7 @@ fn defaults_validate_and_args() {
     assert!(validate(&s).is_empty(), "{:?}", validate(&s));
     assert_eq!(
         serve_args(&s, Path::new("/nonexistent/m")),
-        ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--max-concurrency", "4"]
+        ["--max-context", "0", "--kv-cache", "int8", "--port", "8484", "--max-concurrency", "4"]
     );
     assert_eq!(from_json(&json!({})).idle_unlock_minutes, 10);
     let off = Settings { idle_unlock_minutes: 0, ..Settings::default() };
@@ -17,7 +17,7 @@ fn defaults_validate_and_args() {
     let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
     assert_eq!(
         serve_args(&s2, Path::new("/nonexistent/m")),
-        ["--max-context", "65536", "--kv-cache", "int8", "--port", "8484", "--api-key", "k", "--max-concurrency", "1"]
+        ["--max-context", "0", "--kv-cache", "int8", "--port", "8484", "--api-key", "k", "--max-concurrency", "1"]
     );
 }
 
@@ -236,21 +236,21 @@ fn restart_differences() {
 }
 
 /// a 32 GB M5 (recommendedMaxWorkingSetSize, micrinf-server memory.rs tests; hw.memsize)
-const M5_32: Mac = Mac { working_set: Some(26_800_603_136), physical: Some(32 << 30) };
+const M5_32: Mac =
+    Mac { working_set: Some(26_800_603_136), physical: Some(32 << 30), wire_limit: Some(27_144_193_310) };
 
 #[test]
 fn ssd_tier_options() {
     let f = Files::read(None);
-    let tier = |c: usize| context_option_tier(c, 1, "int8", &f, M5_32, true);
-    // sizes that fit are unchanged; 512K and 1M fit with a RAM pool and say so
-    assert!(tier(131072)["ssd"].is_null());
-    for c in [524288usize, 1 << 20] {
-        let o = tier(c);
-        assert_eq!(o["fits"], true, "{c}");
-        let pool = o["ssd"]["pool"].as_u64().unwrap() as usize;
-        assert!((32768..c).contains(&pool), "{c}: {pool}");
-        assert_eq!(o["ssd"]["disk_bytes"], 10 * 4 * 272 * c as u64);
-        assert!(!context_option(c, 1, "int8", &f, M5_32)["fits"].as_bool().unwrap());
+    let p = context_plan("int8", 1, &f, M5_32, true);
+    let points = p["points"].as_array().unwrap();
+    // the slider goes to 1M; a size that fits is unchanged, a larger one keeps a part on the SSD
+    assert_eq!(points.last().unwrap()["context"], 1 << 20);
+    for o in points {
+        let c = o["context"].as_u64().unwrap();
+        let beyond = c > f.max_context("int8", M5_32.working_set).unwrap() as u64;
+        assert_eq!(o["ssd_bytes"].as_u64(), beyond.then_some(10 * 4 * 272 * c), "{c}");
+        assert!(o["total_bytes"].as_u64() <= p["limit_bytes"].as_u64(), "{c}");
     }
     assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, true).is_none());
     assert!(context_refusal_tier(1 << 20, "int8", &f, M5_32.working_set, false).is_some());
@@ -324,90 +324,79 @@ fn custom_context_parsing() {
     }
 }
 
-/// The Settings choices on a 32 GB M5 with the published model: the extra memory compared with the default (64K)
-/// and the caution for the sizes that do not fit (512K needs 36 GB, 1M 48 GB), and the largest for this Mac (288K);
-/// a custom size typed as text gets the same.
+/// The slider on a 32 GB M5: from 32K in steps of 16K to the largest size that fits, with the size to recommend.
 #[test]
-fn context_plan_per_option() {
+fn context_slider() {
     let f = v02();
-    let p = context_plan("int8", 1, &f, M5_32, Some("300K"));
-    let o = p["options"].as_array().unwrap();
-    let ctx: Vec<u64> = o.iter().map(|x| x["context"].as_u64().unwrap()).collect();
-    assert_eq!(ctx, [65536, 131072, 262144, 524288, 1 << 20]);
-    let per_token = (12_608 + 2048 + 1 + 8) as i64;
-    let extra = |x: &Value| x["extra_bytes"].as_i64().unwrap();
-    assert_eq!(extra(&o[0]), 0);
-    assert_eq!(extra(&o[1]), per_token * 65536); // about 1.1 GB
-    assert_eq!(extra(&o[4]), per_token * ((1 << 20) - 65536)); // about 17.0 GB
-    let fit = |x: &Value| (x["fits"].as_bool().unwrap(), x["tight"].as_bool().unwrap(), x["needs_gb"].as_u64());
-    assert_eq!(fit(&o[0]), (true, false, None));
-    assert_eq!(fit(&o[1]), (true, false, None));
-    // 256K fits since the raw indexer keys are per-sequence rings (it needed a 36 GB Mac before)
-    assert_eq!(fit(&o[2]), (true, true, None));
-    assert_eq!(fit(&o[3]), (false, false, Some(36)));
-    assert_eq!(fit(&o[4]), (false, false, Some(48)));
-    assert_eq!(p["physical_gb"], 32);
-    let max = p["max_fits"].as_u64().unwrap();
-    assert!((294_912..294_912 + 8192).contains(&max), "{max}");
-    // "Max for this Mac": rounded down to 16K (240K before the indexer key rings)
-    assert_eq!(p["mac_max"], 294_912);
-    assert!(context_plan("int8", 1, &f, Mac::default(), None)["mac_max"].is_null());
-    // custom: parsed and estimated like the others
-    assert_eq!(p["custom"]["context"], 307_200);
-    assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
-    assert_eq!(context_plan("int8", 1, &f, M5_32, Some("1M"))["custom"]["context"], 1 << 20);
-    let c = context_plan("int8", 1, &f, M5_32, Some("180K"))["custom"].clone();
-    assert_eq!((c["context"].as_u64(), fit(&c)), (Some(184_320), (true, false, None)), "{c}");
-    // less than 1 GB of the GPU working set to spare: tight
-    let c = context_plan("int8", 1, &f, M5_32, Some("250000"))["custom"].clone();
-    assert_eq!((c["context"].as_u64(), fit(&c)), (Some(250_000), (true, true, None)), "{c}");
-    // just below the largest size that fits: tight
-    let c = context_plan("int8", 1, &f, M5_32, Some(&max.to_string()))["custom"].clone();
-    assert_eq!(fit(&c), (true, true, None));
-    // smaller than the default: less memory
-    assert!(extra(&context_plan("int8", 1, &f, M5_32, Some("32K"))["custom"]) < 0);
-    // out of range or not a size
-    let p = context_plan("int8", 1, &f, M5_32, Some("2M"));
-    assert!(p["custom"].is_null() && p["custom_error"].is_string());
-    assert!(context_plan("int8", 1, &f, M5_32, Some("lots"))["custom_error"].is_string());
-    assert!(context_plan("int8", 1, &f, M5_32, None)["custom"].is_null());
-    // a 64 GB Mac holds them all
-    let m64 = Mac { working_set: Some(51_539_607_552), physical: Some(64 << 30) };
-    let p = context_plan("int8", 1, &f, m64, None);
-    assert!(p["options"].as_array().unwrap().iter().all(|x| x["fits"] == true), "{p}");
+    let p = context_plan("int8", 1, &f, M5_32, false);
+    let points = p["points"].as_array().unwrap();
+    let at = |c: u64| points.iter().find(|x| x["context"] == c).unwrap();
+    assert_eq!((points[0]["context"].as_u64(), points[1]["context"].as_u64()), (Some(32768), Some(49152)));
+    // 294,912 fits (micrinf-server memory.rs)
+    assert_eq!((p["mac_max"].as_u64(), points.last().unwrap()["context"].as_u64()), (Some(294_912), Some(294_912)));
+    let per_token = 12_608 + 2048 + 1 + 8;
+    let total = |c: u64| at(c)["total_bytes"].as_u64().unwrap();
+    assert_eq!(total(131_072) - total(65_536), per_token * 65_536);
+    assert_eq!(total(65_536) - p["model_bytes"].as_u64().unwrap(), per_token * 65_536);
+    assert!(total(294_912) <= p["limit_bytes"].as_u64().unwrap());
+    assert_eq!(p["recommended"], 131_072);
+    // what can stay locked: the system's limit without the headroom and what others have wired
+    assert_eq!(p["lockable_bytes"], 27_144_193_310u64 - (3 << 30) - 1_000_000_000);
+    // an unknown Mac: every size, nothing about its limits
+    let p = context_plan("int8", 1, &f, Mac::default(), false);
+    assert_eq!((p["mac_max"].as_u64(), p["recommended"].as_u64()), (Some(1 << 20), Some(131_072)));
+    assert!(p["limit_bytes"].is_null() && p["lockable_bytes"].is_null());
 }
 
-/// With a server running, its plan replaces the app's figures: here a live change to 256K fits (tight) and 512K
-/// does not, though the app's start-up estimate says otherwise for 256K; "Max for this Mac" follows the server's.
+/// Smaller Macs: the routed experts are not locked by default, the recommendation shrinks, and a model that leaves no room for
+/// 32K offers nothing.
 #[test]
-fn server_plan_replaces_the_estimate() {
+fn context_slider_of_smaller_macs() {
+    let small = Files { experts: 7_803_943_424, dense: 2_180_000_000, mtp: 0, draft: 395_000_000, ngram: 412_500_128 };
+    let mac = |gib: u64, ws: u64| Mac { working_set: Some(ws), physical: Some(gib << 30), wire_limit: None };
+    let p = context_plan("int8", 1, &small, mac(24, 19_069_670_000), false);
+    assert_eq!(p["recommended"], 131_072);
+    let first = &p["points"][0];
+    assert_eq!(first["total_bytes"].as_u64().unwrap() - first["lock_bytes"].as_u64().unwrap(), 500_000_000);
+    assert_eq!((p["expert_share"].as_u64(), p["expert_bytes"].as_u64()), (Some(0), Some(small.experts)));
+    // 16 GB: 32K is the recommendation, a little more is possible
+    let p = context_plan("int8", 1, &small, mac(16, 12_713_120_000), false);
+    assert_eq!((p["recommended"].as_u64(), p["mac_max"].as_u64()), (Some(32_768), Some(49_152)));
+    // the 3.8-bit model on 16 GB
+    let p = context_plan("int8", 1, &v02(), mac(16, 12_713_120_000), false);
+    assert!(p["points"].as_array().unwrap().is_empty() && p["recommended"].is_null() && p["mac_max"].is_null());
+}
+
+/// The share of the routed experts to lock: an option of the server only when it is set.
+#[test]
+fn lock_experts_setting() {
+    let args =
+        |share| serve_args(&Settings { lock_experts: share, ..Settings::default() }, Path::new("/nonexistent/m"));
+    assert!(args(Some(50)).ends_with(&["--lock-experts".to_string(), "50".to_string()]));
+    assert!(args(Some(0)).ends_with(&["--lock-experts".to_string(), "0".to_string()]));
+    assert!(!args(None).contains(&"--lock-experts".to_string()));
+    assert_eq!(from_json(&json!({"lock_experts": 200})).lock_experts, Some(100));
+    assert_eq!(from_json(&json!({})).lock_experts, None);
+}
+
+/// A running server says how far it can grow live: the slider ends there.
+#[test]
+fn server_plan_limits_the_slider() {
     let f = v02();
-    let mut p = context_plan("int8", 1, &f, M5_32, Some("300K"));
-    let cand = |n: u64, total: u64, peak: u64, fits: bool| json!({"max_context": n, "total_bytes": total, "gpu_bytes": total - 900_000_000, "peak_bytes": peak, "fits": fits});
-    let server = json!({
-        "max_context": 131072, "kv_cache": "int8", "mtp": true, "available_bytes": 25_300_000_000u64,
-        "max_context_fits": 270336,
-        "candidates": [cand(65536, 22_900_000_000, 22_000_000_000, true),
-                       cand(131072, 24_000_000_000, 23_100_000_000, true), cand(262144, 25_800_000_000, 24_900_000_000, true),
-                       cand(524288, 30_000_000_000, 29_500_000_000, false), cand(1 << 20, 39_000_000_000, 38_500_000_000, false),
-                       cand(307200, 26_400_000_000, 25_500_000_000, false)],
-    });
-    merge_server_plan(&mut p, &server);
-    let o = p["options"].as_array().unwrap();
-    let fit = |x: &Value| (x["fits"].as_bool().unwrap(), x["tight"].as_bool().unwrap(), x["needs_gb"].as_u64());
-    assert_eq!(o[2]["extra_bytes"], 2_900_000_000i64);
-    assert_eq!(fit(&o[0]), (true, false, None));
-    assert_eq!(fit(&o[1]), (true, false, None));
-    assert_eq!(fit(&o[2]), (true, true, None));
-    assert_eq!(fit(&o[3]), (false, false, Some(36)));
-    assert_eq!(fit(&p["custom"]), (false, false, Some(36)));
-    assert_eq!((p["max_fits"].as_u64(), p["source"].as_str()), (Some(270336), Some("server")));
-    assert_eq!(p["mac_max"], 262_144);
-    // an answer without candidates (another server) changes nothing
-    let mut q = context_plan("int8", 1, &f, M5_32, None);
-    let before = q.clone();
-    merge_server_plan(&mut q, &json!({"error": "x"}));
-    assert_eq!(q, before);
+    let last = |p: &Value| p["points"].as_array().unwrap().last().unwrap()["context"].as_u64().unwrap();
+    let mut p = context_plan("int8", 1, &f, M5_32, false);
+    merge_server_plan(&mut p, &json!({"max_context_fits": 270_336, "candidates": []}));
+    assert_eq!((last(&p), p["mac_max"].as_u64()), (262_144, Some(262_144)));
+    merge_server_plan(&mut p, &json!({"max_context_fits": 70_000}));
+    assert_eq!((last(&p), p["recommended"].as_u64()), (65_536, Some(65_536)));
+    // with the SSD tier it still goes to 1M
+    let mut p = context_plan("int8", 1, &f, M5_32, true);
+    merge_server_plan(&mut p, &json!({"max_context_fits": 270_336}));
+    assert_eq!((last(&p), p["mac_max"].as_u64()), (1 << 20, Some(262_144)));
+    // another server's answer changes nothing
+    let before = p.clone();
+    merge_server_plan(&mut p, &json!({"error": "x"}));
+    assert_eq!(p, before);
 }
 
 /// With several requests at once the server's KV pool is at least 128K (micrinf-server `memory::pool_tokens`):
@@ -423,10 +412,13 @@ fn shared_pool_estimate() {
     assert!(gb(&s) < 24_000_000_000, "{}", gb(&s));
     let big = Settings { max_context: 262144, ..s.clone() };
     assert_eq!(gb(&big), f.total(262144, "int8"));
-    // the Settings choices: 64K and 128K cost the same with 4 at once; extra memory counts from the default's pool
-    let p = context_plan("int8", 4, &f, M5_32, None);
-    assert_eq!(p["options"][0]["total_bytes"], p["options"][1]["total_bytes"]);
-    assert_eq!(p["options"][1]["extra_bytes"], 0);
+    // the slider: 64K and 128K cost the same with 4 at once
+    let p = context_plan("int8", 4, &f, M5_32, false);
+    let total = |c: u64| {
+        let points = p["points"].as_array().unwrap();
+        points.iter().find(|x| x["context"] == c).unwrap()["total_bytes"].as_u64().unwrap()
+    };
+    assert_eq!(total(65_536), total(131_072));
     assert_eq!(pool_tokens(65536, 4, &f, "int8", Some(16_000_000_000)), 65536, "128K does not fit");
 }
 

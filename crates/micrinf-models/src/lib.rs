@@ -316,6 +316,34 @@ pub const MODELS: &[Model] = &[
 /// The default model (the first of [`MODELS`]).
 pub const DEFAULT: &Model = &MODELS[0];
 
+/// The model to recommend on a machine with `physical` bytes of memory (0: unknown): the default, on smaller Macs the
+/// largest that fits.
+fn recommended_for(physical: u64) -> &'static Model {
+    let label = match physical >> 30 {
+        _ if physical == 0 || cfg!(not(target_os = "macos")) => DEFAULT.label,
+        32.. => DEFAULT.label,
+        24.. => "2.5-bit",
+        _ => "1.9-bit",
+    };
+    MODELS.iter().find(|m| m.label == label && m.available).unwrap_or(DEFAULT)
+}
+
+/// The model to recommend on this machine.
+pub fn recommended() -> &'static Model {
+    static R: std::sync::OnceLock<&Model> = std::sync::OnceLock::new();
+    R.get_or_init(|| recommended_for(physical_memory()))
+}
+
+#[cfg(target_os = "macos")]
+fn physical_memory() -> u64 {
+    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output();
+    out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
+}
+#[cfg(not(target_os = "macos"))]
+fn physical_memory() -> u64 {
+    0
+}
+
 impl Model {
     /// The folder name (the repository's name).
     pub fn name(&self) -> &'static str {
@@ -325,8 +353,9 @@ impl Model {
     pub fn dir(&self) -> PathBuf {
         models_dir().join(self.name())
     }
-    pub fn is_default(&self) -> bool {
-        self.repo == DEFAULT.repo
+    /// Is this the model to recommend on this machine ([`recommended`])?
+    pub fn is_recommended(&self) -> bool {
+        self.repo == recommended().repo
     }
     /// The download size in whole GB.
     pub fn disk_gb(&self) -> u64 {
@@ -699,7 +728,7 @@ pub fn start_dir() -> Option<PathBuf> {
 /// The model offered first when none is downloaded: the remembered one when it is a published model that can be
 /// downloaded (a download to resume), else the default.
 pub fn suggested(remembered: Option<&Path>) -> &'static Model {
-    remembered.and_then(known).filter(|m| m.available).unwrap_or(DEFAULT)
+    remembered.and_then(known).filter(|m| m.available).unwrap_or(recommended())
 }
 
 #[cfg(test)]
@@ -822,7 +851,13 @@ mod tests {
 
     #[test]
     fn table() {
-        assert!(DEFAULT.available && DEFAULT.is_default());
+        assert!(DEFAULT.available);
+        assert_eq!(recommended_for(0), DEFAULT);
+        assert_eq!(recommended_for(32 << 30), DEFAULT);
+        #[cfg(target_os = "macos")]
+        for (gib, label) in [(64, "3.8-bit"), (24, "2.5-bit"), (18, "1.9-bit"), (16, "1.9-bit"), (8, "1.9-bit")] {
+            assert_eq!(recommended_for(gib << 30).label, label, "{gib} GB");
+        }
         assert_eq!(by_repo(DEFAULT.repo), Some(DEFAULT));
         let labels: Vec<&str> = by_bits().iter().map(|m| m.label).collect();
         #[cfg(target_os = "macos")]
@@ -878,10 +913,10 @@ mod tests {
         assert_eq!(choose_in(&models, None), Some((models.join(DEFAULT.name()), true)));
         assert_eq!(choose_in(&models, Some(&hand)), Some((hand.clone(), false)));
         // offered first when nothing is installed: a remembered published model that can be downloaded
-        assert_eq!(suggested(None), DEFAULT);
-        let want = if last.available { last } else { DEFAULT };
+        assert_eq!(suggested(None), recommended());
+        let want = if last.available { last } else { recommended() };
         assert_eq!(suggested(Some(&models.join(last.name()))), want);
-        assert_eq!(suggested(Some(&hand)), DEFAULT);
+        assert_eq!(suggested(Some(&hand)), recommended());
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -124,9 +124,10 @@ html, body {
 }
 .result pre {
   background: var(--code); border-radius: 7px; padding: 7px 9px;
-  overflow-x: auto; margin: 0 0 0.55em;
+  margin: 0 0 0.55em;
 }
-.result pre code { background: none; padding: 0; }
+/* long lines wrap: the panel is narrow */
+.result pre code { background: none; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* a follow-up request between two answers */
 .result .more {
   margin: 0.7em 0 0.55em; padding: 3px 8px; border-radius: 7px; background: var(--pill); color: var(--dim); font-size: 12px;

@@ -89,6 +89,7 @@ pub struct ChatArgs {
     #[arg(long, default_value_t = 32768)]
     pub max_tokens: u32,
     /// KV capacity in tokens of an in-process engine or of a server started here (attached: the server's)
+    #[cfg_attr(target_os = "macos", doc = " (0 = 65536, or the largest size that fits when memory is short)")]
     #[cfg_attr(
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"

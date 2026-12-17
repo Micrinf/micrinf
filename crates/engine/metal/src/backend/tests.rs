@@ -1,5 +1,23 @@
 use super::*;
 
+/// Keep-warm holds every buffer wired: it stops as soon as a part of the experts is to stay unlocked.
+#[test]
+fn no_keep_warm_with_unlocked_experts() {
+    use crate::device::mlock;
+    let _g = mlock::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut warm = KeepWarm::new();
+    for (share, warms) in [(100, true), (90, false), (0, false), (100, false)] {
+        mlock::set_expert_share(Some(share));
+        if share == 100 && warms {
+            warm.active();
+        }
+        assert_eq!(warm.wait().is_some(), warms, "{share} %");
+    }
+    warm.active();
+    assert!(warm.wait().is_some());
+    mlock::set_expert_share(None);
+}
+
 /// after the load, pending memory is retried early even while keep-warm runs; nothing pending: no attempts
 #[test]
 fn pin_retry_early_after_load() {

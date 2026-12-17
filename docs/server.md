@@ -73,7 +73,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | Option | Default | |
 |---|---|---|
 | `--port`, `--host` | `8484`, `127.0.0.1` | Address to listen on. |
-| `--max-context` | `65536` | Context size in tokens (see the table below). |
+| `--max-context` | `0` | Context size in tokens (see the table below). 0: 65536, or the largest size that fits when memory is short. |
 | `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`, `max` (no thinking budget). |
 | `--force-effort` | | One effort for every request. |
 | `--think-budget` | `low=2048,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
@@ -91,7 +91,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--idle-unlock-minutes` | `10` | On Mac, release memory locks after this many idle minutes. Set to 0 to keep locks. The server retains the prefix cache and resumes automatically on the next request. Paging may delay the first response. |
 | `--no-mlock` | | Do not pin the model in memory (it may then be slow after idling). |
 
-On 16 GB and 24 GB Macs, Micrinf leaves routed expert weights pageable by default. It still tries to lock fixed weights, shared experts, KV buffers and CPU data within the system limits. This does not reduce the GPU memory required to run the model. Set `MICRINF_MLOCK=non-experts` to select this policy on another Mac or `MICRINF_MLOCK=all` to include routed experts.
+On Macs with less than 32 GB, Micrinf leaves routed expert weights pageable by default. It still tries to lock fixed weights, shared experts, KV buffers and CPU data within the system limits. This does not reduce the GPU memory required to run the model. `--lock-experts 50` keeps half of the routed experts locked on any Mac (0 to 100 percent): macOS may move the rest out of memory between requests when other apps need it, and the next answer then starts later. The app has the same setting under Context size > Advanced settings, and it applies without a restart.
 
 The first start with DFlash2 times two ways of checking its drafts (about one second), keeps the faster one for this Mac and saves it in `cache/verify-sums.txt` in the state directory. If that is the one with plain GPU cores, this first start reads the model a second time. It is timed again when the Micrinf version, the model, the macOS build or the GPU changes. `MICRINF_VERIFY=cores` (plain GPU cores) or `MICRINF_VERIFY=mixed` (with the matrix units) picks one without timing. DFlash2 also drafts text that repeats the conversation, from 8 matching tokens on: `MICRINF_TREE_LOOKUP=<n>` (3 or more) sets that number and `MICRINF_TREE_LOOKUP=0` turns it off.
 
@@ -230,8 +230,8 @@ too) or `MICRINF_NO_UPDATE_CHECK=1`.
 
 - **"no model is downloaded yet" or "incomplete":** run `micrinf` in a terminal and pick a model, or
   `micrinf download --repo <repo>` (it resumes and completes a download).
-- **The server does not start:** read `~/.micrinf/server.log`. It needs an Apple M5 or later, 32 GB of memory and
-  macOS 26; `--skip-checks` starts anyway.
+- **The server does not start:** read `~/.micrinf/server.log`. It needs an Apple M5 or later, macOS 26 and
+  enough memory for the model and its context (32 GB for the default model); `--skip-checks` starts anyway.
 - **Out of memory:** use a smaller context (`micrinf context 64K`) or close other apps.
 - **Slow answers after a long session:** the Mac is hot; `micrinf status` shows the thermal state.
 - **A client waits:** all request slots are busy (`--max-concurrency`; `micrinf status` lists the active requests),

@@ -111,6 +111,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub force_sampling: bool,
     /// KV capacity in tokens (preallocated; prompt + output must fit)
+    #[cfg_attr(target_os = "macos", doc = " (0 = 65536, or the largest size that fits when memory is short)")]
     #[cfg_attr(
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
@@ -192,6 +193,11 @@ pub struct ServeArgs {
     #[cfg(target_os = "macos")]
     #[arg(long, default_value_t = 10)]
     pub idle_unlock_minutes: u32,
+    /// Share of the routed experts to keep locked in memory, in percent (0 to 100). macOS may move the rest out of
+    /// memory between requests when other apps need it. Default: 100, on Macs with less than 32 GB 0
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub lock_experts: Option<u8>,
     /// Do not write the state file (clients then only find this server with --server)
     #[arg(long)]
     pub no_state_file: bool,
@@ -408,7 +414,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     }
     let kind = a.engine_kind()?;
     #[cfg(target_os = "macos")]
-    micrinf_engine::mlock::set_idle_minutes(a.idle_unlock_minutes);
+    {
+        micrinf_engine::mlock::set_idle_minutes(a.idle_unlock_minutes);
+        micrinf_engine::mlock::set_expert_share(a.lock_experts);
+    }
     if a.no_mlock {
         micrinf_engine::mlock::configure(micrinf_engine::mlock::Mode::Off);
     }

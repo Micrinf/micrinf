@@ -13,24 +13,28 @@ Measures, in tokens per second as the server reports them (docs/api.md, "Speed f
 With --against the two builds take turns (A B, B A, A B ...), never two models in memory, and the table shows the
 difference. This is no pass or fail test: a Mac without a fan slows down as it warms up, and so does one that is busy.
 Before each build's turn the script waits --cool seconds, and then until the Mac is on mains power, without thermal
-pressure, and no other program uses more than half a core; after --patience minutes of waiting it gives up. Compare only
-figures of one run. A difference within the spread of the rounds says nothing.
+pressure, and no other program uses more than half a core; after --patience minutes of waiting it gives up. It also looks
+while it measures, and says how warm the Mac got and which programs got in the way. Compare only figures of one run. A
+difference within the spread of the rounds says nothing.
 """
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from answers import call, serving
+from answers import BUILD, call, serving
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOKENS = 512
 BUSY_PERCENT = 50
+THERMAL = ["nominal", "fair", "serious", "critical"]
 QUESTIONS = {
     "Korean": "해시맵이 내부적으로 어떻게 동작하는지 해싱, 버킷, 충돌 처리, 크기 조정, 시간 복잡도까지 예시와 "
               "함께 자세히 설명해 주세요. 최소 1500자 이상으로 써 주세요.",
@@ -76,21 +80,63 @@ def prompt_of(base, text, tokens, first_line):
     return make(low)
 
 
+def thermal():
+    """The thermal state macOS reports: 0 nominal to 3 critical (elsewhere 0)."""
+    if sys.platform != "darwin":
+        return 0
+    script = 'ObjC.import("Foundation"); Number($.NSProcessInfo.processInfo.thermalState)'
+    state = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True).stdout
+    return int(state.strip() or 0)
+
+
+def busy():
+    """The programs that use more than half a core now, without the server and this measurement: name and percent."""
+    rows = subprocess.run(["ps", "-Ao", "pcpu=,pid=,comm="], capture_output=True, text=True).stdout.splitlines()
+    rows = [row.split(None, 2) for row in rows if len(row.split(None, 2)) == 3]
+    found = {name.rsplit("/", 1)[-1]: float(cpu) for cpu, pid, name in rows
+             if float(cpu) > BUSY_PERCENT and int(pid) != os.getpid()}
+    return {name: cpu for name, cpu in found.items() if name not in ("micrinf", "ps", "osascript")}
+
+
 def disturbances():
     """What would make a figure wrong now: battery power, thermal pressure, another program busy on the CPU."""
-    found = []
+    found = ["the Mac is warm"] if thermal() else []
     if sys.platform == "darwin":
-        script = 'ObjC.import("Foundation"); Number($.NSProcessInfo.processInfo.thermalState)'
-        state = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True).stdout
-        if state.strip() not in ("0", ""):
-            found.append("the Mac is warm")
         if "Battery Power" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout:
             found.append("on battery")
-    rows = subprocess.run(["ps", "-Ao", "pcpu=,comm="], capture_output=True, text=True).stdout.splitlines()
-    for cpu, name in (row.split(None, 1) for row in rows if len(row.split(None, 1)) == 2):
-        if float(cpu) > BUSY_PERCENT:
-            found.append(f"{name.rsplit('/', 1)[-1]} uses {float(cpu):.0f} % of a core")
-    return found
+    return found + [f"{name} uses {cpu:.0f} % of a core" for name, cpu in busy().items()]
+
+
+class Watch(threading.Thread):
+    """Looks every 10 seconds, while a build is measured, at the thermal state and for busy programs."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.done, self.states, self.others = threading.Event(), [thermal()], {}
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.join()
+
+    def run(self):
+        last = False
+        while not last:
+            last = self.done.wait(10)  # (one more look at the end)
+            try:
+                self.states.append(thermal())
+                for name, cpu in busy().items():
+                    self.others[name] = max(cpu, self.others.get(name, 0))
+            except (OSError, ValueError) as error:  # (one look missed: no reason to lose the measurement)
+                print(f"  not looked: {error}", flush=True)
+
+    def report(self):
+        heat = f"thermal state at the end {THERMAL[self.states[-1]]}, worst {THERMAL[max(self.states)]}"
+        others = ", ".join(f"{name} {cpu:.0f} %" for name, cpu in self.others.items())
+        return heat + (f"; DISTURBED by {others}" if others else "")
 
 
 def cool(seconds, patience):
@@ -135,7 +181,7 @@ def version(binary):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model", type=pathlib.Path)
-    ap.add_argument("--bin", type=pathlib.Path, default=ROOT / "target/release/micrinf")
+    ap.add_argument("--bin", type=pathlib.Path, default=BUILD / "release/micrinf")
     ap.add_argument("--against", type=pathlib.Path)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--cool", type=int, default=90)
@@ -147,7 +193,7 @@ def main():
     for key, binary in builds.items():
         print(f"{key}: {version(binary)}  {binary}")
     text = repository_text()
-    rounds = {key: [] for key in builds}
+    rounds, notes = {key: [] for key in builds}, {key: [] for key in builds}
     with tempfile.TemporaryDirectory(prefix="micrinf-speed-") as folder:
         # a state folder per build, kept over the rounds: a first start also times how to check the drafts
         states = {key: pathlib.Path(folder) / key for key in builds}
@@ -156,9 +202,12 @@ def main():
         for turn in range(a.rounds):
             for key in list(builds) if turn % 2 == 0 else reversed(builds):
                 cool(a.cool, a.patience)
-                got = measure(builds[key], a.model, states[key], a.speculate, text, turn + 1)
+                with Watch() as watch:
+                    got = measure(builds[key], a.model, states[key], a.speculate, text, turn + 1)
                 rounds[key].append(got)
+                notes[key].append(watch.report())
                 print(f"round {turn + 1} {key}: " + ", ".join(f"{n} {v:.1f}" for n, v in got.items()), flush=True)
+                print(f"  {notes[key][-1]}", flush=True)
 
     print(f"\ntokens per second, median of {a.rounds} (lowest to highest), {a.speculate}, {a.model.resolve().name}")
     for name in rounds["A"][0]:
@@ -169,9 +218,12 @@ def main():
             cells.append(f"{key} {medians[-1]:7.1f} ({min(values):.1f} to {max(values):.1f})")
         difference = f"   A is {100 * (medians[0] / medians[1] - 1):+.1f} %" if len(medians) == 2 else ""
         print(f"  {name:<11}" + "   ".join(f"{c:<32}" for c in cells) + difference)
+    disturbed = sum("DISTURBED" in note for key in builds for note in notes[key])
+    if disturbed:
+        print(f"{disturbed} of {a.rounds * len(builds)} turns were disturbed by other programs (above): measure again")
     if a.json:
         versions = {k: version(b) for k, b in builds.items()}
-        a.json.write_text(json.dumps({"builds": versions, "rounds": rounds}, indent=1))
+        a.json.write_text(json.dumps({"builds": versions, "rounds": rounds, "notes": notes}, indent=1))
 
 
 if __name__ == "__main__":

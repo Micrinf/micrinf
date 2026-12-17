@@ -270,6 +270,8 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         }
         v["memory_paused"] = json!(micrinf_engine::mlock::paused());
         v["idle_unlock_minutes"] = json!(micrinf_engine::mlock::idle_minutes());
+        v["lock_experts"] = json!(micrinf_engine::mlock::expert_share());
+        v["system_wired_bytes"] = json!(micrinf_engine::mlock::system_wired());
     }
     // Linux: the hardware detected and the CUDA engine's load plan
     #[cfg(not(target_os = "macos"))]
@@ -493,6 +495,46 @@ fn context_arg(v: Option<u64>, what: &str) -> Result<usize, Response> {
         None => Err(api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("{what}: integer required"))),
     }
 }
+
+/// `POST /engine/v1/memory` {"lock_experts": P}: the share of the routed experts kept locked in memory, as
+/// `--lock-experts` (0 to 100; null: the default of this Mac). Less is unlocked at once, more is locked while the GPU is
+/// idle. 200 {lock_experts, memory_locked_bytes}; 400 for another value or an engine that does not lock its memory.
+pub async fn memory_lock(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = check_auth(&st.cfg, &headers) {
+        return r;
+    }
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid body: {e}")),
+    };
+    let share = match v.get("lock_experts") {
+        Some(p) if p.is_null() => None,
+        Some(p) if p.as_u64().is_some_and(|p| p <= 100) => p.as_u64().map(|p| p as u8),
+        _ => {
+            let m = "lock_experts must be between 0 and 100 (percent), or null for the default";
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", m);
+        }
+    };
+    set_lock_share(&st, share)
+}
+
+#[cfg(target_os = "macos")]
+fn set_lock_share(st: &AppState, share: Option<u8>) -> Response {
+    use micrinf_engine::mlock;
+    if st.info.engine != "metal" {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", NO_LOCKS);
+    }
+    mlock::set_expert_share(share);
+    tracing::info!("routed experts to keep locked: {} %", mlock::expert_share());
+    Json(json!({"lock_experts": mlock::expert_share(), "memory_locked_bytes": mlock::stats().total()})).into_response()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_lock_share(_: &AppState, _: Option<u8>) -> Response {
+    api_error(StatusCode::BAD_REQUEST, "invalid_request_error", NO_LOCKS)
+}
+
+const NO_LOCKS: &str = "this engine does not lock its memory";
 
 /// `POST /engine/v1/context` {"max_context": N}: changes the KV capacity to N tokens (rounded up to a multiple of
 /// [`memory::CAP_STEP`]) without reloading the model; the conversation in live is kept (no prefill again), slots and

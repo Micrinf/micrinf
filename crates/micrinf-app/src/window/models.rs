@@ -27,7 +27,7 @@ impl App {
         }
         let model = current_model(&s);
         let snippets = self.snippets(); // before taking the state lock (snippets() takes it too)
-        let plan = local_context_plan(&s, model.as_deref(), None);
+        let plan = local_context_plan(&s, model.as_deref());
         let st = self.state.lock().unwrap();
         let restart = st.applied.as_ref().map(|a| a.differs(&s)).unwrap_or_default();
         self.emit(json!({

@@ -82,7 +82,7 @@ pub fn menu(rows: &[Row], suggest: &Model, free: Option<u64>) -> String {
         };
         let mem = if m.memory_gb > 0.0 { format!("{} GB", models::gb(m.memory_gb)) } else { "-".into() };
         let mut tags = vec![m.note.0.to_string()];
-        if m.is_default() {
+        if m.is_recommended() {
             tags.push("recommended".into());
         }
         if !m.available {

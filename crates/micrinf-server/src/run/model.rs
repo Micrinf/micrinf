@@ -74,7 +74,7 @@ pub fn no_model() -> String {
     let offered: Vec<_> = micrinf_models::by_bits().into_iter().filter(|m| m.available).collect();
     let w = offered.iter().map(|m| m.repo.len()).max().unwrap_or(0);
     for m in offered {
-        let rec = if m.is_default() { " (recommended)" } else { "" };
+        let rec = if m.is_recommended() { " (recommended)" } else { "" };
         s += &format!("\n  {cli} download --repo {:w$}  # {}{rec}", m.repo, m.about());
     }
     s += &format!(
@@ -237,6 +237,8 @@ impl SystemInfo {
     }
 }
 
+/// What the CUDA engine's system check asks for. A Mac needs what the model needs ([`check_memory`]).
+#[cfg(not(target_os = "macos"))]
 pub const MIN_MEMORY_GB: u64 = 32;
 pub const MIN_CHIP: u32 = 5;
 /// Metal 4 (MTL4 command queues / tensor ops in the prefill kernels) ships with macOS 26.
@@ -263,14 +265,8 @@ pub fn check_system(s: &SystemInfo) -> Report {
         }
         None => r.errors.push(format!("unsupported processor {:?}; Apple M{MIN_CHIP} or later is required", s.chip)),
     }
-    let gib = 1u64 << 30;
     if s.memory_bytes == 0 {
         r.warnings.push("could not read the memory size (sysctl hw.memsize)".into());
-    } else if s.memory_bytes < MIN_MEMORY_GB * gib {
-        r.errors.push(format!(
-            "{:.0} GB of memory; at least {MIN_MEMORY_GB} GB is required (the model keeps about 23 GB resident)",
-            s.memory_bytes as f64 / gib as f64
-        ));
     }
     match s.macos.split('.').next().and_then(|m| m.parse::<u32>().ok()) {
         Some(m) if m >= MIN_MACOS => {}
@@ -441,26 +437,36 @@ pub fn check_system_cuda(model_dir: Option<&Path>) -> Report {
     Report { errors, warnings }
 }
 
-/// `--max-context` default of `micrinf serve` / `micrinf`: the brand default (65536) on macOS; on Linux 0 = by the
-/// GPU's memory ([`resolve_context`]).
-#[cfg(target_os = "macos")]
-pub const MAX_CONTEXT_ARG: usize = crate::run::brand::DEFAULT_MAX_CONTEXT;
-#[cfg(not(target_os = "macos"))]
+/// `--max-context` default of `micrinf serve` / `micrinf`: by the memory ([`resolve_context`]).
 pub const MAX_CONTEXT_ARG: usize = 0;
 
-/// The KV context for a `--max-context` value: as given, except 0 on Linux: the CUDA engine's default for this GPU and
-/// the model in `model_dir` (micrinf-cuda `policy::default_context`: smaller on small GPUs, 256K when there is room),
-/// the brand default without a model directory.
+/// The KV context for a `--max-context` value: as given (the memory check refuses what does not fit), except 0: the
+/// brand default without a model directory, else what suits the model in `model_dir` on this machine. On a Mac that is
+/// the brand default or the largest size that fits (`memory::fitted_default`), on Linux the CUDA engine's default for
+/// this GPU (micrinf-cuda `policy::default_context`: smaller on small GPUs, 256K when there is room).
 pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine::kv::KvCache, mtp: usize) -> usize {
+    if arg != 0 {
+        return arg;
+    }
+    let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
+    let Some(dir) = model_dir else { return default };
     #[cfg(not(target_os = "macos"))]
-    if arg == 0 {
-        let Some(dir) = model_dir else { return crate::run::brand::DEFAULT_MAX_CONTEXT };
+    {
         let (c, why) = micrinf_engine::policy::default_context(dir, kv, mtp);
         tracing::info!("default context {c}: {why}");
-        return c;
+        c
     }
-    let _ = (model_dir, kv, mtp);
-    arg
+    #[cfg(target_os = "macos")]
+    {
+        let files = crate::run::memory::Files::read(dir);
+        let fit = crate::run::memory::fitted_default(&files, kv, mtp > 0, &memory_limits());
+        if fit < default {
+            let m = format!("the default context of {default} tokens does not fit in this Mac's memory: using {fit}");
+            eprintln!("note: {m}");
+            tracing::info!("{m}");
+        }
+        fit
+    }
 }
 
 /// System + model checks for loading the real model.
@@ -591,6 +597,17 @@ pub fn check_memory(
 mod tests {
     use super::*;
 
+    /// A size somebody chose stays, the default's number too; only 0 is decided here.
+    #[test]
+    fn a_chosen_context_is_not_changed() {
+        let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
+        let of = |arg, dir| resolve_context(arg, dir, micrinf_engine::kv::KvCache::Int8, 1);
+        for size in [4096, default, 2 * default] {
+            assert_eq!(of(size, Some(Path::new("/nonexistent"))), size);
+        }
+        assert_eq!(of(0, None), default);
+    }
+
     #[test]
     fn chip_names() {
         assert_eq!(apple_m_generation("Apple M5"), Some(5));
@@ -605,10 +622,10 @@ mod tests {
         assert_eq!(check_system(&ok), Report::default());
         let bad = SystemInfo { chip: "Apple M4 Max".into(), memory_bytes: 24 << 30, macos: "15.6".into() };
         let r = check_system(&bad);
-        assert_eq!(r.errors.len(), 3, "{r:?}");
+        // (24 GB of memory is no error: what counts is the model, memory::check)
+        assert_eq!(r.errors.len(), 2, "{r:?}");
         assert!(r.errors[0].contains("M4") && r.errors[0].contains("M5 or later"));
-        assert!(r.errors[1].contains("24 GB"));
-        assert!(r.errors[2].contains("macOS 15.6"));
+        assert!(r.errors[1].contains("macOS 15.6"));
         let intel = SystemInfo { chip: "Intel(R) Core(TM) i9".into(), ..ok.clone() };
         assert_eq!(check_system(&intel).errors.len(), 1);
         // this machine: the sysctls are readable (Linux: the memory size from /proc/meminfo)

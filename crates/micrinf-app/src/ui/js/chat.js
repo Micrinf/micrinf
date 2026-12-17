@@ -359,6 +359,7 @@ function onEvent(e) {
     case 'ctx_changing':
       return ctxStatus(e.waiting ? tr('Changes after the current answer…', '지금 답변이 끝나면 바꿉니다…') : tr('Changing context…', '문맥 바꾸는 중…'));
     case 'ctx_changed': return onCtxChanged(e);
+    case 'lock_experts': return onLockExperts(e);
     case 'picked': return onPicked(e);
     case 'model_selected': return onModelSelected(e);
     case 'lang_mode_saved': return onLangModeSaved(e);
@@ -572,7 +573,7 @@ const BTN_RETRY = () => [tr('Retry', '다시 시도'), () => post({ cmd: 'retry'
 
 function onConn(c) {
   S.conn = c;
-  if (!$('settings').classList.contains('hidden')) { renderStats(); renderSpecNow(); }
+  if (!$('settings').classList.contains('hidden')) { renderStats(); renderSpecNow(); renderLocked(); }
   const wasReady = S.ready;
   S.ready = c.state === 'ready';
   if (c.status && c.status.model_id) {

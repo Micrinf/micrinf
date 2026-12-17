@@ -245,6 +245,7 @@ pub fn router(state: Arc<AppState>, bound: Bound) -> Router {
         .route("/engine/v1/cancel", post(crate::api::engine_api::cancel))
         .route("/engine/v1/shutdown", post(crate::api::engine_api::shutdown))
         .route("/engine/v1/context", post(crate::api::engine_api::context))
+        .route("/engine/v1/memory", post(crate::api::engine_api::memory_lock))
         .route("/engine/v1/context/plan", get(crate::api::engine_api::context_plan))
         .route("/engine/v1/stats", get(crate::api::engine_api::stats))
         .route("/engine/v1/stats/reset", post(crate::api::engine_api::stats_reset))

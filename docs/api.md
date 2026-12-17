@@ -15,6 +15,7 @@ are refused.
 | GET | `/v1/models` | the model id |
 | GET | `/engine/v1/status` | server, model, memory, the requests being answered and the last reply's speed ([below](#status)) |
 | POST | `/engine/v1/context`, GET `/engine/v1/context/plan` | change the context size live; memory per size |
+| POST | `/engine/v1/memory` | Mac: `{"lock_experts": 50}` keeps that share (percent) of the routed experts locked in memory; `null`: the default |
 | GET | `/engine/v1/stats` | usage statistics (`serve --stats`) |
 | POST | `/engine/v1/generate`, `/engine/v1/cancel`, `/engine/v1/shutdown` | used by the `micrinf` chat |
 

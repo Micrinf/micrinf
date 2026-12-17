@@ -362,7 +362,7 @@ fn run(f: impl FnOnce(&Mutex<Active>, &dyn Fn(Value))) -> Vec<Value> {
 }
 
 /// The live context change against the fake server: `POST /engine/v1/context` changes the size (the status then
-/// reports it), and the server's plan is merged into the Settings choices.
+/// reports it), and the server has the plan for the slider of Settings.
 #[test]
 fn live_context_change_or_fallback() {
     use crate::server::daemon::{context_plan, probe, set_context, ContextChange};
@@ -374,16 +374,9 @@ fn live_context_change_or_fallback() {
     };
     assert_eq!((max_context, previous), (8192, Some(4096)));
     assert_eq!(probe(&server).unwrap()["max_context"], 8192);
-    // the server's plan, with a custom size, merged into the Settings choices
-    let sp = context_plan(&server, Some(307_200)).expect("no plan");
-    let f = crate::settings::Files::read(None);
-    let mac = crate::settings::Mac::this();
-    let mut plan = crate::settings::context_plan("int8", 1, &f, mac, Some("300K"));
-    crate::settings::merge_server_plan(&mut plan, &sp);
-    assert_eq!(plan["source"], "server");
-    assert_eq!(plan["options"].as_array().unwrap().len(), 5);
-    assert_eq!(plan["custom"]["context"], 307_200);
-    assert_eq!(plan["options"][0]["extra_bytes"], 0);
+    // the server's plan limits the slider of Settings
+    let sp = context_plan(&server).expect("no plan");
+    assert!(sp["max_context_fits"].as_u64().is_some_and(|fits| fits >= 8192), "{sp}");
     // out of range: the server's 400
     assert!(matches!(set_context(&server, 0), ContextChange::Invalid(_)));
 }

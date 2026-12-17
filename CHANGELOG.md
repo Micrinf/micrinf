@@ -6,6 +6,16 @@
   `lm_head` copy, INT8 and INT4 dense layers, the first expert records). Every published model keeps working. A folder
   of an earlier edition is refused with a message that says to download the model again.
 - The 6-bit CUDA model is retired.
+- Mac: the server no longer asks for 32 GB of memory. What decides is whether the model and at least a 32K context fit,
+  and the first run recommends the largest model that does. Without `--max-context` the context is 65536 tokens or the
+  largest size that fits; a size given is never changed. (Not tried on a real Mac with less than 32 GB yet.)
+- Mac app: the context size is a slider from 32K to the most that fits, with a recommended size and the memory it takes.
+- Mac: how much of the model's routed experts stays locked in memory can be chosen, 0 to 100 % (Settings > Context size >
+  Advanced settings, `--lock-experts`, `POST /engine/v1/memory`), without a restart. The rest can make room for other
+  apps between answers; while it answers, the model needs all of its memory.
+- Mac app, fixed: after one restart of the server from the app, later ones (another model, another language mode) were
+  ignored, and stopping the server started it once more.
+- Quick panel: long lines of code wrap.
 - CUDA: with several answers at once, the engine read past the end of a buffer while it started, and kept about 1 GB
   of GPU memory for data it never used. Both came from the 4-bit `lm_head` copy.
 

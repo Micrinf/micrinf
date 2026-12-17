@@ -71,6 +71,7 @@ pub fn wait_ready(base: &str, key: Option<&str>) {
     let t0 = std::time::Instant::now();
     loop {
         if let Ok(mut c) = std::net::TcpStream::connect(addr) {
+            c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
             let auth = key.map(|k| format!("x-api-key: {k}\r\n")).unwrap_or_default();
             let req = format!("GET /engine/v1/status HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
             let mut body = String::new();
