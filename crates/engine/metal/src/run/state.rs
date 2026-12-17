@@ -3,6 +3,13 @@
 use super::*;
 
 impl Engine {
+    /// The images of the first `pos` tokens of the selected sequence.
+    pub(crate) fn rope_at(&self, pos: usize) -> ImageSpans {
+        let mut r = self.rope.clone();
+        r.truncate(pos);
+        r
+    }
+
     /// Logits (vocabulary A, fp16 -> f32) of the last step.
     pub fn logits(&self) -> Vec<f32> {
         let v = self.act.logits.to_vec::<u16>();
@@ -29,6 +36,8 @@ impl Engine {
         self.pos = 0;
         self.par = 0;
         self.ngram.ctx.clear();
+        self.rope.clear();
+        self.vis.clear();
         self.clear_spec();
     }
 
@@ -76,7 +85,7 @@ impl Engine {
             .into_iter()
             .map(|b| crate::device::mlock::LockedBytes::new(b, crate::device::mlock::Kind::Snapshot))
             .collect();
-        Snapshot { pos, ctx: self.ngram.ctx.clone(), bufs, kv: true }
+        Snapshot { pos, ctx: self.ngram.ctx.clone(), bufs, kv: true, rope: self.rope_at(pos) }
     }
 
     /// Copy of the recurrent state only (DeltaNet + conv states, PLE conv state, n-gram context), without KV rows: a
@@ -103,7 +112,7 @@ impl Engine {
             .into_iter()
             .map(|b| crate::device::mlock::LockedBytes::new(b, crate::device::mlock::Kind::Snapshot))
             .collect();
-        Snapshot { pos: self.pos, ctx: self.ngram.ctx.clone(), bufs, kv: false }
+        Snapshot { pos: self.pos, ctx: self.ngram.ctx.clone(), bufs, kv: false, rope: self.rope_at(self.pos) }
     }
 
     /// Checks that the light checkpoint `cp` has the buffers [`Engine::snapshot_state`] makes for this engine (a file
@@ -208,6 +217,8 @@ impl Engine {
         }
         self.pos = pos;
         self.ngram.ctx = cp.ctx.clone();
+        self.rope = cp.rope.clone();
+        self.rope.truncate(pos);
         self.clear_spec();
         self.long_restored(pos);
         Ok(())
@@ -241,6 +252,8 @@ impl Engine {
         put(&self.act.ple[0], 0, it.next().unwrap());
         self.pos = s.pos;
         self.ngram.ctx = s.ctx.clone();
+        self.rope = s.rope.clone();
+        self.rope.truncate(s.pos);
         self.clear_spec();
     }
 }
@@ -253,6 +266,8 @@ pub struct Snapshot {
     pub(crate) bufs: Vec<crate::device::mlock::LockedBytes>,
     /// holds the KV rows [0, pos) ([`Engine::snapshot`]); false: recurrent state only ([`Engine::snapshot_state`])
     pub(crate) kv: bool,
+    /// the images of the sequence's first `pos` tokens (vision)
+    pub(crate) rope: ImageSpans,
 }
 
 impl Snapshot {

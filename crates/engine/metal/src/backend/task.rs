@@ -17,6 +17,7 @@ pub(super) fn start_task(
     s: Sampling,
     mask: Option<Box<dyn TokenMask>>,
     checkpoints: Vec<(usize, String)>,
+    images: Vec<(std::sync::Arc<micrinf_engine_common::vision::ImageSource>, usize)>,
 ) -> Result<()> {
     if max_new == 0 {
         return Err(Error("max_new must be > 0".into()));
@@ -47,12 +48,42 @@ pub(super) fn start_task(
             }
         };
     }
+    // images the sequence holds at or after its end are left over from a start that did not finish
+    e.rope.truncate(e.pos);
+    let pos0 = e.pos;
+    // the images: the tower's rows first (an error leaves the sequence as it is), then where the pads are
+    // (the rows the cache has are taken now; the tower makes the others in work units of `run_task`, one image each,
+    // so a stop or another sequence's turn is looked at between them)
+    let (mut vis, mut todo, mut pads) = (Vec::new(), Vec::new(), Vec::new());
+    if !images.is_empty() {
+        if e.long().is_some() || e.pos + ids.len() + max_new as usize > e.capacity {
+            return Err(Error("images are not supported on a sequence beyond RAM (SSD tier)".into()));
+        }
+        let items: Vec<_> = images.iter().map(|i| (i.0.grid, i.1)).collect();
+        let starts = e.add_images(&ids, &items)?;
+        for (st, (im, _)) in starts.into_iter().zip(&images) {
+            pads.push((st.saturating_sub(pos0), (st + im.grid.pads()).saturating_sub(pos0)));
+            match e.cached_rows(&im.digest) {
+                Some(rows) => vis.push((st, rows)),
+                None => todo.push((st, im.clone())),
+            }
+        }
+    }
     let need = e.pos + ids.len() + max_new as usize;
     if need > e.capacity || e.long().is_some() {
-        long_switch(e, m, sq, need)?;
+        // a sequence that holds images cannot go beyond RAM (its rows would be read back with wrong positions)
+        if e.has_images() {
+            e.rope.truncate(pos0);
+            return Err(Error("images are not supported on a sequence beyond RAM (SSD tier)".into()));
+        }
+        if let Err(er) = long_switch(e, m, sq, need) {
+            e.rope.truncate(pos0);
+            return Err(er);
+        }
     }
     let cap = e.long().map_or(e.capacity, |l| l.o.lcap);
     if need > cap {
+        e.rope.truncate(pos0);
         return Err(Error(format!("context full: {} + {} + {} > {}", e.pos, ids.len(), max_new, cap)));
     }
     let trng = match s.seed {
@@ -67,10 +98,17 @@ pub(super) fn start_task(
     let mut stops: Vec<(usize, String)> = checkpoints.into_iter().filter(|c| c.0 > 0 && c.0 < ids.len()).collect();
     stops.sort();
     stops.dedup_by_key(|c| c.0);
+    if !pads.is_empty() {
+        // a segment of 4 tokens or fewer with image rows would run as decode steps: its stop goes
+        let kept =
+            micrinf_engine_common::vision::keep_stops(&stops.iter().map(|c| c.0).collect::<Vec<_>>(), ids.len(), &pads);
+        stops.retain(|c| kept.contains(&c.0));
+    }
     // (no MTP on a long sequence: its verify pass reads the whole KV)
-    let mtp = m.is_some() && mask.is_none() && e.long().is_none();
+    // (and none on a sequence with images: its draft passes do not know the 3-D positions)
+    let mtp = m.is_some() && mask.is_none() && e.long().is_none() && !e.has_images();
     // (the same for the DFlash2 draft: constrained generations and long sequences decode plainly)
-    let dflash = sq.dflash.is_some() && mask.is_none() && e.long().is_none();
+    let dflash = sq.dflash.is_some() && mask.is_none() && e.long().is_none() && !e.has_images();
     if let Some(mt) = m.as_mut().filter(|_| mtp) {
         if mt.cache.offset != e.pos {
             // MTP rows out of step with live (e.g. a snapshot without MTP rows): restart the draft cache
@@ -85,6 +123,8 @@ pub(super) fn start_task(
     sq.tasks[slot] = Some(Task {
         ids,
         done: 0,
+        vis,
+        todo,
         max_new,
         s,
         mask,
@@ -155,9 +195,29 @@ pub(super) fn run_task(
         loop {
             if stop() {
                 task.end.reason = EndReason::Cancelled;
+                // images registered but not consumed go (also when the tower had not got to them)
+                e.rope.truncate(e.pos);
                 return Ok(RunOut::Done(finish(e, &mut task)));
             }
             let tu = Instant::now();
+            if !task.todo.is_empty() {
+                // the tower's work: one image a unit, before the prefill that needs its rows. The engine keeps the tower
+                // (0.9 GB) loaded between the units, also while other sequences run, until no sequence has an image
+                // left to make (below)
+                if let Err(er) = image_unit(e, &mut task) {
+                    e.rope.truncate(e.pos);
+                    return Err(er);
+                }
+                task.prof.1 += 1;
+                task.prof.3 += tu.elapsed().as_secs_f64();
+                units += 1;
+                if (quota.units > 0 && units >= quota.units)
+                    || quota.yield_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    return Ok(RunOut::Yield);
+                }
+                continue;
+            }
             let u = match task.phase {
                 Phase::Prefill => {
                     let w: Option<&dyn Fn() -> bool> = if whole { Some(&interrupt) } else { None };
@@ -184,7 +244,28 @@ pub(super) fn run_task(
         Ok(RunOut::Yield) | Ok(RunOut::Blocked { .. }) => sq.tasks[slot] = Some(task),
         _ => e.mask_set(None),
     }
+    // the tower is freed when no sequence has an image to make (this one done, stopped or failed)
+    if e.tower.is_some() && sq.tasks.iter().flatten().all(|t| t.todo.is_empty()) {
+        e.tower = None;
+    }
     r
+}
+
+/// The vision tower's work unit: the rows of the next image of the prompt (from the cache if another request made them
+/// meanwhile), put in the cache at once.
+fn image_unit(e: &mut Engine, t: &mut Task) -> Result<()> {
+    let (start, im) = t.todo.remove(0);
+    let rows = match e.cached_rows(&im.digest) {
+        Some(r) => r,
+        None => {
+            if e.tower.is_none() {
+                e.tower = Some(e.open_tower()?);
+            }
+            e.make_rows(&im)?
+        }
+    };
+    t.vis.push((start, rows));
+    Ok(())
 }
 
 pub(super) fn finish(e: &mut Engine, t: &mut Task) -> End {
@@ -306,13 +387,23 @@ pub(super) fn prefill_unit(
 ) -> Result<Unit> {
     let n = t.ids.len();
     let s0 = t.done;
+    e.set_image_rows(t.vis.clone());
     let rows = if rows > 0 { rows.min(e.spec_chunk()) } else { e.spec_chunk() };
     let spec = t.mtp || t.dflash;
     let whole = whole.filter(|_| !spec);
     // a chunk of up to `rows` rows from `at` ends early at a checkpoint position
+    let base = e.pos as isize - s0 as isize;
     let end = |at: usize, rows: usize| {
-        let e = (at + rows).min(n);
-        t.stops.iter().map(|c| c.0).find(|&p| p > at && p < e).unwrap_or(e)
+        let cap = (at + rows).min(n);
+        if let Some(p) = t.stops.iter().map(|c| c.0).find(|&p| p > at && p < cap) {
+            return p;
+        }
+        // a rest of 1 to 4 tokens with image rows would run as decode steps: this chunk ends 5 tokens before the end
+        let seq = |i: usize| (base + i as isize) as usize;
+        if cap < n && n - cap <= 4 && t.vis.iter().any(|(st, r)| *st < seq(n) && st + r.rows > seq(cap)) && n - 5 > at {
+            return n - 5;
+        }
+        cap
     };
     let s1 = end(s0, if whole.is_some() { n } else { rows });
     if !reserve(e, m, e.pos + (s1 - s0) + UNIT_MARGIN)? {

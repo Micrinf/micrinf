@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+/*COMMON_CSS*/
+#card { max-height: 660px; }
+.scroll { max-height: 280px; }
+.top { display: flex; align-items: center; gap: 8px; }
+.title { flex: 1; font-size: 12px; font-weight: 600; color: var(--dim); }
+.shot { display: flex; gap: 8px; margin-top: 6px; align-items: stretch; }
+.preview {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px;
+}
+.preview .frame {
+  border: 1px solid var(--line); border-radius: 8px; background: var(--pill); padding: 3px;
+  display: flex; align-items: center; justify-content: center; cursor: zoom-in; overflow: hidden;
+}
+.preview img { display: block; max-width: 100%; max-height: 130px; object-fit: contain; border-radius: 5px; }
+.preview.big .frame { cursor: zoom-out; }
+.preview.big img { max-height: 340px; }
+.preview .dim { font-size: 10.5px; color: var(--dim); }
+.tools { display: flex; flex-direction: column; gap: 5px; justify-content: flex-start; }
+.tool {
+  display: flex; align-items: center; gap: 5px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--pill); color: var(--fg); font: inherit; font-size: 11.5px; padding: 3px 9px 3px 7px;
+  cursor: pointer; white-space: nowrap;
+}
+.tool:hover:not(:disabled) { background: var(--pill-hover); }
+.tool:disabled { opacity: 0.4; cursor: default; }
+.tool svg { width: 14px; height: 14px; flex-shrink: 0; }
+.actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); gap: 5px; margin-top: 7px; }
+.offer { margin-top: 8px; }
+.notice .text { flex: 1; min-width: 0; line-height: 1.45; }
+.notice b { display: block; color: var(--fg); margin-bottom: 2px; }
+.nopic { margin-top: 8px; }
+.foot .row { display: flex; gap: 5px; }
+</style>
+</head>
+<body>
+<div id="card">
+  <div class="top">
+    <div id="title" class="title">Micrinf</div>
+    <div class="top-btns"><button id="close" class="close">×</button></div>
+  </div>
+  <div id="shot" class="shot hidden">
+    <div id="preview" class="preview">
+      <div class="frame" id="frame"><img id="img" alt=""></div>
+      <div id="dim" class="dim"></div>
+    </div>
+    <div class="tools">
+      <button id="copy-pic" class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5V6a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 6v7A2.5 2.5 0 0 0 6 15.5h2.5"/></svg><span id="copy-pic-text"></span></button>
+      <button id="save-pic" class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11.5"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 16.5v1.5A2.5 2.5 0 0 0 7 20.5h10a2.5 2.5 0 0 0 2.5-2.5v-1.5"/></svg><span id="save-pic-text"></span></button>
+    </div>
+  </div>
+  <div id="notice" class="notice hidden">
+    <div class="text"><b id="notice-title"></b><span id="notice-text"></span></div>
+    <button id="notice-btn" class="hidden"></button>
+  </div>
+  <div id="ask-area">
+    <div id="actions" class="actions"></div>
+    <div class="ask">
+      <input id="ask" type="text" maxlength="2000" autocomplete="off" spellcheck="false">
+      <button id="send" class="act"></button>
+    </div>
+  </div>
+  <div id="result-wrap" class="result-wrap hidden">
+    <div id="scroll" class="scroll"><div id="result" class="result"></div></div>
+  </div>
+  <div id="foot" class="foot hidden">
+    <span id="status" class="status"></span>
+    <div class="row"><button id="aschat" class="copy-btn hidden"></button><button id="copy" class="copy-btn hidden"></button></div>
+  </div>
+</div>
+<script>
+const I18N = {
+  ko: {
+    close: '닫기 (Esc)', copy: '복사', copied: '복사됨 ✓', copyFailed: '복사하지 못했어요', save: '저장', saved: '저장됨 ✓',
+    copyTip: '그림을 PNG로 클립보드에 복사', saveTip: '그림을 PNG 파일로 저장', zoom: '크게 보기', shrink: '작게 보기',
+    ask: '이 화면에 대해 물어보세요', askMore: '⇧Enter 이어서 요청 · Enter 새로 요청', send: '요청', stop: '정지',
+    loading: '생성 중…', stopped: '정지함', truncated: '길이 제한으로 잘림', errDefault: '오류가 발생했습니다.',
+    tooLong: (n, max) => `요청이 문맥 한도를 넘었습니다: ${n}토큰 (문맥 한도 ${max}). 설정에서 문맥 크기를 늘려 주세요.`,
+    tokens: '입력 + 출력 / 문맥 한도 (토큰)', asChat: '대화로 열기', asChatTip: '그림과 대화를 앱의 대화로 옮깁니다',
+    title: '화면 캡처', pixels: (w, h) => `${w} × ${h} 픽셀`, saveFailed: (m) => `저장하지 못했어요: ${m}`,
+    noPermTitle: '화면 기록 권한이 필요합니다',
+    noPermBody: '시스템 설정의 “개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록”에서 Micrinf를 켜 주세요. macOS는 실행 중인 앱에는 허용을 바로 적용하지 않으니, 켠 뒤 Micrinf를 종료하고 다시 열어 주세요.',
+    openSettings: '설정 열기', errTitle: '캡처하지 못했습니다',
+    notRunning: '모델 서버가 실행 중이지 않습니다. Micrinf 앱에서 시작하면 이 그림에 대해 물어볼 수 있어요.', openApp: '앱 열기',
+    noImages: '지금 불러온 모델은 그림을 읽지 못합니다.',
+    visionDownload: '그림을 읽으려면 비전 파일(0.9GB)이 필요해요. 앱에서 한 번만 받으면 됩니다.',
+    visionRestart: '다시 시작하면 이 모델이 그림을 읽을 수 있어요.', openVision: '앱에서 받기', openRestart: '앱에서 다시 시작',
+    encodeFail: '그림을 모델에 맞게 줄이지 못했습니다.',
+  },
+  en: {
+    close: 'Close (Esc)', copy: 'Copy', copied: 'Copied ✓', copyFailed: 'Could not copy', save: 'Save', saved: 'Saved ✓',
+    copyTip: 'Copy the picture to the clipboard as PNG', saveTip: 'Save the picture as a PNG file', zoom: 'Larger', shrink: 'Smaller',
+    ask: 'Ask about this screen', askMore: '⇧Enter follow up · Enter ask anew', send: 'Ask', stop: 'Stop',
+    loading: 'Generating…', stopped: 'Stopped', truncated: 'Truncated at limit', errDefault: 'Something went wrong.',
+    tooLong: (n, max) => `The request is too long: ${n} tokens (the context holds ${max}). Raise the context size in Settings.`,
+    tokens: 'input + output / context size (tokens)', asChat: 'Open as chat', asChatTip: 'Move the picture and the conversation to a chat in the app',
+    title: 'Screen capture', pixels: (w, h) => `${w} × ${h} px`, saveFailed: (m) => `Could not save: ${m}`,
+    noPermTitle: 'Screen Recording permission needed',
+    noPermBody: 'Turn on Micrinf in System Settings under “Privacy & Security > Screen & System Audio Recording”. macOS does not apply the permission to an app that is running, so after turning it on, quit Micrinf and open it again.',
+    openSettings: 'Open Settings', errTitle: 'Could not capture',
+    notRunning: 'The model server is not running. Start it in the Micrinf app, then you can ask about this picture.', openApp: 'Open app',
+    noImages: 'The loaded model cannot read pictures.',
+    visionDownload: 'Reading pictures needs the vision files (0.9 GB), downloaded once in the app.',
+    visionRestart: 'After a restart this model can read pictures.', openVision: 'Get it in the app', openRestart: 'Restart in the app',
+    encodeFail: 'The picture could not be prepared for the model.',
+  },
+};
+let lang = 'ko';
+let currentText = ''; // (the shared code of the panels reads it; a capture has no selected text)
+let model = { ready: false, images: false, vision: null };
+let picture = null; // the capture as a data URL
+let encoded = false; // its copy for the model went to the app
+const PANEL = { resize: 'capture_resize', maxHeight: 660 };
+function t(k) { return (I18N[lang] || I18N.ko)[k]; }
+
+/*COMMON_JS*/
+
+/*ENCODE_JS*/
+
+function applyLang() {
+  $('close').title = t('close');
+  $('status').title = t('tokens');
+  $('title').textContent = t('title');
+  $('copy').textContent = t('copy');
+  $('aschat').textContent = t('asChat');
+  $('aschat').title = t('asChatTip');
+  $('copy-pic-text').textContent = t('copy');
+  $('save-pic-text').textContent = t('save');
+  $('copy-pic').title = t('copyTip');
+  $('save-pic').title = t('saveTip');
+  $('frame').title = t('zoom');
+  $('ask').placeholder = t('ask');
+  $('send').textContent = t('send');
+}
+
+// the panel under the picture: the request field when the model can read it, else what to do about that
+function showModel() {
+  const ready = !!picture && model.ready && model.images;
+  $('ask-area').classList.toggle('hidden', !ready);
+  const n = $('notice'), btn = $('notice-btn');
+  n.classList.toggle('hidden', ready || !picture);
+  if (ready || !picture) return syncHeight();
+  let body, action = null;
+  if (!model.ready) { body = t('notRunning'); action = ['openApp', 'capture_open_app']; }
+  else if (model.vision && model.vision.state === 'ready') { body = t('visionRestart'); action = ['openRestart', 'capture_vision']; }
+  else if (model.vision) { body = t('visionDownload'); action = ['openVision', 'capture_vision']; }
+  else body = t('noImages');
+  $('notice-title').textContent = '';
+  $('notice-text').textContent = body;
+  btn.classList.toggle('hidden', !action);
+  if (action) { btn.textContent = t(action[0]); btn.onclick = () => post({ cmd: action[1] }); }
+  syncHeight();
+}
+
+function showProblem(title, body, button) {
+  $('shot').classList.add('hidden');
+  $('ask-area').classList.add('hidden');
+  $('notice').classList.remove('hidden');
+  $('notice-title').textContent = title;
+  $('notice-text').textContent = body;
+  $('notice-btn').classList.toggle('hidden', !button);
+  if (button) { $('notice-btn').textContent = button[0]; $('notice-btn').onclick = () => post({ cmd: button[1] }); }
+  syncHeight();
+}
+
+function reset() {
+  rawOut = ''; turns = []; past = ''; reqId = 0; lastH = 0; encoded = false;
+  clearTimeout(drawing);
+  drawing = 0;
+  setBusy(false);
+  $('ask').value = '';
+  $('result-wrap').classList.add('hidden');
+  $('result').innerHTML = '';
+  $('foot').classList.add('hidden');
+  $('copy').classList.add('hidden');
+  $('aschat').classList.add('hidden');
+  $('preview').classList.remove('big');
+  $('frame').title = t('zoom');
+  $('copy-pic-text').textContent = t('copy');
+  $('save-pic-text').textContent = t('save');
+  $('shot').classList.add('hidden');
+}
+
+function buildButtons(names) {
+  $('actions').replaceChildren(...names.map(({ name, request }) => {
+    const b = document.createElement('button');
+    b.className = 'act';
+    b.textContent = name;
+    b.title = name;
+    b.addEventListener('click', () => run({ request }, b)); // (the request's text: Settings may change the button meanwhile)
+    return b;
+  }));
+}
+
+function mark(btn) {
+  document.querySelectorAll('#actions .act').forEach((b) => b.classList.toggle('active', b === btn));
+}
+
+// The picture the model reads: the capture scaled to the server's area, sent to the app once; a request follows it.
+async function prepare() {
+  if (encoded) return true;
+  try {
+    const blob = await (await fetch(picture)).blob();
+    post({ cmd: 'capture_image', image: await encodeImage(blob) });
+    encoded = true;
+  } catch (_) {
+    onStream({ ev: 'error', msg: t('encodeFail') });
+    return false;
+  }
+  return true;
+}
+
+// `more`: the request goes on from the answer shown
+async function run(what, btn, more) {
+  mark(btn);
+  $('aschat').classList.add('hidden');
+  startRun(what, more);
+  if (await prepare()) post({ cmd: 'capture_run', ...what, turns });
+}
+
+function ask(more) {
+  const request = $('ask').value.trim();
+  if (!request) return $('ask').focus();
+  if (more && busy) return;
+  more = more && (turns.length > 0 || !!rawOut.trim());
+  run({ request }, null, more);
+  if (more) $('ask').value = '';
+  else $('ask').select();
+}
+
+$('send').addEventListener('click', (e) => (busy ? post({ cmd: 'capture_stop' }) : ask(e.shiftKey)));
+$('ask').addEventListener('keydown', (e) => {
+  // not the Enter that ends a Korean syllable
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ask(e.shiftKey); }
+});
+$('close').addEventListener('click', () => post({ cmd: 'capture_close' }));
+$('frame').addEventListener('click', () => {
+  const big = $('preview').classList.toggle('big');
+  $('frame').title = t(big ? 'shrink' : 'zoom');
+  syncHeight();
+});
+$('copy-pic').addEventListener('click', () => post({ cmd: 'capture_copy' }));
+$('save-pic').addEventListener('click', () => post({ cmd: 'capture_save' }));
+$('aschat').addEventListener('click', () => {
+  const all = rawOut.trim() ? [...turns, { ...asked, answer: rawOut }] : turns;
+  if (all.length) post({ cmd: 'capture_as_chat', turns: all });
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); post({ cmd: 'capture_close' }); }
+});
+// the label of a button says how it went for a moment
+function flash(id, text, back) {
+  $(id).textContent = text;
+  setTimeout(() => { $(id).textContent = back; }, 1400);
+}
+
+window.quickPanel = (events) => {
+  for (const ev of events) {
+    if (ev.ev === 'open') {
+      lang = ev.lang === 'en' ? 'en' : 'ko';
+      model = ev.model || model;
+      picture = null;
+      reset();
+      applyLang();
+      buildButtons(ev.buttons || []);
+      if (ev.state === 'picture') {
+        picture = ev.picture;
+        $('img').src = picture;
+        $('dim').textContent = t('pixels')(ev.w, ev.h);
+        $('shot').classList.remove('hidden');
+        $('notice').classList.add('hidden');
+        showModel();
+        $('ask').focus();
+      } else if (ev.state === 'no_permission') {
+        showProblem(t('noPermTitle'), t('noPermBody'), [t('openSettings'), 'capture_open_settings']);
+      } else {
+        showProblem(t('errTitle'), ev.msg || t('errDefault'), null);
+      }
+    } else if (ev.ev === 'model') {
+      model = { ready: ev.ready, images: ev.images, vision: ev.vision };
+      if (picture) showModel();
+    } else if (ev.ev === 'copied') {
+      flash('copy-pic-text', t(ev.ok ? 'copied' : 'copyFailed'), t('copy'));
+    } else if (ev.ev === 'saved') {
+      if (ev.ok) flash('save-pic-text', t('saved'), t('save'));
+      else if (!ev.cancelled) { $('result-wrap').classList.remove('hidden'); $('result').innerHTML = `<div class="err">${esc(t('saveFailed')(ev.msg || ''))}</div>`; syncHeight(); }
+    } else {
+      onStream(ev);
+      if (ev.ev === 'done' && rawOut.trim()) $('aschat').classList.remove('hidden');
+    }
+  }
+};
+</script>
+</body>
+</html>

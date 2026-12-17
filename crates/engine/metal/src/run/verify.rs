@@ -494,6 +494,7 @@ impl Engine {
                 let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
                 let o = r * PRM_STRIDE / 4;
                 prm[o..o + 8].copy_from_slice(&[pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0]);
+                prm[o + PRM_DELTA] = self.rope.delta(pos);
                 if ng > KG && sparse_from == s {
                     sparse_from = r;
                 }

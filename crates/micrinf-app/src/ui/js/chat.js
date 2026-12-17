@@ -12,9 +12,11 @@ function el(tag, cls, text) {
   if (text != null) e.textContent = text;
   return e;
 }
-function addUser(text) {
+function addUser(text, images) {
   const m = el('div', 'msg user');
-  m.append(el('div', 'who', 'you'), el('div', 'body', text));
+  m.append(el('div', 'who', 'you'));
+  if (images && images.length) m.append(imageStrip(images));
+  if (text || !(images && images.length)) m.append(el('div', 'body', text));
   logEl.append(m);
   return m;
 }
@@ -280,7 +282,8 @@ function renderQueue() {
   clear.onclick = () => { S.queue = []; renderQueue(); input.focus(); };
   h.append(clear);
   q.append(h);
-  S.queue.slice(0, 5).forEach((text, i) => {
+  S.queue.slice(0, 5).forEach((msg, i) => {
+    const text = msgText(msg) + (msgImages(msg).length ? ` [${tr(`${msgImages(msg).length} image${msgImages(msg).length > 1 ? 's' : ''}`, `이미지 ${msgImages(msg).length}장`)}]` : '');
     const row = el('div', 'qitem');
     const x = el('button', null, '✕');
     x.title = tr('Remove from the queue', '대기열에서 제거');
@@ -300,13 +303,14 @@ function pump() {
 
 // ---------------------------------------------------------------- turns
 
-function startTurn(text, resend) {
-  const t = { id: S.nextId++, text: '', think: '', prompt: text, nThink: 0, nText: 0, t0: now(),
+function startTurn(msg, resend) {
+  const text = msgText(msg), images = msgImages(msg);
+  const t = { id: S.nextId++, text: '', think: '', prompt: msg, nThink: 0, nText: 0, t0: now(),
     stamps: [] };
   // resend: the last user message is already in the history (generated again after a larger context)
   if (!resend) {
-    S.history.push({ role: 'user', content: text });
-    t.userEl = addUser(text);
+    S.history.push(images.length ? { role: 'user', content: text, images } : { role: 'user', content: text });
+    t.userEl = addUser(text, images);
   }
   t.resend = !!resend;
   S.full = false;
@@ -371,12 +375,15 @@ function onEvent(e) {
       else if (e.section) $('s-connect-h').scrollIntoView({ block: 'start' });
       return;
     case 'download': return onDownload(e);
+    case 'offer_vision': return offerVision();
     case 'update':
       if (e.show) S.updateHidden = null;
       return renderUpdate(e.update);
     case 'connect': return renderConnect(e.snippets);
     case 'hotkey_failed':
-      return notice(tr(
+      return e.which === 'capture' ? notice(tr(
+        `⚠ The capture shortcut ${e.shortcut} could not be registered. Another app may be using it: choose other keys in Settings.`,
+        `⚠ 캡처 단축키 ${e.shortcut} 등록에 실패했습니다. 다른 앱이 쓰고 있을 수 있으니 설정에서 다른 키를 고르세요.`)) : notice(tr(
         `⚠ The quick panel shortcut ${e.shortcut} could not be registered. Another app may be using it: choose other keys in Settings.`,
         `⚠ 빠른 실행 단축키 ${e.shortcut} 등록에 실패했습니다. 다른 앱이 쓰고 있을 수 있으니 설정에서 다른 키를 고르세요.`));
     case 'connect_status': return renderConnectStatus(e);
@@ -497,7 +504,7 @@ function onEvent(e) {
         if (!t.resend) {
           S.history.pop();
           t.userEl.remove();
-          if (!input.value.trim()) { input.value = t.prompt; autosize(); } else S.queue.unshift(t.prompt);
+          putBack(t.prompt);
         }
         t.el.remove();
         divider('⚠ ' + e.msg, 'stats err');
@@ -573,6 +580,7 @@ const BTN_RETRY = () => [tr('Retry', '다시 시도'), () => post({ cmd: 'retry'
 
 function onConn(c) {
   S.conn = c;
+  renderAttach();
   if (!$('settings').classList.contains('hidden')) { renderStats(); renderSpecNow(); renderLocked(); }
   const wasReady = S.ready;
   S.ready = c.state === 'ready';

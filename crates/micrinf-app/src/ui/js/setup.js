@@ -50,6 +50,7 @@ function closeDl() {
 function onDownload(e) {
   const prev = S.dl || {};
   S.dl = Object.assign(prev, { state: e.state, log: e.log, first_run: e.first_run !== false });
+  if (e.vision) return onVisionDownload(e, prev);
   if (e.first_run === false) return onChoiceDownload(e, prev);
   if (e.state === 'running') {
     if (prev.b0 == null) { prev.b0 = e.done; prev.t0 = now(); }
@@ -154,7 +155,7 @@ $('srv').onclick = () => {
     [[tr('Cancel', '취소')], [tr('Stop server', '서버 정지'), () => { if (S.busy) stopTurn(); post({ cmd: 'stop_server' }); }, 'danger']]);
 };
 
-// ---------------------------------------------------------------- text only: no images or files
+// ---------------------------------------------------------------- notice under the input
 
 let noticeTimer = null;
 function notice(text) {
@@ -164,21 +165,6 @@ function notice(text) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => n.classList.add('hidden'), 5000);
 }
-const NO_IMAGES = () => tr('Images (photos) and files are not supported — text only.', '이미지(사진)는 지원하지 않습니다 — 텍스트만 입력할 수 있어요.');
-input.addEventListener('paste', (e) => {
-  const items = [...((e.clipboardData && e.clipboardData.items) || [])];
-  if (items.some((i) => i.kind === 'file')) {
-    e.preventDefault();
-    const text = e.clipboardData.getData('text/plain');
-    if (text) document.execCommand('insertText', false, text);
-    notice(NO_IMAGES());
-  }
-});
-// a dropped file would otherwise navigate the web view away from the app
-document.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
-document.addEventListener('drop', (e) => {
-  if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); notice(NO_IMAGES()); }
-});
 
 // ---------------------------------------------------------------- connect other apps
 

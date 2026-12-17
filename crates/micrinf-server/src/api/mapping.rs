@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
+use crate::vision::request::{anthropic_image, openai_image, Images};
+use crate::vision::VisionConfig;
+
 /// What the chat template needs, plus what output parsing needs (tool input schemas).
 #[derive(Debug, Clone)]
 pub struct Mapped {
@@ -25,6 +28,9 @@ pub struct Mapped {
     /// Trailing assistant message (Anthropic "prefill"): rendered after the generation prompt, and the model
     /// continues from it. (reasoning, text)
     pub prefill: Option<(String, String)>,
+    /// The files of the images in the user messages (`{"type": "image"}` parts of the template messages), in the
+    /// order of the prompt; empty when the model takes no images (they are then "[image omitted]").
+    pub images: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -60,6 +66,18 @@ const BILLING_HEADER: &str = "x-anthropic-billing-header";
 ///   xhigh, max; else thinking adaptive/enabled -> high (template default); no thinking field at
 ///   all -> `default_effort`.
 pub fn map_request(body: &Value, default_effort: &str) -> Result<Mapped, MapError> {
+    map_request_vision(body, default_effort, None)
+}
+
+/// [`map_request`] for a model that takes images (`vision`): the `image` blocks of user messages become
+/// `{"type": "image"}` parts of the message (the template renders the vision tokens) and their files go to
+/// `Mapped::images`; a `url` source is an error. Images elsewhere (tool results, system) stay "[image omitted]".
+pub fn map_request_vision(
+    body: &Value,
+    default_effort: &str,
+    vision: Option<&VisionConfig>,
+) -> Result<Mapped, MapError> {
+    let mut images = Images::new(vision);
     let mut messages: Vec<Value> = Vec::new();
 
     // ---- system ----
@@ -84,7 +102,7 @@ pub fn map_request(body: &Value, default_effort: &str) -> Result<Mapped, MapErro
                 let text = system_text(content)?;
                 messages.push(json!({"role": "system", "content": text}));
             }
-            "user" => map_user(content, &mut messages)?,
+            "user" => map_user(content, &mut messages, &mut images)?,
             "assistant" => {
                 let a = map_assistant(content)?;
                 let is_last = i + 1 == msgs.len();
@@ -134,6 +152,7 @@ pub fn map_request(body: &Value, default_effort: &str) -> Result<Mapped, MapErro
         tool_schemas,
         skipped_tools,
         prefill,
+        images: images.found,
     })
 }
 
@@ -210,7 +229,42 @@ fn blocks_text(v: &Value) -> String {
     }
 }
 
-fn map_user(content: &Value, out: &mut Vec<Value>) -> Result<(), MapError> {
+/// A piece of a user message: text, or an image (its file is in [`Images`]).
+enum Piece {
+    Text(String),
+    Image,
+}
+
+/// The template content of a user message: the texts joined by a blank line, as one string; with images, the parts
+/// `{"type": "text"}` and `{"type": "image"}` in order (an image sits directly between its neighbours, as the
+/// reference's template renders it: `<|vision_start|><|image_pad|><|vision_end|>`).
+fn user_content(pieces: &[Piece]) -> Value {
+    if !pieces.iter().any(|p| matches!(p, Piece::Image)) {
+        let texts: Vec<&str> = pieces.iter().map(|p| if let Piece::Text(t) = p { t.as_str() } else { "" }).collect();
+        return Value::String(texts.join(JOIN));
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    let mut run: Vec<&str> = Vec::new();
+    let flush = |run: &mut Vec<&str>, parts: &mut Vec<Value>| {
+        if !run.is_empty() {
+            parts.push(json!({"type": "text", "text": run.join(JOIN)}));
+            run.clear();
+        }
+    };
+    for p in pieces {
+        match p {
+            Piece::Text(t) => run.push(t),
+            Piece::Image => {
+                flush(&mut run, &mut parts);
+                parts.push(json!({"type": "image"}));
+            }
+        }
+    }
+    flush(&mut run, &mut parts);
+    Value::Array(parts)
+}
+
+fn map_user(content: &Value, out: &mut Vec<Value>, images: &mut Images) -> Result<(), MapError> {
     let blocks = match content {
         Value::Array(b) => b,
         _ => {
@@ -218,16 +272,16 @@ fn map_user(content: &Value, out: &mut Vec<Value>) -> Result<(), MapError> {
             return Ok(());
         }
     };
-    let mut pending: Vec<String> = Vec::new();
-    let flush = |pending: &mut Vec<String>, out: &mut Vec<Value>| {
+    let mut pending: Vec<Piece> = Vec::new();
+    let flush = |pending: &mut Vec<Piece>, out: &mut Vec<Value>| {
         if !pending.is_empty() {
-            out.push(json!({"role": "user", "content": pending.join(JOIN)}));
+            out.push(json!({"role": "user", "content": user_content(pending)}));
             pending.clear();
         }
     };
-    for b in blocks {
+    for (i, b) in blocks.iter().enumerate() {
         if let Value::String(s) = b {
-            pending.push(s.clone());
+            pending.push(Piece::Text(s.clone()));
             continue;
         }
         let ty = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -241,11 +295,17 @@ fn map_user(content: &Value, out: &mut Vec<Value>) -> Result<(), MapError> {
                 }
                 out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
             }
+            "image" if images.on() => {
+                let max = images.cfg.map_or(0, |c| c.max_image_bytes);
+                let bytes = anthropic_image(b, max).map_err(|e| MapError(format!("content block {i}: {e}")))?;
+                images.add(bytes).map_err(MapError)?;
+                pending.push(Piece::Image);
+            }
             _ => {
                 if let Some(p) = placeholder(ty) {
-                    pending.push(p.into());
+                    pending.push(Piece::Text(p.into()));
                 } else if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                    pending.push(t.to_string());
+                    pending.push(Piece::Text(t.to_string()));
                 }
                 // other block types (search_result without text, container_upload, ...) are ignored
             }
@@ -334,6 +394,35 @@ fn openai_text(v: &Value) -> String {
     }
 }
 
+/// A user message's content: [`openai_text`], or with images (a model that takes them) the parts of
+/// [`user_content`].
+fn openai_user(v: &Value, msg: usize, images: &mut Images) -> Result<Value, MapError> {
+    let parts = match v {
+        Value::Array(p) if images.on() => p,
+        _ => return Ok(Value::String(openai_text(v))),
+    };
+    let is_image = |p: &Value| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "input_image"));
+    if !parts.iter().any(is_image) {
+        return Ok(Value::String(openai_text(v)));
+    }
+    let mut pieces = Vec::new();
+    for (j, p) in parts.iter().enumerate() {
+        if is_image(p) {
+            let max = images.cfg.map_or(0, |c| c.max_image_bytes);
+            let bytes = openai_image(p, max).map_err(|e| MapError(format!("messages.{msg}.content.{j}: {e}")))?;
+            images.add(bytes).map_err(MapError)?;
+            pieces.push(Piece::Image);
+        } else {
+            // the text of the other parts, as `openai_text` has it
+            let t = openai_text(&Value::Array(vec![p.clone()]));
+            if !t.is_empty() || p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                pieces.push(Piece::Text(t));
+            }
+        }
+    }
+    Ok(user_content(&pieces))
+}
+
 /// OpenAI `reasoning_effort` / `chat_template_kwargs` -> template effort.
 pub fn map_openai_effort(body: &Value, default_effort: &str) -> String {
     let kw = body.get("chat_template_kwargs");
@@ -369,6 +458,18 @@ pub fn map_openai_effort(body: &Value, default_effort: &str) -> String {
 ///   `chat_template_kwargs.enable_thinking: false` -> off, `true` (without an effort) -> high; default
 ///   `default_effort`.
 pub fn map_openai(body: &Value, default_effort: &str) -> Result<Mapped, MapError> {
+    map_openai_vision(body, default_effort, None)
+}
+
+/// [`map_openai`] for a model that takes images (`vision`): the `image_url` / `input_image` parts of user messages
+/// become `{"type": "image"}` parts of the message and their files go to `Mapped::images`. Only `data:` URLs are
+/// accepted; a remote address is an error (the server fetches nothing). Images elsewhere stay "[image omitted]".
+pub fn map_openai_vision(
+    body: &Value,
+    default_effort: &str,
+    vision: Option<&VisionConfig>,
+) -> Result<Mapped, MapError> {
+    let mut images = Images::new(vision);
     let msgs = body
         .get("messages")
         .and_then(|m| m.as_array())
@@ -384,7 +485,7 @@ pub fn map_openai(body: &Value, default_effort: &str) -> Result<Mapped, MapError
         let content = m.get("content").unwrap_or(&Value::Null);
         match role {
             "system" | "developer" => messages.push(json!({"role": "system", "content": openai_text(content)})),
-            "user" => messages.push(json!({"role": "user", "content": openai_text(content)})),
+            "user" => messages.push(json!({"role": "user", "content": openai_user(content, i, &mut images)?})),
             "tool" | "function" => {
                 let id = m.get("tool_call_id").or_else(|| m.get("name")).cloned().unwrap_or(Value::Null);
                 messages.push(json!({"role": "tool", "tool_call_id": id, "content": openai_text(content)}));
@@ -461,6 +562,7 @@ pub fn map_openai(body: &Value, default_effort: &str) -> Result<Mapped, MapError
         tool_schemas,
         skipped_tools,
         prefill,
+        images: images.found,
     })
 }
 
@@ -588,5 +690,89 @@ mod tests {
         let m = map_request(&body, "high").unwrap();
         assert_eq!(m.messages.len(), 1);
         assert_eq!(m.prefill, Some((String::new(), "The answer is".into())));
+    }
+
+    // ---- images ----------------------------------------------------------------------------------------------
+
+    const PNG_B64: &str = "iVBORw0KGgo=";
+
+    #[test]
+    fn anthropic_images_become_parts_when_the_model_takes_them() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}},
+            {"type": "text", "text": "and this?"},
+            {"type": "text", "text": "really"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}},
+        ]}]});
+        let cfg = VisionConfig::default();
+        let m = map_request_vision(&body, "high", Some(&cfg)).unwrap();
+        assert_eq!(
+            m.messages,
+            vec![json!({"role": "user", "content": [
+                {"type": "text", "text": "what is this?"}, {"type": "image"},
+                {"type": "text", "text": "and this?\n\nreally"}, {"type": "image"}]})]
+        );
+        assert_eq!(m.images.len(), 2);
+        assert_eq!(&m.images[0][..4], b"\x89PNG");
+        // a model without a vision part: the text placeholder, no images, as before
+        let m = map_request_vision(&body, "high", None).unwrap();
+        assert_eq!(
+            m.messages[0]["content"],
+            "what is this?\n\n[image omitted]\n\nand this?\n\nreally\n\n[image omitted]"
+        );
+        assert!(m.images.is_empty());
+        // text only: a string, with or without vision
+        let t = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]});
+        assert_eq!(map_request_vision(&t, "high", Some(&cfg)).unwrap().messages[0]["content"], "a\n\nb");
+        // images in a tool result stay placeholders
+        let tr = json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}}]}]}]});
+        let m = map_request_vision(&tr, "high", Some(&cfg)).unwrap();
+        assert_eq!(m.messages[0]["content"], "[image omitted]");
+        assert!(m.images.is_empty());
+    }
+
+    #[test]
+    fn remote_images_and_too_many_are_errors() {
+        let cfg = VisionConfig { max_images: 1, ..Default::default() };
+        let url = json!({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]});
+        let e = map_request_vision(&url, "high", Some(&cfg)).unwrap_err().0;
+        assert!(e.contains("not fetched"), "{e}");
+        let two = json!({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}}]}]});
+        assert!(map_request_vision(&two, "high", Some(&cfg)).unwrap_err().0.contains("at most 1"));
+        // without a vision part the same request is fine (placeholders)
+        assert!(map_request_vision(&url, "high", None).is_ok());
+    }
+
+    #[test]
+    fn openai_images() {
+        let data = format!("data:image/png;base64,{PNG_B64}");
+        let body = json!({"messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": data, "detail": "high"}},
+                {"type": "input_image", "image_url": data},
+                {"type": "text", "text": "what?"}]}]});
+        let cfg = VisionConfig::default();
+        let m = map_openai_vision(&body, "off", Some(&cfg)).unwrap();
+        assert_eq!(
+            m.messages[1]["content"],
+            json!([{"type": "text", "text": "look"}, {"type": "image"}, {"type": "image"}, {"type": "text", "text": "what?"}])
+        );
+        assert_eq!(m.images.len(), 2);
+        let m = map_openai_vision(&body, "off", None).unwrap();
+        assert_eq!(m.messages[1]["content"], "look\n\n[image omitted]\n\n[image omitted]\n\nwhat?");
+        let remote = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]});
+        let e = map_openai_vision(&remote, "off", Some(&cfg)).unwrap_err().0;
+        assert!(e.contains("not fetched") && e.contains("messages.0.content.0"), "{e}");
+        // a user message with parts but no image stays a string
+        let t = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]});
+        assert_eq!(map_openai_vision(&t, "off", Some(&cfg)).unwrap().messages[0]["content"], "a\n\nb");
     }
 }

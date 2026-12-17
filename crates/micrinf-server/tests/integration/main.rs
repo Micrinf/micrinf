@@ -6,6 +6,7 @@ mod api;
 mod engine;
 mod reuse;
 mod thinking;
+mod vision;
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -25,10 +26,13 @@ struct Server {
 
 impl Server {
     fn start(name: &str, extra: &[&str], env: &[(&str, &str)]) -> Server {
+        Server::start_in(&common::model_dir(), name, extra, env)
+    }
+
+    fn start_in(model: &std::path::Path, name: &str, extra: &[&str], env: &[(&str, &str)]) -> Server {
         let log_path = std::env::temp_dir().join(format!("micrinf-fake-{}-{name}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&log_path);
         let state_dir = std::env::temp_dir().join(format!("micrinf-state-{}-{name}", std::process::id()));
-        let model = common::model_dir();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_micrinf-server"));
         cmd.args([
             "--model",

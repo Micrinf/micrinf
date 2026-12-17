@@ -1,7 +1,8 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //! What the Metal and the CUDA engine have in common: the error type, file formats (`format`), the model's sizes and
 //! configuration (`model`), the KV cache layout (`kv`), usage statistics (`stats`) and the response state of the
-//! penalties (`repeat`, `script`). No GPU code and no dependencies: the crate builds on macOS and Linux.
+//! penalties (`repeat`, `script`), and the host side of image input (`vision`). No GPU code and no dependencies: the
+//! crate builds on macOS and Linux.
 use std::fmt;
 
 pub mod format;
@@ -10,6 +11,7 @@ pub mod model;
 pub mod repeat;
 pub mod script;
 pub mod stats;
+pub mod vision;
 
 #[derive(Debug, Clone)]
 pub struct Error(pub String);

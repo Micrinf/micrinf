@@ -316,3 +316,72 @@ fn download_in_ranges() {
     assert!(!part.exists() && !list.exists() && !dest.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--vision`: only `vision/` of a model downloaded earlier. Nothing else is requested, hashed or deleted, and no
+/// download marker is written, so the model stays complete whatever happens; a repository without the files is an
+/// error.
+#[test]
+fn download_vision_part_only() {
+    let weights: Vec<u8> = (0..100_000u32).map(|i| (i * 13 + i / 7) as u8).collect();
+    let fx = fixture(vec![
+        ("README.md", b"# model\n".to_vec(), false),
+        ("tokenizer/tokenizer.json", b"{\"model\": {}}".to_vec(), true),
+        ("vision/config.json", b"{\"depth\": 1}".to_vec(), false),
+        ("vision/vision.safetensors", weights.clone(), true),
+    ]);
+    let base = serve(fx.clone());
+    let root = std::env::temp_dir().join(format!("micrinf-download-vision-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(micrinf_models::by_repo(REPO).unwrap().name());
+    std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+    // a model downloaded earlier (its tokenizer differs from the listed one: it must not be looked at), a leftover
+    // file that a full download would report, and a stopped download of the model itself
+    std::fs::write(dir.join("tokenizer/tokenizer.json"), b"{\"model\": {}}").unwrap();
+    std::fs::write(dir.join("leftover.bin"), b"keep me").unwrap();
+    std::fs::write(dir.join("README.md.part"), b"half").unwrap();
+
+    let (ok, events, err) = download(&base, &dir, &["--vision"], "secret");
+    assert!(ok, "{err}");
+    let mut got: Vec<String> = fx.log.lock().unwrap().iter().map(|l| l.0.clone()).collect();
+    got.sort();
+    assert_eq!(got, ["vision/config.json", "vision/vision.safetensors"]);
+    assert_eq!(std::fs::read(dir.join("vision/vision.safetensors")).unwrap(), weights);
+    assert_eq!(micrinf_models::vision_state(&dir), "ready");
+    assert!(!dir.join(micrinf_models::INSTALL_PENDING).exists(), "no marker for the vision part");
+    assert!(
+        !dir.join(".micrinf-verified.json").exists()
+            || !std::fs::read_to_string(dir.join(".micrinf-verified.json")).unwrap().contains("tokenizer")
+    );
+    assert_eq!(std::fs::read(dir.join("leftover.bin")).unwrap(), b"keep me");
+    assert!(dir.join("README.md.part").exists());
+    let start = events.iter().find(|e| e["event"] == "start").unwrap();
+    assert_eq!((start["files"].as_u64(), start["total"].as_u64()), (Some(2), Some(weights.len() as u64 + 12)));
+    assert_eq!(events.last().unwrap()["event"], "done");
+
+    // run again: complete files are not fetched again (the LFS one is the same by hash)
+    fx.log.lock().unwrap().clear();
+    let (ok, _, err) = download(&base, &dir, &["--vision"], "secret");
+    assert!(ok, "{err}");
+    assert_eq!(fx.log.lock().unwrap().iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["vision/config.json"]);
+
+    // a stopped one: resumed, and the model is never "incomplete" meanwhile
+    std::fs::remove_dir_all(dir.join("vision")).unwrap();
+    std::fs::create_dir_all(dir.join("vision")).unwrap();
+    std::fs::write(dir.join("vision/vision.safetensors.part"), &weights[..40_000]).unwrap();
+    assert_eq!(micrinf_models::vision_state(&dir), "partial");
+    fx.log.lock().unwrap().clear();
+    let (ok, _, err) = download(&base, &dir, &["--vision"], "secret");
+    assert!(ok, "{err}");
+    assert!(fx.log.lock().unwrap().contains(&("vision/vision.safetensors".into(), Some("bytes=40000-".into()))));
+    assert_eq!(micrinf_models::vision_state(&dir), "ready");
+
+    // no vision files in the repository: a clear error, nothing written
+    let none = fixture(vec![("README.md", b"# model\n".to_vec(), false)]);
+    let base = serve(none);
+    let other = root.join("other");
+    let (ok, events, _) = download(&base, &other, &["--vision"], "secret");
+    assert!(!ok);
+    assert!(events.last().unwrap()["message"].as_str().unwrap().contains("no vision files"), "{events:?}");
+    assert!(!other.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

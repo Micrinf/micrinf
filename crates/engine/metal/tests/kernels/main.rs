@@ -10,6 +10,7 @@ mod kv_paged;
 mod kv_quantized;
 mod penalty;
 mod prefill;
+mod vision;
 
 use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
 

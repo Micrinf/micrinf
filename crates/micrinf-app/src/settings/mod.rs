@@ -111,8 +111,12 @@ pub struct Settings {
     pub menubar_with_cli: bool,
     /// the quick panel's global shortcut ([`crate::quick::hotkey`]); empty: off
     pub quick_shortcut: String,
+    /// the capture panel's global shortcut (capture an area, then ask about it); empty: off
+    pub capture_shortcut: String,
     /// the quick panel's buttons
     pub quick_actions: Vec<crate::quick::Action>,
+    /// the capture panel's buttons
+    pub capture_actions: Vec<crate::quick::Action>,
     /// summarize the conversation before a message that would take it over [`crate::chat::COMPACT_AT`] of the context
     pub auto_compact: bool,
     /// contexts beyond memory with the KV on the SSD (`serve --kv-tier ssd`; experimental, off by default)
@@ -123,6 +127,12 @@ pub struct Settings {
     pub update_dismissed: String,
     /// the version of the app that last looked at its Accessibility permission (see `selection::after_update`)
     pub accessibility_version: String,
+    /// the version of the app that last looked at its Screen Recording permission (see `quick::permission`)
+    pub screen_recording_version: String,
+    /// a capture was taken once: only then is a stale Screen Recording entry forgotten after an update
+    pub capture_used: bool,
+    /// the folder of the last saved capture
+    pub capture_dir: String,
     /// see SETTINGS_VERSION (files without it are older)
     pub settings_version: u32,
 }
@@ -151,12 +161,17 @@ impl Default for Settings {
             on_quit: "ask".into(),
             menubar_with_cli: true,
             quick_shortcut: crate::quick::hotkey::DEFAULT.into(),
-            quick_actions: crate::quick::default_actions(),
+            capture_shortcut: crate::quick::hotkey::DEFAULT_CAPTURE.into(),
+            quick_actions: crate::quick::default_actions(crate::quick::Kind::Selection),
+            capture_actions: crate::quick::default_actions(crate::quick::Kind::Capture),
             auto_compact: true,
             kv_tier: false,
             check_updates: true,
             update_dismissed: String::new(),
             accessibility_version: String::new(),
+            screen_recording_version: String::new(),
+            capture_used: false,
+            capture_dir: String::new(),
             settings_version: SETTINGS_VERSION,
         }
     }
@@ -383,8 +398,16 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
     if !crate::quick::hotkey::valid(&s.quick_shortcut) {
         err("quick_shortcut", "must be a key with ⌘, ⌃ or ⌥, or a function key".into());
     }
-    if let Some(m) = crate::quick::check(&s.quick_actions) {
+    if !crate::quick::hotkey::valid(&s.capture_shortcut) {
+        err("capture_shortcut", "must be a key with ⌘, ⌃ or ⌥, or a function key".into());
+    } else if let Some(m) = crate::quick::hotkey::check_pair(&s.quick_shortcut, &s.capture_shortcut) {
+        err("capture_shortcut", m.into());
+    }
+    if let Some(m) = crate::quick::check(crate::quick::Kind::Selection, &s.quick_actions) {
         err("quick_actions", m);
+    }
+    if let Some(m) = crate::quick::check(crate::quick::Kind::Capture, &s.capture_actions) {
+        err("capture_actions", m);
     }
     e
 }

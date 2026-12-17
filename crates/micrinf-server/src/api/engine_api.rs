@@ -237,6 +237,10 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         // korean (lm head a) or global (all tokens); lang_modes: what the model offers
         "lang_mode": st.info.lang_mode.map(|m| m.as_str()),
         "lang_modes": st.info.lang_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+        // the model takes images (its folder has a vision part and the engine reads them)
+        "images": st.cfg.vision.is_some(),
+        // images in one request (null without images)
+        "max_images": st.cfg.vision.map(|v| v.max_images),
         // speculative decoding in use: dflash2 (draft model), mtp (the model's MTP head) or off
         "speculate": st.info.speculate,
         "force_greedy": st.cfg.force_sampling && st.cfg.sampling.temperature==Some(0.0),
@@ -339,6 +343,7 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         priority,
         label,
         ids: req.ids,
+        images: Vec::new(),
         max_new,
         sampling,
         mask: None,

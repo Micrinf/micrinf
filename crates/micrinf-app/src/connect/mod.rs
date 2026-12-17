@@ -14,6 +14,8 @@ pub struct Target {
     pub model: String,
     pub context: u64,
     pub max_output: u64,
+    /// the model takes images (the server's `status.images`)
+    pub images: bool,
 }
 
 fn pretty(v: &Value) -> String {
@@ -40,7 +42,7 @@ pub fn zed_provider(t: &Target) -> Value {
             "display_name": "Qwen4 35B-A3B (Micrinf)",
             "max_tokens": t.context,
             "max_output_tokens": t.max_output,
-            "capabilities": {"tools": true, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false}
+            "capabilities": {"tools": true, "images": t.images, "parallel_tool_calls": false, "prompt_cache_key": false}
         }]
     })
 }
@@ -139,12 +141,26 @@ mod tests {
             model: "qwen4-35b-a3b".into(),
             context: 65536,
             max_output: 32768,
+            images: true,
         };
         let s = snippets(&t);
         let zed: Value = serde_json::from_str(s[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(zed["language_models"]["openai_compatible"]["micrinf"]["api_url"], "http://127.0.0.1:9000/v1");
         assert_eq!(zed["language_models"]["openai_compatible"]["micrinf"]["available_models"][0]["max_tokens"], 65536);
         assert!(s[0]["note"].as_str().unwrap().contains("sk-1"));
+        assert_eq!(
+            zed["language_models"]["openai_compatible"]["micrinf"]["available_models"][0]["capabilities"]["images"],
+            true
+        );
+        let text_only = Target {
+            url: "http://x".into(),
+            api_key: None,
+            model: "m".into(),
+            context: 1,
+            max_output: 1,
+            images: false,
+        };
+        assert!(snippets(&text_only)[0]["text"].as_str().unwrap().contains("\"images\": false"));
         let ids: Vec<&str> = s.iter().map(|x| x["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["zed", "claude", "curl"]);
         let cc = s[1]["text"].as_str().unwrap();
@@ -155,7 +171,14 @@ mod tests {
         assert!(cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000\n"), "{cc}");
         assert_eq!((s[1]["context"].as_u64(), s[1]["min_context"].as_u64()), (Some(65536), Some(131072)));
         let window = |context| {
-            let x = Target { url: "http://x".into(), api_key: None, model: "m".into(), context, max_output: 1 };
+            let x = Target {
+                url: "http://x".into(),
+                api_key: None,
+                model: "m".into(),
+                context,
+                max_output: 1,
+                images: false,
+            };
             claude_env(&x).into_iter().find(|(k, _)| *k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW").unwrap().1
         };
         // Claude Code's minimum is 100K

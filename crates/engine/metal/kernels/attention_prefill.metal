@@ -100,7 +100,7 @@
       uint dd = d < HALF ? d : d - HALF;
       float fd = static_cast<float>(dd) / static_cast<float>(HALF);
       float inv_freq = metal::precise::exp2(-fd * rb[0]);
-      float L = 1.0f * static_cast<float>(pos);
+      float L = static_cast<float>(rp[int(t) * 3 + int(dd % 3)]);  // axis of the pair: time, height, width
       float theta = L * inv_freq;
       float costheta = metal::fast::cos(theta);
       float sintheta = metal::fast::sin(theta);
@@ -710,7 +710,7 @@
       uint dd = d < HALF ? d : d - HALF;
       float fd = static_cast<float>(dd) / static_cast<float>(HALF);
       float inv_freq = metal::precise::exp2(-fd * rb[0]);
-      float theta = (1.0f * static_cast<float>(pos)) * inv_freq;
+      float theta = static_cast<float>(rp[int(t) * 3 + int(dd % 3)]) * inv_freq;
       float costheta = metal::fast::cos(theta);
       float sintheta = metal::fast::sin(theta);
       float x1 = static_cast<float>(normed[dd]);
@@ -757,7 +757,7 @@
       float e = float(2 * dd) / float(RD);
       float pw = metal::precise::pow(th[0], e);
       float invf = 1.0f / pw;
-      float f = float(g * 4) * invf;
+      float f = float(rg[(g - prm[0]) * 3 + int(dd % 3)]) * invf;
       float cs = metal::precise::cos(f), sn = metal::precise::sin(f);
       float x1 = float(normed[sg][dd]), x2 = float(normed[sg][dd + HALF]);
       float r;

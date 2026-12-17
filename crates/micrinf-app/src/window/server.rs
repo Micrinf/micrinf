@@ -139,7 +139,8 @@ impl App {
                             let by_app = self.state.lock().unwrap().started_by_app;
                             self.conn(
                                 "ready",
-                                json!({"status": st, "url": server.url, "started_by_app": by_app, "model_label": label}),
+                                json!({"status": st, "url": server.url, "started_by_app": by_app, "model_label": label,
+                                       "vision": daemon::vision_part(st.get("model_dir").and_then(|m| m.as_str()))}),
                             );
                         }
                         _ => {

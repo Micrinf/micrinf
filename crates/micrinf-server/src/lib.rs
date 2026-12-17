@@ -15,3 +15,4 @@ pub mod cache;
 pub mod run;
 pub mod scheduler;
 pub mod text;
+pub mod vision;

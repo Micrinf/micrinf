@@ -415,3 +415,38 @@ fn text_match_byte_boundaries_and_added_tokens() {
     let plan = c.plan(&p2);
     assert_eq!((plan.base, plan.reused, plan.text_ids), (Base::Snap, p1.len(), None));
 }
+
+/// The text match after an image: a reply that is not the canonical tokenization of its text, sent back in a prompt
+/// whose earlier part holds image keys, still reuses the conversation (the match works on what follows the last image).
+#[test]
+fn text_match_after_an_image() {
+    use micrinf_server::cache::{Base, StateCache, TextMatch};
+    use micrinf_server::vision::prompt::KEY_BIT;
+    let tok = std::sync::Arc::new(micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap());
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let keys: Vec<u32> = (0..6).map(|i| KEY_BIT | (100 + i)).collect();
+    let head = |t: &str| {
+        [enc("<|im_start|>user\n"), keys.clone(), enc(&format!("{t}<|im_end|>\n<|im_start|>assistant\n"))].concat()
+    };
+    let p1 = head("what is this?");
+    let mut c = StateCache::new(0, 1).with_text(TextMatch::new(tok.clone()));
+    c.plan(&p1);
+    // the reply "hello world" in a tokenization other than the canonical one
+    let gen = [enc("hel"), enc("lo wor"), enc("ld")].concat();
+    assert_ne!(gen, enc("hello world"));
+    c.after_gen(&p1, &gen, None);
+    let p2 =
+        [p1.clone(), enc("hello world<|im_end|>\n<|im_start|>user\nand?<|im_end|>\n<|im_start|>assistant\n")].concat();
+    let live = [p1.as_slice(), &gen[..gen.len() - 1]].concat();
+    let plan = c.plan(&p2);
+    assert_eq!(plan.base, Base::Live);
+    assert_eq!(plan.reused, live.len());
+    assert_eq!(tok.decode(plan.text_ids.as_deref().unwrap()), tok.decode(&p2));
+    // a prompt with another image after the cached ones is not text-matched
+    let mut p3 = p2.clone();
+    p3.extend(keys.iter().map(|k| k + 1));
+    let mut c = StateCache::new(0, 1).with_text(TextMatch::new(tok.clone()));
+    c.plan(&p1);
+    c.after_gen(&p1, &gen, None);
+    assert_eq!(c.plan(&p3).text_ids, None);
+}

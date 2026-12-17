@@ -588,6 +588,7 @@ pub(crate) mod prefill {
                     prm(c, slot::S_OFF),
                     fp(3),
                     l.pt,
+                    Arg { buf: &c.rp, offset: 0 },
                     a(&c.qa),
                     l.kc,
                     l.vc,
@@ -599,7 +600,7 @@ pub(crate) mod prefill {
             if qsa {
                 enc.dispatch(
                     self.pipe(&ATTENTION_INDEXER_QUERY_PREFILL, &[id, rd, ih]),
-                    &[a(&c.qk), l.iqn, prm(c, slot::S_OFF), fp(3), a(&c.iq)],
+                    &[a(&c.qk), l.iqn, prm(c, slot::S_OFF), fp(3), Arg { buf: &c.rp, offset: 0 }, a(&c.iq)],
                     [32, IH, s],
                     [32, 1, 1],
                 )?;
@@ -610,7 +611,7 @@ pub(crate) mod prefill {
                 let pg = self.pipe(&ATTENTION_INDEXER_GROUP_KEYS_PREFILL, &[rd, LPG()]);
                 enc.dispatch(
                     pg,
-                    &[l.ik, l.ikn, prm(c, slot::GK), fp(4), l.pt, l.kg],
+                    &[l.ik, l.ikn, prm(c, slot::GK), fp(4), l.pt, Arg { buf: &c.rp, offset: c.rg_offset() }, l.kg],
                     [(g1 - g0).div_ceil(8) * 256, 1, 1],
                     [256, 1, 1],
                 )?;

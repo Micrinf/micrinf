@@ -52,7 +52,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             };
             json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
                    "available": m.available, "recommended": m.is_recommended(), "heads": heads, "modes": modes,
-                   "downloaded": complete, "install_state":state,
+                   "downloaded": complete, "install_state":state, "vision": micrinf_models::vision_state(&dir),
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
         .collect();
@@ -78,6 +78,16 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
         Some(m) => m.label.to_string(),
         None => p.file_name()?.to_string_lossy().into_owned(),
     })
+}
+
+/// The vision part of the folder a server runs, `{state: ready | partial | missing, repo}`, when that is a published
+/// model (which the app can add it to); null for any other folder.
+pub fn vision_part(model_dir: Option<&str>) -> Value {
+    let p = Path::new(model_dir.unwrap_or(""));
+    match known_model(p).filter(|m| m.available) {
+        Some(m) => json!({"state": micrinf_models::vision_state(p), "repo": m.repo}),
+        None => Value::Null,
+    }
 }
 
 /// The language mode of a server whose model offers both (`korean` / `global`), from its status; None for a model
@@ -537,10 +547,13 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
     Some(p)
 }
 
-/// The download command: `micrinf download --json --repo <repo> --dir <dest>`.
-pub fn download_command(cli: Option<&Path>, repo: &str, dest: &Path) -> Option<Command> {
+/// The download command: `micrinf download --json --repo <repo> --dir <dest>` (`--vision`: only the vision part).
+pub fn download_command(cli: Option<&Path>, repo: &str, dest: &Path, vision: bool) -> Option<Command> {
     let mut cmd = Command::new(cli?);
     cmd.arg("download").arg("--json").arg("--repo").arg(repo).arg("--dir").arg(dest);
+    if vision {
+        cmd.arg("--vision");
+    }
     Some(cmd)
 }
 
@@ -627,6 +640,31 @@ mod tests {
         std::fs::write(d.join("tokenizer/vocab.json.part"), b"x").unwrap();
         assert!(!super::has_model(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The vision part of the running model: offered for a published model's folder, never for another folder; the
+    /// table says which downloaded models have it.
+    #[test]
+    fn vision_part_of_the_running_model() {
+        let root = std::env::temp_dir().join(format!("micrinf-app-vision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (known, other) = (root.join(super::MODELS[0].name()), root.join("my-model"));
+        for d in [&known, &other] {
+            std::fs::create_dir_all(d.join("vision")).unwrap();
+        }
+        let part = |d: &std::path::Path| super::vision_part(d.to_str());
+        assert_eq!(part(&other), serde_json::Value::Null);
+        assert_eq!(super::vision_part(None), serde_json::Value::Null);
+        assert_eq!(part(&known), serde_json::json!({"state": "missing", "repo": super::MODELS[0].repo}));
+        std::fs::write(known.join("vision/vision.safetensors.part"), b"x").unwrap();
+        assert_eq!(part(&known)["state"], "partial");
+        for f in ["config.json", "vision.safetensors"] {
+            std::fs::write(known.join("vision").join(f), b"{}").unwrap();
+        }
+        assert_eq!(part(&known)["state"], "ready");
+        let rows = super::model_choices_in(&root, None);
+        assert_eq!(rows[0]["vision"], "ready");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The models folder: a published model's folder may be a symbolic link to the files elsewhere (downloaded, used

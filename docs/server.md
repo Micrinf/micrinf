@@ -12,7 +12,8 @@ micrinf start                    # start the server in the background (loads the
 micrinf start -- --port 9000     # ... with serve options after --
 micrinf stop                     # stop it; returns once its memory is free (a new server can then pin its own)
 micrinf status                   # running? url, model, memory, context, active requests, last reply's speed
-micrinf download                 # the model (3.8-bit, about 45 GB, resumable; see Models below)
+micrinf download                 # the model (3.8-bit, about 46 GB, resumable; see Models below)
+micrinf download --vision        # only the vision part (0.9 GB) of a model downloaded earlier, so it can read images
 micrinf context 128K             # change the running server's context size, keeping the conversation
 micrinf context                  # current size and the memory of each size
 micrinf stats                    # usage statistics of a server started with `start -- --stats`
@@ -39,14 +40,19 @@ overrides the choice.
 
 | Model | `micrinf download --repo` | Memory at 64K | On disk |
 |---|---|---|---|
-| 1.9-bit | `Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac` | about 13 GB | 23.7 GB |
-| 2.5-bit | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15 GB | 37.8 GB |
-| 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | 44.8 GB |
-| 5.2-bit | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | 50.5 GB |
+| 1.9-bit | `Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac` | about 13 GB | 24.6 GB |
+| 2.5-bit | `Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac` | about 15 GB | 38.7 GB |
+| 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | 45.7 GB |
+| 5.2-bit | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | 51.4 GB |
 
 Use Micrinf 0.3.1 or later for the 2.5-bit and 5.2-bit Mac editions, and 0.3.3 or later for 1.9-bit. We recommend at least 48 GB of
 memory for 5.2-bit. Update models from 0.2.x in Settings or with `micrinf download --repo` and the repository
 name above. The 3.8-bit model from 0.3.0 still works.
+
+**Images (Mac):** a download includes the vision part (`vision/`, 0.9 GB), which lets the model read images. A model
+downloaded without it gets it with `micrinf download --vision [--repo <repo>] [--dir <folder>]` (or from the app, in
+the chat or Settings › Model), then a restart of the server. The command reads, checks and changes nothing else in the
+folder, and a stopped run cannot make the model incomplete: run it again to resume.
 
 ### Language mode
 

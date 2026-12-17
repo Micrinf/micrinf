@@ -251,6 +251,13 @@ fn merge_tool_call(calls: &mut Vec<Value>, d: &Value) {
 /// The messages as the server takes them: `role`, `content` and a non-empty `reasoning_content`; what the page
 /// keeps for display (stats line, finish reason, the summary flag of a continued chat) is not sent.
 pub fn api_messages(history: &[Value]) -> Vec<Value> {
+    with_image_parts(plain_messages(history))
+}
+
+/// The messages as [`api_messages`] keeps them before the images become parts of the content: `content` stays text,
+/// and a user message that has images keeps them in `images` (`[{mime, data (base64), w, h}]`), which is how the
+/// page stores them. A chat without images is the same either way.
+fn plain_messages(history: &[Value]) -> Vec<Value> {
     history
         .iter()
         .filter(|m| matches!(m["role"].as_str(), Some("system" | "user" | "assistant")) && m["content"].is_string())
@@ -261,7 +268,52 @@ pub fn api_messages(history: &[Value]) -> Vec<Value> {
             if let Some(r) = m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
                 o.insert("reasoning_content".into(), json!(r));
             }
+            let images = if m["role"] == "user" { usable_images(m) } else { vec![] };
+            if !images.is_empty() {
+                o.insert("images".into(), Value::Array(images));
+            }
             Value::Object(o)
+        })
+        .collect()
+}
+
+/// The media types the server takes (docs/api.md, Images).
+const IMAGE_TYPES: [&str; 2] = ["image/png", "image/jpeg"];
+
+/// The images of a message that the server can take: a PNG or JPEG with its data; anything else (a chat file edited
+/// by hand) is left out rather than failing the request.
+pub fn usable_images(m: &Value) -> Vec<Value> {
+    let ok = |i: &&Value| {
+        i["mime"].as_str().is_some_and(|t| IMAGE_TYPES.contains(&t))
+            && i["data"].as_str().is_some_and(|d| !d.is_empty())
+    };
+    m["images"].as_array().into_iter().flatten().filter(ok).cloned().collect()
+}
+
+/// Messages with `images` become OpenAI content parts: the images (`image_url` with a base64 data URL), then the
+/// text if there is any.
+fn with_image_parts(msgs: Vec<Value>) -> Vec<Value> {
+    msgs.into_iter()
+        .map(|mut m| {
+            let Some(images) = m.as_object_mut().and_then(|o| o.remove("images")) else { return m };
+            let mut parts: Vec<Value> = images
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    let url = format!(
+                        "data:{};base64,{}",
+                        i["mime"].as_str().unwrap_or(""),
+                        i["data"].as_str().unwrap_or("")
+                    );
+                    json!({"type": "image_url", "image_url": {"url": url}})
+                })
+                .collect();
+            if let Some(text) = m["content"].as_str().filter(|t| !t.is_empty()) {
+                parts.push(json!({"type": "text", "text": text}));
+            }
+            m["content"] = Value::Array(parts);
+            m
         })
         .collect()
 }
@@ -295,7 +347,8 @@ pub fn context_notice(used: usize, max: usize) -> bool {
 
 /// Auto-compact: would sending `history` (ending with the new user message) take the conversation over
 /// [`COMPACT_AT`] of the context? `used` is the server's token count after the last turn; the new message is
-/// estimated with the conversation's tokens per character (else one per character, about Korean's). Only a
+/// estimated with the conversation's tokens per character (else one per character, about Korean's), and its images at
+/// their own tokens. Only a
 /// conversation with a reply to summarize qualifies, so a continued chat (the summary alone) is never compacted
 /// again: a message too long even then is refused by the server.
 pub fn compact_due(history: &[Value], used: usize, max: usize) -> bool {
@@ -303,9 +356,10 @@ pub fn compact_due(history: &[Value], used: usize, max: usize) -> bool {
     if max == 0 || !before.iter().any(|m| m["role"] == "assistant") {
         return false;
     }
-    let chars_before: usize = before.iter().map(chars).sum();
-    let ratio = if used > 0 && chars_before > 0 { used as f64 / chars_before as f64 } else { 1.0 };
-    let incoming = chars(new) as f64 * ratio + 16.0;
+    let chars_before: usize = before.iter().map(text_chars).sum();
+    let text_tokens = used.saturating_sub(before.iter().map(image_tokens).sum());
+    let ratio = if text_tokens > 0 && chars_before > 0 { text_tokens as f64 / chars_before as f64 } else { 1.0 };
+    let incoming = text_chars(new) as f64 * ratio + image_tokens(new) as f64 + 16.0;
     used as f64 + incoming > max as f64 * COMPACT_AT
 }
 
@@ -319,9 +373,27 @@ pub struct Fit {
     pub omitted: usize,
 }
 
+/// The length of a message in the unit of the estimates below ("characters"): its text and reasoning, and its images
+/// at their prompt tokens (an image cannot be cut, so it counts as it is).
 fn chars(m: &Value) -> usize {
+    text_chars(m) + image_tokens(m)
+}
+
+fn text_chars(m: &Value) -> usize {
     let n = |k: &str| m[k].as_str().map(|s| s.chars().count()).unwrap_or(0);
     n("content") + n("reasoning_content")
+}
+
+/// Prompt tokens of a message's images: one per 32 x 32 pixels of the image as the server scales it (its area is
+/// kept within 65,536 and 1,572,864 pixels, so 64 to 1,536 tokens); the largest when the size is not known.
+fn image_tokens(m: &Value) -> usize {
+    usable_images(m)
+        .iter()
+        .map(|i| match (i["w"].as_u64(), i["h"].as_u64()) {
+            (Some(w), Some(h)) => w.saturating_mul(h).clamp(65_536, 1_572_864) as usize / 1024,
+            _ => 1536,
+        })
+        .sum()
 }
 
 /// No message is cut to fewer characters than this; below it, the oldest messages are left out instead.
@@ -358,7 +430,7 @@ pub fn fit_messages(msgs: &[Value], max_chars: usize) -> (Vec<Value>, Fit) {
     }
     let mut out: Vec<Value> = msgs.to_vec();
     if let Some((last, before)) = out.split_last_mut() {
-        let room = max_chars.saturating_sub(total(before) + MARK);
+        let room = max_chars.saturating_sub(total(before) + MARK + image_tokens(last));
         if room >= 5 * MIN_KEEP {
             fit.dropped_reasoning = last.get("reasoning_content").is_some();
             fit.truncated = cut_middle(last, room) as usize;
@@ -373,7 +445,7 @@ pub fn fit_messages(msgs: &[Value], max_chars: usize) -> (Vec<Value>, Fit) {
         return (out, fit);
     }
     let cost = |len: usize, cap: usize| if len > cap { cap + MARK } else { len };
-    let need = |v: &[Value], cap: usize| v.iter().map(|m| cost(chars(m), cap)).sum::<usize>();
+    let need = |v: &[Value], cap: usize| v.iter().map(|m| image_tokens(m) + cost(text_chars(m), cap)).sum::<usize>();
     // leave out the oldest messages until the rest fits with every message cut to MIN_KEEP
     while out.len() > 1 && need(&out, MIN_KEEP) + 2 * MARK > max_chars {
         out.remove(0);
@@ -381,7 +453,7 @@ pub fn fit_messages(msgs: &[Value], max_chars: usize) -> (Vec<Value>, Fit) {
     }
     let budget = max_chars.saturating_sub(if fit.omitted > 0 { MARK * 2 } else { 0 });
     // the largest cap that fits (binary search)
-    let (mut lo, mut hi) = (MIN_KEEP, out.iter().map(chars).max().unwrap_or(0).max(MIN_KEEP));
+    let (mut lo, mut hi) = (MIN_KEEP, out.iter().map(text_chars).max().unwrap_or(0).max(MIN_KEEP));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         if need(&out, mid) <= budget {
@@ -420,7 +492,7 @@ pub struct Compact {
 pub fn compact(c: Compact, active: &Mutex<Active>, emit: &dyn Fn(Value)) {
     let id = c.id;
     let stopped = begin(active, id);
-    let msgs = api_messages(&c.history);
+    let msgs = plain_messages(&c.history);
     let budget = summary_budget(c.max_context);
     // prompt tokens the request may have: the reply budget and the request's own words stay free
     let limit = c.max_context.saturating_sub(budget + 160);
@@ -435,7 +507,7 @@ pub fn compact(c: Compact, active: &Mutex<Active>, emit: &dyn Fn(Value)) {
     }
     for attempt in 0..4 {
         let (sent, fit) = &fitted;
-        let mut messages = sent.clone();
+        let mut messages = with_image_parts(sent.clone());
         messages.push(json!({"role": "user", "content": COMPACT_PROMPT}));
         let body = json!({
             "model": "micrinf",

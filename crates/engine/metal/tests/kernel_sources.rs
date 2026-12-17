@@ -97,6 +97,14 @@ fn kernel_sources() -> BTreeMap<String, String> {
         &K::ATTENTION_INDEXER_SCORES_PER_QUERY_PREFILL_NAX,
         &K::ATTENTION_SELECT_PER_QUERY_PREFILL,
         &K::ATTENTION_PER_QUERY_GATHER_PREFILL,
+        &K::VISION_EMBED_ADD,
+        &K::VISION_LAYERNORM,
+        &K::VISION_QKV_ROPE,
+        &K::VISION_ATTENTION_FLASH,
+        &K::VISION_ATTENTION_FLASH_NAX,
+        &K::VISION_RESIDUAL_ADD,
+        &K::VISION_BIAS_GELU,
+        &K::VISION_BIAS_ADD,
     ];
     for s in pf {
         let inst = s.instance(&vec![64; s.tparams.len()]);

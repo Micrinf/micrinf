@@ -29,7 +29,7 @@ curl -s http://127.0.0.1:8484/v1/chat/completions -H 'content-type: application/
 **Several requests at once:** up to `--max-concurrency` requests (1-4, default 4) are answered side by side and
 the rest wait in a queue. The header `x-micrinf-priority: interactive | main | side` sets which goes first
 ([server.md](server.md#several-requests-at-once)). Recent conversations are cached (and kept on disk across restarts,
-[server.md](server.md#conversations-on-disk)), so switching between clients does not re-read them from the start. Images and audio are not supported (text-only model).
+[server.md](server.md#conversations-on-disk)), so switching between clients does not re-read them from the start. On Mac, chat messages may hold images ([Images](#images)). Audio is not supported.
 
 ## Zed
 
@@ -42,7 +42,7 @@ for an API key once; any value works):
     "micrinf": {
       "api_url": "http://127.0.0.1:8484/v1",
       "available_models": [{ "name": "qwen4-35b-a3b", "max_tokens": 65536, "max_output_tokens": 32768,
-                             "capabilities": { "tools": true, "images": false, "parallel_tool_calls": false } }]
+                             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": false } }]
     }
   }
 }
@@ -81,6 +81,27 @@ claude
   conversation.
 - Using Claude Code with a model other than Claude is not supported by Anthropic and may break with its updates.
 
+## Images
+
+A model whose folder has a `vision/` part takes images in user messages: OpenAI `image_url` / `input_image` parts and
+Anthropic `image` blocks. PNG and JPEG only, as base64: a `data:image/png;base64,...` URL (OpenAI) or a `base64` source
+(Anthropic). The server never fetches an address a request names: a `url` source or an `http(s)` URL is answered with
+`400`. At most 32 images of 16 MiB each per request (a request may be 96 MiB in all); an image is scaled so that its sides
+are multiples of 32 and its area is within 65,536 and 1,572,864 pixels, and takes one prompt token per 32 x 32 pixels (at
+most 1,536). Images in system messages, assistant messages and tool results are not taken; they stay the text `[image omitted]`, as do all images
+for a model without a `vision/` part.
+
+A request reads only the header of each image (the size gives the number of prompt tokens); the pixels are decoded one
+image at a time, when the vision tower needs them. The tower's rows of the last images are kept in memory (256 MB at
+most, least recently used first), by the file and the size limits, so an image seen before is neither decoded nor read by
+the tower again; a corrupt file whose header is fine fails the request when its turn comes. The vision tower (about 0.9 GB
+of weights) is loaded when an image needs it and freed after, so a conversation without images holds none of it. The
+tower's rows replace the image tokens' embeddings, and the language model's rotary positions of those tokens have a time, a row and a column part (the text after an image goes on
+from the largest position the image used); a prompt without images is computed exactly as before. Speculative decoding
+(MTP, DFlash2) is off for a conversation that holds an image: it decodes plainly, at the plain speed. A conversation
+with images stays in memory only: it is neither moved to the SSD tier nor, beyond the context size, to a long
+sequence (`--kv-tier ssd`), and a request with images for such a conversation is answered with an error.
+
 ## Status
 
 `GET /engine/v1/status` (also what `micrinf status` shows):
@@ -94,6 +115,7 @@ claude
 | `last` | the last finished reply: `gen_tokens`, `decode_tok_s`, `prefill_tokens`, `prefill_tok_s`, `reused_tokens`, `end`, and `timing` (below) |
 | `sequences` | one entry per request slot (`--max-concurrency`), below |
 | `kv_pool` | `capacity` and `reserved`: context tokens shared by the slots |
+| `images`, `max_images` | `true` when the model takes images (it has a `vision/` part, [Images](#images)), and how many a request may carry (null without) |
 | `lang_mode`, `lang_modes` | the language mode (`korean` or `global`; null on Linux) and the modes the model offers (`["korean"]`, or both for a model with two output heads) |
 | `one_at_a_time` | null, or `state` (`running` / `waiting`) and `note` while a conversation beyond memory (`--kv-tier ssd`) makes the requests run one at a time |
 

@@ -267,6 +267,7 @@ mod tests {
             model: "qwen4-35b-a3b".into(),
             context: 131072,
             max_output: 32768,
+            images: false,
         }
     }
 

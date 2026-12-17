@@ -174,6 +174,9 @@ pub struct Job {
     /// for the log line (e.g. x-claude-code-request-class)
     pub label: String,
     pub ids: Vec<u32>,
+    /// the images of the prompt, in order; their pads in `ids` are image keys (`crate::vision::prompt`). Empty for a
+    /// prompt without images.
+    pub images: Vec<std::sync::Arc<crate::vision::PromptImage>>,
     pub max_new: u32,
     pub sampling: Sampling,
     /// constrained decoding (structured outputs)

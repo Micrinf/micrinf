@@ -311,6 +311,8 @@ pub(crate) struct Parked {
     pub(crate) par: usize,
     pub(crate) ctx: Vec<i64>,
     pub(crate) pen: head::Penalty,
+    /// the sequence's images (the selected one's are `Engine::rope`)
+    pub(crate) rope: ImageSpans,
 }
 
 impl Engine {
@@ -425,7 +427,7 @@ impl Engine {
         }
         let ple = [self.gpu.buffer(PLE_STATE_ROWS * HC * 2)?, self.gpu.buffer(PLE_STATE_ROWS * HC * 2)?];
         let pen = self.pen.fresh(&self.gpu)?;
-        Ok(Parked { state, ple, pos: 0, par: 0, ctx: Vec::new(), pen })
+        Ok(Parked { state, ple, pos: 0, par: 0, ctx: Vec::new(), pen, rope: ImageSpans::default() })
     }
 
     /// Makes `slot` the selected sequence: the decode / prefill / verify calls and snapshot / restore / reset act on
@@ -463,6 +465,7 @@ impl Engine {
         std::mem::swap(&mut self.par, &mut inc.par);
         std::mem::swap(&mut self.ngram.ctx, &mut inc.ctx);
         std::mem::swap(&mut self.pen, &mut inc.pen);
+        std::mem::swap(&mut self.rope, &mut inc.rope);
         self.parked[self.slot] = Some(inc);
         self.slot = slot;
         self.clear_spec();

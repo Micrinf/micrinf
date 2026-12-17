@@ -230,6 +230,8 @@ pub struct FakeBackend {
     long: Option<usize>,
     /// the tokens before and of the next generation's first chunk (`prefill_soon`), checked when it starts
     soon: Option<(Vec<u32>, Vec<u32>)>,
+    /// the images of the next generation's prompt (`set_images`)
+    images: Vec<Arc<crate::vision::PromptImage>>,
 }
 
 impl FakeBackend {
@@ -255,6 +257,7 @@ impl FakeBackend {
             swapped: vec![false; n],
             long: None,
             soon: None,
+            images: Vec::new(),
         }
     }
 
@@ -379,7 +382,7 @@ impl FakeBackend {
             fake_stats(&t.ids);
         }
         t.prefill_s = t.t0.elapsed().as_secs_f64();
-        let prompt = self.tok.decode(&self.live);
+        let prompt = self.tok.decode(&crate::vision::prompt::real_ids(&self.live));
         t.fail = prompt.contains("FAKE_FAIL");
         if prompt.contains("FAKE_PANIC") {
             panic!("fake panic");
@@ -605,6 +608,19 @@ impl Backend for FakeBackend {
         if ids.is_empty() {
             bail!("gen needs at least one id");
         }
+        // every image key of the prompt belongs to an image the backend was given (as a real engine needs for the rows)
+        let images = std::mem::take(&mut self.images);
+        if let Some(k) =
+            ids.iter().find(|&&k| crate::vision::prompt::is_key(k) && !images.iter().any(|i| i.keys.contains(&k)))
+        {
+            bail!("fake: image key {k:#x} without its image");
+        }
+        if !images.is_empty() {
+            let n = |i: &crate::vision::PromptImage| ids.iter().filter(|k| i.keys.contains(k)).count();
+            self.log(json!({"cmd": "images", "pads": images.iter().map(|i| i.pads()).collect::<Vec<_>>(),
+                            "pads_in_ids": images.iter().map(|i| n(i)).collect::<Vec<_>>(),
+                            "grids": images.iter().map(|i| [i.grid.h, i.grid.w]).collect::<Vec<_>>()}));
+        }
         if from == From::Snap {
             self.live = self.snap.clone();
             self.kv = kv_write(&self.kv, &self.snap);
@@ -812,6 +828,11 @@ impl Backend for FakeBackend {
 
     fn set_mask(&mut self, mask: Box<dyn TokenMask>) -> Result<()> {
         self.mask = Some(mask);
+        Ok(())
+    }
+
+    fn set_images(&mut self, images: Vec<Arc<crate::vision::PromptImage>>) -> Result<()> {
+        self.images = images;
         Ok(())
     }
 

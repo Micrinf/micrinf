@@ -61,7 +61,7 @@
 
    </details>
 
-2. **Get the model** — Choose 1.9-bit (23.7 GB), 2.5-bit (37.8 GB), 3.8-bit (default, 44.8 GB) or 5.2-bit (50.5 GB) and click **Download**. [Compare Mac speeds](#mac-speeds-en)
+2. **Get the model** — Choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. [Compare Mac speeds](#mac-speeds-en)
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 > Support for Apple silicon M4 and earlier is coming soon.
@@ -190,6 +190,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 
 - **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
 - **Live status.** Chat shows prompt-processing speed, cached tokens, and generation speed. The menu bar shows server status and active requests. By default, the server releases memory locks after ten idle minutes and resumes on demand.
+- **Capture and ask.** Press ⌥⇧4 and drag an area of the screen, then translate it, explain it, extract its text or ask your own question. The picture can be copied or saved, and the conversation opened as a chat. The shortcut and the buttons are set in Settings. macOS asks for Screen Recording permission at the first capture; reopen the app after allowing it.
 - **Connect coding tools.** Set up Claude Code and Zed in the app. Other clients can use the [OpenAI- and Anthropic-compatible API](docs/api.md).
 
 ## Documentation
@@ -213,7 +214,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 <details>
 <summary><b>Good to know (scope · thinking · requests at once · saved conversations · SSD mode · how it is made)</b></summary>
 
-- **Scope:** text only (no image input); Korean and English.
+- **Scope:** Korean and English text. On Mac also images: drag, paste or attach them in the app, or send them through the API.
 - **Thinking mode:** the default is fast, with thinking off. Hard questions are more accurate with thinking on (the app menu, or `/effort high` in the terminal).
 - **Up to 4 at once** — Adjust the number of requests from the app, Zed and Claude Code in **Settings › Requests at once**.
 - **Saved conversations:** a conversation pushed out by others is moved to the SSD instead of dropped, and recent conversations are saved in `~/.micrinf/kvcache` (up to 4 GB) when the server stops, so they resume after a restart without being read again. Start the server with `MICRINF_PERSIST_KV_GB=0` to turn the saving off.

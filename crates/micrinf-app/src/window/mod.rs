@@ -1,6 +1,7 @@
 //! The window: the web view, its state, the start-up with the event loop, and the page it shows (`index.html` with the
 //! style and the script put in). The script is one `<script>`: the files of `ui/js`, in the order listed below, joined at
 //! compile time. They share one scope, so the order matters for the top-level `const` and `let`.
+mod capture;
 mod ipc;
 mod models;
 mod server;
@@ -49,6 +50,19 @@ enum UserEvent {
     QuickSettings,
     /// dismiss the quick panel
     QuickClose,
+    /// show the capture panel with its first event (the picture, or why there is none)
+    CaptureShow(Value),
+    /// events are waiting in the capture outbox
+    CaptureWake,
+    CaptureResize(f64),
+    /// close the capture panel; the picture is gone
+    CaptureClose,
+    /// the save dialog for the picture
+    CaptureSave,
+    /// close the panel and show the main window, with this event for its page
+    CaptureMain(Value),
+    /// the capture shortcut was pressed
+    CaptureToggle,
 }
 
 #[derive(Default)]
@@ -97,8 +111,12 @@ struct App {
     quick_seq: AtomicU64,
     /// the selection is being read: a second press of the shortcut meanwhile must not read (and copy) it too
     capturing: AtomicBool,
+    /// the capture panel: its picture, the requests about it, its events
+    capture: capture::State,
+    /// `vision` of the last ready connection (the capture panel offers the vision files when the model has none)
+    last_vision: Mutex<Value>,
     /// the shortcut that macOS refused at start (the page asks when it has loaded)
-    hotkey_failed: Mutex<Option<String>>,
+    hotkey_failed: Mutex<Vec<(&'static str, String)>>,
 }
 
 impl App {
@@ -128,7 +146,9 @@ impl App {
         if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
             o.extend(e);
         }
+        *self.last_vision.lock().unwrap() = v.get("vision").cloned().unwrap_or(Value::Null);
         self.emit(v);
+        self.capture_model_changed();
         if let Some(t) = title {
             *self.last_status.lock().unwrap() = json!({"error_title": t});
         }
@@ -277,7 +297,9 @@ pub(crate) fn run(menubar_only: bool) {
         quick_active: Arc::new(Mutex::new(chat::Active::default())),
         quick_seq: AtomicU64::new(0),
         capturing: AtomicBool::new(false),
-        hotkey_failed: Mutex::new(None),
+        capture: capture::State::default(),
+        last_vision: Mutex::new(Value::Null),
+        hotkey_failed: Mutex::new(Vec::new()),
     });
     let window = WindowBuilder::new()
         .with_title("Micrinf")
@@ -312,8 +334,12 @@ pub(crate) fn run(menubar_only: bool) {
         }
     });
 
-    if selection::after_update(&settings::load().accessibility_version) {
+    let s = settings::load();
+    if selection::after_update(&s.accessibility_version) {
         settings::update(|s| s.accessibility_version = env!("CARGO_PKG_VERSION").into());
+    }
+    if quick::capture::after_update(&s.screen_recording_version, s.capture_used) {
+        settings::update(|s| s.screen_recording_version = env!("CARGO_PKG_VERSION").into());
     }
 
     // a newer release: checked now and every few hours (the CLI asks GitHub at most once a day)
@@ -355,6 +381,7 @@ pub(crate) fn run(menubar_only: bool) {
 
     let mut menus: Option<menu::Menus> = None;
     let mut quick_panel: Option<panel::Panel> = None;
+    let mut capture_panel: Option<panel::Panel> = None;
     let menu_proxy = Mutex::new(app.proxy.clone());
     let mut menu_handler = Some(move |a: menu::Action| {
         let _ = menu_proxy.lock().unwrap().send_event(UserEvent::Menu(a));
@@ -378,15 +405,23 @@ pub(crate) fn run(menubar_only: bool) {
                     menus = menu::install(h);
                 }
                 let hk_proxy = app.proxy.clone();
-                let installed = hotkey::install(move || {
-                    let _ = hk_proxy.send_event(UserEvent::QuickToggle);
+                let installed = hotkey::install(move |slot| {
+                    let _ = hk_proxy.send_event(match slot {
+                        hotkey::Slot::Quick => UserEvent::QuickToggle,
+                        hotkey::Slot::Capture => UserEvent::CaptureToggle,
+                    });
                 });
-                let shortcut = settings::load().quick_shortcut;
-                if !shortcut.is_empty() {
+                let s = settings::load();
+                if !s.quick_shortcut.is_empty() {
                     let _ = app.proxy.send_event(UserEvent::QuickPrepare);
                 }
-                if !(installed && hotkey::set(&shortcut)) {
-                    *app.hotkey_failed.lock().unwrap() = Some(hotkey::label(&shortcut));
+                // a shortcut another app holds: told once the page is there (the same message for both)
+                for (slot, shortcut) in
+                    [(hotkey::Slot::Quick, &s.quick_shortcut), (hotkey::Slot::Capture, &s.capture_shortcut)]
+                {
+                    if !(installed && hotkey::set(slot, shortcut)) {
+                        app.hotkey_failed.lock().unwrap().push((slot.name(), hotkey::label(shortcut)));
+                    }
                 }
                 app.update_tray();
             }
@@ -396,6 +431,10 @@ pub(crate) fn run(menubar_only: bool) {
                 }
             }
             Event::UserEvent(UserEvent::QuickToggle) => {
+                if let Some(p) = capture_panel.as_mut().filter(|p| p.is_visible()) {
+                    p.hide();
+                    app.capture_closed();
+                }
                 if quick_panel.as_ref().is_some_and(|p| p.is_visible()) {
                     quick::cancel(&app.quick_active);
                     if let Some(p) = quick_panel.as_mut() {
@@ -426,9 +465,64 @@ pub(crate) fn run(menubar_only: bool) {
                         "needs_accessibility": cap.needs_accessibility,
                         "lang": lang,
                         "shortcut": hotkey::label(&s.quick_shortcut),
-                        "buttons": quick::buttons(&s.quick_actions, lang).into_iter().map(|b| b.0).collect::<Vec<_>>(),
+                        "buttons": quick::buttons(quick::Kind::Selection, &s.quick_actions, lang).into_iter().map(|b| b.0).collect::<Vec<_>>(),
                     })]);
                 }
+            }
+            Event::UserEvent(UserEvent::CaptureToggle) => {
+                // an open panel closes before the capture, so that it is not in the picture
+                quick::cancel(&app.quick_active);
+                if let Some(p) = quick_panel.as_mut() {
+                    p.hide();
+                }
+                if let Some(p) = capture_panel.as_mut() {
+                    p.hide();
+                }
+                app.capture_closed();
+                app.capture_press();
+            }
+            Event::UserEvent(UserEvent::CaptureShow(ev)) => {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    app.take_capture_events();
+                    app.capture.open.store(true, Ordering::SeqCst);
+                    let p = capture_panel.get_or_insert_with(|| new_capture_panel(&app, mtm));
+                    p.show(mtm, None);
+                    p.eval(&[ev]);
+                }
+            }
+            Event::UserEvent(UserEvent::CaptureWake) => {
+                let batch = app.take_capture_events();
+                if let Some(p) = capture_panel.as_ref().filter(|p| p.is_visible()) {
+                    p.eval(&batch);
+                }
+            }
+            Event::UserEvent(UserEvent::CaptureResize(h)) => {
+                if let (Some(mtm), Some(p)) = (objc2::MainThreadMarker::new(), capture_panel.as_ref()) {
+                    p.resize(mtm, h);
+                }
+            }
+            Event::UserEvent(UserEvent::CaptureClose) => {
+                if let Some(p) = capture_panel.as_mut() {
+                    p.hide();
+                }
+                app.capture_closed();
+            }
+            Event::UserEvent(UserEvent::CaptureSave) => {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    app.capture_save(mtm);
+                }
+            }
+            Event::UserEvent(UserEvent::CaptureMain(ev)) => {
+                // a chat made from the capture closes the panel (the picture is in the chat now); the offer of the
+                // vision files leaves it open, beside the main window that has the download
+                if ev["ev"] == "chat" {
+                    if let Some(p) = capture_panel.as_mut() {
+                        p.hide();
+                    }
+                    app.capture_closed();
+                }
+                show(&window, target);
+                app.emit(ev);
             }
             Event::UserEvent(UserEvent::QuickWake) => {
                 let batch: Vec<Value> = std::mem::take(&mut *app.quick_outbox.lock().unwrap());
@@ -518,12 +612,35 @@ pub(crate) fn run(menubar_only: bool) {
     });
 }
 
+fn new_capture_panel(app: &Arc<App>, mtm: objc2::MainThreadMarker) -> panel::Panel {
+    let (ipc, proxy) = (app.clone(), app.proxy.clone());
+    let dismiss = move || {
+        let _ = proxy.send_event(UserEvent::CaptureClose);
+    };
+    panel::Panel::new(
+        mtm,
+        &quick::capture_page(),
+        capture::WIDTH,
+        capture::MAX_HEIGHT,
+        move |msg| ipc.on_ipc(msg),
+        dismiss,
+    )
+    .keep_on_click_away()
+}
+
 fn new_quick_panel(app: &Arc<App>, mtm: objc2::MainThreadMarker) -> panel::Panel {
     let (ipc, proxy) = (app.clone(), app.proxy.clone());
     let dismiss = move || {
         let _ = proxy.send_event(UserEvent::QuickClose);
     };
-    panel::Panel::new(mtm, move |msg| ipc.on_ipc(msg), dismiss)
+    panel::Panel::new(
+        mtm,
+        &quick::quick_page(),
+        quick::PANEL_WIDTH,
+        quick::PANEL_MAX_HEIGHT,
+        move |msg| ipc.on_ipc(msg),
+        dismiss,
+    )
 }
 
 /// One restart at a time: one asked for while another runs follows it, with the settings saved by then.
@@ -559,7 +676,11 @@ const JS: &str = concat!(
     include_str!("../ui/js/common.js"),
     include_str!("../ui/js/chat.js"),
     include_str!("../ui/js/settings.js"),
+    include_str!("../ui/js/actions.js"),
+    include_str!("../ui/js/shortcuts.js"),
     include_str!("../ui/js/setup.js"),
+    include_str!("../ui/js/encode.js"),
+    include_str!("../ui/js/images.js"),
     include_str!("../ui/js/composer.js"),
     include_str!("../ui/js/start.js"),
 );

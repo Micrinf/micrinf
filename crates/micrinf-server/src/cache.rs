@@ -582,8 +582,20 @@ impl StateCache {
         }
         // longest first (stable: live before snap before slots before checkpoints)
         cands.sort_by_key(|(_, c)| std::cmp::Reverse(c.len()));
-        let (p, off) = tm.layout(ids);
+        // The pads of an image are keys without text. The text match works on what follows the last image the cached
+        // tokens hold, which must be the same tokens in the prompt (the images themselves are matched exactly), and
+        // on a prompt that has no image after them.
+        let is_key = crate::vision::prompt::is_key;
         for (base, c) in cands {
+            let from = c.iter().rposition(|&t| is_key(t)).map_or(0, |k| k + 1);
+            if from > 0 && (ids.len() <= from || ids[..from] != c[..from]) {
+                continue;
+            }
+            if ids[from..].iter().any(|&t| is_key(t)) {
+                continue;
+            }
+            let (ids_s, c_s) = (&ids[from..], &c[from..]);
+            let (p, off) = tm.layout(ids_s);
             let src = match &base {
                 Base::Checkpoint(_) => match self.kv_source(c, None) {
                     Some(s) => Some(s),
@@ -591,7 +603,7 @@ impl StateCache {
                 },
                 _ => None,
             };
-            if let Some(rest) = tm.prefix(c, ids, &p, &off).and_then(|pos| tm.rest(&p, pos)) {
+            if let Some(rest) = tm.prefix(c_s, ids_s, &p, &off).and_then(|pos| tm.rest(&p, pos)) {
                 // a non-canonical state is longer than the prompt's own tokens: it must leave room for a token
                 if c.len() + rest.len() < self.capacity {
                     return Some((c.len(), base, src, [c, &rest].concat()));

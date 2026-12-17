@@ -1,11 +1,14 @@
 //! Saved chats: one JSON file per chat in `~/.micrinf/chats/<id>.json` (`$MICRINF_HOME/chats`), written by the
 //! page after every finished, stopped or failed turn (and after a compaction). The file holds the messages as the
 //! page keeps them (`{role, content, reasoning_content}` plus display-only fields such as the stats line, which
-//! [`crate::chat::api_messages`] strips before a request), the chat's effort, its title (the first user message,
-//! trimmed), the created / updated times and, for a chat continued from a compaction, the original's id.
+//! [`crate::chat::api_messages`] strips before a request; a user message that has images also has `images`, a list of
+//! `{mime, data (base64), w, h}`, which the request turns into content parts), the chat's effort, its title (the
+//! first user message, trimmed), the created / updated times and, for a chat continued from a compaction, the
+//! original's id.
 //!
 //! Writes are atomic (a temporary file in the same folder, then a rename); a file that does not parse is skipped
 //! by the list and reported by `load`, never overwritten or deleted unless asked.
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -58,13 +61,15 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// The first user message on one line, at most 80 characters.
+/// The first user message on one line, at most 80 characters (`[image]` when it is only images).
 pub fn title_of(messages: &[Value]) -> String {
-    let first = messages
-        .iter()
-        .find(|m| m["role"] == "user" && m.get("summary").is_none())
-        .and_then(|m| m["content"].as_str())
-        .unwrap_or("");
+    let Some(m) = messages.iter().find(|m| m["role"] == "user" && m.get("summary").is_none()) else {
+        return String::new();
+    };
+    let first = m["content"].as_str().unwrap_or("");
+    if first.trim().is_empty() && !super::usable_images(m).is_empty() {
+        return "[image]".into();
+    }
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > 80 {
         format!("{}…", line.chars().take(79).collect::<String>())
@@ -94,6 +99,8 @@ pub fn from_page(v: &Value) -> Result<Chat, String> {
 pub fn save(dir: &Path, chat: &mut Chat) -> Result<(), String> {
     let p = path(dir, &chat.id)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // (chats and the pictures in them are for this user only)
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     if chat.title.trim().is_empty() {
         chat.title = title_of(&chat.messages);
     }
@@ -106,7 +113,7 @@ pub fn save(dir: &Path, chat: &mut Chat) -> Result<(), String> {
     let tmp = dir.join(format!(".{}.{}.tmp", chat.id, std::process::id()));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, &p)
@@ -124,6 +131,14 @@ pub fn load(dir: &Path, id: &str) -> Result<Chat, String> {
     c.id = id.to_string();
     // keep only messages the page can show and the server can take
     c.messages.retain(|m| m["role"].is_string() && m["content"].is_string());
+    for m in c.messages.iter_mut().filter(|m| m.get("images").is_some()) {
+        let images = super::usable_images(m);
+        if images.is_empty() {
+            m.as_object_mut().map(|o| o.remove("images"));
+        } else {
+            m["images"] = Value::Array(images);
+        }
+    }
     Ok(c)
 }
 
@@ -188,6 +203,22 @@ mod tests {
             ],
             ..Chat::default()
         }
+    }
+
+    #[test]
+    fn only_the_user_can_read_the_chats() {
+        let d = tmp("private");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut a = chat("20261208-100000-aaaa", "질문");
+        // (a file of an earlier version, readable by others, is replaced by a private one)
+        let p = path(&d, &a.id).unwrap();
+        std::fs::write(&p, "{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&d, &mut a).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&d), mode(&p)), (0o700, 0o600));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -285,6 +316,69 @@ mod tests {
             ("a1", "", 1_700_000_000_000, 0, None)
         );
         assert!(from_page(&json!({"id": "a1"})).is_err());
+    }
+
+    fn image(mime: &str) -> Value {
+        json!({"mime": mime, "data": "iVBORw0KGgo=", "w": 24, "h": 16})
+    }
+
+    #[test]
+    fn images_are_stored_with_their_message_and_come_back() {
+        let d = tmp("images");
+        let mut a = chat("with-images", "");
+        a.messages[0] = json!({"role": "user", "content": "", "images": [image("image/png"), image("image/jpeg")]});
+        a.messages.push(json!({"role": "user", "content": "and this?", "images": [image("image/png")]}));
+        save(&d, &mut a).unwrap();
+        // the title of a message of images alone
+        assert_eq!(a.title, "[image]");
+        let back = load(&d, &a.id).unwrap();
+        assert_eq!(back, a);
+        assert_eq!(back.messages[0]["images"][1]["mime"], "image/jpeg");
+        assert_eq!(back.messages[2]["images"][0]["data"], "iVBORw0KGgo=");
+        assert_eq!(list(&d)[0].messages, 3);
+        // the first message with text gives the title when it has one
+        a.title.clear();
+        a.messages[0]["content"] = json!("what is this?");
+        save(&d, &mut a).unwrap();
+        assert_eq!(a.title, "what is this?");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_chat_without_images_is_stored_as_before() {
+        let d = tmp("no-images");
+        let mut a = chat("plain", "hello");
+        save(&d, &mut a).unwrap();
+        let text = std::fs::read_to_string(d.join("plain.json")).unwrap();
+        assert!(!text.contains("images"), "{text}");
+        // a file written before images existed loads as it is
+        std::fs::write(
+            d.join("old.json"),
+            r#"{"id": "old", "title": "t", "created": 1, "updated": 2, "effort": "low", "ctx": 5, "parent": null,
+                "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "stats": "s"}]}"#,
+        )
+        .unwrap();
+        let old = load(&d, "old").unwrap();
+        assert_eq!(
+            old.messages,
+            [json!({"role": "user", "content": "q"}), json!({"role": "assistant", "content": "a", "stats": "s"})]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn images_that_cannot_be_sent_are_dropped_on_load() {
+        let d = tmp("odd-images");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = json!({"title": "t", "messages": [
+            {"role": "user", "content": "a", "images": [{"mime": "image/gif", "data": "R0lG"}, 7]},
+            {"role": "user", "content": "b", "images": "no"},
+            {"role": "user", "content": "c", "images": [{"mime": "image/png", "data": "AA"}, {"mime": "text/html", "data": "AA"}]}]});
+        std::fs::write(d.join("x.json"), file.to_string()).unwrap();
+        let c = load(&d, "x").unwrap();
+        assert!(c.messages[0].get("images").is_none() && c.messages[1].get("images").is_none());
+        assert_eq!(c.messages[2]["images"], json!([{"mime": "image/png", "data": "AA"}]));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

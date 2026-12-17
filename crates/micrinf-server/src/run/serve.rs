@@ -348,6 +348,14 @@ type MakeBackend = Box<dyn FnOnce() -> Result<Box<dyn Backend>> + Send>;
 /// The speculative decoding the server runs (`dflash2`, `mtp` or `off`) from `--speculate`, `--draft` and the model
 /// directory; sets `a.draft` (the draft found) and `a.mtp` (0 when not MTP). `auto`: DFlash2 with `--draft` or the
 /// draft inside the model (`<model>/dflash2/`, Metal engine), else MTP with a notice.
+/// Whether requests may carry images: the model folder has a vision part (`vision/`) and the engine takes images
+/// (the fake does; the native engine: `crate::scheduler::backend::NATIVE_IMAGES`). Otherwise images stay "[image
+/// omitted]".
+fn images_on(kind: &str, model_dir: &Path) -> bool {
+    let engine = if kind == "fake" { true } else { crate::scheduler::backend::NATIVE_IMAGES };
+    engine && micrinf_engine_common::vision::vision_in(model_dir).is_some()
+}
+
 fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'static str> {
     let found = || a.draft.clone().or_else(|| micrinf_models::draft_in(model_dir));
     let dflash = match a.speculate.as_str() {
@@ -619,6 +627,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         default_max_tokens: a.default_max_tokens,
         usage_full_input: a.usage_input == "full",
         ping_interval: Duration::from_secs_f64(a.ping_secs.max(0.05)),
+        vision: images_on(kind, &paths.model_dir).then(crate::vision::VisionConfig::default),
     };
     let info = ServerInfo {
         engine: kind.to_string(),

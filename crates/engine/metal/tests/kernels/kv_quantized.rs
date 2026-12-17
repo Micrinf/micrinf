@@ -230,18 +230,48 @@ fn writers_quantize_exactly() {
         let kv = buf(&gpu, &rng.f16s(s * 2 * NKV * HD, 3.0));
         let qk = buf(&gpu, &rng.f16s(s * (IH + 1) * ID, 1.0));
         let prm = buf(&gpu, &[s as i32, off as i32]);
+        // rope positions: the index on all three axes
+        let rp = buf(&gpu, &(off..off + s).flat_map(|p| [p as i32; 3]).collect::<Vec<i32>>());
         let (q0, q1) = (gpu.buffer(s * NH * HD * 2).unwrap(), gpu.buffer(s * NH * HD * 2).unwrap());
         gpu.run(|e| {
             let g = [HD / 4 * (NH + NKV), s, 1];
             e.dispatch(
                 &p[0],
-                &[a(&qg), a(&kv), a(&qk), a(&qn), a(&kn), a(&prm), a(&rb_), a(&ptab), a(&q0), a(&k0), a(&v0), a(&ik0)],
+                &[
+                    a(&qg),
+                    a(&kv),
+                    a(&qk),
+                    a(&qn),
+                    a(&kn),
+                    a(&prm),
+                    a(&rb_),
+                    a(&ptab),
+                    a(&rp),
+                    a(&q0),
+                    a(&k0),
+                    a(&v0),
+                    a(&ik0),
+                ],
                 g,
                 [HD / 4, 1, 1],
             )?;
             e.dispatch(
                 &p[1],
-                &[a(&qg), a(&kv), a(&qk), a(&qn), a(&kn), a(&prm), a(&rb_), a(&ptab), a(&q1), a(&k1), a(&v1), a(&ik1)],
+                &[
+                    a(&qg),
+                    a(&kv),
+                    a(&qk),
+                    a(&qn),
+                    a(&kn),
+                    a(&prm),
+                    a(&rb_),
+                    a(&ptab),
+                    a(&rp),
+                    a(&q1),
+                    a(&k1),
+                    a(&v1),
+                    a(&ik1),
+                ],
                 g,
                 [HD / 4, 1, 1],
             )

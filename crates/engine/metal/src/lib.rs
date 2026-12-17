@@ -1,7 +1,7 @@
 //! Micrinf engine: Qwen4-35B-A3B inference on raw Metal (objc2-metal) for Apple M5 and later. Kernels are MLX-style
 //! kernel bodies in `kernels/*.metal`, turned into string constants at build time (build.rs) and wrapped into full
 //! Metal kernels by [`specs::mlx_kernel`]; MLX itself is not used at run time. Layout: `device`, `specs`, `weights`,
-//! `ops`, `run`, `context`, `draft`, `backend`.
+//! `ops`, `run`, `context`, `draft`, `vision`, `backend`.
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
@@ -12,6 +12,7 @@ pub mod draft;
 pub mod ops;
 pub mod run;
 pub mod specs;
+pub mod vision;
 pub mod weights;
 
 // What the server, the CLI and the app import from the engine under the same paths in both engines (the server

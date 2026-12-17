@@ -1,4 +1,5 @@
-//! The quick panel's global shortcut via Carbon `RegisterEventHotKey` (no Accessibility permission required).
+//! The global shortcuts (the quick panel's and the capture panel's) via Carbon `RegisterEventHotKey` (no Accessibility
+//! permission required).
 //!
 //! A shortcut is written as its modifiers and the key's `KeyboardEvent.code`, e.g. `alt+shift+Space`; empty = off.
 use std::cell::Cell;
@@ -12,7 +13,9 @@ const SHIFT_KEY: u32 = 1 << 9;
 const OPTION_KEY: u32 = 1 << 11;
 const CONTROL_KEY: u32 = 1 << 12;
 const HOTKEY_SIG: u32 = u32::from_be_bytes(*b"MICR");
-const HOTKEY_ID: u32 = 1;
+/// `kEventParamDirectObject` and `typeEventHotKeyID`: the id of the hotkey an event is about.
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const TYPE_EVENT_HOTKEY_ID: u32 = u32::from_be_bytes(*b"hkid");
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -48,10 +51,45 @@ extern "C" {
         out_ref: *mut *mut c_void,
     ) -> i32;
     fn UnregisterEventHotKey(hot_key: *mut c_void) -> i32;
+    fn GetEventParameter(
+        event: *mut c_void,
+        name: u32,
+        desired_type: u32,
+        actual_type: *mut u32,
+        buffer_size: usize,
+        actual_size: *mut usize,
+        data: *mut c_void,
+    ) -> i32;
+}
+
+/// The two shortcuts: each has its own registration, and its number is the hotkey id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// the quick panel (text selected in any app)
+    Quick = 1,
+    /// capture an area of the screen and ask about it
+    Capture = 2,
+}
+
+impl Slot {
+    /// The name the page knows it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Quick => "quick",
+            Slot::Capture => "capture",
+        }
+    }
 }
 
 /// The shortcut of a new installation.
 pub const DEFAULT: &str = "alt+shift+Space";
+/// The capture shortcut of a new installation: ⌥⇧4 (⌘⇧4 is the system's own screenshot).
+pub const DEFAULT_CAPTURE: &str = "alt+shift+Digit4";
+
+/// What is wrong with a pair of shortcuts (each off, or a usable one), if anything: they may not be equal.
+pub fn check_pair(quick: &str, capture: &str) -> Option<&'static str> {
+    (!quick.is_empty() && quick == capture).then_some("must differ from the quick panel's shortcut")
+}
 
 /// `KeyboardEvent.code`, macOS virtual key code, label.
 #[rustfmt::skip]
@@ -109,22 +147,41 @@ pub fn label(text: &str) -> String {
     mods + s.label
 }
 
-static CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static CALLBACK: OnceLock<Box<dyn Fn(Slot) + Send + Sync>> = OnceLock::new();
 
 thread_local! {
-    /// the registered hotkey (main thread; null: none)
-    static REGISTERED: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    /// the registered hotkeys by slot (main thread; null: none)
+    static REGISTERED: [Cell<*mut c_void>; 2] =
+        const { [Cell::new(std::ptr::null_mut()), Cell::new(std::ptr::null_mut())] };
 }
 
-unsafe extern "C" fn on_hotkey(_next: *mut c_void, _event: *mut c_void, _user_data: *mut c_void) -> i32 {
-    if let Some(cb) = CALLBACK.get() {
-        cb();
+unsafe extern "C" fn on_hotkey(_next: *mut c_void, event: *mut c_void, _user_data: *mut c_void) -> i32 {
+    let mut id = EventHotKeyID { signature: 0, id: 0 };
+    // SAFETY: `event` is the hotkey event Carbon passes to the handler; `id` is a plain struct of the size given.
+    let got = unsafe {
+        GetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            TYPE_EVENT_HOTKEY_ID,
+            std::ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>(),
+            std::ptr::null_mut(),
+            (&mut id as *mut EventHotKeyID).cast(),
+        )
+    };
+    let slot = match id.id {
+        1 => Slot::Quick,
+        2 => Slot::Capture,
+        _ => return 0,
+    };
+    if let (0, HOTKEY_SIG, Some(cb)) = (got, id.signature, CALLBACK.get()) {
+        cb(slot);
     }
     0
 }
 
 /// Installs the handler that calls `on_press`; [`set`] then chooses the keys. Once, on the main thread.
-pub fn install(on_press: impl Fn() + Send + Sync + 'static) -> bool {
+pub fn install(on_press: impl Fn(Slot) + Send + Sync + 'static) -> bool {
     if CALLBACK.set(Box::new(on_press)).is_err() {
         return true;
     }
@@ -138,10 +195,10 @@ pub fn install(on_press: impl Fn() + Send + Sync + 'static) -> bool {
     }
 }
 
-/// Replaces the registered shortcut (empty: none). False when the text is not valid or macOS refuses it; then no
-/// shortcut is registered. On the main thread.
-pub fn set(text: &str) -> bool {
-    let old = REGISTERED.replace(std::ptr::null_mut());
+/// Replaces the registered shortcut of `slot` (empty: none). False when the text is not valid or macOS refuses it; then
+/// no shortcut is registered for the slot. On the main thread.
+pub fn set(slot: Slot, text: &str) -> bool {
+    let old = REGISTERED.with(|r| r[slot as usize - 1].replace(std::ptr::null_mut()));
     if !old.is_null() {
         // SAFETY: `old` came from RegisterEventHotKey and is released once.
         unsafe { UnregisterEventHotKey(old) };
@@ -153,18 +210,20 @@ pub fn set(text: &str) -> bool {
     let mut hotkey_ref: *mut c_void = std::ptr::null_mut();
     // SAFETY: the target is the process-wide Carbon target; `hotkey_ref` receives the new reference.
     let status = unsafe {
-        let id = EventHotKeyID { signature: HOTKEY_SIG, id: HOTKEY_ID };
+        let id = EventHotKeyID { signature: HOTKEY_SIG, id: slot as u32 };
         RegisterEventHotKey(s.key, s.modifiers, id, GetApplicationEventTarget(), 0, &mut hotkey_ref)
     };
     if status == 0 {
-        REGISTERED.set(hotkey_ref);
+        REGISTERED.with(|r| r[slot as usize - 1].set(hotkey_ref));
     }
     status == 0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{label, parse, valid, CMD_KEY, CONTROL_KEY, DEFAULT, KEYS, OPTION_KEY, SHIFT_KEY};
+    use super::{
+        check_pair, label, parse, valid, CMD_KEY, CONTROL_KEY, DEFAULT, DEFAULT_CAPTURE, KEYS, OPTION_KEY, SHIFT_KEY,
+    };
 
     #[test]
     fn reads_and_names_shortcuts() {
@@ -184,6 +243,20 @@ mod tests {
             assert!(!valid(bad), "{bad}");
         }
         assert_eq!(label(""), "");
+    }
+
+    #[test]
+    fn the_capture_shortcut_and_the_pair() {
+        let c = parse(DEFAULT_CAPTURE).unwrap();
+        assert_eq!((c.key, c.modifiers), (21, OPTION_KEY | SHIFT_KEY));
+        assert_eq!(label(DEFAULT_CAPTURE), "⌥⇧4");
+        assert!(valid(DEFAULT_CAPTURE) && valid("ctrl+cmd+Digit4"));
+        // each may be off; two on may not be the same
+        assert_eq!(check_pair(DEFAULT, DEFAULT_CAPTURE), None);
+        assert_eq!(check_pair("", ""), None);
+        assert_eq!(check_pair("", DEFAULT), None);
+        assert_eq!(check_pair(DEFAULT, ""), None);
+        assert!(check_pair(DEFAULT, DEFAULT).is_some());
     }
 
     #[test]

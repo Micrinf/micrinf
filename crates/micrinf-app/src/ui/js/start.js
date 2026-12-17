@@ -22,6 +22,8 @@ function applyLocale() {
   loc(input, 'placeholder', 'Micrinf에 메시지 보내기 — Enter 전송, Shift+Enter 줄바꿈, ↑ 이전 메시지');
   loc($('effort-label'), 'textContent', '추론');
   loc($('effort'), 'title', '이 대화와 다음 대화의 추론 강도 (괄호 안은 최대 생각 토큰 수)');
+  loc($('lightbox'), 'aria-label', '이미지');
+  renderAttach();
   loc($('send'), 'textContent', '전송');
   loc($('send'), 'title', '전송 (Enter)');
   loc($('stop'), 'textContent', '중지');
@@ -59,8 +61,12 @@ function applyLocale() {
   loc($('s-menubar-text'), 'innerHTML', '터미널에서 서버를 시작할 때도 상태 아이콘 표시 (<code>micrinf start</code>)');
   loc($('s-quick-label'), 'textContent', '빠른 실행');
   loc($('s-qa-label'), 'textContent', '빠른 실행 버튼');
+  loc($('s-ca-label'), 'textContent', '캡처 버튼');
   loc($('s-quick-text'), 'textContent', '단축키로 열기');
   loc($('s-quick-default'), 'textContent', '기본값');
+  loc($('s-cap-label'), 'textContent', '캡처해서 묻기');
+  loc($('s-cap-text'), 'textContent', '단축키로 열기');
+  loc($('s-cap-default'), 'textContent', '기본값');
   loc($('s-updates-label'), 'textContent', '업데이트');
   loc($('s-updates-text'), 'textContent', '하루에 한 번 새 버전 확인');
   loc($('s-sec-replies'), 'textContent', '답변');
@@ -109,7 +115,7 @@ function setUiLang(lang, save) {
 function rerenderSettings(discard) {
   const scroll = $('s-inner').scrollTop;
   const vals = discard ? [] : [...document.querySelectorAll('#settings input, #settings select')].map((x) => [x, x.value, x.checked]);
-  const actions = readActions(), shortcut = $('s-quick').checked ? SHORTCUT.value : ''; // before the form is filled again
+  const actions = readActions(), shortcuts = readShortcuts(); // before the form is filled again
   const search = $('s-search').value;
   if (SET.plan) SET.data.plan = SET.plan;
   SET.data.settings = SET.saved; // (the saved copy may be newer than the data the page was opened with)
@@ -119,7 +125,7 @@ function rerenderSettings(discard) {
     if (!x.isConnected) continue;
     if (x.type === 'checkbox' || x.type === 'radio') x.checked = c; else x.value = v;
   }
-  if (!discard) { fillShortcut(shortcut); fillActions(actions); }
+  if (!discard) { fillShortcuts(shortcuts); fillActions(actions); }
   $('s-search').value = search;
   applySearch();
   settingsChanged();

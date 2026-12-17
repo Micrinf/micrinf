@@ -3,48 +3,7 @@
 <head>
 <meta charset="utf-8">
 <style>
-:root {
-  --bg: rgba(255, 255, 255, 0.72);
-  --fg: #1d1d1f;
-  --dim: #6e6e73;
-  --line: rgba(0, 0, 0, 0.10);
-  --pill: rgba(0, 0, 0, 0.05);
-  --pill-hover: rgba(0, 0, 0, 0.09);
-  --accent: #0a66d8;
-  --accent-fg: #ffffff;
-  --danger: #c62828;
-  --code: rgba(0, 0, 0, 0.06);
-  color-scheme: light dark;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: rgba(34, 34, 38, 0.72);
-    --fg: #f0f0f3;
-    --dim: #98989f;
-    --line: rgba(255, 255, 255, 0.12);
-    --pill: rgba(255, 255, 255, 0.08);
-    --pill-hover: rgba(255, 255, 255, 0.14);
-    --accent: #4c9bff;
-    --accent-fg: #ffffff;
-    --danger: #ff6b6b;
-    --code: rgba(255, 255, 255, 0.09);
-  }
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0; padding: 0; background: transparent; color: var(--fg);
-  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Helvetica Neue", sans-serif;
-  -webkit-font-smoothing: antialiased;
-  overflow: hidden;
-}
-#card {
-  display: flex; flex-direction: column;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 10px 12px;
-  max-height: 520px;
-}
+/*COMMON_CSS*/
 .top {
   display: flex; align-items: flex-start; gap: 8px;
 }
@@ -55,99 +14,11 @@ html, body {
 }
 .source .line { white-space: pre; overflow: hidden; }
 .source .count { white-space: nowrap; opacity: 0.8; }
-.close {
-  flex-shrink: 0; width: 18px; height: 18px; padding: 0;
-  border: none; border-radius: 6px; background: transparent;
-  color: var(--dim); font-size: 14px; line-height: 18px; text-align: center; cursor: pointer;
-}
-.close svg { width: 13px; height: 13px; display: block; margin: 2.5px auto; }
-.top-btns { display: flex; gap: 1px; }
-.close:hover { background: var(--pill); color: var(--fg); }
 
 .actions {
   display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px;
   margin-top: 7px;
 }
-.act {
-  border: 1px solid var(--line); border-radius: 7px;
-  background: var(--pill); color: var(--fg);
-  font: inherit; font-size: 11.5px; font-weight: 500; line-height: 1.3;
-  padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; cursor: pointer; text-align: center;
-  white-space: nowrap; transition: background 0.12s, border-color 0.12s;
-}
-.act:hover:not(:disabled) { background: var(--pill-hover); }
-.act.active {
-  background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
-}
-.act:disabled { opacity: 0.4; cursor: default; }
-.ask { display: flex; gap: 5px; margin-top: 5px; }
-.ask input {
-  flex: 1; min-width: 0; font: inherit; font-size: 12px; line-height: 1.3; color: var(--fg);
-  background: var(--pill); border: 1px solid var(--line); border-radius: 7px; padding: 2px 8px; outline: none;
-}
-.ask input:focus { border-color: var(--accent); }
-.ask .act { min-width: 46px; }
-.ask .act.stop { background: var(--danger); border-color: var(--danger); color: #fff; }
-
-.notice {
-  margin-top: 8px; padding: 8px 10px; border-radius: 8px;
-  background: var(--pill); font-size: 12px; color: var(--dim);
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-}
-.notice button {
-  flex-shrink: 0; font: inherit; font-size: 11px; padding: 3px 8px;
-  border-radius: 6px; border: 1px solid var(--line);
-  background: var(--accent); color: var(--accent-fg); border-color: var(--accent); cursor: pointer;
-}
-
-.result-wrap { margin-top: 9px; padding-top: 5px; border-top: 1px solid var(--line); }
-/* the scroll bar has its own strip in the card's right margin, beside the text (the system's lies over it) */
-.scroll {
-  margin-right: -10px; padding: 4px 2px 0 0;
-  overflow-y: scroll; max-height: 355px; min-height: 23px;
-}
-.scroll::-webkit-scrollbar { width: 8px; }
-.scroll::-webkit-scrollbar-track { background: transparent; }
-.scroll::-webkit-scrollbar-thumb {
-  background: var(--pill-hover); border-radius: 4px; border: 1.5px solid transparent; background-clip: padding-box;
-}
-.scroll::-webkit-scrollbar-thumb:hover { background-color: var(--dim); }
-.result { font-size: 13px; line-height: 1.55; word-break: break-word; }
-.result > :first-child { margin-top: 0; }
-.result > :last-child { margin-bottom: 0; }
-.result p { margin: 0 0 0.55em; }
-.result ul, .result ol { margin: 0 0 0.55em; padding-left: 1.35em; }
-.result li { margin: 0.12em 0; }
-.result code {
-  font: 12px ui-monospace, "SF Mono", Menlo, monospace;
-  background: var(--code); padding: 1px 4px; border-radius: 4px;
-}
-.result pre {
-  background: var(--code); border-radius: 7px; padding: 7px 9px;
-  margin: 0 0 0.55em;
-}
-/* long lines wrap: the panel is narrow */
-.result pre code { background: none; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-/* a follow-up request between two answers */
-.result .more {
-  margin: 0.7em 0 0.55em; padding: 3px 8px; border-radius: 7px; background: var(--pill); color: var(--dim); font-size: 12px;
-}
-.err { color: var(--danger); font-size: 12.5px; }
-.loading { color: var(--dim); font-size: 12px; }
-
-.foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  margin-top: 6px; padding-top: 4px;
-}
-.status { font-size: 11px; color: var(--dim); }
-.copy-btn {
-  font: inherit; font-size: 10.5px; line-height: 1.2;
-  padding: 2px 7px; border-radius: 5px;
-  border: 1px solid var(--line); background: var(--pill); color: var(--dim);
-  cursor: pointer;
-}
-.copy-btn:hover { background: var(--pill-hover); color: var(--fg); }
-.hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -177,8 +48,6 @@ html, body {
   </div>
 </div>
 <script>
-const post = (o) => window.ipc.postMessage(JSON.stringify(o));
-const $ = (id) => document.getElementById(id);
 const I18N = {
   ko: {
     close: '닫기 (Esc)',
@@ -225,50 +94,11 @@ const I18N = {
 };
 let lang = 'ko';
 let currentText = '';
-let rawOut = '';
-let asked = null; // what rawOut answers: { index } or { request }
-let turns = []; // what was asked and answered before it: [{ index or request, answer }]
-let past = ''; // the same as shown above the answer
-let reqId = 0; // the request shown; 0: none yet, or its id is still on the way
-let busy = false; // the request button stops it meanwhile
-let lastH = 0;
-// the answer so far: its tokens (one event each) and when the first came
-let nTok = 0, tFirst = 0;
-let drawing = 0; // the timer of the next redraw of a growing answer
-let ctx = null; // { prompt, max } in tokens, once the server tells
 
 function t(k) { return (I18N[lang] || I18N.ko)[k]; }
+const PANEL = { resize: 'quick_resize', maxHeight: 520 }; // the command that sizes the window, and its greatest height
 
-// `12.3 tok/s`, or '' while there is too little to measure
-function speed() {
-  const dt = (performance.now() - tFirst) / 1000;
-  return nTok > 1 && dt > 0.2 ? `${((nTok - 1) / dt).toFixed(1)} tok/s` : '';
-}
-
-const num = (n) => n.toLocaleString('en-US');
-
-// `1,234 + 567 / 64K`: input + output of the context size
-function usage(out) {
-  if (!ctx || !ctx.prompt) return '';
-  const max = !ctx.max ? '' : ' / ' + (ctx.max % 1024 ? num(ctx.max) : ctx.max / 1024 + 'K');
-  return `${num(ctx.prompt)} + ${num(out)}${max}`;
-}
-
-// A growing answer is drawn ten times a second at most: each time it is laid out whole, on the GPU that writes it.
-function draw() {
-  clearTimeout(drawing);
-  drawing = 0;
-  $('result').innerHTML = past + renderMd(rawOut);
-  $('scroll').scrollTop = $('scroll').scrollHeight;
-  if (rawOut.trim()) $('copy').classList.remove('hidden');
-  if (busy) showRunning();
-  syncHeight();
-}
-
-function showRunning() {
-  const parts = [nTok ? speed() : '', usage(nTok)].filter(Boolean);
-  $('status').textContent = t('loading') + (parts.length ? ` (${parts.join(' · ')})` : '');
-}
+/*COMMON_JS*/
 
 // The selected text in two lines that end with its length: whole if it fits, else its beginning and its end.
 function showSource(text) {
@@ -302,89 +132,14 @@ function applyLang() {
   $('ask').placeholder = t('ask');
 }
 
-function setBusy(on) {
-  busy = on;
-  $('send').textContent = t(on ? 'stop' : 'send');
-  $('send').classList.toggle('stop', on);
-}
-
-function syncHeight() {
-  requestAnimationFrame(() => {
-    const h = Math.min(520, Math.max(84, Math.ceil($('card').getBoundingClientRect().height)));
-    if (h !== lastH) {
-      lastH = h;
-      post({ cmd: 'quick_resize', height: h });
-    }
-  });
-}
-
-function esc(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function renderMd(src) {
-  const blocks = src.split(/```([\s\S]*?)```/g);
-  return blocks.map((part, i) => {
-    if (i % 2 === 1) {
-      const code = part.replace(/^[^\n]*\n/, '');
-      return '<pre><code>' + esc(code) + '</code></pre>';
-    }
-    const lines = esc(part).split('\n');
-    let html = '', inUl = false;
-    for (const line of lines) {
-      const m = line.match(/^\s*[-*]\s+(.*)$/);
-      if (m) {
-        if (!inUl) { html += '<ul>'; inUl = true; }
-        html += '<li>' + inline(m[1]) + '</li>';
-      } else {
-        if (inUl) { html += '</ul>'; inUl = false; }
-        if (line.trim() === '') html += '';
-        else html += '<p>' + inline(line) + '</p>';
-      }
-    }
-    if (inUl) html += '</ul>';
-    return html;
-  }).join('');
-}
-
-function inline(s) {
-  return s
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-}
-
 function mark(btn) {
   document.querySelectorAll('#actions .act').forEach((b) => b.classList.toggle('active', b === btn));
 }
 
-// `more`: the request goes on from the answers so far, which stay above the new one
+// `more`: the request goes on from the answer shown
 function run(what, btn, more) {
   mark(btn);
-  clearTimeout(drawing);
-  drawing = 0;
-  if (!more) {
-    turns = [];
-    past = '';
-  } else if (rawOut.trim()) {
-    turns.push({ ...asked, answer: rawOut });
-    past += renderMd(rawOut);
-  }
-  // (a follow-up that failed or was stopped without an answer is not kept)
-  past = past.replace(/<div class="more">[^<]*<\/div>$/, '');
-  if (turns.length) past += `<div class="more">${esc(what.request)}</div>`;
-  asked = what;
-  rawOut = '';
-  reqId = 0; // nothing more from the answer before
-  nTok = 0;
-  ctx = null;
-  setBusy(true);
-  $('result-wrap').classList.remove('hidden');
-  $('result').innerHTML = past + `<span class="loading">${t('loading')}</span>`;
-  $('scroll').scrollTop = $('scroll').scrollHeight;
-  $('foot').classList.add('hidden');
-  $('copy').classList.add('hidden');
-  $('copy').textContent = t('copy');
-  syncHeight();
+  startRun(what, more);
   post({ cmd: 'quick_run', text: currentText, ...what, turns });
 }
 
@@ -420,12 +175,6 @@ $('ask').addEventListener('keydown', (e) => {
 $('gear').addEventListener('click', () => post({ cmd: 'quick_settings' }));
 $('close').addEventListener('click', () => post({ cmd: 'quick_close' }));
 $('grant-btn').addEventListener('click', () => post({ cmd: 'quick_open_accessibility' }));
-$('copy').addEventListener('click', () => {
-  if (!rawOut) return;
-  post({ cmd: 'copy', text: rawOut });
-  $('copy').textContent = t('copied');
-  setTimeout(() => { $('copy').textContent = t('copy'); }, 1200);
-});
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
@@ -468,43 +217,8 @@ window.quickPanel = (events) => {
         showSource(currentText);
       }
       syncHeight();
-    } else if (ev.ev === 'run') {
-      reqId = ev.id;
-    } else if (ev.ev === 'error' && (ev.id === reqId || !ev.id)) {
-      setBusy(false);
-      clearTimeout(drawing);
-      drawing = 0;
-      $('result-wrap').classList.remove('hidden');
-      const long = /maximum context length is (\d+) tokens.*resulted in (\d+) tokens/.exec(ev.msg || '');
-      const msg = long ? t('tooLong')(num(+long[2]), num(+long[1])) : ev.msg || t('errDefault');
-      $('result').innerHTML = past + `<div class="err">${esc(msg)}</div>`;
-      $('foot').classList.add('hidden');
-      syncHeight();
-    } else if (!ev.id || ev.id !== reqId) {
-      continue; // an earlier request
-    } else if (ev.ev === 'start') {
-      $('foot').classList.remove('hidden');
-      showRunning();
-      syncHeight();
-    } else if (ev.ev === 'context') {
-      ctx = ev;
-      if (busy) showRunning();
-    } else if (ev.ev === 'text') {
-      rawOut += ev.t || '';
-      if (!nTok++) tFirst = performance.now();
-      if (nTok === 1) draw();
-      else if (!drawing) drawing = setTimeout(draw, 100);
-    } else if (ev.ev === 'done') {
-      setBusy(false);
-      if (rawOut) draw();
-      if (rawOut.trim()) $('ask').placeholder = t('askMore');
-      const v = ev.tok_s > 0 ? `${ev.tok_s.toFixed(1)} tok/s` : nTok ? speed() : '';
-      ctx = { prompt: ev.prompt || (ctx && ctx.prompt), max: ev.max };
-      const parts = [v, usage(ev.generated ?? nTok), ev.cancelled && t('stopped'), ev.finish === 'length' && t('truncated')];
-      $('status').textContent = parts.filter(Boolean).join(' · ');
-      $('foot').classList.remove('hidden');
-      if (!rawOut && !past) $('result-wrap').classList.add('hidden');
-      syncHeight();
+    } else {
+      onStream(ev);
     }
   }
 };

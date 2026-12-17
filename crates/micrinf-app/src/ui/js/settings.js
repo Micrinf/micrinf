@@ -5,7 +5,7 @@ const FIELD_LABEL = {
   idle_unlock_minutes: ["idle timeout", "유휴 시간"], kv_cache: ['KV cache', 'KV 캐시'], lang_mode: ['language mode', '언어 모드'], speculate: ['speculative decoding', '추측 디코딩'],
   port: ['port', '포트'], api_key: ['API key', 'API 키'], max_concurrency: ['requests at once', '동시 요청'],
   kv_tier: ['beyond memory (SSD)', '메모리 초과 (SSD)'],
-  on_quit: ['when quitting', '앱 종료 시'], menubar_with_cli: ['menu bar', '메뉴 막대'], quick_shortcut: ['quick panel', '빠른 실행'], quick_actions: ['quick panel buttons', '빠른 실행 버튼'], check_updates: ['updates', '업데이트'],
+  on_quit: ['when quitting', '앱 종료 시'], menubar_with_cli: ['menu bar', '메뉴 막대'], quick_shortcut: ['quick panel', '빠른 실행'], capture_shortcut: ['capture and ask', '캡처해서 묻기'], quick_actions: ['quick panel buttons', '빠른 실행 버튼'], capture_actions: ['capture buttons', '캡처 버튼'], check_updates: ['updates', '업데이트'],
   effort: ['default effort', '기본 추론 강도'], max_tokens: ['max reply tokens', '최대 답변 토큰'], auto_compact: ['auto-summarize', '자동 요약'],
   'sampling.mode': ['generation', '생성 방식'], 'sampling.force_greedy': ['API greedy override', '외부 API 그리디 강제'], 'sampling.temperature': ['temperature', 'temperature'], 'sampling.top_p': ['top_p', 'top_p'],
   'sampling.top_k': ['top_k', 'top_k'], 'sampling.presence_penalty': ['presence_penalty', 'presence_penalty'],
@@ -91,8 +91,8 @@ function showSettings(d) {
   $('s-key').value = s.api_key || '';
   $('s-quit').value = s.on_quit;
   $('s-menubar').checked = s.menubar_with_cli !== false;
-  fillShortcut(s.quick_shortcut);
-  fillActions(s.quick_actions);
+  fillShortcuts(s);
+  fillActions(s);
   $('s-port-hint').textContent = d.server_port ? tr(`The running server listens on port ${d.server_port}. Default 8484.`, `실행 중인 서버의 포트: ${d.server_port} (기본 8484)`) : tr('Default 8484.', '기본 8484');
   $('s-effort').value = s.effort;
   setHint('s-effort-hint', tr('off: fastest · high / xhigh: more accurate for hard questions · max: no limit.', 'off: 가장 빠름 · high / xhigh: 어려운 질문에 더 정확 · max: 제한 없음.'),
@@ -104,6 +104,9 @@ function showSettings(d) {
   setHint('s-quick-hint', tr('Select text in any app and press the keys: translate, explain, rewrite or check grammar.', '어느 앱에서든 글을 선택하고 누르면 번역·설명·재작성·문법 검사를 합니다.'),
     tr('Click the keys to change them; they need ⌘, ⌃ or ⌥, or a function key. Reading the selection needs the Accessibility permission.',
       '키를 클릭하면 바꿀 수 있습니다. ⌘, ⌃, ⌥ 중 하나나 기능 키가 필요합니다. 선택한 글을 읽으려면 손쉬운 사용 권한이 필요합니다.'));
+  setHint('s-cap-hint', tr('Drag an area of the screen and ask about it: translate, explain or extract the text.', '화면의 영역을 드래그해서 선택하고 번역·설명·글자 추출 등을 물어봅니다.'),
+    tr('Needs the Screen Recording permission, asked at the first capture. The two shortcuts must differ.',
+      '처음 캡처할 때 화면 기록 권한을 요청합니다. 두 단축키는 서로 달라야 합니다.'));
   setHint('s-updates-hint', tr('One request a day to api.github.com (the version only); nothing is installed.', '하루 한 번 api.github.com에 버전 정보만 보냅니다. 설치는 하지 않습니다.'),
     tr('A notice shows how to upgrade. <code>MICRINF_NO_UPDATE_CHECK=1</code> also turns it off.', '새 버전이 있으면 업그레이드 방법을 알려 줍니다. <code>MICRINF_NO_UPDATE_CHECK=1</code>로도 끌 수 있습니다.'));
   $('s-samp').value = s.sampling.mode;
@@ -128,8 +131,11 @@ function showSettings(d) {
     `실행 중인 서버와 다른 항목: ${pending.join(', ')}. 저장하면 이 설정으로 다시 시작합니다.`) : '', false);
   renderConnect(d.connect);
   renderStats();
-  $('s-about').textContent = tr('Qwen4 35B-A3B on this Mac · text only: images, photos and files are not supported.',
-    'Qwen4 35B-A3B (이 Mac에서 실행) · 텍스트 전용: 이미지·사진·파일은 지원하지 않습니다.');
+  $('s-about').textContent = imageSupport() === true
+    ? tr('Qwen4 35B-A3B on this Mac · text and images (PNG, JPEG and more); other files are not supported.',
+      'Qwen4 35B-A3B (이 Mac에서 실행) · 텍스트와 이미지(PNG, JPEG 등); 다른 파일은 지원하지 않습니다.')
+    : tr('Qwen4 35B-A3B on this Mac · text only: this model has no image part; files are not supported.',
+      'Qwen4 35B-A3B (이 Mac에서 실행) · 텍스트 전용: 이 모델에는 이미지 기능이 없고 파일은 지원하지 않습니다.');
   $('s-adv-sum').textContent = tr('KV cache · requests at once · SSD · port · API key · sampling', 'KV 캐시 · 동시 요청 · SSD · 포트 · API 키 · 샘플링');
   $('settings').classList.remove('hidden');
   applySearch();
@@ -250,8 +256,8 @@ function buildSettings() {
   s.api_key = $('s-key').value.trim();
   s.on_quit = $('s-quit').value;
   s.menubar_with_cli = $('s-menubar').checked;
-  s.quick_shortcut = $('s-quick').checked ? SHORTCUT.value : '';
-  s.quick_actions = readActions();
+  Object.assign(s, readShortcuts());
+  Object.assign(s, readActions());
   s.effort = $('s-effort').value;
   s.sampling.mode = $('s-samp').value || 'auto';
   s.sampling.force_greedy = s.sampling.mode === 'greedy' && $('s-force').checked;
@@ -635,6 +641,8 @@ function renderModels(box, models, opts) {
     if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
     if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
     if (m.other) name.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
+    const vt = visionTag(m);
+    if (vt) name.append(vt);
     const st = soon ? el('span', 'num state') : el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state);
     if (soon) st.append(el('span', 'tag', tr('coming soon', '곧 공개')));
     b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
@@ -903,129 +911,4 @@ function applySearch() {
   markTab();
 }
 $('s-search').addEventListener('input', applySearch);
-// The quick panel's buttons. The built-in ones show their own name and request, ready to be edited; what is left as it
-// was is saved empty, so that it follows the app's language and later versions.
-const ACTIONS_MAX = 4;
-const ACTION_EXAMPLES = () => [
-  [tr('Summary', '요약'), tr('Sum the text up in three lines. Output only the summary.', '글을 세 줄로 요약하세요. 요약만 출력하세요.')],
-  [tr('Polite', '존댓말로'), tr('Rewrite the text politely, as for a colleague or customer. Output only the result.', '글을 동료나 고객에게 보내는 정중한 존댓말로 바꾸세요. 결과만 출력하세요.')],
-  [tr('Reply', '답장 쓰기'), tr('Write a short, friendly reply to this message in its language.', '이 메시지에 보낼 짧고 친절한 답장을 같은 언어로 쓰세요.')],
-  [tr('To Japanese', '일본어로'), tr('Translate the text into natural Japanese. Output only the translation.', '글을 자연스러운 일본어로 번역하세요. 번역문만 출력하세요.')],
-];
-function builtIn(id, lang) {
-  return (((SET.data || {}).quick_buttons || {})[lang || (KO ? 'ko' : 'en')] || []).find((b) => b.id === id);
-}
-function actionRow(a) {
-  const d = builtIn(a.id) || { name: '', prompt: '' };
-  const item = el('div', 'qa-item');
-  item.dataset.id = a.id || '';
-  const name = el('input'), prompt = el('textarea');
-  name.type = 'text';
-  name.maxLength = 20;
-  name.value = a.name || d.name;
-  name.placeholder = d.name || tr('Name', '이름');
-  prompt.rows = (a.prompt || d.prompt).length > (KO ? 75 : 130) ? 3 : 2;
-  prompt.maxLength = 2000;
-  prompt.value = a.prompt || d.prompt;
-  prompt.placeholder = d.prompt || tr('What to do with the selected text', '선택한 글로 무엇을 할지');
-  const back = el('button', null, '↺'), del = el('button', null, '×');
-  back.type = del.type = 'button';
-  back.title = tr('Back to the default', '기본값으로');
-  del.title = tr('Remove', '지우기');
-  const changed = () => { back.disabled = !a.id || (name.value === d.name && prompt.value === d.prompt); settingsChanged(); };
-  name.addEventListener('input', changed);
-  prompt.addEventListener('input', changed);
-  back.onclick = () => { name.value = d.name; prompt.value = d.prompt; changed(); };
-  del.onclick = () => { item.remove(); actionsChanged(); };
-  back.disabled = !a.id || (name.value === d.name && prompt.value === d.prompt);
-  item.append(name, prompt, back, del);
-  return item;
-}
-function actionsChanged() {
-  const n = $('s-qa-list').children.length;
-  $('s-qa-list').querySelectorAll('.qa-item button:last-child').forEach((b) => { b.disabled = n < 2; });
-  $('s-qa-examples').querySelectorAll('button').forEach((b) => { b.disabled = n >= ACTIONS_MAX; });
-  $('s-qa-add-text').textContent = n >= ACTIONS_MAX ? tr('Remove one (×) to add:', '하나를 지우면(×) 추가:') : tr('Add:', '추가:');
-  settingsChanged();
-}
-function fillActions(list) {
-  $('s-qa-list').replaceChildren(...(list || []).slice(0, ACTIONS_MAX).map(actionRow));
-  const add = (name, prompt, text) => {
-    const b = el('button', null, text);
-    b.type = 'button';
-    b.title = prompt || tr('An empty button of your own', '직접 쓰는 빈 버튼');
-    b.onclick = () => {
-      const row = actionRow({ id: '', name, prompt });
-      $('s-qa-list').append(row);
-      actionsChanged();
-      row.querySelector(name ? 'textarea' : 'input').focus();
-    };
-    return b;
-  };
-  $('s-qa-examples').replaceChildren(...ACTION_EXAMPLES().map(([n, p]) => add(n, p, n)), add('', '', tr('Empty', '빈 버튼')));
-  $('s-qa-reset').textContent = tr('All defaults', '모두 기본값');
-  setHint('s-qa-hint', tr('These are the defaults: edit a name or request directly. ↺ brings a default back, × removes a button.', '지금 보이는 것이 기본값입니다. 이름과 요청 문구를 바로 고치세요. ↺ 기본값으로, × 지우기.'),
-    tr('Example: in Explain, change "2-4 short sentences" to "one sentence a child understands". <code>{target}</code> becomes Korean, or English when the text is Korean. The buttons under Add are examples: click one, then edit it. Up to 4 buttons.',
-      '수정 예: 추가설명의 "짧은 문장 2~4개나 목록으로"를 "초등학생도 알 수 있는 한 문장으로"로 바꾸기. <code>{target}</code>은 글이 한국어면 영어, 아니면 한국어로 바뀝니다. "추가" 옆 버튼은 예시이니 눌러서 넣은 뒤 고치면 됩니다. 최대 4개.'));
-  actionsChanged();
-}
-function readActions() {
-  return [...$('s-qa-list').children].map((item) => {
-    const id = item.dataset.id, d = ['ko', 'en'].map((l) => builtIn(id, l)).filter(Boolean);
-    const own = (v, k) => (d.some((b) => b[k] === v.trim()) ? '' : v.trim());
-    return { id, name: own(item.querySelector('input').value, 'name'), prompt: own(item.querySelector('textarea').value, 'prompt') };
-  });
-}
-$('s-qa-reset').addEventListener('click', () => fillActions(((SET.data || {}).quick_buttons || { ko: [] }).ko.map((b) => ({ id: b.id, name: '', prompt: '' }))));
-// The quick panel's shortcut, written as hotkey.rs reads it ("alt+shift+Space"). A click on the keys records new ones:
-// the app releases the current shortcut meanwhile, so that pressing it reaches this page.
-const SHORTCUT = { value: '', default: 'alt+shift+Space', recording: false };
-const KEY_NAMES = { Equal: '=', Minus: '-', BracketRight: ']', BracketLeft: '[', Quote: "'", Semicolon: ';', Backslash: '\\', Comma: ',', Slash: '/', Period: '.', Backquote: '`', Space: 'Space' };
-function shortcutKey(code) {
-  const m = /^(?:Key([A-Z])|Digit([0-9])|(F(?:[1-9]|1[0-2])))$/.exec(code);
-  return m ? m[1] || m[2] || m[3] : KEY_NAMES[code];
-}
-function shortcutLabel(v) {
-  const parts = v.split('+'), code = parts.pop();
-  return [['ctrl', '⌃'], ['alt', '⌥'], ['shift', '⇧'], ['cmd', '⌘']].filter(([m]) => parts.includes(m)).map(([, s]) => s).join('') + (shortcutKey(code) || code);
-}
-function showShortcut() {
-  const on = $('s-quick').checked;
-  $('s-quick-key').textContent = SHORTCUT.recording ? tr('Press the keys… (Esc: cancel)', '키를 누르세요… (Esc: 취소)') : shortcutLabel(SHORTCUT.value);
-  $('s-quick-key').disabled = !on;
-  $('s-quick-default').disabled = !on || SHORTCUT.value === SHORTCUT.default;
-}
-function fillShortcut(v) {
-  recordShortcut(false);
-  SHORTCUT.value = v || SHORTCUT.default;
-  $('s-quick').checked = !!v;
-  showShortcut();
-}
-function recordShortcut(on) {
-  if (SHORTCUT.recording === on) return;
-  SHORTCUT.recording = on;
-  post({ cmd: 'quick_record', on });
-  showShortcut();
-}
-function onShortcutKey(e) {
-  if (!SHORTCUT.recording) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  if (e.key === 'Escape') return recordShortcut(false);
-  if (!shortcutKey(e.code)) return; // a modifier alone, or a key that cannot be used
-  if (!(e.metaKey || e.ctrlKey || e.altKey || /^F\d/.test(e.code))) {
-    $('s-quick-key').textContent = tr('Add ⌘, ⌃ or ⌥…', '⌘, ⌃, ⌥ 중 하나와 함께…');
-    return;
-  }
-  SHORTCUT.value = [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'cmd', e.code].filter(Boolean).join('+');
-  recordShortcut(false);
-  settingsChanged();
-}
-document.addEventListener('keydown', onShortcutKey, true);
-window.addEventListener('blur', () => recordShortcut(false));
-// a click anywhere else ends the recording too (Save and Close must find the shortcut registered again)
-document.addEventListener('mousedown', (e) => { if (e.target !== $('s-quick-key')) recordShortcut(false); }, true);
-$('s-quick-key').addEventListener('click', () => recordShortcut(!SHORTCUT.recording));
-$('s-quick-default').addEventListener('click', () => { recordShortcut(false); SHORTCUT.value = SHORTCUT.default; showShortcut(); settingsChanged(); });
-$('s-quick').addEventListener('change', () => { recordShortcut(false); showShortcut(); });
 

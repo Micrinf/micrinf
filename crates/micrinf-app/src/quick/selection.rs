@@ -10,8 +10,6 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 /// Characters from which a selection read through Accessibility is checked against a copy.
 const LONG_SELECTION: usize = 300;
-/// Info.plist `CFBundleIdentifier` (tools/bundle-macos-app.sh)
-const BUNDLE_ID: &str = "io.github.micrinf.app";
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
@@ -124,26 +122,15 @@ pub struct Capture {
     pub needs_accessibility: bool,
 }
 
-/// An update changes the app's signature, and macOS then refuses the permission given to the version before while
-/// System Settings still shows it as on: forgets that entry, so that this version is listed anew.
-fn forget_permission() {
-    let _ = std::process::Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", BUNDLE_ID]).output();
-}
-
-/// The first start of another version than `seen`: an entry that no longer counts is forgotten, so that allowing the
-/// app again in System Settings works without removing it there first.
+/// The first start of another version than `seen`: a stale Accessibility entry is forgotten (see [`super::permission`]).
 pub fn after_update(seen: &str) -> bool {
-    let new = seen != env!("CARGO_PKG_VERSION");
     // SAFETY: AXIsProcessTrusted takes no pointers and is thread-safe.
-    if new && !unsafe { AXIsProcessTrusted() } {
-        forget_permission();
-    }
-    new
+    super::permission::after_update("Accessibility", seen, || unsafe { AXIsProcessTrusted() }, true)
 }
 
 /// Shows macOS's own Accessibility request, whose button opens the settings page with this app in the list.
 pub fn prompt_accessibility() -> bool {
-    forget_permission();
+    super::permission::forget("Accessibility");
     // SAFETY: `kAXTrustedCheckOptionPrompt`, `kCFBooleanTrue`, and `kCFTypeDictionary*CallBacks` are
     // static CoreFoundation/ApplicationServices symbols; keys/values have length 1.
     unsafe {

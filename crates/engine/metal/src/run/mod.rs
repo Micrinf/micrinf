@@ -4,9 +4,11 @@ pub mod chunk;
 pub(crate) mod merged;
 mod open;
 pub(crate) mod prefill;
+mod rows_cache;
 mod state;
 pub(crate) mod tree;
 pub(crate) mod verify;
+mod vision;
 
 pub use micrinf_engine_common::model as config;
 pub use micrinf_engine_common::repeat;
@@ -17,6 +19,14 @@ pub(crate) use crate::context::{longseq, seq, swap, tiered};
 pub(crate) use crate::ops::head;
 pub(crate) use crate::weights::dense as weights;
 pub(crate) use crate::weights::ngram;
+
+pub(crate) use micrinf_engine_common::vision::ImageSpans;
+
+/// Ints of the decode parameter block (`Act::prm`, a row of the verify passes' table): the first 8 are the token's
+/// positions and counts, [`PRM_DELTA`] is the rope delta of the text after images (0 without images). Slot 40 is
+/// free in every layout of the kernels (the tree rows use 0..40).
+pub(crate) const PRM_INTS: usize = 64;
+pub(crate) const PRM_DELTA: usize = 40;
 
 pub use crate::device::choose::set_c8_fa;
 pub(crate) use crate::device::choose::{
@@ -268,6 +278,17 @@ pub struct Engine {
     /// bytes between the router top-k slots of consecutive layers in act.idx (and the verify pass's idx): 0 = one
     /// slot shared by all layers; with usage statistics (crate::stats) one per layer, read after each pass
     pub(crate) idx_stride: usize,
+    /// the selected sequence's images (where their pads are): the 3-D rotary positions follow from them (vision)
+    pub(crate) rope: ImageSpans,
+    /// the vision folder of the model (None: the model takes no images)
+    pub(crate) vision_dir: Option<std::path::PathBuf>,
+    /// the image rows of the prompt being prefilled: (sequence index of the first pad, rows), set by the caller of
+    /// `prefill` ([`Engine::set_image_rows`])
+    pub(crate) vis: Vec<(usize, crate::vision::ImageRows)>,
+    /// the vision tower while sequences have images to make (`backend/task.rs`)
+    pub(crate) tower: Option<crate::vision::Tower>,
+    /// the tower's rows of the images seen, by digest (`run/rows_cache.rs`)
+    pub(crate) rows_cache: rows_cache::RowsCache<crate::vision::ImageRows>,
     /// selected sequence (context/seq.rs); the others' state is parked
     pub(crate) slot: usize,
     pub(crate) parked: Vec<Option<seq::Parked>>,
@@ -462,7 +483,9 @@ impl Engine {
         let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
         let prm: [i32; 8] = [pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0];
         // SAFETY: as above (prm)
-        unsafe { self.act.prm.as_mut_slice::<i32>() }.copy_from_slice(&prm);
+        let dst = unsafe { self.act.prm.as_mut_slice::<i32>() };
+        dst[..8].copy_from_slice(&prm);
+        dst[PRM_DELTA] = self.rope.delta(pos);
         let v = Variant {
             slot: self.slot,
             par: self.par,

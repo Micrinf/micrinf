@@ -17,12 +17,9 @@ use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWin
 use serde_json::Value;
 use wry::WebViewBuilder;
 
-const QUICK_HTML: &str = include_str!("../ui/quick.html");
-const PANEL_WIDTH: f64 = 356.0;
+use super::place::{frame_beside, visible_at, Rect, Screen, EDGE_MARGIN};
+
 const INITIAL_HEIGHT: f64 = 120.0;
-const MAX_HEIGHT: f64 = 520.0;
-const EDGE_MARGIN: f64 = 10.0;
-const ANCHOR_GAP: f64 = 12.0;
 const KEY_ESCAPE: u16 = 53;
 
 define_class!(
@@ -73,17 +70,29 @@ impl HasWindowHandle for ViewHandle {
 }
 
 pub struct Panel {
+    width: f64,
+    max_height: f64,
     panel: Retained<QuickPanel>,
     webview: wry::WebView,
     visible: bool,
+    /// a click outside the app closes the panel (the quick panel); else only Esc and the close button do
+    click_away_closes: bool,
     on_dismiss: Rc<dyn Fn()>,
     /// event monitors of the open panel (`watch`), removed when it closes
     monitors: Vec<Retained<AnyObject>>,
 }
 
 impl Panel {
-    pub fn new(mtm: MainThreadMarker, on_ipc: impl Fn(&str) + 'static, on_dismiss: impl Fn() + 'static) -> Self {
-        let init_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, INITIAL_HEIGHT));
+    /// A panel of `width` points showing `html` (the quick panel's, or the capture panel's); at most `max_height` high.
+    pub fn new(
+        mtm: MainThreadMarker,
+        html: &str,
+        width: f64,
+        max_height: f64,
+        on_ipc: impl Fn(&str) + 'static,
+        on_dismiss: impl Fn() + 'static,
+    ) -> Self {
+        let init_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, INITIAL_HEIGHT));
         let panel = QuickPanel::new(mtm, init_rect);
         panel.setFloatingPanel(true);
         panel.setLevel(NSFloatingWindowLevel);
@@ -114,23 +123,34 @@ impl Panel {
         let view_ptr = NonNull::from(view_ref).cast::<c_void>();
         let webview = WebViewBuilder::new()
             .with_transparent(true)
-            .with_html(QUICK_HTML)
+            .with_html(html)
             .with_ipc_handler(move |req: wry::http::Request<String>| on_ipc(req.body()))
             .with_accept_first_mouse(true)
             .build_as_child(&ViewHandle(view_ptr))
             .expect("creating quick panel webview");
 
-        Self { panel, webview, visible: false, on_dismiss: Rc::new(on_dismiss), monitors: vec![] }
+        Self {
+            width,
+            max_height,
+            panel,
+            webview,
+            visible: false,
+            click_away_closes: true,
+            on_dismiss: Rc::new(on_dismiss),
+            monitors: vec![],
+        }
     }
 
     /// Watches clicks outside the app and the Escape key; only while the panel is open.
     fn watch(&mut self) {
         let dismiss = self.on_dismiss.clone();
         let mouse = RcBlock::new(move |_ev: NonNull<NSEvent>| dismiss());
-        let clicks = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
-            &mouse,
-        );
+        let clicks = self.click_away_closes.then(|| {
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
+                &mouse,
+            )
+        });
 
         let dismiss = self.on_dismiss.clone();
         let key = RcBlock::new(move |ev: NonNull<NSEvent>| {
@@ -142,9 +162,15 @@ impl Panel {
         let keys = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &key);
 
         let dismiss = self.on_dismiss.clone();
+        let own = &*self.panel as *const QuickPanel as usize;
         let local = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: `ev` is a valid NSEvent pointer provided by AppKit's local monitor.
-            if unsafe { ev.as_ref() }.keyCode() == KEY_ESCAPE {
+            let ev_ref = unsafe { ev.as_ref() };
+            // only the panel's own keys: Esc in another window of the app (the save dialog) is that window's
+            let in_panel = ev_ref
+                .window(MainThreadMarker::new().expect("monitors run on the main thread"))
+                .is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w).cast::<u8>(), own as *const u8));
+            if in_panel && ev_ref.keyCode() == KEY_ESCAPE {
                 dismiss();
                 return std::ptr::null_mut();
             }
@@ -153,7 +179,13 @@ impl Panel {
         // SAFETY: `local` returns either null or the original `NSEvent` pointer.
         let own_keys = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &local) };
 
-        self.monitors = [clicks, keys, own_keys].into_iter().flatten().collect();
+        self.monitors = [clicks.flatten(), keys, own_keys].into_iter().flatten().collect();
+    }
+
+    /// Clicks outside the app leave the panel open (a capture is not lost by a stray click).
+    pub fn keep_on_click_away(mut self) -> Self {
+        self.click_away_closes = false;
+        self
     }
 
     pub fn is_visible(&self) -> bool {
@@ -163,12 +195,12 @@ impl Panel {
     fn sync_webview_bounds(&self, height: f64) {
         let _ = self.webview.set_bounds(wry::Rect {
             position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
-            size: wry::dpi::LogicalSize::new(PANEL_WIDTH, height).into(),
+            size: wry::dpi::LogicalSize::new(self.width, height).into(),
         });
     }
 
     pub fn show(&mut self, mtm: MainThreadMarker, anchor: Option<(f64, f64, f64, f64)>) {
-        let frame = compute_frame(mtm, anchor, INITIAL_HEIGHT);
+        let frame = compute_frame(mtm, anchor, self.width, INITIAL_HEIGHT);
         self.panel.setFrame_display(frame, true);
         self.sync_webview_bounds(INITIAL_HEIGHT);
         self.panel.orderFrontRegardless();
@@ -186,13 +218,12 @@ impl Panel {
             return;
         }
         let cur = self.panel.frame();
-        let visible = screen_visible_for_point(mtm, NSPoint::new(cur.origin.x + cur.size.width / 2.0, cur.origin.y));
-        let max_h = (visible.size.height - EDGE_MARGIN * 2.0).clamp(120.0, MAX_HEIGHT);
+        let visible = visible_at(&screens(mtm), cur.origin.x + cur.size.width / 2.0, cur.origin.y);
+        let max_h = (visible.h - EDGE_MARGIN * 2.0).clamp(120.0, self.max_height);
         let h = height.clamp(84.0, max_h);
         let top = cur.origin.y + cur.size.height;
-        let y =
-            (top - h).min(visible.origin.y + visible.size.height - h - EDGE_MARGIN).max(visible.origin.y + EDGE_MARGIN);
-        let next = NSRect::new(NSPoint::new(cur.origin.x, y), NSSize::new(PANEL_WIDTH, h));
+        let y = (top - h).min(visible.y + visible.h - h - EDGE_MARGIN).max(visible.y + EDGE_MARGIN);
+        let next = NSRect::new(NSPoint::new(cur.origin.x, y), NSSize::new(self.width, h));
         self.panel.setFrame_display(next, true);
         self.sync_webview_bounds(h);
     }
@@ -224,52 +255,24 @@ pub fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
     screens.objectAtIndex(0).frame().size.height
 }
 
-fn screen_visible_for_point(mtm: MainThreadMarker, pt: NSPoint) -> NSRect {
-    let screens = NSScreen::screens(mtm);
-    for i in 0..screens.len() {
-        let s = screens.objectAtIndex(i);
-        let f = s.frame();
-        if pt.x >= f.origin.x
-            && pt.x <= f.origin.x + f.size.width
-            && pt.y >= f.origin.y
-            && pt.y <= f.origin.y + f.size.height
-        {
-            return s.visibleFrame();
-        }
-    }
-    if !screens.is_empty() {
-        return screens.objectAtIndex(0).visibleFrame();
-    }
-    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0))
+fn rect_of(r: NSRect) -> Rect {
+    Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
 }
 
-fn compute_frame(mtm: MainThreadMarker, anchor: Option<(f64, f64, f64, f64)>, height: f64) -> NSRect {
+/// The displays now (frame and usable area of each).
+pub fn screens(mtm: MainThreadMarker) -> Vec<Screen> {
+    let list = NSScreen::screens(mtm);
+    (0..list.len())
+        .map(|i| {
+            let s = list.objectAtIndex(i);
+            Screen { frame: rect_of(s.frame()), visible: rect_of(s.visibleFrame()) }
+        })
+        .collect()
+}
+
+fn compute_frame(mtm: MainThreadMarker, anchor: Option<(f64, f64, f64, f64)>, width: f64, height: f64) -> NSRect {
     let mouse = NSEvent::mouseLocation();
     let (ax, ay, aw, ah) = anchor.unwrap_or((mouse.x, mouse.y - 10.0, 1.0, 20.0));
-    let center = NSPoint::new(ax + aw / 2.0, ay + ah / 2.0);
-    let vis = screen_visible_for_point(mtm, center);
-
-    let right_space = (vis.origin.x + vis.size.width) - (ax + aw + ANCHOR_GAP);
-    let left_space = (ax - ANCHOR_GAP) - vis.origin.x;
-
-    let raw_x = if right_space >= PANEL_WIDTH {
-        ax + aw + ANCHOR_GAP
-    } else if left_space >= PANEL_WIDTH {
-        ax - ANCHOR_GAP - PANEL_WIDTH
-    } else if right_space >= left_space {
-        ax + aw + ANCHOR_GAP
-    } else {
-        ax - ANCHOR_GAP - PANEL_WIDTH
-    };
-
-    let min_x = vis.origin.x + EDGE_MARGIN;
-    let max_x = (vis.origin.x + vis.size.width - PANEL_WIDTH - EDGE_MARGIN).max(min_x);
-    let x = raw_x.clamp(min_x, max_x);
-
-    let min_y = vis.origin.y + EDGE_MARGIN;
-    let max_y = (vis.origin.y + vis.size.height - height - EDGE_MARGIN).max(min_y);
-    // Align the panel's top edge with the top of the selection (AppKit y is bottom-left).
-    let y = (ay + ah - height).clamp(min_y, max_y);
-
-    NSRect::new(NSPoint::new(x, y), NSSize::new(PANEL_WIDTH, height))
+    let f = frame_beside(Rect::new(ax, ay, aw, ah), &screens(mtm), width, height);
+    NSRect::new(NSPoint::new(f.x, f.y), NSSize::new(f.w, f.h))
 }

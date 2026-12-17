@@ -1200,7 +1200,7 @@ impl Engine {
             // SAFETY: GPU idle (long_begin settled; nothing was submitted since); bounds checked by the slicing
             unsafe { d.as_mut_slice::<u8>()[..per].copy_from_slice(&kg[l * per..(l + 1) * per]) };
         }
-        let cp = Snapshot { pos, ctx, bufs, kv: false };
+        let cp = Snapshot { pos, ctx, bufs, kv: false, rope: ImageSpans::default() };
         self.restore_state(&cp, None)?;
         // restore_state lowered on_ssd to pos / p: the saved value is the same or lower
         Ok(pos)

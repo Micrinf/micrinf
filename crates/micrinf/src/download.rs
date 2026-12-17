@@ -13,7 +13,9 @@
 //! for LFS files, the SHA-256. Free disk space is checked first. A token comes from `HF_TOKEN` or
 //! `$HF_HOME/token` (`~/.cache/huggingface/token`, what `hf auth login` writes); `HF_ENDPOINT` overrides
 //! `https://huggingface.co`.
-//! `--json` prints progress as JSON lines on stdout (for the Mac app).
+//! `--json` prints progress as JSON lines on stdout (for the Mac app). `--vision` fetches only `vision/` (what lets the
+//! model read images) into a model downloaded earlier: it reads nothing else, deletes nothing and leaves the folder's
+//! download marker alone, so a stop cannot make the model incomplete (`micrinf_models::vision_state`).
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,10 @@ pub struct DownloadArgs {
     /// Only these files (an exact path, or a directory prefix ending in /); repeatable
     #[arg(long)]
     pub include: Vec<String>,
+    /// Only the vision part (`vision/`, what lets the model read images) of a model downloaded earlier; nothing else
+    /// is read, checked or deleted
+    #[arg(long, conflicts_with = "include")]
+    pub vision: bool,
     /// Progress as JSON lines on stdout
     #[arg(long)]
     pub json: bool,
@@ -56,7 +62,15 @@ pub struct DownloadArgs {
 impl DownloadArgs {
     /// The defaults of the command line, for `repo`.
     pub fn new(repo: &str) -> Self {
-        Self { repo: repo.into(), dir: None, jobs: 8, range_size: 64 << 20, include: vec![], json: false }
+        Self {
+            repo: repo.into(),
+            dir: None,
+            jobs: 8,
+            range_size: 64 << 20,
+            include: vec![],
+            vision: false,
+            json: false,
+        }
     }
 }
 
@@ -512,7 +526,10 @@ pub fn run(a: DownloadArgs) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(download(a))
 }
 
-async fn download(a: DownloadArgs) -> Result<()> {
+async fn download(mut a: DownloadArgs) -> Result<()> {
+    if a.vision {
+        a.include = vec![format!("{}/", micrinf_models::VISION_DIR)];
+    }
     let dir = a.dir.clone().unwrap_or_else(|| default_dir(&a.repo));
     let hf = Hf {
         client: reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build()?,
@@ -545,6 +562,9 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
     }
     let files: Vec<RemoteFile> = listing.into_iter().filter(|f| wanted(&f.path)).collect();
     let todo_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    if files.is_empty() && a.vision {
+        bail!("{} has no vision files (vision/), so this model cannot read images yet", a.repo);
+    }
     if files.is_empty() {
         bail!("no files to download");
     }

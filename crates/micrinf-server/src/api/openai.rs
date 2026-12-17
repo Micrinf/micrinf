@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::api::engine_api::Registered;
-use crate::api::mapping::map_openai;
+use crate::api::mapping::map_openai_vision;
 use crate::api::server::{check_auth, prepare, sampling_from, structured_mask, AppState, JobGuard, Prepared};
 use crate::scheduler::backend::{End, EndReason};
 use crate::scheduler::{Job, Priority, WorkerEvent};
@@ -188,7 +188,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     };
     let (st2, v2) = (st.clone(), v.clone());
     let prepared: Result<Prepared, String> = tokio::task::spawn_blocking(move || {
-        let mut mapped = map_openai(&v2, &st2.cfg.default_effort).map_err(|e| e.0)?;
+        let mut mapped = map_openai_vision(&v2, &st2.cfg.default_effort, st2.cfg.vision.as_ref()).map_err(|e| e.0)?;
         crate::api::server::pin_effort(&mut mapped, pinned);
         prepare(&st2, mapped)
     })
@@ -220,7 +220,10 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     if max_tokens == 0 {
         return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", "max_tokens: must be at least 1");
     }
-    let max_new = max_tokens.min((max_context - n_prompt) as u64) as u32;
+    let max_new = match crate::api::server::clamp_new(&st, n_prompt, !prepared.images.is_empty(), max_tokens) {
+        Ok(n) => n,
+        Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
     let (presence, ignored) = match crate::text::sampling::openai_penalties(&v) {
         Ok(x) => x,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
@@ -266,6 +269,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         priority: crate::api::server::request_priority(&headers, guess),
         label: crate::api::server::client_name(&headers).unwrap_or("openai").into(),
         ids: prepared.ids,
+        images: prepared.images,
         max_new,
         sampling,
         mask,
