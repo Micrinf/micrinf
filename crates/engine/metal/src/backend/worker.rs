@@ -11,7 +11,7 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
     let mut rng = Rng::new(0x5eed);
     let mut warm = KeepWarm::new();
     let mut pin = PinRetry::new();
-    let idle = std::time::Duration::from_secs(crate::mlock::idle_minutes() * 60);
+    let idle = std::time::Duration::from_secs(crate::device::mlock::idle_minutes() * 60);
     let mut last_work = Instant::now();
     // a panic (a bug, or a failed allocation reported as one) fails this command, not the engine thread
     fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -27,17 +27,17 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if crate::mlock::paused() {
+        if crate::device::mlock::paused() {
             wait = None;
         } else if !idle.is_zero()
-            && crate::mlock::mode() != crate::mlock::Mode::Off
+            && crate::device::mlock::mode() != crate::device::mlock::Mode::Off
             && sq.tasks.iter().all(Option::is_none)
         {
             let left = idle.saturating_sub(last_work.elapsed());
             if left.is_zero() {
                 warm.until = None;
                 e.drop_read_ahead();
-                crate::mlock::pause();
+                crate::device::mlock::pause();
                 continue;
             }
             wait = Some(wait.map_or(left, |d| d.min(left)));
@@ -62,8 +62,8 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
             },
         };
         let work = !matches!(cmd, Cmd::Pool(_));
-        if work && crate::mlock::paused() {
-            crate::mlock::resume();
+        if work && crate::device::mlock::paused() {
+            crate::device::mlock::resume();
             pin = PinRetry::new();
         }
         match cmd {
@@ -344,8 +344,8 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
             pin.gpu_used();
         }
     }
-    if crate::mlock::paused() {
-        crate::mlock::clear_pause();
+    if crate::device::mlock::paused() {
+        crate::device::mlock::clear_pause();
     }
 }
 
@@ -375,7 +375,7 @@ pub(super) fn resize(e: &mut Engine, m: &mut Option<Mtp>, cap: usize) -> Result<
     Ok((cap, t0.elapsed().as_secs_f64()))
 }
 
-/// Locks the memory still pending in crate::mlock once the GPU has been idle long enough for Metal to have unwired the
+/// Locks the memory still pending in crate::device::mlock once the GPU has been idle long enough for Metal to have unwired the
 /// residency set (while it holds it wired, the kernel's wiring limit refuses every lock): `idle` after the last GPU
 /// work (after the keep-warm window; 45 s; Metal unwires after ~10-30 s), then
 /// every [`PinRetry::EVERY`] while something is pending. Also [`PinRetry::EARLY`] after the load, between commands
@@ -412,7 +412,8 @@ impl PinRetry {
 
     pub(super) fn gpu_used(&mut self) {
         self.last = Instant::now();
-        self.next = (crate::mlock::mode() != crate::mlock::Mode::Off && crate::mlock::pending() > 0)
+        self.next = (crate::device::mlock::mode() != crate::device::mlock::Mode::Off
+            && crate::device::mlock::pending() > 0)
             .then(|| self.last + self.idle);
     }
 
@@ -432,11 +433,11 @@ impl PinRetry {
         while self.early_at().is_some_and(|t| t <= Instant::now()) {
             self.early += 1;
         }
-        let new = crate::mlock::lock_pending();
+        let new = crate::device::mlock::lock_pending();
         if new > 0 {
-            eprintln!("{}", crate::mlock::describe());
+            eprintln!("{}", crate::device::mlock::describe());
         }
-        self.next = (crate::mlock::pending() > 0).then(|| Instant::now() + Self::EVERY);
+        self.next = (crate::device::mlock::pending() > 0).then(|| Instant::now() + Self::EVERY);
     }
 }
 
@@ -449,7 +450,7 @@ pub(super) struct KeepWarm {
     window: std::time::Duration,
     until: Option<Instant>,
     next: Instant,
-    k: Option<(crate::gpu::Pipeline, crate::gpu::Buffer)>,
+    k: Option<(crate::device::gpu::Pipeline, crate::device::gpu::Buffer)>,
     failed: bool,
 }
 
@@ -495,7 +496,7 @@ impl KeepWarm {
                 self.k = Some((gpu.pipeline(&lib, "keep_warm")?, gpu.buffer(16)?));
             }
             let (p, b) = self.k.as_ref().unwrap();
-            gpu.run(|enc| enc.dispatch(p, &[crate::gpu::Arg::from(b)], [1, 1, 1], [1, 1, 1]))?;
+            gpu.run(|enc| enc.dispatch(p, &[crate::device::gpu::Arg::from(b)], [1, 1, 1], [1, 1, 1]))?;
             Ok(())
         })();
         if let Err(err) = r {

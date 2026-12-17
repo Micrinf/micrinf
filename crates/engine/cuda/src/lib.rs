@@ -1,43 +1,92 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //! Micrinf CUDA engine: Qwen4-35B-A3B on NVIDIA GPUs through the CUDA driver API (Jetson Thor: every expert resident;
 //! RTX 30xx and later: the Offload strategy). Same model directory and the same layer order / numerics plan as the
-//! Metal engine (crates/engine/metal); CUDA kernels in kernels/ (module `kernels`). Module names follow the Metal engine
-//! (`engine`, `kv`, `backend`, `gpu`) so the server uses either engine through the same paths.
+//! Metal engine (crates/engine/metal); CUDA kernels in kernels/. Layout as in the Metal engine: `device`, `weights`,
+//! `ops`, `run`, `context`, `offload`, `draft`, `backend`, `params` (the structs shared with the kernels).
 //!
 //! Linux only: on other targets (the macOS build of the workspace) the crate is empty.
 #![cfg(target_os = "linux")]
 pub mod backend;
-pub mod c8;
-pub mod config;
-pub mod cpu_experts;
-pub mod cublas;
-pub mod cuda;
-pub mod engine;
-pub mod hw;
-pub mod kernels;
-pub mod kv;
-pub mod loader;
-pub mod mlock;
-pub mod ngram;
-pub mod npy;
-pub mod offload;
+pub use micrinf_engine_common::model as config;
+/// The sequences of the engine: the paged KV pool and the KV cache format, light and full checkpoints, live
+/// resizing, swap to the SSD.
+pub mod context {
+    pub mod ckpt;
+    pub mod pages;
+    pub mod resize;
+    pub mod seq;
+    pub mod swap;
+}
+/// The GPU and the machine: the driver API, cuBLAS, the fatbin, memory pinning and what the GPU can do.
+pub mod device {
+    pub mod cublas;
+    pub mod cuda;
+    pub mod hw;
+    pub mod kernels;
+    pub mod mlock;
+}
+/// The draft of speculative decoding: the MTP head and its cycle.
+pub mod draft {
+    pub mod mtp;
+}
+/// The Offload strategy: VRAM slots for the experts, the pinned host store, the CPU experts and the memory policy.
+pub mod offload {
+    pub mod cpu_experts;
+    #[allow(clippy::module_inception)]
+    pub mod offload;
+    pub mod policy;
+}
+/// The encoding of single operations of the model (`impl Engine` by operation).
+mod ops {
+    pub(crate) mod attention;
+    pub(crate) mod deltanet;
+    pub(crate) mod dense;
+    pub(crate) mod experts;
+    pub(crate) mod head;
+}
+pub use micrinf_engine_common::format::npy;
 pub mod params;
-pub mod policy;
-pub mod safetensors;
-pub mod spec;
-/// Opt-in usage statistics, the Metal engine's module as is (the server reads them; the CUDA engine does not record
-/// n-gram lookups or expert routing yet, so the counters stay empty).
-#[path = "../../metal/src/stats.rs"]
-pub mod stats;
-pub mod store;
-pub mod util;
+pub mod run;
+pub use micrinf_engine_common::format::safetensors;
+pub use micrinf_engine_common::stats;
+/// Error type, plain-old-data marker and fp16 helpers shared by the crate (the common crate's, under the names this
+/// crate uses).
+pub mod util {
+    pub use micrinf_engine_common::format::npy::{f16_to_f32, f32_to_f16};
+    pub use micrinf_engine_common::{bytes_of as as_bytes, bytes_of_mut as as_bytes_mut, Error, Pod, Result};
+}
+/// Reading the model: the expert store and its loader, the trellis codecs, the dense weights and the n-gram table.
+pub mod weights {
+    pub mod c8;
+    pub mod dense;
+    pub mod ngram;
+    pub mod store;
+}
+
+// Paths the tests, the server and the CLI use for what has moved (the server's are kept as they are).
+pub use device::{cublas, cuda, hw, kernels, mlock};
+pub use draft::mtp as spec;
+pub use offload::{cpu_experts, policy};
+pub use weights::{c8, ngram, store};
+pub mod kv {
+    pub use crate::context::pages::*;
+}
+pub mod engine {
+    pub use crate::context::{pages, seq, swap};
+    pub use crate::draft::mtp;
+    pub use crate::run::*;
+    pub mod batch {
+        pub use crate::run::batch::*;
+        pub use crate::run::merged as multi;
+    }
+}
 
 /// Device queries used by the server's memory check.
 pub mod gpu {
     /// Memory the engine may use, None without a GPU: on Jetson the unified memory; on a discrete GPU the device
     /// memory plus the host RAM (the Offload strategy keeps the expert store in pinned host memory).
     pub fn recommended_working_set() -> Option<u64> {
-        let c = crate::cuda::Cuda::new().ok()?;
+        let c = crate::device::cuda::Cuda::new().ok()?;
         let vram = c.mem_info().ok().map(|(_, t)| t as u64)?;
         if c.integrated {
             return Some(vram);

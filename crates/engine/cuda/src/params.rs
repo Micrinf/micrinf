@@ -1,5 +1,5 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
-//! Parameter structs of the CUDA kernels, field for field the structs of kernels/kernels.cu
+//! Parameter structs of the CUDA kernels, field for field the structs of the kernel files (kernels/*.cuh, compiled through kernels/kernels.cu)
 //! (device pointers as u64). Each kernel takes one of them by value.
 #![allow(clippy::too_many_arguments)]
 
@@ -608,12 +608,12 @@ pub struct OffLayer {
     pub fmt: P,
     pub slot: P,
     pub freq: P,
-    pub owner: [P; crate::store::NFMT],
-    pub stamp: [P; crate::store::NFMT],
-    pub pool: [P; crate::store::NFMT],
-    pub slot_bytes: [i64; crate::store::NFMT],
-    pub slots: [i32; crate::store::NFMT],
-    pub cpu_rate: [f32; crate::store::NFMT],
+    pub owner: [P; crate::weights::store::NFMT],
+    pub stamp: [P; crate::weights::store::NFMT],
+    pub pool: [P; crate::weights::store::NFMT],
+    pub slot_bytes: [i64; crate::weights::store::NFMT],
+    pub slots: [i32; crate::weights::store::NFMT],
+    pub cpu_rate: [f32; crate::weights::store::NFMT],
     pub clock: P,
     /// device i32 [NFMT]: slots in use per class (elastic pools)
     pub active: P,
@@ -686,7 +686,7 @@ pub struct PfScatterP {
     pub y: P,
 }
 
-/// Batched decode (engine_batch.rs): the attention kernels over the rows of different sequences.
+/// Batched decode (run/batch.rs): the attention kernels over the rows of different sequences.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct AttnPrepBP {
@@ -720,7 +720,7 @@ pub struct SdpaBP {
     pub a: SdpaP,
     pub ts: i32,
 }
-/// ints of a batched row's selected tokens (kernels.cu B_TOKS)
+/// ints of a batched row's selected tokens (attention.cuh B_TOKS)
 pub const B_TOKS: usize = 512 * 4 + 4;
 
 #[repr(C)]

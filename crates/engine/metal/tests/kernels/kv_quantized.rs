@@ -8,12 +8,12 @@
 //!
 use crate::common;
 use crate::common::XorShift;
-use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::longctx::GATHER_NSG;
-use micrinf_engine_metal::mtp::specs::{self as ms, b, i};
-use micrinf_engine_metal::npy::{f16_to_f32 as f, f32_to_f16 as h};
-use micrinf_engine_metal::prefill::kernels::{self as pk, PF_ATTN, PF_ATTN_PREP, PF_LC_GATHER_ATTN};
+use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::specs::mtp::{self as ms, b, i};
+use micrinf_engine_metal::specs::prefill::longctx::GATHER_NSG;
+use micrinf_engine_metal::specs::prefill::{self as pk, PF_ATTN, PF_ATTN_PREP, PF_LC_GATHER_ATTN};
 use micrinf_engine_metal::specs::{self, spec};
+use micrinf_engine_metal::weights::npy::{f16_to_f32 as f, f32_to_f16 as h};
 
 const NH: usize = 16;
 const NKV: usize = 2;
@@ -76,7 +76,7 @@ fn random_cache(rng: &mut XorShift, cap: usize, kq: usize) -> (Vec<u8>, Vec<u16>
     (c8, c16)
 }
 
-fn buf<T: micrinf_engine_metal::gpu::Pod>(gpu: &Gpu, v: &[T]) -> Buffer {
+fn buf<T: micrinf_engine_metal::device::gpu::Pod>(gpu: &Gpu, v: &[T]) -> Buffer {
     gpu.buffer_from(v).unwrap()
 }
 fn a(b: &Buffer) -> Arg<'_> {

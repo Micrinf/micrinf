@@ -44,10 +44,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
+      - name: CUDA kernels (syntax)
+        run: clang++ --version && tools/check-cuda-syntax.sh
       - name: Clippy
-        run: cargo clippy -p micrinf-engine-cuda -p micrinf-models -p micrinf-server -p micrinf --all-targets -- -D warnings
+        run: cargo clippy -p micrinf-engine-cuda -p micrinf-engine-common -p micrinf-models -p micrinf-server -p micrinf --all-targets -- -D warnings
       - name: Test
-        run: cargo test --release --no-fail-fast -p micrinf-engine-cuda -p micrinf-models -p micrinf-server -p micrinf
+        run: cargo test --release --no-fail-fast -p micrinf-engine-common -p micrinf-engine-cuda -p micrinf-models -p micrinf-server -p micrinf
 
   # The whole workspace but the CUDA crate: the Metal engine and the app only build here, and the server, the CLI
   # and the model list have code that differs on the Mac (cfg(target_os)).

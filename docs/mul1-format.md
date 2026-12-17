@@ -7,7 +7,7 @@ codebook differs from the Mac files; layouts, word order, scale definition and h
 ## Codebook
 
 `mul1(s) = fp16(1024 + bytesum(s * 0x83DCD12D mod 2^32)) * fp16(0x1EEE) + fp16(0xC931)` for a 16-bit state `s`
-(`bytesum`: sum of the four bytes of the product). Both GPU kernels (`trellis.cuh`, `prefill.cuh`, `dense_tr.cuh`) and the
+(`bytesum`: sum of the four bytes of the product). Both GPU kernels (`trellis.cuh`, `experts_prefill.cuh`, `dense_tr.cuh`) and the
 AVX2 CPU experts (`trellis_cpu.cpp`) compute it bit-exactly. A row's scale is `LS / (RMS(CB) * sqrt(cols))` with
 RMS(mul1) = 1.000312; the decoder only uses the stored scale.
 

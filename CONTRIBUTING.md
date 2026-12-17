@@ -86,8 +86,11 @@ step and fails if any step failed. `--kernels-equal` compares the Metal source h
 kernel, with a git revision: a change that only moves code must keep every kernel equal. It compares kernel texts
 instantiated with stand-in template values, so it does not prove that the engine asks for the same template values,
 grids and arguments: the model tests cover that.
-`tools/check-cuda.sh` builds with nvcc, runs the kernel tests (and the model tests with `MICRINF_TEST_MODEL`) and prints
-a short block (GPU, driver, commit, passed / failed / skipped) to paste into the pull request.
+`tools/check-cuda-syntax.sh` (also part of `tools/check.sh` and CI) checks the CUDA kernels with clang and stand-in
+headers, without a CUDA toolkit: names, types, the order of declarations.
+`tools/check-cuda.sh` builds with nvcc, runs the kernel tests (and the model tests with `MICRINF_TEST_MODEL`, the
+reference-vector tests with `MICRINF_TEST_DATA`) and prints a short block (GPU, driver, commit, passed / failed /
+skipped) to paste into the pull request.
 
 CI runs two jobs:
 

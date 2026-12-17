@@ -91,6 +91,7 @@ step() { # name command...
         results+=(FAILED)
         failed=1
         echo "FAILED ($((SECONDS - t0))s)"
+        grep -aE -A8 "^test .*FAILED|panicked at" "$log" | head -n 80 | sed 's/^/    /' # (which test, and why)
         tail -n 40 "$log" | sed 's/^/    /'
     fi
 }
@@ -133,8 +134,9 @@ lint_for_linux() { # cargo subcommand, then the arguments after --
 step "format" cargo fmt --all --check
 step "clippy" cargo clippy --workspace --exclude micrinf-engine-cuda --all-targets -- -D warnings
 step "clippy for Linux" lint_for_linux clippy -- -D warnings
+step "CUDA kernels: syntax" tools/check-cuda-syntax.sh
 # MICRINF_TEST_MODEL and MICRINF_TEST_DATA, when set, make the tests that need them run here too
-step "tests" cargo test --release --workspace --exclude micrinf-engine-cuda
+step "tests" cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
 names+=("model tests")
 if [ -n "${MICRINF_TEST_MODEL:-}" ]; then
     results+=("in tests")

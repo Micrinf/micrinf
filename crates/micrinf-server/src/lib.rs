@@ -10,29 +10,18 @@
 #[cfg(not(target_os = "macos"))]
 extern crate micrinf_engine_cuda as micrinf_engine;
 
-mod answer_guard;
-pub mod backend;
-pub mod brand;
+pub mod api;
 pub mod cache;
-pub mod client;
-pub mod completions;
-pub mod daemon;
-pub mod engine;
-pub mod engine_api;
-pub mod fake;
-pub mod mapping;
-pub mod memory;
-pub mod model;
-pub mod openai;
-pub mod parser;
-pub mod pyjson;
-pub mod reasoning;
-pub mod sampling;
-pub mod serve;
-pub mod server;
-pub mod stats;
-pub mod structured;
-pub mod template;
-mod think_hint;
-pub mod timing;
-pub mod tokenizer;
+pub mod run;
+pub mod scheduler;
+pub mod text;
+// the modules of `api` keep their old paths
+pub use api::{client, completions, engine_api, mapping, openai, server};
+// the scheduler and its backends keep their old paths
+pub use scheduler as engine;
+pub use scheduler::{backend, fake, timing};
+// the modules of `run` keep their old paths
+pub use run::{brand, daemon, memory, model, serve, stats};
+// the modules of `text` keep their old paths
+use text::{answer_guard, think_hint};
+pub use text::{parser, pyjson, reasoning, sampling, structured, template, tokenizer};

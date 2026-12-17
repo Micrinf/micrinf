@@ -4,11 +4,11 @@
 //! the Rust spec + MLX-style wrapper, alone and all in one library; also reports which bodies need the MLX utils.h
 //! prelude. The MTP / verify kernels are covered below, the prefill library by kernels/prefill.rs.
 //!
-//! Every MTP kernel instance the head registers compiles (kernels/mtp_*.metal, kernels/verify.metal); no weights
+//! Every MTP kernel instance the head registers compiles (kernels/draft_mtp.metal, kernels/verify.metal); no weights
 //! needed.
 use crate::common;
-use micrinf_engine_metal::mlx_kernel::Dtype::F16;
-use micrinf_engine_metal::mlx_kernel::{Dtype, PRELUDE};
+use micrinf_engine_metal::specs::mlx_kernel::Dtype::F16;
+use micrinf_engine_metal::specs::mlx_kernel::{Dtype, PRELUDE};
 use micrinf_engine_metal::specs::{self, b, i, spec, t, Instance, SPECS};
 use std::time::Instant;
 
@@ -176,7 +176,7 @@ fn others() -> Vec<Instance> {
         spec("kPleConv").instance(&[("HC", i(8192))], &[]),
         spec("kPageMap").instance(&[("P", i(64)), ("SR", i(256))], &[]),
         spec("kIdxMask").instance(&[("P", i(16))], &[]),
-        // trellis dense tensors (src/c8.rs, kernels/c8.metal)
+        // trellis dense tensors (src/c8.rs, kernels/dense.metal)
         spec("kC8Mv")
             .instance(&ia(&[("K", 2048), ("N", 12288), ("N0", 8192), ("XF", 0), ("RP", 4), ("CK", 8), ("FA", 1)]), &[]),
         spec("kC8MvInject").instance(&ia(&[("K", 4096), ("N", 2048), ("NS", 4), ("RP", 2), ("CK", 8), ("FA", 1)]), &[]),
@@ -203,7 +203,7 @@ fn others() -> Vec<Instance> {
 }
 
 /// integer template arguments
-fn ia(v: &[(&'static str, i64)]) -> Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> {
+fn ia(v: &[(&'static str, i64)]) -> Vec<(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)> {
     v.iter().map(|&(n, x)| (n, i(x))).collect()
 }
 
@@ -253,12 +253,12 @@ fn compile_all_used_kernels() {
 
 #[test]
 fn all_head_instances_compile() {
-    use micrinf_engine_metal::mtp::specs::{self, b, i, t, Kernels};
+    use micrinf_engine_metal::specs::mtp::{self as specs, b, i, t, Kernels};
     // every instance the head registers (V = 148104, CAP 4096), without weights
     let Some(gpu) = common::gpu() else { return };
     let mut insts = Vec::new();
     for s in specs::SPECS {
-        let targs: Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> = s
+        let targs: Vec<(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)> = s
             .tparams
             .iter()
             .map(|(n, kd)| {

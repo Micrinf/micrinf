@@ -11,7 +11,7 @@
 //
 //   qmvt<R>        the projection kernel of qmv8's modes (staging and epilogues shared with qmv8): rows4 words
 //   tr_dec_f16     the tensor decoded to FP16 [N][K] in the original domain (the prefill's GEMMs: one tensor at a
-//                  time into a scratch buffer; bit-identical with c8.rs decode_f16)
+//                  time into a scratch buffer; bit-identical with weights/c8.rs decode_f16)
 //   tr_rot_rows    rotation of n rows of the final hidden state (lm_head)
 //   lm1t_r<R>      lm_head stage 1: the s1 tensor (rows4, 512 bits, K = 2048) against R rotated rows
 //   lm2t_scatter   lm_head stage 2: rescoring rows of the rows1 tensor (c5 768 / c8 1024 ...) in FP32
@@ -19,7 +19,7 @@
 
 // FWHT (unnormalized, f32) of K = 256 V values, thread t holding elements t V .. t V + V - 1 of a 256-thread block:
 // spans < V in registers, V .. 16 V through shuffles, the rest across the 8 warps through `tmp` (K + 256 floats: rows padded by one to avoid bank conflicts). The
-// butterflies run in the order of c8.rs fwht (a + b / a - b, ascending spans): bit-identical with it.
+// butterflies run in the order of weights/c8.rs fwht (a + b / a - b, ascending spans): bit-identical with it.
 template <int V>
 __device__ __forceinline__ void tr_fwht(float (&v)[V], float* tmp)
 {
@@ -435,163 +435,4 @@ KERNEL void __launch_bounds__(256) tr_dec_f16(TrDecP p)
     case 4096: tr_dec_row<16>(p, blockIdx.x, tmp); break;
     default: tr_dec_row<32>(p, blockIdx.x, tmp); break;
     }
-}
-
-// ------------------------------------------------------------------------------------------------ lm_head
-struct TrRotP
-{
-    const half* x; // rows of xrs
-    const int8_t* sg;
-    float* out;    // [n][2048] f32: H (signs . x) / sqrt(2048)
-    int xrs;
-};
-// Grid (n), 256 threads: one row of the final hidden state rotated, f32.
-KERNEL void __launch_bounds__(256) tr_rot_rows(TrRotP p)
-{
-    __shared__ float fx[2048 + 256];
-    PDL_START();
-    const int tid = threadIdx.x;
-    float v[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        v[j] = __half2float(p.x[(size_t) blockIdx.x * p.xrs + tid * 8 + j]) * float(p.sg[tid * 8 + j]);
-    tr_fwht<8>(v, fx);
-    const float inv = 1.0F / sqrtf(2048.0F);
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        p.out[(size_t) blockIdx.x * 2048 + tid * 8 + j] = v[j] * inv;
-}
-
-struct Lm1tP
-{
-    const uint32_t* w; // s1 words (rows4, 512 bits, 16 segments per row)
-    const float* sc;
-    const float* xr;   // rotated rows [R][2048] f32
-    half* y;           // logits rows of ldy
-    int N;             // rows to compute
-    int ldy;
-};
-// lm_head stage 1: the first N rows of the s1 tensor against R rotated rows; 8 warps, one 4-row group each.
-template <int R>
-__device__ __forceinline__ void lm1t(const Lm1tP& p)
-{
-    __shared__ __align__(16) half2 xh[R][68 * 16];
-    PDL_START();
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-#pragma unroll
-    for (int q = 0; q < R; ++q)
-        for (int e = tid; e < 2048; e += 256)
-        {
-            const int pr = e >> 1;
-            reinterpret_cast<half*>(xh[q])[2 * (pr + 4 * (pr >> 6)) + (e & 1)] = __float2half_rn(p.xr[q * 2048 + e]);
-        }
-    __syncthreads();
-    const int rg = blockIdx.x * 8 + warp;
-    if (rg * 4 >= p.N)
-        return;
-    int rows[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r)
-        rows[r] = rg * 4 + r;
-    float acc[R][4];
-#pragma unroll
-    for (int q = 0; q < R; ++q)
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-            acc[q][r] = 0.0F;
-    tr_group<512, R>(p.w, 16, rows, lane, 32, &xh[0][0], 68 * 16, acc);
-    const float norm = sqrtf(2048.0F);
-#pragma unroll
-    for (int q = 0; q < R; ++q)
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-        {
-            const float a = warp_sum(acc[q][r]);
-            if (lane == 0 && rows[r] < p.N)
-                p.y[(size_t) q * p.ldy + rows[r]] = __float2half(a * p.sc[rows[r]] * norm);
-        }
-}
-#define LM1T(R)                                                                                                        \
-    KERNEL void __launch_bounds__(256) lm1t_r##R(Lm1tP p)                                                              \
-    {                                                                                                                  \
-        lm1t<R>(p);                                                                                                    \
-    }
-LM1T(1)
-LM1T(2)
-LM1T(3)
-LM1T(4)
-LM1T(8)
-
-struct Lm2tP
-{
-    const float* xr;   // the row's rotated hidden state [2048] f32
-    const uint32_t* w; // rows1 words
-    const float* sc;
-    const int* idx;    // candidate rows
-    half* logits;
-    int M;
-    int tn;
-};
-// lm_head stage 2: logits[idx[m]] = exact dot of the rotated hidden state with the decoded candidate row (f32).
-// A warp per candidate: lane = (half, segment) of the 16 segments, 64 values each.
-template <int NB>
-__device__ __forceinline__ void lm2t(const Lm2tP& p, const float* xs)
-{
-    constexpr int kNW = NB / 32;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int m = blockIdx.x * 8 + warp;
-    if (m >= p.M)
-        return;
-    const int row = p.idx[m], g = lane & 15, h = lane >> 4;
-    const uint32_t* wp = p.w + ((size_t) row * 16 + g) * kNW;
-    float acc = 0.0F;
-    const float* x = xs + g * 129 + 64 * h;
-    for (int t = 0; t < 64; ++t)
-    {
-        const int pos = ((64 * h + t + 1) * NB) / 128 - NB / 128;
-        const int w0 = pos >> 5;
-        const uint32_t lo = __ldg(wp + w0), hi = __ldg(wp + (w0 + 1 == kNW ? 0 : w0 + 1));
-        const uint32_t s = __funnelshift_r(lo, hi, pos & 31) & 0xffffu;
-        acc = fmaf(tr_cb(s), x[t], acc);
-    }
-    acc = warp_sum(acc);
-    if (lane == 0)
-        p.logits[row] = __float2half(acc * p.sc[row] * sqrtf(2048.0F));
-}
-KERNEL void __launch_bounds__(256) lm2t_scatter(Lm2tP p)
-{
-    __shared__ float xs[2048 + 16];
-    PDL_START();
-    for (int e = threadIdx.x; e < 2048; e += 256)
-        xs[e + (e >> 7)] = p.xr[e];
-    __syncthreads();
-    switch (p.tn)
-    {
-    case 512: lm2t<512>(p, xs); break;
-    case 640: lm2t<640>(p, xs); break;
-    case 768: lm2t<768>(p, xs); break;
-    case 896: lm2t<896>(p, xs); break;
-    default: lm2t<1024>(p, xs); break;
-    }
-}
-
-// The rotated input rows of qmvt (its pair layout, qs = K / 2 + K / 32 pairs per row) computed once per pass: grid
-// (rows), row q staged as qmvt does (mode p.tmode) and rotated; written to p.xr + q qs pairs.
-KERNEL void __launch_bounds__(256) tr_prerot_pairs(QmvP p)
-{
-    extern __shared__ float4 smem4[];
-    __shared__ float red[1];
-    float* fx = reinterpret_cast<float*>(smem4);
-    const int K = p.K, q = blockIdx.x;
-    PDL_START();
-    switch (p.tmode)
-    {
-    case M_SWIGLU: qmv_stage<M_SWIGLU, false>(p, q, fx, nullptr, red); break;
-    case M_HUP: qmv_stage<M_HUP, false>(p, q, fx, nullptr, red); break;
-    case M_DOUT: qmv_stage<M_DOUT, false>(p, q, fx, nullptr, red); break;
-    default: qmv_stage<M_PLAIN, false>(p, q, fx, nullptr, red); break;
-    }
-    const int qs = K / 2 + K / 32;
-    tr_rotate_k(K, fx, reinterpret_cast<const int8_t*>(p.b), reinterpret_cast<half*>(p.xr) + (size_t) q * qs * 2,
-        1.0F / sqrtf(float(K)));
 }

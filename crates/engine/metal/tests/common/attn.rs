@@ -1,5 +1,5 @@
 use micrinf_engine_metal::{
-    gpu::{Arg, Buffer, Encoder, Gpu, Pipeline, Result},
+    device::gpu::{Arg, Buffer, Encoder, Gpu, Pipeline, Result},
     specs::{self, b, i, spec},
 };
 

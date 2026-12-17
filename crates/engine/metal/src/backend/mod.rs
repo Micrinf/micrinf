@@ -1,31 +1,4 @@
 //! micrinf-server's `Backend` contract on the in-process Metal engine.
-//!
-//! The engine lives on a dedicated thread (Metal objects never leave it); [`MetalBackend`] only sends commands, so it
-//! is `Send` as the server's `Backend` trait requires. The types mirror `micrinf_server::backend` one to one, so the
-//! server-side adapter is mechanical:
-//!
-//! ```ignore
-//! struct Metal(micrinf_engine_metal::backend::MetalBackend);
-//! impl Backend for Metal {
-//!     fn generate(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling, on: &mut dyn FnMut(GenEvent)) -> Result<End> {
-//!         let from = match from { From::Live => mb::From::Live, From::Snap => mb::From::Snap };
-//!         let s = mb::Sampling { temperature: s.temperature, top_p: s.top_p, top_k: s.top_k,
-//!                                presence_penalty: s.presence_penalty, script_penalty: s.script_penalty,
-//!                                ban: s.ban.clone(), repeat: s.repeat, seed: s.seed };
-//!         let e = self.0.generate(from, ids, max_new, &s, None, &mut |ev| on(match ev {
-//!             mb::GenEvent::Token(t) => GenEvent::Token(t),
-//!             mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
-//!         }))?;
-//!         Ok(End { reason: match e.reason { mb::EndReason::Eos => EndReason::Eos, mb::EndReason::Loop => EndReason::Loop,
-//!                                           _ => EndReason::Length },
-//!                  n_prompt: e.n_prompt, n_gen: e.n_gen, prefill_s: e.prefill_s, decode_s: e.decode_s, context: e.context })
-//!     }
-//!     fn save(&mut self, n: &str) -> Result<()> { Ok(self.0.save(n)?) }
-//!     fn load(&mut self, n: &str) -> Result<()> { Ok(self.0.load(n)?) }
-//!     fn drop_slot(&mut self, n: &str) -> Result<()> { Ok(self.0.drop_slot(n)?) }
-//!     fn reset(&mut self) -> Result<()> { Ok(self.0.reset()?) }
-//! }
-//! ```
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -33,29 +6,23 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::dflash::DraftModel;
-pub use crate::engine::repeat::Repeat;
-pub use crate::engine::seq::{PoolInfo, Region};
-use crate::engine::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHead, Snapshot};
-use crate::gpu::{Error, Gpu, Result};
-use crate::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
+pub use crate::context::seq::{PoolInfo, Region};
+use crate::device::gpu::{Error, Gpu, Result};
+use crate::draft::dflash2::DraftModel;
+use crate::draft::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
+pub use crate::run::repeat::Repeat;
+use crate::run::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHead, Snapshot};
 
-mod forest;
-mod long;
 mod merged;
 mod pick;
-mod snap;
+mod seqs;
 mod task;
-mod units;
 mod worker;
 
-use forest::*;
-use long::*;
 use merged::*;
 use pick::*;
-use snap::*;
+use seqs::*;
 use task::*;
-use units::*;
 use worker::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +42,7 @@ pub struct Sampling {
     pub presence_penalty: f32,
     /// subtracted from the logit of the Latin-initial tokens after Korean text (engine/script.rs; 0 = off)
     pub script_penalty: f32,
-    /// tokens the response may not contain (engine/penalty.rs; default: none)
+    /// tokens the response may not contain (ops/head.rs; default: none)
     pub ban: Ban,
     /// repetition guard: DRY penalty and loop stop (engine/repeat.rs; default: off)
     pub repeat: Repeat,
@@ -141,7 +108,7 @@ pub enum GenEvent {
 }
 
 /// Constrained decoding (structured outputs): the token ids allowed at each step. Runs on the engine thread, once
-/// per generated token (the masked lm_head: engine/penalty.rs). A generation with a mask runs plain decode steps
+/// per generated token (the masked lm_head: ops/head.rs). A generation with a mask runs plain decode steps
 /// (no MTP: the verify rows would need one mask per draft).
 pub trait TokenMask: Send {
     /// The token ids allowed next, as a bitmap (bit t % 32 of word t / 32), or None: any token.
@@ -220,6 +187,32 @@ enum Ev {
     Merged(Result<Vec<RunOut>>),
 }
 
+/// The engine lives on a dedicated thread (Metal objects never leave it); [`MetalBackend`] only sends commands, so it
+/// is `Send` as the server's `Backend` trait requires. The types mirror `micrinf_server::backend` one to one, so the
+/// server-side adapter is mechanical:
+///
+/// ```ignore
+/// struct Metal(micrinf_engine_metal::backend::MetalBackend);
+/// impl Backend for Metal {
+///     fn generate(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling, on: &mut dyn FnMut(GenEvent)) -> Result<End> {
+///         let from = match from { From::Live => mb::From::Live, From::Snap => mb::From::Snap };
+///         let s = mb::Sampling { temperature: s.temperature, top_p: s.top_p, top_k: s.top_k,
+///                                presence_penalty: s.presence_penalty, script_penalty: s.script_penalty,
+///                                ban: s.ban.clone(), repeat: s.repeat, seed: s.seed };
+///         let e = self.0.generate(from, ids, max_new, &s, None, &mut |ev| on(match ev {
+///             mb::GenEvent::Token(t) => GenEvent::Token(t),
+///             mb::GenEvent::Progress(a, b) => GenEvent::Progress(a, b),
+///         }))?;
+///         Ok(End { reason: match e.reason { mb::EndReason::Eos => EndReason::Eos, mb::EndReason::Loop => EndReason::Loop,
+///                                           _ => EndReason::Length },
+///                  n_prompt: e.n_prompt, n_gen: e.n_gen, prefill_s: e.prefill_s, decode_s: e.decode_s, context: e.context })
+///     }
+///     fn save(&mut self, n: &str) -> Result<()> { Ok(self.0.save(n)?) }
+///     fn load(&mut self, n: &str) -> Result<()> { Ok(self.0.load(n)?) }
+///     fn drop_slot(&mut self, n: &str) -> Result<()> { Ok(self.0.drop_slot(n)?) }
+///     fn reset(&mut self) -> Result<()> { Ok(self.0.reset()?) }
+/// }
+/// ```
 pub struct MetalBackend {
     tx: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
@@ -229,10 +222,10 @@ pub struct MetalBackend {
     chunk: usize,
 }
 
-/// The engine and its drafter, with the machine's setting for the sums (crate::engine::sums): the forced or the saved
+/// The engine and its drafter, with the machine's setting for the sums (crate::device::choose::sums): the forced or the saved
 /// one, else the default; a first start with trees measures, and opens the engine again if the other one is faster.
 fn open(opts: &EngineOpts) -> Result<(Engine, Option<Mtp>, Option<Dfl>)> {
-    use crate::engine::sums::{self, Sums};
+    use crate::device::choose::sums::{self, Sums};
     let load = || {
         let mut e = Engine::open(opts, opts.mtp > 0)?;
         let m = if opts.mtp > 0 { Some(Mtp::new(&mut e, opts)?) } else { None };
@@ -285,7 +278,7 @@ fn open(opts: &EngineOpts) -> Result<(Engine, Option<Mtp>, Option<Dfl>)> {
 impl MetalBackend {
     /// The setting of the engine's sums: a conversation computed with another one is not continued.
     pub fn arithmetic(&self) -> &'static str {
-        crate::engine::sums::sums().name()
+        crate::device::choose::sums::sums().name()
     }
 
     /// Loads the engine on its own thread; returns once it is ready (or failed to load).
@@ -303,10 +296,10 @@ impl MetalBackend {
                 let r = open(&opts);
                 match r {
                     Ok((e, m, d)) => {
-                        // the model is loaded: lock what the wiring limit allows now (crate::mlock; the GPU buffers
+                        // the model is loaded: lock what the wiring limit allows now (crate::device::mlock; the GPU buffers
                         // usually only once Metal has unwired them, retried by the worker while idle)
-                        crate::mlock::lock_pending();
-                        eprintln!("{}", crate::mlock::describe());
+                        crate::device::mlock::lock_pending();
+                        eprintln!("{}", crate::device::mlock::describe());
                         let _ = ready_tx.send(Ok(()));
                         worker(e, m, d, rx, cflag);
                     }
@@ -353,7 +346,7 @@ impl MetalBackend {
     }
 
     /// As [`MetalBackend::generate`], also saving a light checkpoint (recurrent state only, see
-    /// [`crate::engine::Engine::snapshot_state`]) named `name` once the prefill has consumed `ids[..at]`, for each
+    /// [`crate::run::Engine::snapshot_state`]) named `name` once the prefill has consumed `ids[..at]`, for each
     /// `(at, name)` of `checkpoints` with 0 < at < ids.len() (the prefill ends a chunk there). `End::checkpoints`
     /// lists the ones saved (a cancelled prefill saves only those it reached).
     #[allow(clippy::too_many_arguments)]
@@ -455,7 +448,7 @@ impl MetalBackend {
             }
         }
     }
-    /// One merged decode pass (track C2, engine/multi.rs) over the generations of `seqs` (2..=4 sequences, each in
+    /// One merged decode pass (track C2, run/merged.rs) over the generations of `seqs` (2..=4 sequences, each in
     /// its decode phase, not constrained): one row each, every sequence emits one token (greedy or sampled from its
     /// row's logits, as its own decode step would). Per sequence: `Yield` (continues), `Blocked` (no KV room: it was
     /// left out of the pass) or `Done`.
@@ -482,14 +475,14 @@ impl MetalBackend {
         self.simple(Cmd::Release)
     }
     /// Moves the selected (idle) sequence's KV rows to the SSD and frees its region, keeping its conversation; its
-    /// next `reserve` brings them back (engine/swap.rs). Ok(false): not done (the caller releases it instead).
+    /// next `reserve` brings them back (context/swap.rs). Ok(false): not done (the caller releases it instead).
     pub fn swap_out(&mut self) -> Result<bool> {
         let (tx, rx) = channel();
         self.send(Cmd::SwapOut(tx))?;
         rx.recv().map_err(|_| Error("engine thread exited".into()))?
     }
     /// Saves the selected sequence's conversation to `<path>.kv` / `.state` / `.mtp` (persistent prefix cache,
-    /// engine/swap.rs). Returns the bytes written (None: empty sequence).
+    /// context/swap.rs). Returns the bytes written (None: empty sequence).
     pub fn persist(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
         let (tx, rx) = channel();
         self.send(Cmd::Persist(path.to_path_buf(), tx))?;
@@ -543,12 +536,8 @@ struct Mtp {
 impl Mtp {
     fn new(e: &mut Engine, o: &EngineOpts) -> Result<Mtp> {
         let t0 = Instant::now();
-        if o.mtp > crate::engine::VERIFY_MAX_ROWS - 1 {
-            return Err(Error(format!(
-                "mtp {}: at most {} drafts per cycle",
-                o.mtp,
-                crate::engine::VERIFY_MAX_ROWS - 1
-            )));
+        if o.mtp > crate::run::VERIFY_MAX_ROWS - 1 {
+            return Err(Error(format!("mtp {}: at most {} drafts per cycle", o.mtp, crate::run::VERIFY_MAX_ROWS - 1)));
         }
         e.enable_verify()?;
         let gpu = e.gpu.share();
@@ -581,7 +570,7 @@ impl Mtp {
 /// Positions of a generation's first tree proposal (then the deepest row of the last tree + 1).
 const TREE_DEPTH0: usize = 4;
 
-/// The DFlash2 draft (src/dflash) with the shared base parts: its model holds one context ring per sequence.
+/// The DFlash2 draft (src/draft/dflash2) with the shared base parts: its model holds one context ring per sequence.
 struct Dfl {
     gpu: Gpu,
     model: DraftModel,
@@ -590,30 +579,30 @@ struct Dfl {
     /// vocabulary-A index -> token id, and back (-1: not in vocabulary A)
     vmap: Vec<i32>,
     rev: Vec<i32>,
-    /// drafts verified per cycle (0: chosen per cycle by crate::dflash::DraftLen) and the most a block has
+    /// drafts verified per cycle (0: chosen per cycle by crate::draft::dflash2::DraftLen) and the most a block has
     k: usize,
     max: usize,
-    /// greedy generations: a tree of up to `tree` rows per cycle (0: chains; crate::dflash::tree)
+    /// greedy generations: a tree of up to `tree` rows per cycle (0: chains; crate::draft::dflash2::tree)
     tree: usize,
     /// sampled generations: a tree of up to `tree_s` rows per cycle (0: adaptive chains) with `kids_s` candidate
     /// children per node
     tree_s: usize,
     kids_s: usize,
     /// measured costs of the tree passes, by the number of generations in them (1, 2, ..)
-    tree_cost: Vec<crate::dflash::tree::TreeCost>,
+    tree_cost: Vec<crate::draft::dflash2::tree::TreeCost>,
 }
 
 impl Dfl {
     fn new(e: &mut Engine, o: &DraftOpts) -> Result<Dfl> {
         let t0 = Instant::now();
-        let cfg = crate::dflash::DraftConfig::load(&o.dir)?;
+        let cfg = crate::draft::dflash2::DraftConfig::load(&o.dir)?;
         if cfg.vocab != e.cfg.vocab {
             return Err(Error(format!("DFlash2 draft vocabulary {} != the model's {}", cfg.vocab, e.cfg.vocab)));
         }
         e.set_verify_rows(cfg.block)?;
         e.set_capture(&cfg.capture_layers())?;
         e.enable_verify()?;
-        let max_rows = crate::engine::TREE_MAX_ROWS;
+        let max_rows = crate::run::TREE_MAX_ROWS;
         if o.tree > max_rows {
             eprintln!("DFlash2: trees of {} rows capped at {max_rows}", o.tree);
         }
@@ -627,7 +616,7 @@ impl Dfl {
             n => n.min(max_rows),
         };
         let tree_s = if tree >= 2 && tree_s >= 2 { tree_s } else { 0 };
-        let kids_s = env("MICRINF_TREE_KIDS_S").filter(|&k| k >= 1).unwrap_or(crate::dflash::tree::KIDS);
+        let kids_s = env("MICRINF_TREE_KIDS_S").filter(|&k| k >= 1).unwrap_or(crate::draft::dflash2::tree::KIDS);
         if tree >= 2 {
             e.enable_tree()?;
         }
@@ -653,7 +642,7 @@ impl Dfl {
             tree: if tree >= 2 { tree } else { 0 },
             tree_s,
             kids_s,
-            tree_cost: vec![crate::dflash::tree::TreeCost::from_env(); e.seqs().max(1)],
+            tree_cost: vec![crate::draft::dflash2::tree::TreeCost::from_env(); e.seqs().max(1)],
             gpu,
             model,
         };
@@ -686,7 +675,7 @@ impl Dfl {
 #[derive(Clone)]
 struct MtpSnap {
     offset: usize,
-    kv: Vec<crate::mlock::LockedBytes>,
+    kv: Vec<crate::device::mlock::LockedBytes>,
 }
 
 #[derive(Clone)]
@@ -753,16 +742,16 @@ struct Task {
     st: SpecStats,
     /// the MTP drafter's chain row after this task's last cycle
     last_row: Option<usize>,
-    /// DFlash2 cycles: wall seconds of the cycles, and of the draft's stages in them (crate::dflash::draft::Prof)
-    dfl_prof: (f64, crate::dflash::draft::Prof),
+    /// DFlash2 cycles: wall seconds of the cycles, and of the draft's stages in them (crate::draft::dflash2::draft::Prof)
+    dfl_prof: (f64, crate::draft::dflash2::draft::Prof),
     /// DFlash2: the draft count of the next proposal (adaptive mode)
-    dfl_len: crate::dflash::DraftLen,
+    dfl_len: crate::draft::dflash2::DraftLen,
     /// DFlash2 trees: the acceptance model and the positions of the next proposal
-    tree_acc: crate::dflash::tree::AcceptModel,
+    tree_acc: crate::draft::dflash2::tree::AcceptModel,
     /// DFlash2 trees: the context for prompt-lookup chains (None until the first tree cycle, or off)
-    lookup: Option<crate::dflash::lookup::Lookup>,
+    lookup: Option<crate::draft::dflash2::propose::Lookup>,
     tree_depth: usize,
-    tree_stats: crate::dflash::tree::TreeStats,
+    tree_stats: crate::draft::dflash2::tree::TreeStats,
     /// profile: run calls, units, seconds in `select`, seconds in units
     prof: (usize, usize, f64, f64),
 }

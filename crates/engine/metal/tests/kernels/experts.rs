@@ -26,19 +26,19 @@
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 use crate::common;
 use crate::common::Rng;
-use micrinf_engine_metal::codec::{Codec, Inst3Consts, Inst3Table};
-use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::loader::Plan;
-use micrinf_engine_metal::mtp::weights::expert_store_dir;
-use micrinf_engine_metal::mtp::{MtpStore, TrellisMoe};
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::prefill::int8::{self, PF_GROUPED_INT8, PF_ROWS_INT8};
-use micrinf_engine_metal::prefill::kernels::{
-    build_for as pf_build_for, PF_COL_A, PF_COL_B, PF_GROUPED_NAX2, PF_MOE_TILES,
+use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::draft::mtp::weights::expert_store_dir;
+use micrinf_engine_metal::draft::mtp::{MtpStore, TrellisMoe};
+use micrinf_engine_metal::ops::experts::prefill::int8;
+use micrinf_engine_metal::run::chunk::{max_tiles, TILE_ROWS};
+use micrinf_engine_metal::specs::prefill::{
+    build_for as pf_build_for, PF_COL_A, PF_COL_B, PF_GROUPED_INT8, PF_GROUPED_NAX2, PF_MOE_TILES, PF_ROWS_INT8,
 };
-use micrinf_engine_metal::prefill::{max_tiles, TILE_ROWS};
 use micrinf_engine_metal::specs::{self, i, spec};
-use micrinf_engine_metal::store::{
+use micrinf_engine_metal::weights::codec::{Codec, Inst3Consts, Inst3Table};
+use micrinf_engine_metal::weights::loader::Plan;
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::weights::store::{
     check_store_json, codec_index, codecs_of, load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat,
     EMAP_STRIDE,
 };
@@ -964,7 +964,7 @@ fn write_store(dir: &Path, live: &[i32], layer: i32) {
     std::fs::write(dir.join("store.json"), store_json(&[192, 237, 254, 201, 204], true)).unwrap();
 }
 
-fn load(gpu: &Gpu, dir: &Path) -> micrinf_engine_metal::gpu::Result<MtpStore> {
+fn load(gpu: &Gpu, dir: &Path) -> micrinf_engine_metal::device::gpu::Result<MtpStore> {
     let mut plan = Plan::new();
     let mut s = MtpStore::plan(gpu, dir, &mut plan)?;
     plan.run()?;

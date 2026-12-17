@@ -2107,11 +2107,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "micrinf-engine-common"
+version = "0.3.3"
+
+[[package]]
 name = "micrinf-engine-cuda"
 version = "0.3.3"
 dependencies = [
  "cc",
  "libc",
+ "micrinf-engine-common",
  "serde_json",
 ]
 
@@ -2120,6 +2125,7 @@ name = "micrinf-engine-metal"
 version = "0.3.3"
 dependencies = [
  "libc",
+ "micrinf-engine-common",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

@@ -1,6 +1,6 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Paged KV pool (src/engine_pages.rs): page copies (copy-on-write, prefix copies, compaction) and the logical gather of
+// Paged KV pool (src/context/pages.rs): page copies (copy-on-write, prefix copies, compaction) and the logical gather of
 // the pooled group keys for the prefill's indexer GEMM. Addressing helpers kv_row / kv_grp in common.cuh.
 
 // Copies physical page pairs[i].x to pairs[i].y in region blockIdx.y of the pool. A region is one buffer of `heads`

@@ -1,19 +1,14 @@
-//! Turns the Metal kernel sources into Rust string constants (`$OUT_DIR/kernels.rs`, `$OUT_DIR/own_kernels.rs`).
+//! Turns the Metal kernel sources into Rust string constants (`$OUT_DIR/kernels.rs`, module `kernels`).
 //!
 //! A kernel file holds sections: a line `// ===== kName` starts the body of constant `kName`, which runs (byte for
 //! byte) up to the next marker or the end of the file; text before the first marker (license, description) is not
-//! part of any body. The bodies are MLX-style kernel bodies that `src/mlx_kernel.rs` wraps into full Metal functions.
-//!
-//! All kernel sources are in `kernels/`:
-//! * the files listed in [`MODULES`] (the kernels ported from MLX custom kernels, and `nax`, the MLX steel NAX header)
-//!   become one module each: `kernels::<file>::kName` (e.g. `kernels::trellis::kExpA`, `kernels::nax::kNaxHeader`);
-//! * every other file contributes its sections to `kernels::own::kName` (the engine's own kernels);
-//!   `kernels/engine_header.metal` is the whole-file constant `kernels::own::HEADER`.
-use std::{env, fmt::Write as _, fs, path::Path, path::PathBuf};
+//! part of any body. The bodies are MLX-style kernel bodies that `src/specs/mlx_kernel.rs` wraps into full Metal
+//! functions. Every section of every file in `kernels/` becomes `kernels::kName` (one flat module: where a kernel is
+//! written does not matter for the Rust code; section names must be unique). A file without sections
+//! (`kernels/engine.metal`) is one constant for the whole file, `kernels::kEngineHeader`.
+use std::{collections::BTreeSet, env, fmt::Write as _, fs, path::Path, path::PathBuf};
 
 const MARK: &str = "// ===== ";
-/// Kernel files that become a module of their own (the rest form `kernels::own`).
-const MODULES: [&str; 3] = ["deltanet", "nax", "trellis"];
 
 fn metal_files(dir: &Path) -> Vec<PathBuf> {
     println!("cargo:rerun-if-changed={}", dir.display());
@@ -32,12 +27,12 @@ fn raw(text: &str) -> String {
 }
 
 /// `pub const kName: &str = ...;` for every section of `text`.
-fn sections(text: &str, indent: &str, out: &mut String) {
+fn sections(text: &str, out: &mut String) {
     let mut name: Option<String> = None;
     let mut body = String::new();
     let flush = |name: &Option<String>, body: &mut String, out: &mut String| {
         if let Some(n) = name {
-            writeln!(out, "{indent}pub const {n}: &str = {};", raw(body)).unwrap();
+            writeln!(out, "pub const {n}: &str = {};", raw(body)).unwrap();
         }
         body.clear();
     };
@@ -54,25 +49,25 @@ fn sections(text: &str, indent: &str, out: &mut String) {
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let (mut out, mut own) = (String::new(), String::new());
+    let mut out = String::new();
+    let mut names = BTreeSet::new();
     for path in metal_files(&manifest.join("kernels")) {
         println!("cargo:rerun-if-changed={}", path.display());
-        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
         let text = fs::read_to_string(&path).unwrap();
-        if MODULES.contains(&stem.as_str()) {
-            writeln!(out, "/// Kernel bodies of kernels/{stem}.metal").unwrap();
-            writeln!(out, "#[allow(non_upper_case_globals, dead_code)]\npub mod {stem} {{").unwrap();
-            let before = out.len();
-            sections(&text, "    ", &mut out);
-            assert!(out.len() > before, "no kernel sections in {}", path.display());
-            writeln!(out, "}}").unwrap();
-        } else if stem == "engine_header" {
-            writeln!(own, "pub const HEADER: &str = {};", raw(&text)).unwrap();
+        let mut one = String::new();
+        if text.lines().any(|l| l.starts_with(MARK)) {
+            sections(&text, &mut one);
         } else {
-            sections(&text, "", &mut own);
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let mut chars = stem.chars();
+            let camel = chars.next().unwrap().to_uppercase().chain(chars).collect::<String>();
+            writeln!(one, "pub const k{camel}Header: &str = {};", raw(&text)).unwrap();
         }
+        for line in one.lines().filter(|l| l.starts_with("pub const ")) {
+            let name = line.split([' ', ':']).nth(2).unwrap().to_string();
+            assert!(names.insert(name.clone()), "kernel section {name} is defined twice ({})", path.display());
+        }
+        out.push_str(&one);
     }
-    let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::write(dir.join("kernels.rs"), out).unwrap();
-    fs::write(dir.join("own_kernels.rs"), own).unwrap();
+    fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("kernels.rs"), out).unwrap();
 }

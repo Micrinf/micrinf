@@ -27,8 +27,8 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use micrinf_engine_metal::gpu::Gpu;
-use micrinf_engine_metal::npy::f32_to_f16;
+use micrinf_engine_metal::device::gpu::Gpu;
+use micrinf_engine_metal::weights::npy::f32_to_f16;
 
 static GPU_LOCK: RwLock<()> = RwLock::new(());
 
@@ -132,7 +132,7 @@ pub fn model() -> Option<Model> {
     open()?;
     SETUP.call_once(|| {
         // the mlock registry is process-wide: engines one after the other would leave stale regions
-        micrinf_engine_metal::mlock::configure(micrinf_engine_metal::mlock::Mode::Off);
+        micrinf_engine_metal::device::mlock::configure(micrinf_engine_metal::device::mlock::Mode::Off);
         // merged passes with drafts for up to 4 streams (8 rows; the default budget stops at 2 streams). Read once
         // per process; the tests that merge 2 streams draft with either budget.
         std::env::set_var("MICRINF_MERGED_ROWS", "8");

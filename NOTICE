@@ -17,46 +17,50 @@ Included verbatim:
 
 Ported from MLX kernels, keeping MLX's arithmetic order so that results are bit-identical (each file carries the
 MLX copyright and license notice below):
-  crates/engine/metal/kernels/deltanet.metal       Gated DeltaNet decode step (gated_delta_update semantics,
-                                                     utils.h log1p)
-  crates/engine/metal/kernels/engine_header.metal      unary functors (unary_ops.h), qmv_fast pieces (quantized.h),
-                                                     Hadamard radix (hadamard.h), GEMV tiles (gemv.h GEMVKernel:
-                                                     q4_gemv and its threadgroup reduction), rms_single_row
-  crates/engine/metal/kernels/gemv.metal           fp16 GEMV (gemv.h GEMVKernel), dot product order
-  crates/engine/metal/kernels/attn.metal           Hadamard transform (hadamard.h), RoPE (rope.metal)
-  crates/engine/metal/kernels/norm.metal           RMSNorm (rms_norm.metal), RoPE (rope.metal)
-  crates/engine/metal/kernels/misc.metal           argmax order
-  crates/engine/metal/kernels/prefill_header.metal      NAX quantized matmul loop (quantized_nax.h
-                                                     qmm_t_nax_staged_impl), log1p (utils.h), steel attention NAX ops
-  crates/engine/metal/kernels/prefill_gemm.metal        INT8 GEMM on the NAX tiles (affine_qmm_t_nax)
-  crates/engine/metal/kernels/prefill_attn.metal        prefill attention (steel_attention_nax.h attention_nax_dsplit)
-  crates/engine/metal/kernels/prefill_gdn.metal         chunked gated delta rule (gated_delta_nax_ops.h,
-                                                     gated_delta_fused_nax)
-  crates/engine/metal/kernels/prefill_glue.metal        hadamard_n (hadamard.h), gemm_thin_nax
-                                                     (steel_gemm_thin_nax.h), softmax order
-  crates/engine/metal/kernels/mtp_header.metal          qmv_fast / gemv / unary pieces (copies for the MTP kernels;
-                                                     mq_gemv is q4_gemv's GEMV pattern)
-  crates/engine/metal/kernels/mtp_kernels.metal         MTP head kernels (RMSNorm, qmv_fast, gemv, RoPE, sdpa_vector,
-                                                     affine quantize / dequantize)
-  crates/engine/metal/kernels/verify.metal              multi-row qmv_fast / gemv for the speculative verify pass
-  crates/engine/metal/kernels/longctx_header.metal      Sigmoid functor, simdgroup MMA fragment layout (steel mma.h)
-  crates/engine/metal/kernels/tree.metal                tree variants of the decode kernels: RoPE (rope.metal),
-                                                     Gated DeltaNet step (gated_delta_update semantics,
-                                                     utils.h log1p)
+  crates/engine/metal/kernels/engine.metal                      unary functors (unary_ops.h), qmv_fast pieces (quantized.h),
+                                                                Hadamard radix (hadamard.h), GEMV tiles (gemv.h GEMVKernel:
+                                                                q4_gemv and its threadgroup reduction), rms_single_row
+  crates/engine/metal/kernels/prefill.metal                     NAX quantized matmul loop (quantized_nax.h
+                                                                qmm_t_nax_staged_impl), log1p (utils.h), steel attention NAX
+                                                                ops, hadamard_n (hadamard.h), softmax order,
+                                                                gated_delta_nax_ops.h
+  crates/engine/metal/kernels/experts.metal                     Hadamard transform (hadamard.h), fp16 GEMV dot product order
+                                                                (gemv.h), reduction orders
+  crates/engine/metal/kernels/experts_prefill.metal             hadamard_n (hadamard.h), gemm_thin_nax (steel_gemm_thin_nax.h),
+                                                                softmax order
+  crates/engine/metal/kernels/dense.metal                       fp16 GEMV (gemv.h GEMVKernel), dot product order, multi-row
+                                                                qmv_fast / gemv for the speculative verify pass
+  crates/engine/metal/kernels/dense_prefill.metal               INT8 GEMM on the NAX tiles (affine_qmm_t_nax), gemm_thin_nax
+                                                                (steel_gemm_thin_nax.h)
+  crates/engine/metal/kernels/attention.metal                   RMSNorm (rms_single_row), RoPE (rope.metal), also in the tree
+                                                                variants; Sigmoid functor and simdgroup MMA fragment layout
+                                                                (steel mma.h) in kLcHeader
+  crates/engine/metal/kernels/attention_prefill.metal           prefill attention (steel_attention_nax.h attention_nax_dsplit),
+                                                                RMSNorm, RoPE
+  crates/engine/metal/kernels/deltanet.metal                    Gated DeltaNet step (gated_delta_update semantics, utils.h
+                                                                log1p), chunked gated delta rule (gated_delta_nax_ops.h,
+                                                                gated_delta_fused_nax)
+  crates/engine/metal/kernels/hyper.metal                       RMSNorm (rms_single_row), GEMV (gemv.h GEMVKernel), reduction
+                                                                and softmax orders
+  crates/engine/metal/kernels/head.metal                        argmax order (arg_reduce.metal), reduction orders
+  crates/engine/metal/kernels/draft_mtp.metal                   MTP head kernels (RMSNorm, qmv_fast, gemv, RoPE, sdpa_vector,
+                                                                affine quantize / dequantize)
 
-The trellis expert kernels (kernels/trellis.metal), the trellis dense kernels (kernels/c8.metal), the DFlash2 draft
-kernels (kernels/dflash.metal), the long-context kernels (kernels/longctx_prefill.metal) and the SSD-tiered KV kernels
-(kernels/kvtier.metal) are Micrinf's own code; kGroupedNax2, kC8Nax and kLcPfScoreNax use the NAX tile types of
-nax.metal, and kC8Nax follows the structure of MLX's staged quantized matmul (quantized_nax.h).
+The trellis codec and its segment dots (kernels/trellis.metal), the routed-expert and trellis dense kernels in
+experts.metal and dense.metal, the DFlash2 draft kernels (kernels/draft_dflash2.metal), the long-context kernels (kLcPf*
+in kernels/attention_prefill.metal) and the SSD-tiered KV kernels (kPageMap, kIdxMask in kernels/attention.metal) are
+Micrinf's own code; kGroupedNax2, kC8Nax and kLcPfScoreNax use the NAX tile types of nax.metal, and kC8Nax follows the
+structure of MLX's staged quantized matmul (quantized_nax.h).
 
 The CUDA engine's kernels are ports of the Metal kernels above (same op sequences and fp16 rounding points, CUDA
 reductions), so the MLX-derived portions carry over:
   crates/engine/cuda/kernels/common.cuh        Sigmoid / silu functors (unary_ops.h)
-  crates/engine/cuda/kernels/kernels.cu        affine quantized matrix-vector products (quantized.h
-                                                     qmv_fast), fp16 GEMV, RMSNorm (rms_norm.metal), RoPE
-                                                     (rope.metal), one-query attention (sdpa_vector.h), Gated DeltaNet
-                                                     step (gated_delta_update semantics), affine quantize (quantized.h),
-                                                     argmax order
+  crates/engine/cuda/kernels/dense.cuh         affine quantized matrix-vector products (quantized.h qmv_fast),
+                                                     fp16 GEMV, affine quantize (quantized.h)
+  crates/engine/cuda/kernels/hyper.cuh         RMSNorm (rms_norm.metal)
+  crates/engine/cuda/kernels/attention.cuh     RoPE (rope.metal), one-query attention (sdpa_vector.h)
+  crates/engine/cuda/kernels/deltanet.cuh      Gated DeltaNet step (gated_delta_update semantics)
+  crates/engine/cuda/kernels/head.cuh          argmax order
 The routed-expert kernels of the CUDA engine (crates/engine/cuda/kernels/trellis.cuh) are Micrinf's own code.
 
 MIT License

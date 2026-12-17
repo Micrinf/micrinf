@@ -8,6 +8,9 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
+[dependencies]
+micrinf-engine-common = { path = "../common" }
+
 # Linux only: on other targets (the macOS build of the workspace) the crate is empty
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -18,3 +21,8 @@ cc = "1"
 
 [lints]
 workspace = true
+
+# the engine reads MICRINF_MERGED_DRAFT_ROWS once per process: this check cannot share the process of `model`
+[[test]]
+name = "model_draft_rows"
+path = "tests/model/draft_rows.rs"

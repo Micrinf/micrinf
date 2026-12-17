@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-pub use crate::engine::repeat::Repeat;
-use crate::engine::{Engine, EngineOpts, Snapshot, Step};
+pub use crate::run::repeat::Repeat;
+use crate::run::{Engine, EngineOpts, Snapshot, Step};
 use crate::util::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct Sampling {
     /// subtracted from the logit of the Latin-initial tokens after Korean text (micrinf-engine engine/script.rs; 0 =
     /// off; needs `EngineOpts::token_bytes`)
     pub script_penalty: f32,
-    /// tokens the response may not contain (engine_guard.rs; default: none)
+    /// tokens the response may not contain (ops/head.rs; default: none)
     pub ban: Ban,
     /// repetition guard: DRY penalty and loop stop (micrinf-engine engine/repeat.rs; default: off; needs
     /// `EngineOpts::token_bytes`)
@@ -140,7 +140,7 @@ enum Cmd {
     Pool(Sender<PoolInfo>),
     SwapOut(Sender<Result<bool>>),
     Persist(std::path::PathBuf, Vec<u32>, Sender<Result<Option<u64>>>),
-    LoadPersisted(std::path::PathBuf, Sender<Result<Option<crate::engine::swap::Persisted>>>),
+    LoadPersisted(std::path::PathBuf, Sender<Result<Option<crate::context::swap::Persisted>>>),
 }
 
 enum Ev {
@@ -189,7 +189,7 @@ pub enum RunOut {
     Done(End),
 }
 
-pub use crate::engine::seq::PoolInfo;
+pub use crate::context::seq::PoolInfo;
 
 pub struct CudaBackend {
     tx: Option<Sender<Cmd>>,
@@ -389,7 +389,7 @@ impl CudaBackend {
     }
     /// Loads a conversation saved by [`CudaBackend::persist`] as the live state ([`Engine::load_persisted`]); None:
     /// another engine, model, KV format or layout.
-    pub fn load_persisted(&mut self, path: &std::path::Path) -> Result<Option<crate::engine::swap::Persisted>> {
+    pub fn load_persisted(&mut self, path: &std::path::Path) -> Result<Option<crate::context::swap::Persisted>> {
         let (tx, rx) = channel();
         self.send(Cmd::LoadPersisted(path.to_path_buf(), tx))?;
         rx.recv().map_err(|_| Error("engine thread exited".into()))?
@@ -432,7 +432,7 @@ struct Task {
     end: End,
     t0: Instant,
     t1: Option<Instant>,
-    st: crate::spec::SpecStats,
+    st: crate::draft::mtp::SpecStats,
     /// saved checkpoints (name, host bytes)
     saved: Vec<(String, u64)>,
 }
@@ -560,17 +560,17 @@ fn worker(mut e: Engine, rx: Receiver<Cmd>, cancel: Arc<AtomicBool>) {
                             return Err(Error("KV pool full: the checkpoint does not fit".into()));
                         }
                         let src = match &kv {
-                            KvSource::Live => crate::engine::seq::KvSrc::Live,
-                            KvSource::Slot(s) => crate::engine::seq::KvSrc::Snap(
+                            KvSource::Live => crate::context::seq::KvSrc::Live,
+                            KvSource::Slot(s) => crate::context::seq::KvSrc::Snap(
                                 slots.get(s).ok_or_else(|| Error(format!("no such slot {s}")))?,
                             ),
                             KvSource::Snap => match sq.snaps[slot].as_ref() {
                                 // a light snap's rows are the region's
-                                Some(sn) if sn.is_light() => crate::engine::seq::KvSrc::Live,
-                                Some(sn) => crate::engine::seq::KvSrc::Snap(sn),
+                                Some(sn) if sn.is_light() => crate::context::seq::KvSrc::Live,
+                                Some(sn) => crate::context::seq::KvSrc::Snap(sn),
                                 None => return Err(Error("no snapshot".into())),
                             },
-                            KvSource::Seq(j) => crate::engine::seq::KvSrc::Seq(*j),
+                            KvSource::Seq(j) => crate::context::seq::KvSrc::Seq(*j),
                         };
                         e.restore_state(cp, src)
                     }),
@@ -669,7 +669,7 @@ fn take_snap(e: &mut Engine) -> Result<Snapshot> {
 }
 
 /// Rows a decode unit may append before its commit (verify rows) plus a margin.
-const UNIT_MARGIN: usize = crate::engine::RM + 4;
+const UNIT_MARGIN: usize = crate::run::RM + 4;
 
 /// Starts a generation on the selected sequence (after restoring its snap if `from == Snap`).
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +715,7 @@ fn start_task(
         None => Rng::new(rng.next()),
     };
     // presence / script-switch penalty: a new response, nothing generated yet (the prompt is not penalized). Verify row
-    // m of a speculative cycle sees the drafts d1..dm in both (engine_verify.rs), so MTP sampling stays exact.
+    // m of a speculative cycle sees the drafts d1..dm in both (run/verify.rs), so MTP sampling stays exact.
     e.penalty_reset(s.presence_penalty, s.script_penalty);
     e.ban_set(&s.ban.ids, s.ban.once);
     e.repeat_reset(repeat_of(s.repeat, false));
@@ -744,7 +744,7 @@ fn start_task(
         },
         t0: Instant::now(),
         t1: None,
-        st: crate::spec::SpecStats::default(),
+        st: crate::draft::mtp::SpecStats::default(),
         saved: Vec::new(),
     });
     Ok(())
@@ -960,7 +960,7 @@ fn decode_unit(e: &mut Engine, sq: &mut Seqs, t: &mut Task, ev: &Sender<Ev>) -> 
         let rng = &mut t.rng;
         let mut policy = |e: &Engine, row: usize, st: Step, draft: Option<u32>| row_pick(e, &s, rng, row, st, draft);
         let n_left = t.max_new as usize - t.end.n_gen;
-        let (em, nd, looped) = crate::spec::cycle(e, tok, d, k, n_left, &eos, &mut policy, &mut t.st)?;
+        let (em, nd, looped) = crate::draft::mtp::cycle(e, tok, d, k, n_left, &eos, &mut policy, &mut t.st)?;
         sq.last_mtp = Some(slot);
         for &x in &em {
             t.end.n_gen += 1;
@@ -1010,7 +1010,7 @@ fn decode_unit(e: &mut Engine, sq: &mut Seqs, t: &mut Task, ev: &Sender<Ev>) -> 
 /// generation's sampling and RNG. None accepts `draft`; Some(t) emits t.
 fn row_pick(e: &Engine, s: &Sampling, rng: &mut Rng, row: usize, st: Step, draft: Option<u32>) -> Result<Option<u32>> {
     if s.temperature <= 0.0 {
-        return crate::spec::greedy(e, row, st, draft);
+        return crate::draft::mtp::greedy(e, row, st, draft);
     }
     let (cand, p) = if (1..=64).contains(&s.top_k) {
         let c = e.candidates_row(row)?;
@@ -1023,7 +1023,7 @@ fn row_pick(e: &Engine, s: &Sampling, rng: &mut Rng, row: usize, st: Step, draft
     // a draft outside vocabulary A has probability 0: always rejected
     let di = draft.and_then(|t| e.vocab_index(t));
     let (u1, u2) = (rng.f64(), rng.f64());
-    Ok(match crate::spec::spec_pick(&cand, &p, di, u1, u2) {
+    Ok(match crate::draft::mtp::spec_pick(&cand, &p, di, u1, u2) {
         None if draft.is_some() && di.is_some() => None,
         None => Some(e.vocab_map[cand[0].1] as u32),
         Some(i) => Some(e.vocab_map[i] as u32),
@@ -1037,7 +1037,7 @@ fn row_pick(e: &Engine, s: &Sampling, rng: &mut Rng, row: usize, st: Step, draft
 fn merged_draft_rows() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        std::env::var("MICRINF_MERGED_DRAFT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(crate::engine::BM)
+        std::env::var("MICRINF_MERGED_DRAFT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(crate::run::BM)
     })
 }
 
@@ -1160,7 +1160,7 @@ fn merged_unit_drafts(
     mut out: Vec<Option<RunOut>>,
     ev: &Sender<Ev>,
 ) -> Result<Vec<RunOut>> {
-    use crate::engine::batch::multi::MStream;
+    use crate::run::merged::MStream;
     let eos = [e.cfg.eos as u32, 248046];
     let streams: Vec<MStream> = slots
         .iter()

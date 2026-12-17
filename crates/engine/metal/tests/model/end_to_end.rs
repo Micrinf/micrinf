@@ -14,7 +14,7 @@
 //! `prompt.txt` (comma-separated token ids) in `MICRINF_TEST_DATA` replaces the synthetic prompt.
 
 use crate::common;
-use micrinf_engine_metal::engine::{Engine, EngineOpts};
+use micrinf_engine_metal::run::{Engine, EngineOpts};
 
 const N: usize = 48;
 const MIN_AGREE: f64 = 0.8;
@@ -200,7 +200,7 @@ fn backend_greedy(
 fn backend_greedy_with(
     dir: &str,
     mtp: usize,
-    dflash: Option<micrinf_engine_metal::engine::DraftOpts>,
+    dflash: Option<micrinf_engine_metal::run::DraftOpts>,
     prompts: &[Vec<u32>],
     n: u32,
     merged: bool,
@@ -334,7 +334,7 @@ fn trellis_dflash2_greedy_exact() {
     let (want, _, t) = backend_greedy(&c, 0, &prompts, n, false);
     eprintln!("plain: {:.1} s", t);
     for tree in [0, 16] {
-        let o = micrinf_engine_metal::engine::DraftOpts { dir: d.clone(), drafts: 0, tree };
+        let o = micrinf_engine_metal::run::DraftOpts { dir: d.clone(), drafts: 0, tree };
         let (got, acc, t) = backend_greedy_with(&c, 0, Some(o), &prompts, n, false);
         eprintln!("DFlash2 tree {tree}: (drafts, accepted) {acc:?}, {t:.1} s");
         for (s, (g, w)) in got.iter().zip(&want).enumerate() {

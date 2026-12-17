@@ -28,7 +28,7 @@
 
 typedef half f16;
 
-// Rows of the per-sequence ring of raw indexer keys (src/kv.rs IK_RING; a power of two). The raw keys (128 fp16 per
+// Rows of the per-sequence ring of raw indexer keys (src/context/pages.rs IK_RING; a power of two). The raw keys (128 fp16 per
 // token and attention layer) are only read back to pool a group's 4 keys into its group key when the group completes
 // (idx_group_key, pf_group_key: at most one prefill chunk + 3 rows back), so row = position & (IK_RING - 1): written by
 // attn_prep / pf_attn_prep, read by idx_group_key / pf_group_key (the Metal engine's kAttnPrep, kIdxGroupKey,
@@ -99,7 +99,7 @@ __host__ __device__ constexpr int kv_row_bytes()
     return KQ == 0 ? 2 * HD : HD + 2 * (HD / KQ);
 }
 
-// ------------------------------------------------------------------ paged KV (src/engine_pages.rs)
+// ------------------------------------------------------------------ paged KV (src/context/pages.rs)
 // The KV pool is cut into pages of KV_PAGE = 16 tokens: physical page p = rows [16 p, 16 p + 16) of every K / V /
 // indexer-key buffer and groups [4 p, 4 p + 4) of the pooled group keys. A sequence's page table pt (int32, logical
 // page -> physical page) maps its logical row t to kv_row(pt, t) and its group g to kv_grp(pt, g); pt == nullptr is

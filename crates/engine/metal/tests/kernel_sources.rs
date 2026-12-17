@@ -4,11 +4,11 @@
 //! model. Run:  MICRINF_KERNEL_SOURCES=/tmp/k cargo test --release -p micrinf-engine-metal --test kernel_sources
 use std::collections::BTreeMap;
 
-use micrinf_engine_metal::{
+use micrinf_engine_metal::specs::{
+    self,
     mlx_kernel::{Dtype, TArg},
-    mtp, prefill, specs,
+    mtp as mtp_specs, prefill as K,
 };
-use prefill::kernels as K;
 
 /// Template values: any will do, the text of a kernel does not depend on them except through its name.
 fn targ(kind: specs::TKind) -> TArg {
@@ -30,7 +30,7 @@ fn kernel_sources() -> BTreeMap<String, String> {
         let inst = s.instance(&targs, &[]);
         add("decode", inst.host_name.clone(), specs::source(&[inst]));
     }
-    for s in mtp::specs::SPECS {
+    for s in mtp_specs::SPECS {
         let targs: Vec<_> = s
             .tparams
             .iter()
@@ -38,19 +38,19 @@ fn kernel_sources() -> BTreeMap<String, String> {
                 (
                     n,
                     match k {
-                        mtp::specs::TKind::Int => mtp::specs::i(64),
-                        mtp::specs::TKind::Bool => mtp::specs::b(true),
-                        mtp::specs::TKind::Type => mtp::specs::t(Dtype::F16),
+                        mtp_specs::TKind::Int => mtp_specs::i(64),
+                        mtp_specs::TKind::Bool => mtp_specs::b(true),
+                        mtp_specs::TKind::Type => mtp_specs::t(Dtype::F16),
                     },
                 )
             })
             .collect();
         let inst = s.instance(&targs);
-        add("mtp", inst.host_name.clone(), mtp::specs::source(&[inst]));
+        add("mtp", inst.host_name.clone(), mtp_specs::source(&[inst]));
     }
     let pf: Vec<&'static K::PfSpec> = vec![
-        &*prefill::int8::PF_GROUPED_INT8,
-        &prefill::int8::PF_ROWS_INT8,
+        &*K::PF_GROUPED_INT8,
+        &K::PF_ROWS_INT8,
         &K::PF_C8_DEQ,
         &K::PF_C8_ROT,
         &K::PF_C8_NAX,
@@ -129,7 +129,7 @@ fn kernel_sources_are_written() {
         "{} kernel sources ({} decode, {} mtp, {pf} prefill)",
         all.len(),
         specs::SPECS.len(),
-        mtp::specs::SPECS.len()
+        mtp_specs::SPECS.len()
     );
     if let Some(dir) = std::env::var_os("MICRINF_KERNEL_SOURCES") {
         let dir = std::path::PathBuf::from(dir);

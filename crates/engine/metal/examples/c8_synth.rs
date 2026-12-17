@@ -19,11 +19,11 @@
 //! dropped. An engine on the reference computes the decoded weights up to INT8 rounding (tests/model/end_to_end.rs).
 use std::io::{Read, Seek, Write};
 
+use micrinf_engine_common::format::safetensors::{SafeTensors, TensorInfo};
 use micrinf_engine_metal::{
-    c8::{fwht, Tag},
-    codec::Codec,
-    npy::{f16_to_f32, f32_to_f16},
-    safetensors::SafeTensors,
+    weights::codec::Codec,
+    weights::npy::{f16_to_f32, f32_to_f16},
+    weights::trellis::{fwht, Tag},
 };
 
 /// Greedy code of one 128-value segment `v` (target codebook values) with codec `c` (k = 4 or 8 bits per step) ->
@@ -216,7 +216,7 @@ fn quant8(w: &[f32]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 /// `--requant`: see the module doc.
 fn requant(src: &str, out: &str) {
-    use micrinf_engine_metal::c8::{embed_row, C8Table};
+    use micrinf_engine_metal::weights::trellis::{embed_row, C8Table};
     use std::os::unix::fs::FileExt;
     let st = SafeTensors::open(std::path::Path::new(src)).unwrap();
     let table = C8Table::parse(&st).unwrap().expect("no trellis tensors");
@@ -277,8 +277,7 @@ fn requant(src: &str, out: &str) {
 
 /// Writes `out`: the tensors of `st` (file `src`) except `drop`, then `outs`; `meta`: the fmt2_c8 table.
 fn write_file(st: &SafeTensors, src: &str, out: &str, drop: &[String], outs: &[Out], meta: Option<&str>) {
-    let kept: Vec<(&String, &micrinf_engine_metal::safetensors::TensorInfo)> =
-        st.tensors.iter().filter(|(n, _)| !drop.contains(n)).collect();
+    let kept: Vec<(&String, &TensorInfo)> = st.tensors.iter().filter(|(n, _)| !drop.contains(n)).collect();
     let mut hdr = Vec::new();
     if let Some(m) = meta {
         hdr.push(format!(r#""__metadata__":{{"fmt2_c8":"{}"}}"#, m.replace('"', "\\\"")));
@@ -395,8 +394,7 @@ fn main() {
     // header: kept tensors (copied), then the new ones
     let dropped =
         |n: &str| converted.iter().any(|b| [".weight", ".scales", ".biases"].iter().any(|s| n == format!("{b}{s}")));
-    let kept: Vec<(&String, &micrinf_engine_metal::safetensors::TensorInfo)> =
-        st.tensors.iter().filter(|(n, _)| !dropped(n)).collect();
+    let kept: Vec<(&String, &TensorInfo)> = st.tensors.iter().filter(|(n, _)| !dropped(n)).collect();
     let mut hdr = vec![format!(r#""__metadata__":{{"fmt2_c8":"{}"}}"#, meta.replace('"', "\\\""))];
     let mut off = 0u64;
     for (n, t) in &kept {
