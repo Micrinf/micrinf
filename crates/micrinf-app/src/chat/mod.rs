@@ -1,0 +1,524 @@
+//! The chat with the server: the running turn (`Active`, Stop), one streamed model call (POST /v1/chat/completions
+//! with `"stream": true`, deltas forwarded to the page as small events), the messages sent (what is kept, when the
+//! context fills up, how a too long conversation is cut), and a turn or a Compact built on that call.
+//! Stopping asks the server to end the job (`x-micrinf-job`, POST /engine/v1/cancel) and reads the stream to its end, so
+//! the partial answer kept is all the text the server generated: the next turn continues from the server's live state
+//! instead of prefilling the answer again (closing the connection loses the tokens in flight, which live holds).
+//! Closing is the fallback (no job number, no answer, or no end within `STOP_GRACE`).
+pub(crate) mod history;
+#[cfg(test)]
+mod tests;
+
+use std::io::BufRead;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::server::daemon::Server;
+use crate::server::http;
+use crate::settings::Settings;
+
+/// The running turn (at most one; the page queues the rest).
+#[derive(Default)]
+pub struct Active {
+    pub socket: Option<TcpStream>,
+    pub id: u64,
+    pub stopped: Arc<AtomicBool>,
+    /// the stream's server job (`x-micrinf-job`), which Stop asks the server to end
+    pub job: Option<ServerJob>,
+}
+
+impl Active {
+    /// The server's number of the running reply (`x-micrinf-job`), once its stream is open.
+    pub fn job_id(&self) -> Option<u64> {
+        self.job.as_ref().map(|j| j.job)
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerJob {
+    server: Server,
+    job: u64,
+    /// the stream is still being read
+    open: Arc<AtomicBool>,
+}
+
+/// The app's chat goes first when the server answers several requests at once (micrinf-server
+/// `engine::PRIORITY_HEADER`: interactive | main | side).
+pub const PRIORITY: (&str, &str) = ("x-micrinf-priority", "interactive");
+
+/// How long Stop waits for the server to end the stream before it closes the connection.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Stop the running turn, if any: the server ends the job and the stream ends on its own (see the module doc).
+pub fn stop(active: &Mutex<Active>) {
+    let a = active.lock().unwrap();
+    a.stopped.store(true, Ordering::SeqCst);
+    let Some(s) = &a.socket else { return };
+    let (Some(j), Ok(sock)) = (a.job.clone(), s.try_clone()) else {
+        http::abort(s);
+        return;
+    };
+    std::thread::spawn(move || {
+        let body = json!({"job": j.job});
+        let key = j.server.api_key.as_deref();
+        let asked = http::json(&j.server.url, "POST", "/engine/v1/cancel", key, Some(&body), Duration::from_secs(2));
+        if matches!(asked, Ok((200, _))) {
+            let t0 = Instant::now();
+            while j.open.load(Ordering::SeqCst) && t0.elapsed() < STOP_GRACE {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if j.open.load(Ordering::SeqCst) {
+            http::abort(&sock);
+        }
+    });
+}
+
+/// Register a new turn and return its stop flag.
+pub fn begin(active: &Mutex<Active>, id: u64) -> Arc<AtomicBool> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    *active.lock().unwrap() = Active { socket: None, id, stopped: stopped.clone(), job: None };
+    stopped
+}
+
+pub fn reasoning_effort(effort: &str) -> &'static str {
+    match effort {
+        "off" => "none",
+        "low" => "low",
+        "medium" | "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "none",
+    }
+}
+
+/// What one model call produced.
+#[derive(Debug, Default)]
+pub struct Streamed {
+    pub content: String,
+    pub reasoning: String,
+    /// OpenAI tool calls `{id, type, function: {name, arguments}}`
+    pub tool_calls: Vec<Value>,
+    pub finish: Value,
+    pub usage: Value,
+    pub cancelled: bool,
+    /// (HTTP status if refused, message)
+    pub error: Option<(Option<u16>, String)>,
+}
+
+/// Run one streamed request on this thread. `emit` gets `{ev: start|think|text, id, ...}`.
+pub fn stream(
+    server: &Server,
+    id: u64,
+    body: &Value,
+    active: &Mutex<Active>,
+    stopped: &AtomicBool,
+    emit: &dyn Fn(Value),
+) -> Streamed {
+    let mut out = Streamed::default();
+    if stopped.load(Ordering::SeqCst) {
+        out.cancelled = true;
+        return out;
+    }
+    let opened = http::request(
+        &server.url,
+        "POST",
+        "/v1/chat/completions",
+        server.api_key.as_deref(),
+        &[PRIORITY],
+        Some(body),
+        Duration::from_secs(5),
+        None,
+    );
+    let (resp, sock) = match opened {
+        Ok(x) => x,
+        Err(e) => {
+            out.error = Some((None, format!("cannot reach the server at {}: {e}", server.url)));
+            return out;
+        }
+    };
+    let open = Arc::new(AtomicBool::new(true));
+    {
+        let mut a = active.lock().unwrap();
+        if stopped.load(Ordering::SeqCst) {
+            http::abort(&sock); // Stop was pressed while connecting
+        }
+        if a.id == id {
+            a.socket = Some(sock);
+            a.job = resp.header("x-micrinf-job").and_then(|j| j.parse().ok()).map(|job| ServerJob {
+                server: server.clone(),
+                job,
+                open: open.clone(),
+            });
+        }
+    }
+    let clear = || {
+        open.store(false, Ordering::SeqCst);
+        let mut a = active.lock().unwrap();
+        if a.id == id {
+            a.socket = None;
+            a.job = None;
+        }
+    };
+    if resp.status != 200 {
+        let status = resp.status;
+        let text = resp.read_all().unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or(text);
+        clear();
+        out.error = Some((Some(status), msg));
+        return out;
+    }
+    emit(json!({"ev": "start", "id": id}));
+    let mut body = resp.body;
+    let mut line = String::new();
+    let mut ended = false;
+    loop {
+        line.clear();
+        match body.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if !stopped.load(Ordering::SeqCst) {
+                    out.error = Some((None, format!("the stream broke: {e}")));
+                }
+                break;
+            }
+        }
+        let Some(data) = line.trim_end().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            ended = true;
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(e) = v.get("error") {
+            out.error = Some((None, e.get("message").and_then(|m| m.as_str()).unwrap_or("server error").to_string()));
+            break;
+        }
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            out.usage = u.clone();
+        }
+        let Some(c) = v.pointer("/choices/0") else { continue };
+        if let Some(d) = c.get("delta") {
+            if let Some(t) = d.get("reasoning_content").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                out.reasoning.push_str(t);
+                emit(json!({"ev": "think", "id": id, "t": t}));
+            }
+            if let Some(t) = d.get("content").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                out.content.push_str(t);
+                emit(json!({"ev": "text", "id": id, "t": t}));
+            }
+            for call in d.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
+                merge_tool_call(&mut out.tool_calls, call);
+            }
+        }
+        if let Some(f) = c.get("finish_reason").filter(|f| !f.is_null()) {
+            out.finish = f.clone();
+        }
+    }
+    clear();
+    out.cancelled = out.error.is_none() && (stopped.load(Ordering::SeqCst) || !ended);
+    out
+}
+
+/// Tool-call deltas: the server sends each call whole, but OpenAI streams may split `arguments` by `index`.
+fn merge_tool_call(calls: &mut Vec<Value>, d: &Value) {
+    let index = d.get("index").and_then(|i| i.as_u64()).unwrap_or(calls.len() as u64) as usize;
+    while calls.len() <= index {
+        calls.push(json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
+    }
+    let c = &mut calls[index];
+    if let Some(id) = d.get("id").and_then(|i| i.as_str()) {
+        c["id"] = json!(id);
+    }
+    if let Some(n) = d.pointer("/function/name").and_then(|n| n.as_str()) {
+        let name = format!("{}{n}", c["function"]["name"].as_str().unwrap_or(""));
+        c["function"]["name"] = json!(name);
+    }
+    if let Some(a) = d.pointer("/function/arguments").and_then(|a| a.as_str()) {
+        let args = format!("{}{a}", c["function"]["arguments"].as_str().unwrap_or(""));
+        c["function"]["arguments"] = json!(args);
+    }
+}
+
+/// The messages as the server takes them: `role`, `content` and a non-empty `reasoning_content`; what the page
+/// keeps for display (stats line, finish reason, the summary flag of a continued chat) is not sent.
+pub fn api_messages(history: &[Value]) -> Vec<Value> {
+    history
+        .iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("system" | "user" | "assistant")) && m["content"].is_string())
+        .map(|m| {
+            let mut o = Map::new();
+            o.insert("role".into(), m["role"].clone());
+            o.insert("content".into(), m["content"].clone());
+            if let Some(r) = m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
+                o.insert("reasoning_content".into(), json!(r));
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// The summary request of Compact: the same as the terminal chat's `/compact` (micrinf `chat::session`), which the
+/// fake engine recognizes by its first words.
+pub const COMPACT_PROMPT: &str = "Summarize the conversation so far, so that it can continue in a new session that \
+has only your summary as context. Include the user's goals and requests, the key facts, decisions, code, file \
+names and results, open questions, and what was being worked on most recently. Be complete but concise. Reply \
+with the summary only.";
+
+/// Starts the continued chat (sent to the model as a user message), as in the terminal chat.
+pub const SUMMARY_INTRO: &str = "This conversation continues an earlier one, which was summarized to save context. \
+Summary of the earlier conversation:\n\n";
+
+/// Reply tokens kept free for the summary.
+pub fn summary_budget(max_context: usize) -> usize {
+    (max_context / 4).clamp(256, 4096)
+}
+
+/// Share of the context in use from which the page shows a one-line notice under the input ("80% used").
+pub const NOTICE_AT: f64 = 0.8;
+/// Share of the context a message may take the conversation to before it is compacted first (auto-compact).
+pub const COMPACT_AT: f64 = 0.9;
+
+/// The page's notice: `used` (the server's prompt + reply tokens of the last turn) is at least [`NOTICE_AT`] of
+/// `max`.
+pub fn context_notice(used: usize, max: usize) -> bool {
+    max > 0 && used as f64 >= max as f64 * NOTICE_AT
+}
+
+/// Auto-compact: would sending `history` (ending with the new user message) take the conversation over
+/// [`COMPACT_AT`] of the context? `used` is the server's token count after the last turn; the new message is
+/// estimated with the conversation's tokens per character (else one per character, about Korean's). Only a
+/// conversation with a reply to summarize qualifies, so a continued chat (the summary alone) is never compacted
+/// again: a message too long even then is refused by the server.
+pub fn compact_due(history: &[Value], used: usize, max: usize) -> bool {
+    let Some((new, before)) = history.split_last() else { return false };
+    if max == 0 || !before.iter().any(|m| m["role"] == "assistant") {
+        return false;
+    }
+    let chars_before: usize = before.iter().map(chars).sum();
+    let ratio = if used > 0 && chars_before > 0 { used as f64 / chars_before as f64 } else { 1.0 };
+    let incoming = chars(new) as f64 * ratio + 16.0;
+    used as f64 + incoming > max as f64 * COMPACT_AT
+}
+
+/// How a conversation was shortened to fit the summary request.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct Fit {
+    pub dropped_reasoning: bool,
+    /// messages cut in the middle
+    pub truncated: usize,
+    /// oldest messages left out
+    pub omitted: usize,
+}
+
+fn chars(m: &Value) -> usize {
+    let n = |k: &str| m[k].as_str().map(|s| s.chars().count()).unwrap_or(0);
+    n("content") + n("reasoning_content")
+}
+
+/// No message is cut to fewer characters than this; below it, the oldest messages are left out instead.
+const MIN_KEEP: usize = 400;
+/// the length of the omission marker
+const MARK: usize = 40;
+
+/// Cut `m`'s content to `keep` characters in the middle (its start and end stay) and drop its reasoning.
+fn cut_middle(m: &mut Value, keep: usize) -> bool {
+    m.as_object_mut().map(|o| o.remove("reasoning_content"));
+    let text: Vec<char> = m["content"].as_str().unwrap_or("").chars().collect();
+    if text.len() <= keep {
+        return false;
+    }
+    let head = keep * 2 / 3;
+    let tail = keep - head;
+    let cut = text.len() - head - tail;
+    let s: String = text[..head].iter().collect::<String>()
+        + &format!("\n[… {cut} characters left out …]\n")
+        + &text[text.len() - tail..].iter().collect::<String>();
+    m["content"] = json!(s);
+    true
+}
+
+/// Shorten `msgs` (API messages) to about `max_chars` characters for the summary request. When cutting the last
+/// message alone is enough (typically the reply the full context cut off), only that one is cut, so everything
+/// before it is still the prefix the server holds and is not read in again. Otherwise, in this order: drop the
+/// reasoning, cut the longest messages in the middle (each keeps its start and end), leave out the oldest messages.
+pub fn fit_messages(msgs: &[Value], max_chars: usize) -> (Vec<Value>, Fit) {
+    let mut fit = Fit::default();
+    let total = |v: &[Value]| v.iter().map(chars).sum::<usize>();
+    if total(msgs) <= max_chars {
+        return (msgs.to_vec(), fit);
+    }
+    let mut out: Vec<Value> = msgs.to_vec();
+    if let Some((last, before)) = out.split_last_mut() {
+        let room = max_chars.saturating_sub(total(before) + MARK);
+        if room >= 5 * MIN_KEEP {
+            fit.dropped_reasoning = last.get("reasoning_content").is_some();
+            fit.truncated = cut_middle(last, room) as usize;
+            return (out, fit);
+        }
+    }
+    for m in out.iter_mut().filter(|m| m.get("reasoning_content").is_some()) {
+        m.as_object_mut().map(|o| o.remove("reasoning_content"));
+        fit.dropped_reasoning = true;
+    }
+    if total(&out) <= max_chars {
+        return (out, fit);
+    }
+    let cost = |len: usize, cap: usize| if len > cap { cap + MARK } else { len };
+    let need = |v: &[Value], cap: usize| v.iter().map(|m| cost(chars(m), cap)).sum::<usize>();
+    // leave out the oldest messages until the rest fits with every message cut to MIN_KEEP
+    while out.len() > 1 && need(&out, MIN_KEEP) + 2 * MARK > max_chars {
+        out.remove(0);
+        fit.omitted += 1;
+    }
+    let budget = max_chars.saturating_sub(if fit.omitted > 0 { MARK * 2 } else { 0 });
+    // the largest cap that fits (binary search)
+    let (mut lo, mut hi) = (MIN_KEEP, out.iter().map(chars).max().unwrap_or(0).max(MIN_KEEP));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if need(&out, mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for m in out.iter_mut() {
+        fit.truncated += cut_middle(m, lo) as usize;
+    }
+    if fit.omitted > 0 {
+        let note = format!("[The first {} messages of the conversation are left out here.]", fit.omitted);
+        out.insert(0, json!({"role": "user", "content": note}));
+    }
+    (out, fit)
+}
+
+/// `N` of the server's "... your messages resulted in N tokens." refusal.
+fn refused_tokens(msg: &str) -> Option<usize> {
+    let rest = &msg[msg.find("resulted in ")? + "resulted in ".len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Compact: the model summarizes the conversation. Events like a turn (`start` / `think` / `text`), then
+/// `compacted` with `{summary, content (SUMMARY_INTRO + summary), finish, usage, cancelled, fit}` or `{error}`.
+pub struct Compact {
+    pub server: Server,
+    pub id: u64,
+    pub history: Vec<Value>,
+    /// prompt + reply tokens of the last turn (0 = unknown)
+    pub tokens: usize,
+    pub max_context: usize,
+}
+
+pub fn compact(c: Compact, active: &Mutex<Active>, emit: &dyn Fn(Value)) {
+    let id = c.id;
+    let stopped = begin(active, id);
+    let msgs = api_messages(&c.history);
+    let budget = summary_budget(c.max_context);
+    // prompt tokens the request may have: the reply budget and the request's own words stay free
+    let limit = c.max_context.saturating_sub(budget + 160);
+    let all_chars: usize = msgs.iter().map(chars).sum::<usize>().max(1);
+    // tokens per character, from the last turn (else a cautious guess: Korean is about one token per character)
+    let mut ratio = if c.tokens > 0 { c.tokens as f64 / all_chars as f64 } else { 1.0 };
+    let overhead = |n: usize| 8 * n + 120;
+    let mut fitted = (msgs.clone(), Fit::default());
+    if (all_chars as f64 * ratio) as usize + overhead(msgs.len()) > limit {
+        let max_chars = ((limit.saturating_sub(overhead(msgs.len()))) as f64 * 0.95 / ratio) as usize;
+        fitted = fit_messages(&msgs, max_chars);
+    }
+    for attempt in 0..4 {
+        let (sent, fit) = &fitted;
+        let mut messages = sent.clone();
+        messages.push(json!({"role": "user", "content": COMPACT_PROMPT}));
+        let body = json!({
+            "model": "micrinf",
+            "messages": messages,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "reasoning_effort": "none",
+            "max_tokens": budget,
+        });
+        let r = stream(&c.server, id, &body, active, &stopped, emit);
+        if let Some((Some(400), msg)) = &r.error {
+            if let Some(n) = refused_tokens(msg).filter(|_| attempt < 3) {
+                // measure the ratio on what was sent and cut further
+                let sent_chars: usize = sent.iter().map(chars).sum::<usize>().max(1);
+                ratio = (n.saturating_sub(overhead(sent.len())).max(1) as f64 / sent_chars as f64).max(ratio * 1.05);
+                let max_chars = (limit.saturating_sub(overhead(sent.len())) as f64 * 0.9 / ratio) as usize;
+                emit(json!({"ev": "compact_note", "id": id, "tokens": n}));
+                fitted = fit_messages(&msgs, max_chars);
+                continue;
+            }
+        }
+        let summary = r.content.trim().to_string();
+        let mut ev = json!({"ev": "compacted", "id": id, "finish": r.finish, "usage": r.usage,
+                            "cancelled": r.cancelled, "fit": fit});
+        if let Some((_, msg)) = r.error {
+            ev["error"] = json!(msg);
+        } else if !r.cancelled && summary.is_empty() {
+            ev["error"] = json!("the model returned an empty summary");
+        } else {
+            ev["content"] = json!(format!("{SUMMARY_INTRO}{summary}"));
+            ev["summary"] = json!(summary);
+        }
+        return emit(ev);
+    }
+}
+
+/// One chat turn.
+pub struct Turn {
+    pub server: Server,
+    pub id: u64,
+    /// the conversation so far, ending with the new user message
+    pub history: Vec<Value>,
+    pub effort: String,
+    pub settings: Settings,
+}
+
+/// Runs one chat turn: a single streamed reply. Events to the page (all with the turn `id`): `start` / `think` /
+/// `text` (from [`stream`]), then `done` (`{finish, usage, cancelled, messages}`) or `error` (`{msg, messages,
+/// refused}`). `messages` holds the assistant message this turn added; the page appends it to its history.
+pub fn turn(t: Turn, active: &Mutex<Active>, emit: &dyn Fn(Value)) {
+    let id = t.id;
+    let stopped = begin(active, id);
+    let mut body = Map::new();
+    body.insert("model".into(), json!("micrinf"));
+    body.insert("messages".into(), Value::Array(api_messages(&t.history)));
+    body.insert("stream".into(), json!(true));
+    body.insert("stream_options".into(), json!({"include_usage": true}));
+    body.insert("reasoning_effort".into(), json!(reasoning_effort(&t.effort)));
+    body.extend(crate::settings::request_fields(&t.settings));
+    let r = stream(&t.server, id, &Value::Object(body), active, &stopped, emit);
+    let mut content = r.content.clone();
+    // no tools are offered, but show a tool call the model writes anyway as text
+    for c in &r.tool_calls {
+        let f = &c["function"];
+        let text = format!(
+            "\n\n```tool_call\n{} {}\n```\n",
+            f["name"].as_str().unwrap_or("?"),
+            f["arguments"].as_str().unwrap_or("")
+        );
+        emit(json!({"ev": "text", "id": id, "t": text}));
+        content.push_str(&text);
+    }
+    let had_output = !content.is_empty() || !r.reasoning.is_empty();
+    let added: Vec<Value> = if had_output || r.error.is_none() {
+        vec![json!({"role": "assistant", "content": content, "reasoning_content": r.reasoning})]
+    } else {
+        vec![]
+    };
+    match r.error {
+        Some((status, msg)) => emit(
+            json!({"ev": "error", "id": id, "status": status, "msg": msg, "messages": added, "refused": !had_output}),
+        ),
+        None => emit(json!({"ev": "done", "id": id, "finish": r.finish, "usage": r.usage, "cancelled": r.cancelled,
+                            "messages": added})),
+    }
+}

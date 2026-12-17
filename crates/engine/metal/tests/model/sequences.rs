@@ -16,7 +16,7 @@
 //! merged passes) and sampled (MTP cycles); the source's conversation continues correctly afterwards.
 use crate::{greedy, prompt};
 use micrinf_engine_metal::backend::{From, GenEvent, KvSource, MetalBackend, Quota, RunOut, Sampling};
-use micrinf_engine_metal::engine::{Engine, EngineOpts};
+use micrinf_engine_metal::run::{Engine, EngineOpts};
 
 /// Runs a started generation on `seq` to its end in units of `quota`.
 fn finish(b: &mut MetalBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>) -> RunOut {

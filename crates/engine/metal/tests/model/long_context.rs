@@ -11,9 +11,9 @@
 //! middle of an indexer group, restored after the ring has wrapped over that group's rows (the live KV reused, as the
 //! server's prefix cache does), continues exactly like a fresh run of the same prefix.
 use crate::prompt;
-use micrinf_engine_metal::engine::longseq::LongOpts;
-use micrinf_engine_metal::engine::{Engine, EngineOpts};
-use micrinf_engine_metal::kv::IK_RING;
+use micrinf_engine_metal::context::longseq::LongOpts;
+use micrinf_engine_metal::context::IK_RING;
+use micrinf_engine_metal::run::{Engine, EngineOpts};
 
 fn bits(e: &Engine) -> Vec<u32> {
     e.logits().iter().map(|x| x.to_bits()).collect()

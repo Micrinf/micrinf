@@ -1,28 +1,9 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Trellis expert kernels. Expert weights are stored as bitshift-trellis codes decoded on the fly. How a part (gate_up or
-// down) of a record is coded - its codec: stream bits per segment, words per segment, codebook - comes from the format
-// table in src/store.rs (codecs: src/codec.rs), whose generated header (store::metal_header: TRELLIS_SWITCH, the
-// per-expert map entry TrellisExpert, the bank addressing, then kCodec below) precedes these kernels.
-// Each kernel locates an expert through the per-expert map `emap` of its projection's bank (gate_up: gv, gs; down: dv,
-// ds; shared by all formats) and runs its decode for the expert's part codec through TRELLIS_SWITCH. kGroupedNax2
-// multiplies with the MLX NAX tiles of nax.metal (MIT, Apple).
+// Trellis codec shared by the expert and dense kernels: the codec type and its decode helpers, the segment dots
+// (decode and matrix-unit forms), the rotation helpers of the dense tensors. kHeader: the mul1 / trellis_state helpers
+// (state to fp16 value).
 //
-//   kHeader       mul1 / trellis_state helpers (state -> fp16 value)
-//   kCodec        the codec type and its decode helpers (part of store::metal_header)
-//   kLib          trellis_win, seg_dot: decode + dot product of one 128-value segment
-//   kExpA, kExpB  fused routed experts of one decode token (gate/up + swiglu, then down)
-//   kVExpA, kVExpB  the same for a 2-row verify pass, one weight decode per distinct expert
-//   kVExpAN, kVExpBN  merged passes of up to 4 rows, one weight decode per distinct expert
-//   kVExpAG, kVHad, kVExpBG  verify passes of up to 16 rows grouped by expert (one decode per chunk of rows)
-//   kXGroup, kXGather, kXColA / B  grouped verify passes: picks grouped into expert tiles, column tiles
-//                 (few rows: kVExpAG's decode); experts of more rows on kXCanA / B
-//   kGroupedNax2  prefill: grouped trellis GEMM on the neural accelerators (Y^T = W X^T per expert tile)
-//   kPfColA / B   prefill: the experts with few rows of a chunk as column tiles (one decode per 8 rows, ALU)
-//   kRouterTopK   decode router: softmax over the expert logits, top-k, renormalised
-//
-// Kernel sections: each `// ===== kName` line starts the body of constant kName (the text up to the next marker,
-// byte for byte; see build.rs). Nothing between two markers may be edited without changing that kernel.
 // ===== kHeader
 
 inline float mul1(uint s) {
@@ -495,562 +476,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
   else if (nm <= 4) seg_fastg<C, S, 4>(W, xs, off, acc);
   else seg_fastg<C, S, 8>(W, xs, off, acc);
 }
-// ===== kExpA
-
-  constexpr uint I = 512;
-  uint k = threadgroup_position_in_grid.y;
-  int e = idx[k];
-  const uint XO = (k / XDIV) * 2048;   // input row of this pair (decode: XDIV = K -> row 0)
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
-  for (uint q = 0; q < RP; ++q) {
-    uint rp = rp0 + q;
-    float vg = 0.0f, vu = 0.0f;
-    if (tr) {
-      uint s = lane % 16, which = lane / 16;
-      uint row = which * I + rp;
-      float acc;
-      TRELLIS_SWITCH(te.f, acc = seg_dot_d<TC, 64>(trellis_row<NW, 16>(gv, te, 1024, row) + s, (const device uint4*)(xh + XO) + s * 16) * gs[size_t(te.slot) * 1024 + row];)
-      for (uint o = 8; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, o);
-      vg = simd_shuffle(acc, 0);
-      vu = simd_shuffle(acc, 16);
-    }
-    if (lane == 0) {
-      half g = half(vg), u = half(vu);
-      half sgm = half(1.0f / (1.0f + exp(-float(g))));
-      half sl = half(float(g) * float(sgm));
-      h[k * I + rp] = tr ? half(float(sl) * float(u)) : half(0.0h);
-    }
-  }
-// ===== kExpB
-
-  constexpr uint I = 512, H = 2048;
-  constexpr uint SEG = 65;
-  uint k = threadgroup_position_in_grid.y;
-  int e = idx[k];
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  if (!tr) {
-    for (uint pass = 0; pass < RB * 8; ++pass) {
-      uint r = (threadgroup_position_in_grid.x * RB * 8 + pass) * 8 + sg;
-      if (lane == 0) y[k * H + r] = half(0.0h);
-    }
-    return;
-  }
-  threadgroup half2 hs[4 * SEG];
-  if (sg == 0) had512_sg(h + k * I, sdn, hs, lane);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint pass = 0; pass < RB; ++pass) {
-    uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
-    uint r = g / 4, s = g % 4;
-    float acc;
-    TRELLIS_SWITCH(te.f, acc = seg_dot<TC, 16>(trellis_row<NW, 4>(dv, te, H, r) + s, hs + s * SEG);)
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 1);
-    float scl = ds[size_t(te.slot) * H + r];
-    if (s == 0) y[k * H + r] = half(acc * scl);
-  }
-// ===== kVExpA
-  // Verify pass of 2 rows, routed experts gate/up + swiglu for the 16 (row, expert) pairs p = row * 8 + k: the
-  // threadgroups of the first pair of each distinct expert decode its weights once for both rows when both rows picked
-  // it (seg_dot2; the other row's pair threadgroups exit), else for the one row. Per row bit-identical with kExpA
-  // (trellis experts; other experts give h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
-  // Grid ((512 / (8 RP)) * 256, 16, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512;
-  const uint p = threadgroup_position_in_grid.y;
-  const int e = idx[p];
-  // pair of the same expert in row 1 (only looked for from row 0; row 1's pair exits when row 0 has the expert)
-  int p1 = -1;
-  if (p < 8) {
-    for (uint k = 0; k < 8; ++k) if (idx[8 + k] == e) p1 = int(8 + k);
-  } else {
-    for (uint k = 0; k < 8; ++k) if (idx[k] == e) return;
-  }
-  const bool two = p1 >= 0;
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
-  const device uint4* xv0 = (const device uint4*)(xh + (p / 8) * 2048);
-  const device uint4* xv1 = (const device uint4*)(xh + 2048);
-  for (uint q = 0; q < RP; ++q) {
-    uint rp = rp0 + q;
-    float2 vg = 0.0f, vu = 0.0f;
-    if (tr) {
-      uint s = lane % 16, which = lane / 16;
-      uint row = which * I + rp;
-      float2 acc;
-      float scl;
-      TRELLIS_SWITCH(te.f,
-        auto W = trellis_row<NW, 16>(gv, te, 1024, row) + s;
-        if (two) acc = seg_dot2_d<TC, 64>(W, xv0 + s * 16, xv1 + s * 16);
-        else acc = float2(seg_dot_d<TC, 64>(W, xv0 + s * 16), 0.0f);
-      )
-      scl = gs[size_t(te.slot) * 1024 + row];
-      float a0 = acc.x * scl, a1 = acc.y * scl;
-      for (uint o = 8; o > 0; o >>= 1) {
-        a0 += simd_shuffle_xor(a0, o);
-        a1 += simd_shuffle_xor(a1, o);
-      }
-      vg = float2(simd_shuffle(a0, 0), simd_shuffle(a1, 0));
-      vu = float2(simd_shuffle(a0, 16), simd_shuffle(a1, 16));
-    }
-    if (lane == 0) {
-      for (uint m = 0; m < (two ? 2u : 1u); ++m) {
-        half g = half(vg[m]), u = half(vu[m]);
-        half sgm = half(1.0f / (1.0f + exp(-float(g))));
-        half sl = half(float(g) * float(sgm));
-        h[(m == 0 ? p : uint(p1)) * I + rp] = tr ? half(float(sl) * float(u)) : half(0.0h);
-      }
-    }
-  }
-// ===== kVExpB
-  // Verify pass of 2 rows, routed experts down for the 16 pairs, one weight decode per distinct expert for both rows
-  // when both picked it (see kVExpA). Per row bit-identical with kExpB (trellis experts; others give y = 0).
-  // Grid ((2048 * 4 / (256 * RB)) * 256, 16, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512, H = 2048;
-  constexpr uint SEG = 65;
-  const uint p = threadgroup_position_in_grid.y;
-  const int e = idx[p];
-  int p1 = -1;
-  if (p < 8) {
-    for (uint k = 0; k < 8; ++k) if (idx[8 + k] == e) p1 = int(8 + k);
-  } else {
-    for (uint k = 0; k < 8; ++k) if (idx[k] == e) return;
-  }
-  const bool two = p1 >= 0;
-  const uint nm = two ? 2 : 1;
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  if (!tr) {
-    for (uint pass = 0; pass < RB * 8; ++pass) {
-      uint r = (threadgroup_position_in_grid.x * RB * 8 + pass) * 8 + sg;
-      if (lane == 0) for (uint m = 0; m < nm; ++m) y[(m == 0 ? p : uint(p1)) * H + r] = half(0.0h);
-    }
-    return;
-  }
-  threadgroup half2 hs[2 * 4 * SEG];
-  if (sg < nm) had512_sg(h + (sg == 0 ? p : uint(p1)) * I, sdn, hs + sg * 4 * SEG, lane);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint pass = 0; pass < RB; ++pass) {
-    uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
-    uint r = g / 4, s = g % 4;
-    float2 acc;
-    TRELLIS_SWITCH(te.f,
-      auto W = trellis_row<NW, 4>(dv, te, H, r) + s;
-      acc = two ? seg_dot2<TC, 16>(W, hs + s * SEG, 4 * SEG) : float2(seg_dot<TC, 16>(W, hs + s * SEG), 0.0f);
-    )
-    float scl = ds[size_t(te.slot) * H + r];
-    float a0 = acc.x, a1 = acc.y;
-    a0 += simd_shuffle_xor(a0, 2);
-    a0 += simd_shuffle_xor(a0, 1);
-    a1 += simd_shuffle_xor(a1, 2);
-    a1 += simd_shuffle_xor(a1, 1);
-    if (s == 0) {
-      y[p * H + r] = half(a0 * scl);
-      if (two) y[uint(p1) * H + r] = half(a1 * scl);
-    }
-  }
-// ===== kVExpAG
-  // Verify pass of R rows (R <= 16), routed experts gate/up + swiglu for the 8 R (row, expert) pairs p = row * 8 + k,
-  // grouped by expert: the pairs that picked an expert (in pair order) are taken 8 at a time by the threadgroups of
-  // each chunk's first pair, which decode the weights once for the chunk's rows (vexp_a_rows, rows read from device
-  // memory; the other pairs' threadgroups exit). Per row bit-identical with kExpA (trellis experts; other experts give
-  // h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
-  // Grid ((512 / (8 RP)) * 256, 8 R, 1), threadgroup (256, 1, 1).
-  const uint p = threadgroup_position_in_grid.y;
-  uint pm[8] = {p, p, p, p, p, p, p, p};
-  const uint nm = vexp_chunk(idx, 8 * uint(R), p, thread_index_in_simdgroup, pm);
-  if (nm == 0) return;
-  const uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + simdgroup_index_in_threadgroup * RP;
-  vexp_a_rows<RP>(pm, nm, trellis_expert(emap, idx[p]), xh, gv, gs, h, rp0, thread_index_in_simdgroup);
-// ===== kVHad
-  // Verify pass: the routed experts' down-projection input of pair p = 8 y + simdgroup (signs + Hadamard by had512_sg,
-  // exactly kExpB's staging) as fp16 to device memory, hs[p * 512 ...]. Grid (256, pairs / 8, 1), threadgroup
-  // (256, 1, 1).
-  constexpr uint I = 512, SEG = 65;
-  const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-  const uint p = threadgroup_position_in_grid.y * 8 + sg;
-  threadgroup half2 hv[8][4 * SEG];
-  had512_sg(h + p * I, sdn, hv[sg], lane);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  device half2* o = (device half2*)(hs + p * I);
-  for (uint i = lane; i < I / 2; i += 32) o[i] = hv[sg][(i / 64) * SEG + i % 64];
-// ===== kVExpBG
-  // Verify pass of R rows (R <= 16), routed experts down for the 8 R pairs from kVHad's inputs hs, grouped by expert
-  // as kVExpAG (one decode per chunk of at most 8 rows that picked the expert, rows read from device memory).
-  // Per row bit-identical with kExpB (trellis experts; others give y = 0).
-  // Grid ((2048 * 4 / (256 * RB)) * 256, 8 R, 1), threadgroup (256, 1, 1).
-  const uint p = threadgroup_position_in_grid.y;
-  uint pm[8] = {p, p, p, p, p, p, p, p};
-  const uint nm = vexp_chunk(idx, 8 * uint(R), p, thread_index_in_simdgroup, pm);
-  if (nm == 0) return;
-  vexp_b_rows<RB>(pm, nm, trellis_expert(emap, idx[p]), hs, dv, ds, y, threadgroup_position_in_grid.x * RB * 256,
-                  thread_position_in_threadgroup.x, thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
-// ===== kXGroup
-  // Expert tiles of a grouped verify pass of R rows (one threadgroup; thread e = expert e): the 8 R (row, expert)
-  // picks p = row * 8 + k grouped by expert into gp (expert by expert, each expert's picks in pair order); an expert
-  // with n >= SMIN picks gets staged tiles st[i] = (expert, rows, first pick, 0) of at most CAP rows (kXCanA /
-  // kXCanB: one decode of the expert per tile), one with 1 <= n < SMIN column tiles ct[i] of at most 8 rows
-  // (kXColA / kXColB: per row bit-identical with kExpA / kExpB; SMIN past R: an exact pass);
-  // cnt = (staged tiles, column tiles). Grid (256, 1, 1), threadgroup (256, 1, 1).
-  const uint e = thread_position_in_threadgroup.x;
-  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  constexpr uint NP = 8 * uint(R);
-  threadgroup uint4 tot[8];
-  uint n = 0;
-  for (uint q = 0; q < NP; ++q) n += uint(idx[q] == int(e));
-  const bool st = n >= uint(SMIN);
-  const uint nst = st ? (n + uint(CAP) - 1) / uint(CAP) : 0u;   // staged tiles of at most CAP rows
-  const uint nct = st ? 0u : (n + 7) / 8;                       // column tiles of at most 8 rows
-  const uint4 own = uint4(n, nst, nct, 0u);
-  uint4 pre = simd_prefix_exclusive_sum(own);
-  if (lane == 31) tot[sg] = pre + own;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint4 all = 0;
-  for (uint g = 0; g < 8; ++g) {
-    if (g < sg) pre += tot[g];
-    all += tot[g];
-  }
-  for (uint i = 0; i < nst; ++i)
-    ((device uint4*)stiles)[pre.y + i] = uint4(e, min(uint(CAP), n - uint(CAP) * i), pre.x + uint(CAP) * i, 0);
-  for (uint i = 0; i < nct; ++i) ((device uint4*)ctiles)[pre.z + i] = uint4(e, min(8u, n - 8 * i), pre.x + 8 * i, 0);
-  if (e == 0) {
-    cnt[0] = all.y;
-    cnt[1] = all.z;
-  }
-  uint k = pre.x;
-  for (uint q = 0; q < NP && k < pre.x + n; ++q)
-    if (idx[q] == int(e)) gp[k++] = q;
-// ===== kXColA
-  // Column tiles of a grouped verify pass (kXGroup: experts with fewer than SMIN rows): gate/up + swiglu of tile
-  // t = threadgroup y as kVExpAG (vexp_a_rows: per row bit-identical with kExpA). Grid ((512 / (8 RP)) * 256, 8 R, 1),
-  // threadgroup (256, 1, 1); tiles past cnt[1] exit.
-  const uint t = threadgroup_position_in_grid.y;
-  if (t >= cnt[1]) return;
-  const uint4 tile = ((const device uint4*)ctiles)[t];
-  uint pm[8];
-  for (uint m = 0; m < 8; ++m) pm[m] = gp[tile.z + min(m, tile.y - 1)];
-  const uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + simdgroup_index_in_threadgroup * RP;
-  vexp_a_rows<RP>(pm, tile.y, trellis_expert(emap, int(tile.x)), xh, gv, gs, h, rp0, thread_index_in_simdgroup);
-// ===== kXColB
-  // Column tiles of a grouped verify pass: the down projection of tile t = threadgroup y as kVExpBG (vexp_b_rows).
-  // Grid ((2048 * 4 / (256 * RB)) * 256, 8 R, 1), threadgroup (256, 1, 1); tiles past cnt[1] exit.
-  const uint t = threadgroup_position_in_grid.y;
-  if (t >= cnt[1]) return;
-  const uint4 tile = ((const device uint4*)ctiles)[t];
-  uint pm[8];
-  for (uint m = 0; m < 8; ++m) pm[m] = gp[tile.z + min(m, tile.y - 1)];
-  vexp_b_rows<RB>(pm, tile.y, trellis_expert(emap, int(tile.x)), hs, dv, ds, y, threadgroup_position_in_grid.x * RB * 256,
-                  thread_position_in_threadgroup.x, thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
-// ===== kPfColA
-  // Column tiles of a prefill chunk: the kPfMoeTiles tiles of the experts with fewer than MINR rows in the chunk (one tile
-  // each; kGroupedNax2 skips them; a row's sum does not depend on its position in the tile), gate_up
-  // of tile t = threadgroup y, one weight decode per 8 rows (seg_dotgn; FAST: seg_fastgn), lanes as kExpA (16 segments of the gate row,
-  // 16 of the up row), y[row 2I + n] = fp16(sum * scale) as kGroupedNax2 writes it; input row of tile row r = xi[r].
-  // Grid ((512 / 8) * 256, NT, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512;
-  const uint t = threadgroup_position_in_grid.y;
-  const int nr = tiles[t * 4 + 2];
-  if (nr <= 0 || tiles[t * 4 + 3] >= MINR) return;
-  const int row0 = tiles[t * 4 + 1];
-  const TrellisExpert te = trellis_expert(emap, tiles[t * 4]);
-  const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  const uint s = lane % 16, which = lane / 16;
-  const uint row_w = which * I + threadgroup_position_in_grid.x * 8 + sg;
-  const float scl = bs[size_t(te.slot) * 2 * I + row_w];
-  const device uint4* xd = (const device uint4*)x;
-  for (int c0 = 0; c0 < nr; c0 += 8) {
-    const uint nm = uint(min(8, nr - c0));
-    uint off[8];
-    for (uint m = 0; m < 8; ++m) off[m] = uint(xi[row0 + c0 + int(min(m, nm - 1))]) * 256 + s * 16;
-    float acc[8];
-    TRELLIS_SWITCH(te.f, {
-      auto W = trellis_row<NW, 16>(bv, te, 2 * I, row_w) + s;
-      if (FAST) seg_fastgn<TC, 64>(W, xd, off, acc, nm);
-      else seg_dotgn<TC, 64>(W, xd, off, acc, nm);
-    })
-    for (uint m = 0; m < nm; ++m) {
-      float a = acc[m];
-      for (uint o = 8; o > 0; o >>= 1) a += simd_shuffle_xor(a, o);
-      if (s == 0) y[size_t(row0 + c0 + int(m)) * 2 * I + row_w] = half(a * scl);
-    }
-  }
-// ===== kPfColB
-  // Column tiles of a prefill chunk (see kPfColA): the down projection of tile t, thread = segment of an output row
-  // (kExpB's 4 segments a row), input row r of the tile = x[r] (kPfMoeAct's rows), y[row H + n] = fp16(sum * scale).
-  // Grid ((2048 * 4 / 256) * 256, NT, 1), threadgroup (256, 1, 1).
-  constexpr uint H = 2048;
-  const uint t = threadgroup_position_in_grid.y;
-  const int nr = tiles[t * 4 + 2];
-  if (nr <= 0 || tiles[t * 4 + 3] >= MINR) return;
-  const int row0 = tiles[t * 4 + 1];
-  const TrellisExpert te = trellis_expert(emap, tiles[t * 4]);
-  const uint g = threadgroup_position_in_grid.x * 256 + thread_position_in_threadgroup.x;
-  const uint r = g / 4, s = g % 4;
-  const float scl = bs[size_t(te.slot) * H + r];
-  const device uint4* xd = (const device uint4*)x;
-  for (int c0 = 0; c0 < nr; c0 += 8) {
-    const uint nm = uint(min(8, nr - c0));
-    uint off[8];
-    for (uint m = 0; m < 8; ++m) off[m] = uint(row0 + c0 + int(min(m, nm - 1))) * 64 + s * 16;
-    float acc[8];
-    TRELLIS_SWITCH(te.f, {
-      auto W = trellis_row<NW, 4>(bv, te, H, r) + s;
-      if (FAST) seg_fastgn<TC, 16>(W, xd, off, acc, nm);
-      else seg_dotgn<TC, 16>(W, xd, off, acc, nm);
-    })
-    for (uint m = 0; m < nm; ++m) {
-      float a = acc[m];
-      a += simd_shuffle_xor(a, 2);
-      a += simd_shuffle_xor(a, 1);
-      if (s == 0) y[size_t(row0 + c0 + int(m)) * H + r] = half(a * scl);
-    }
-  }
-// ===== kGroupedNax2
-
-  constexpr uint S = C / 128, G = S / 4, NBLK = C / 64, NSUB = 64 / XK, NFS = XK / 16, NSTEP = NBLK * NSUB;
-  static_assert(S % 4 == 0 && XK % 16 == 0 && 64 % XK == 0, "K block");
-  constexpr uint NTH = 32 * NSW * NSTK, WR = BN / NSW, FW = WR / 16, TR = BM / NSTK, FT = TR / 16;
-  static_assert(FW * 16 * NSW == BN && FT * 16 * NSTK == BM && FT % 2 == 0, "tile shape");
-  constexpr uint LD = XK + 8, XPT = BM * XK / (4 * NTH), LDO = BN + 8;
-  static_assert(XPT * 4 * NTH == BM * XK, "X tile");
-  threadgroup half xs[BM * LDO > 2 * BM * LD ? BM * LDO : 2 * BM * LD];
-  const uint tile = threadgroup_position_in_grid.y, n0 = threadgroup_position_in_grid.x * BN;
-  const TrellisExpert te = trellis_expert(emap, tiles[tile * 4]);   // tile: expert, first row, rows (kPfMoeTiles)
-  const int row0 = tiles[tile * 4 + 1], nr = tiles[tile * 4 + 2];
-  const uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
-  const short2 cc = BaseNAXFrag::get_coord();          // lane: fragment row fm (and fm + 8), columns fn .. fn + 3
-  const uint fn = cc.x, fm = cc.y;
-  const uint sw = sg % NSW, stk = sg / NSW;
-  const uint wrow0 = n0 + sw * WR, tb = stk * TR;      // this simdgroup: W rows wrow0 .. + WR, tokens tb .. + TR
-  const int ntf = (nr - int(tb) + 15) / 16;            // token fragments in use
-  NAXTile<float, FW, FT> Ct;
-  Ct.clear();
-  // X tile of step `step` (XK permuted columns of every row) -> registers -> threadgroup buffer
-  half4 xr[XPT];
-  // the X rows this thread loads (fixed over the K steps): tile rows row0 + r, or with XIND rows xi[row0 + r] (the
-  // tile's token rows gathered on the fly)
-  const device half* xrp[XPT];
-  STEEL_PRAGMA_UNROLL
-  for (uint j = 0; j < XPT; ++j) {
-    int r = int((tid + NTH * j) / (XK / 4));
-    xrp[j] = r < nr ? x + size_t(XIND ? xi[row0 + r] : row0 + r) * C : x;
-  }
-  auto gload = [&](uint step) {
-    STEEL_PRAGMA_UNROLL
-    for (uint j = 0; j < XPT; ++j) {
-      uint i = tid + NTH * j, r = i / (XK / 4), q = i % (XK / 4);
-      uint blk = step / NSUB, p = (step % NSUB) * XK + q * 4, kq = blk / G, g = blk % G;
-      uint col = (4 * g + (p / 4) % 4) * 128 + kq * 16 + 4 * (p / 16);
-      xr[j] = int(r) < nr ? *((const device half4*)(xrp[j] + col)) : half4(0.0h);
-    }
-  };
-  auto sstore = [&](uint buf) {
-    STEEL_PRAGMA_UNROLL
-    for (uint j = 0; j < XPT; ++j) {
-      uint i = tid + NTH * j, r = i / (XK / 4), q = i % (XK / 4);
-      *((threadgroup half4*)(xs + (buf * BM + r) * LD + q * 4)) = xr[j];
-    }
-  };
-  // the K loop of one part codec TC_ (store::metal_header): a block = 16 states of a segment (TC_::BB bits)
-  #define NAX2_KLOOP(TC_)                                                                                 \
-  {                                                                                                       \
-    constexpr uint NW = TC_::NW, NWB = TC_::NWB;      /* words per stream per block: 3, 4, 3, 2 at k 4, 6, 3, 2 */ \
-    const device uint* V = trellis_values(bv, te, R, S);                                                  \
-    uint off[FW][2];                                                                                      \
-    uint wd[FW][2][NWB], wn[FW][2][NWB];              /* this block's / next block's words */             \
-    STEEL_PRAGMA_UNROLL                                                                                   \
-    for (uint fw = 0; fw < FW; ++fw)                                                                      \
-      STEEL_PRAGMA_UNROLL                                                                                 \
-      for (uint i = 0; i < 2; ++i) {                                                                      \
-        uint row = wrow0 + fw * 16 + fm + 8 * i;                                                          \
-        off[fw][i] = ((row >> 2) * NW * 4 + (row & 3)) * S + fn / 4;   /* rows4: [r/4][w][r%4][s] */       \
-        STEEL_PRAGMA_UNROLL                                                                               \
-        for (uint j = 0; j < NWB; ++j) wn[fw][i][j] = V[off[fw][i] + j * 4 * S];                          \
-      }                                                                                                   \
-    gload(0);                                                                                             \
-    sstore(0);                                                                                            \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                                                      \
-    for (uint blk = 0; blk < NBLK; ++blk) {                                                               \
-      const uint nb = blk + 1, ng = nb % G, nk = nb / G;                                                  \
-      /* the block's states start at bit BB (blk / G): mid-word (sh) unless BB % 32 == 0, shifted down */ \
-      const uint sh = (TC_::BB * (blk / G)) & 31;                                                         \
-      STEEL_PRAGMA_UNROLL                                                                                 \
-      for (uint fw = 0; fw < FW; ++fw)                                                                    \
-        STEEL_PRAGMA_UNROLL                                                                               \
-        for (uint i = 0; i < 2; ++i)                                                                      \
-          STEEL_PRAGMA_UNROLL                                                                             \
-          for (uint j = 0; j < NWB; ++j) {                                                                \
-            wd[fw][i][j] = sh ? (wn[fw][i][j] >> sh) | (j + 1 < NWB ? wn[fw][i][j + 1] << (32 - sh) : 0u) : wn[fw][i][j]; \
-            uint w = trellis_wrap<TC_>(TC_::BB * nk / 32 + j);                                            \
-            wn[fw][i][j] = nb < NBLK ? V[off[fw][i] + 4 * ng + w * 4 * S] : 0u;                           \
-          }                                                                                               \
-      STEEL_PRAGMA_UNROLL                                                                                 \
-      for (uint sub = 0; sub < NSUB; ++sub) {                                                             \
-        const uint step = blk * NSUB + sub;                                                               \
-        if (step + 1 < NSTEP) gload(step + 1);                                                            \
-        const threadgroup half* xb = xs + (step & 1) * BM * LD;                                           \
-        STEEL_PRAGMA_UNROLL                                                                               \
-        for (uint f = 0; f < NFS; ++f) {                                                                  \
-          const uint F = sub * NFS + f;               /* quad index within the block */                   \
-          NAXTile<half, FW, 1> At;                                                                        \
-          STEEL_PRAGMA_UNROLL                                                                             \
-          for (uint fw = 0; fw < FW; ++fw)                                                                \
-            STEEL_PRAGMA_UNROLL                                                                           \
-            for (uint i = 0; i < 2; ++i) {                                                                \
-              half4 o;                                                                                    \
-              const uint bq = trellis_off<TC_>(4 * F), wq = bq >> 5;                                      \
-              if ((bq & 31) + trellis_off<TC_>(4 * F + 3) - bq + 16 <= 64)  /* compile-time after unrolling */ \
-                o = trellis_quad<TC_>(wd[fw][i][wq], wd[fw][i][wq + 1], bq & 31, 4 * F);                  \
-              else                                                                                        \
-                o = trellis_quad_w<TC_>(wd[fw][i], bq, 4 * F);                                            \
-              STEEL_PRAGMA_UNROLL                                                                         \
-              for (uint j = 0; j < 4; ++j) At.frag_at(fw, 0)[i * 4 + j] = o[j];                           \
-            }                                                                                             \
-          STEEL_PRAGMA_UNROLL                                                                             \
-          for (uint nn = 0; nn < FT; nn += 2) {                                                           \
-            if (int(nn) < ntf) {                                                                          \
-              NAXTile<half, 2, 1> Bt;                 /* [32 tokens][16 k] (right operand, transposed) */ \
-              STEEL_PRAGMA_UNROLL                                                                         \
-              for (uint h = 0; h < 2; ++h)                                                                \
-                STEEL_PRAGMA_UNROLL                                                                       \
-                for (uint i = 0; i < 2; ++i) {                                                            \
-                  half4 v = *((const threadgroup half4*)(xb + (tb + (nn + h) * 16 + fm + 8 * i) * LD + 16 * f + fn)); \
-                  STEEL_PRAGMA_UNROLL                                                                     \
-                  for (uint j = 0; j < 4; ++j) Bt.frag_at(h, 0)[i * 4 + j] = v[j];                        \
-                }                                                                                         \
-              STEEL_PRAGMA_UNROLL                                                                         \
-              for (uint fw = 0; fw < FW; ++fw)                                                            \
-                BaseNAXFrag::mma(Ct.frag_at(fw, nn), Ct.frag_at(fw, nn + 1), At.frag_at(fw, 0),           \
-                                 metal::bool_constant<false>{}, Bt.frag_at(0, 0), Bt.frag_at(1, 0),        \
-                                 metal::bool_constant<true>{});                                           \
-            }                                                                                             \
-          }                                                                                               \
-        }                                                                                                 \
-        if (step + 1 < NSTEP) sstore((step + 1) & 1);                                                     \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                                                  \
-      }                                                                                                   \
-    }                                                                                                     \
-  }
-  TRELLIS_SWITCH(FMT, NAX2_KLOOP(TC))
-  // epilogue: C^T * row scale -> threadgroup [token][BN] (reusing the X buffers) -> 16-byte row chunks of Y
-  const device float* SB = bs + size_t(te.slot) * R;
-  threadgroup half* ot = xs;
-  STEEL_PRAGMA_UNROLL
-  for (uint fw = 0; fw < FW; ++fw)
-    STEEL_PRAGMA_UNROLL
-    for (uint i = 0; i < 2; ++i) {
-      uint rl = sw * WR + fw * 16 + fm + 8 * i;
-      float scl = SB[n0 + rl];
-      STEEL_PRAGMA_UNROLL
-      for (uint nn = 0; nn < FT; ++nn) {
-        auto fr = Ct.frag_at(fw, nn);
-        STEEL_PRAGMA_UNROLL
-        for (uint j = 0; j < 4; ++j) ot[(tb + nn * 16 + fn + j) * LDO + rl] = half(fr[i * 4 + j] * scl);
-      }
-    }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < BM * BN / 8; e += NTH) {
-    uint t = e / (BN / 8), c8 = e % (BN / 8);
-    if (int(t) < nr) {
-      const threadgroup half* src = ot + t * LDO + c8 * 8;
-      device half* dst = y + size_t(row0 + t) * R + n0 + c8 * 8;
-      *((device half4*)dst) = *((const threadgroup half4*)src);
-      *((device half4*)(dst + 4)) = *((const threadgroup half4*)(src + 4));
-    }
-  }
-// ===== kRouterTopK
-
-  uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  constexpr uint NSG = E / 32;
-  threadgroup float red[NSG];
-  threadgroup float bcast;
-  threadgroup int redi_[NSG];
-  float l = float(logits[tid]);
-  // max
-  float m = simd_max(l);
-  if (lane == 0) red[sg] = m;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) { float mm = red[0]; for (uint i = 1; i < NSG; ++i) mm = max(mm, red[i]); bcast = mm; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float p = exp(l - bcast);
-  float s = simd_sum(p);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0) red[sg] = s;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) { float ss = 0.0f; for (uint i = 0; i < NSG; ++i) ss += red[i]; bcast = ss; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  p = p / bcast;                                   // softmax probability (float32)
-  // top-K (the K largest in order, ties to the lower index): for NSG K <= 64 candidates in two levels without
-  // threadgroup barriers per round (each simdgroup's top K by shuffles, then simdgroup 0 picks the top K of the NSG K
-  // candidates; the same entries in the same order as K rounds of a threadgroup argmax), else K threadgroup rounds
-  constexpr bool FAST = NSG * K <= 64;
-  constexpr uint NC = FAST ? NSG * K : 1;
-  threadgroup float cv[NC];
-  threadgroup int ci[NC];
-  threadgroup float topv[K];
-  threadgroup int topi[K];
-  float cur = p;
-  if (FAST) {
-    for (uint k = 0; k < K; ++k) {
-      float v = cur; int i = int(tid);
-      for (uint o = 16; o > 0; o >>= 1) {
-        float v2 = simd_shuffle_xor(v, o); int i2 = simd_shuffle_xor(i, o);
-        if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
-      }
-      if (lane == 0) { cv[sg * K + k] = v; ci[sg * K + k] = i; }
-      if (int(tid) == i) cur = -1.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-      constexpr uint CPL = (NC + 31) / 32;
-      float cvl[CPL];
-      int cil[CPL];
-      for (uint c = 0; c < CPL; ++c) {
-        uint j = c * 32 + lane;
-        cvl[c] = j < NC ? cv[j] : -2.0f;
-        cil[c] = j < NC ? ci[j] : 0x7fffffff;
-      }
-      for (uint k = 0; k < K; ++k) {
-        float v = cvl[0]; int i = cil[0];
-        for (uint c = 1; c < CPL; ++c) if (cvl[c] > v || (cvl[c] == v && cil[c] < i)) { v = cvl[c]; i = cil[c]; }
-        for (uint o = 16; o > 0; o >>= 1) {
-          float v2 = simd_shuffle_xor(v, o); int i2 = simd_shuffle_xor(i, o);
-          if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
-        }
-        if (lane == 0) { topv[k] = v; topi[k] = i; }
-        for (uint c = 0; c < CPL; ++c) if (cil[c] == i) cvl[c] = -1.0f;
-      }
-    }
-  } else {
-    for (uint k = 0; k < K; ++k) {
-      float v = cur; int i = int(tid);
-      for (uint o = 16; o > 0; o >>= 1) {
-        float v2 = simd_shuffle_xor(v, o); int i2 = simd_shuffle_xor(i, o);
-        if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
-      }
-      if (lane == 0) { red[sg] = v; redi_[sg] = i; }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid == 0) {
-        float bv = red[0]; int bi = redi_[0];
-        for (uint j = 1; j < NSG; ++j) if (red[j] > bv || (red[j] == bv && redi_[j] < bi)) { bv = red[j]; bi = redi_[j]; }
-        topv[k] = bv; topi[k] = bi;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (int(tid) == topi[k]) cur = -1.0f;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    float sum = 0.0f;
-    for (uint k = 0; k < K; ++k) sum += topv[k];
-    for (uint k = 0; k < K; ++k) { idx[k] = topi[k]; w[k] = static_cast<OutT>(topv[k] / sum); }
-  }
 // ===== kCanLib
 // A1 canonical order on the neural accelerators (kXCanA / kXCanB; needs the MPP header): the twin of seg_canon.
 // The words of quarter j (values 32 j .. 32 j + 31) of a segment (word stride S), shifted so that the state of value
@@ -1157,5 +582,257 @@ inline void xcan_row_sums(P wa, P wb, uint j, uint sg, const device half* x0, co
       _Pragma("clang loop unroll(full)")
       for (uint i = 0; i < 8; ++i) v[k * 8 + i] += d[i];
     }
+  }
+}
+// ===== kC8Header
+
+// FWHT of K values spread over NT threads (thread t holds elements t V .. t V + V - 1 in v[], V = K / NT; NT a
+// multiple of 32, 32 V <= K): spans < V in registers, V .. 16 V across the lanes, 32 V .. K / 2 across the
+// simdgroups through `tmp` (min(K, 2048) floats; every thread computes the NT / 32-point transform of its columns, the
+// same butterflies in the same order). Every thread of the threadgroup must call it.
+template <uint K, uint NT>
+inline void c8_fwht(thread float* v, threadgroup float* tmp, uint tid) {
+  constexpr uint V = K / NT, NSG = NT / 32;
+  static_assert(V * NT == K && NSG * 32 == NT && V >= 1, "FWHT shape");
+  const uint lane = tid % 32, sg = tid / 32;
+  _Pragma("clang loop unroll(full)")
+  for (uint len = 1; len < V; len <<= 1)
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < V; ++j)
+      if ((j & len) == 0) {
+        float a = v[j], b = v[j + len];
+        v[j] = a + b;
+        v[j + len] = a - b;
+      }
+  _Pragma("clang loop unroll(full)")
+  for (uint m = 1; m < 32; m <<= 1) {
+    const bool up = (lane & m) != 0;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < V; ++j) {
+      float o = simd_shuffle_xor(v[j], ushort(m));
+      v[j] = up ? o - v[j] : v[j] + o;
+    }
+  }
+  if (NSG > 1) {
+    constexpr uint CH = K < 2048 ? K : 2048, ROUNDS = K / CH, VR = V / ROUNDS;
+    static_assert(VR * ROUNDS == V, "FWHT rounds");
+    for (uint r = 0; r < ROUNDS; ++r) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < VR; ++jj) tmp[(sg * 32 + lane) * VR + jj] = v[r * VR + jj];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      _Pragma("clang loop unroll(full)")
+      for (uint jj = 0; jj < VR; ++jj) {
+        float a[NSG];
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < NSG; ++s) a[s] = tmp[(s * 32 + lane) * VR + jj];
+        _Pragma("clang loop unroll(full)")
+        for (uint len = 1; len < NSG; len <<= 1)
+          _Pragma("clang loop unroll(full)")
+          for (uint s = 0; s < NSG; ++s)
+            if ((s & len) == 0) {
+              float x = a[s], y = a[s + len];
+              a[s] = x + y;
+              a[s + len] = x - y;
+            }
+        v[r * VR + jj] = a[sg];
+      }
+    }
+  }
+}
+
+// x' = H (signs * x) of K inputs xf(i) (fp16) into xs as fp16 pairs at [(p / 64) * 65 + p % 64] (seg_dot's segment
+// layout, 65 half2 per segment); a threadgroup of NT threads; ends with a barrier.
+template <uint K, uint NT, typename XF>
+inline void c8_rotate(XF xf, const device char* sgn, threadgroup half2* xs, threadgroup float* tmp, uint tid) {
+  constexpr uint V = K / NT;
+  float v[V];
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < V; ++j) {
+    uint i = tid * V + j;
+    v[j] = float(half(xf(i))) * float(sgn[i]);
+  }
+  c8_fwht<K, NT>(v, tmp, tid);
+  threadgroup half* xh = (threadgroup half*)xs;
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < V; ++j) {
+    uint i = tid * V + j, p = i / 2;
+    xh[2 * ((p / 64) * 65 + p % 64) + (i & 1)] = half(v[j]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// input functors (fp16 values, as the INT8 kernels' inputs)
+struct c8_x_plain {
+  const device half* x;
+  half operator()(uint i) const { return x[i]; }
+};
+template <uint K> struct c8_x_swiglu {
+  const device half* gu;
+  half operator()(uint i) const { return q4_silu(gu[i]) * gu[K + i]; }
+};
+template <uint NS> struct c8_x_hyper_act {
+  const device half* dn;
+  half operator()(uint i) const {
+    half t = dn[i] / half(NS);
+    return t * q4_sigmoid(t);
+  }
+};
+// word 0 of segment 0 of row `row` of a rows4 tensor (NW words per segment, S segments per row)
+template <uint NW, uint S> inline const device uint* c8_row4(const device uint* W, uint row) {
+  return W + (size_t(row >> 2) * NW * 4 + (row & 3)) * S;
+}
+
+// kC8Deq's values of one row (word 0 of segment 0 at R, S segments of the row, V values per thread): state of value i of
+// the thread's run -> codebook value * scale.
+template <typename C, uint S, uint V>
+inline void c8_deq_vals(const device uint* R, float scl, uint tid, thread float* v) {
+  constexpr uint NW = C::NW;
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0; j < V; ++j) {
+    const uint i = tid * V + j, g = i / 128, p = trellis_off<C>(i % 128), wi = p >> 5;
+    const uint w0 = R[g + (wi % NW) * 4 * S], w1 = R[g + ((wi + 1) % NW) * 4 * S];
+    const uint st = uint(((ulong(w1) << 32) | ulong(w0)) >> (p & 31)) & 0xFFFFu;
+    v[j] = float(trellis_pair<C>(st, st).x) * scl;
+  }
+}
+// ===== kC8Dot
+// One 128-value segment of codec C (word stride WS) against NR input vectors x' (fp16), walked as seg_dot (groups of
+// whole words, compile-time window offsets) with one decode for all vectors. FA 0: per block of 8 values an fp16 fma
+// chain from 0, then added into f32 (seg_dot's arithmetic, as the routed experts); FA 1: every product added into f32
+// by fma in value order; FA 2: the A1 canonical order (seg_canon of kLib: the arithmetic of the neural accelerators'
+// matmul2d in the quarter mapping, so kC8Can forms the same sums); FA 3: f32 in two chains (even / odd values); FA 4:
+// f32 per block of 8 values, then added into f32 (3 and 4: accumulation experiments). x' of vector m: pair p (values
+// 2 p, 2 p + 1) at X::pair(m, p). c8_segn: any NR, the segment dots into r[NR]; c8_seg: NR <= 4 as a float4 (the
+// same arithmetic per vector whatever NR is).
+// seg_canon's input blocks (values 8 b .. 8 b + 7 of vector m) from a pair accessor
+template <typename X> struct c8_blk {
+  X x;
+  uint4 blk(uint m, uint b) const {
+    return uint4(as_type<uint>(x.pair(m, 4 * b)), as_type<uint>(x.pair(m, 4 * b + 1)),
+                 as_type<uint>(x.pair(m, 4 * b + 2)), as_type<uint>(x.pair(m, 4 * b + 3)));
+  }
+};
+template <typename C, uint WS, uint NR, uint FA, typename X, typename P>
+inline void c8_segn(P W, X x, thread float* r) {
+  if (FA == 2) {
+    seg_canon<C, WS, NR>(W, c8_blk<X>{x}, r);
+    return;
+  }
+  constexpr uint GB = C::GB, WPG = C::WPG;
+  uint wv[WPG + 1];
+  wv[0] = W[0];
+  float acc[NR], acc2[NR];
+  _Pragma("clang loop unroll(full)")
+  for (uint m = 0; m < NR; ++m) acc[m] = acc2[m] = 0.0f;
+  for (uint g = 0; g < 16 / GB; ++g) {
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 1; q <= WPG; ++q) wv[q] = W[trellis_wrap<C>(g * WPG + q) * WS];
+    _Pragma("clang loop unroll(full)")
+    for (uint bb = 0; bb < GB; ++bb) {
+      half2 a[NR];
+      float b[NR];
+      _Pragma("clang loop unroll(full)")
+      for (uint m = 0; m < NR; ++m) {
+        a[m] = half2(0.0h);
+        b[m] = 0.0f;
+      }
+      _Pragma("clang loop unroll(full)")
+      for (uint j = 0; j < 4; ++j) {
+        uint t = bb * 8 + 2 * j, p = (g * GB + bb) * 4 + j;
+        half2 v = trellis_pair<C>(trellis_win(wv, trellis_off<C>(t)), trellis_win(wv, trellis_off<C>(t + 1)));
+        _Pragma("clang loop unroll(full)")
+        for (uint m = 0; m < NR; ++m) {
+          half2 xp = x.pair(m, p);
+          if (FA == 1) {
+            acc[m] = fma(float(v.x), float(xp.x), acc[m]);
+            acc[m] = fma(float(v.y), float(xp.y), acc[m]);
+          } else if (FA == 3) {
+            acc[m] = fma(float(v.x), float(xp.x), acc[m]);
+            acc2[m] = fma(float(v.y), float(xp.y), acc2[m]);
+          } else if (FA == 4) {
+            b[m] = fma(float(v.x), float(xp.x), b[m]);
+            b[m] = fma(float(v.y), float(xp.y), b[m]);
+          } else {
+            a[m] = fma(v, xp, a[m]);
+          }
+        }
+      }
+      if (FA == 0) {
+        _Pragma("clang loop unroll(full)")
+        for (uint m = 0; m < NR; ++m) acc[m] += float(a[m].x) + float(a[m].y);
+      } else if (FA == 4) {
+        _Pragma("clang loop unroll(full)")
+        for (uint m = 0; m < NR; ++m) acc[m] += b[m];
+      }
+    }
+    wv[0] = wv[WPG];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (uint m = 0; m < NR; ++m) r[m] = FA == 3 ? acc[m] + acc2[m] : acc[m];
+}
+template <typename C, uint WS, uint NR, uint FA, typename X, typename P>
+inline float4 c8_seg(P W, X x) {
+  static_assert(NR <= 4, "c8_seg: at most 4 vectors (c8_segn for more)");
+  float a[NR];
+  c8_segn<C, WS, NR, FA>(W, x, a);
+  float4 r = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (uint m = 0; m < NR; ++m) r[m] = a[m];
+  return r;
+}
+// x' accessors: one segment in threadgroup memory (64 half2), or NR vectors' segments in device memory (vector m at
+// x + m XST half2)
+struct c8_xs_tg {
+  const threadgroup half2* xs;
+  half2 pair(uint, uint p) const { return xs[p]; }
+};
+struct c8_xs_dev {
+  const device half2* x;
+  uint xst;
+  half2 pair(uint m, uint p) const { return x[m * xst + p]; }
+};
+
+// The dot of row `row` (a rows4 tensor of codec C, S = K / 128 segments) with x' in xs, reduced over the row's L lanes
+// (lane % L = segment group): every lane of the row returns the sum. Segments g = lane % L + q L (q < S / L) are
+// added in q order, then the lanes by xor shuffles L / 2 .. 1. Call with every lane of the simdgroup.
+template <typename C, uint K, uint FA>
+inline float c8_row_dot(const device uint* W, uint row, bool live, const threadgroup half2* xs, uint lane) {
+  constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L;
+  const uint gl = lane % L;
+  float acc = 0.0f;
+  if (live) {
+    const device uint* R = c8_row4<C::NW, S>(W, row);
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 0; q < SPL; ++q) acc += c8_seg<C, 4 * S, 1, FA>(R + gl + q * L, c8_xs_tg{xs + (gl + q * L) * 65})[0];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (uint o = L / 2; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, ushort(o));
+  return acc;
+}
+// A fused pair (rows N0 .. a second tensor placed right after the first, rows4: its words start N0 S NW words on) whose
+// tensors may have different rates: CK = the first tensor's bits per weight, the second's shifted left by 4 (0: the
+// same rate). The rows of a threadgroup (simdgroup, 16-row tile) lie in one tensor (N0 is a multiple of its row
+// count), so every lane of a simdgroup takes the same branch; one rate is the code of a single tensor (CK < 16).
+// c8_pair_row_dot: c8_row_dot of row `row` of the pair.
+template <uint CK, uint N0, uint K, uint FA>
+inline float c8_pair_row_dot(const device uint* W, uint row, bool live, const threadgroup half2* xs, uint lane) {
+  constexpr uint B1 = CK & 15u, B2 = CK >> 4, S = K / 128;
+  if (B2 == 0 || row < N0) return c8_row_dot<DenseCodec<B1>, K, FA>(W, row, live, xs, lane);
+  return c8_row_dot<DenseCodec<B2>, K, FA>(W + size_t(N0) * S * DenseCodec<B1>::NW, row - N0, live, xs, lane);
+}
+// The row sums of kC8MvN of one row (word 0 of its segment 0 at W, S segments, lane group gl of L; xr = the row's
+// tensor's x' rows, vector m NT K halves further on): the segments gl + q L added in q order into acc[R].
+template <typename C, uint S, uint L, uint R, uint FA, uint NT, uint K>
+inline void c8_mvn_row(const device uint* W, uint gl, const device half* xr, thread float* acc) {
+  constexpr uint SPL = S / L;
+  _Pragma("clang loop unroll(full)")
+  for (uint q = 0; q < SPL; ++q) {
+    const uint g = gl + q * L;
+    const device half2* x0 = (const device half2*)xr + g * 64;
+    float a[R];
+    c8_segn<C, 4 * S, R, FA>(W + g, c8_xs_dev{x0, NT * K / 2}, a);
+    _Pragma("clang loop unroll(full)")
+    for (uint m = 0; m < R; ++m) acc[m] += a[m];
   }
 }

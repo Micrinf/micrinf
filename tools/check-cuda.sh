@@ -5,9 +5,9 @@
 #
 # Builds with nvcc, runs the unit tests and the kernel tests; with MICRINF_TEST_MODEL=<model folder> also the engine
 # tests on the real model (one at a time). --offload adds the Offload test (it needs a GPU that runs the Offload
-# strategy, e.g. an RTX 3080). The reference-vector tests also read MICRINF_TEST_TRELLIS_DIR, MICRINF_TEST_FMT2_DIR,
-# MICRINF_TEST_MUL1_DIR and MICRINF_TEST_TR_DIR when they are set. The last lines are one short block to copy into
-# a message; the exit status is not zero when anything failed.
+# strategy, e.g. an RTX 3080). The reference-vector tests read their files from MICRINF_TEST_DATA when it is set (the
+# folders are named in crates/engine/cuda/tests/common/mod.rs). The last lines are one short block to copy into a
+# message; the exit status is not zero when anything failed.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 offload=0
@@ -66,11 +66,10 @@ cuda_tests() { cargo test --release -p micrinf-engine-cuda "$@"; }
 group build build
 # the model variable is taken away: only the model group loads the model
 group unit env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --lib --bins
-group kernels env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --test kernels --test paged_kernels --test dense_tr --test mul1_vectors -- --nocapture
+group kernels env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --test kernels -- --nocapture --test-threads=1
 if [ -n "${MICRINF_TEST_MODEL:-}" ]; then
-    group model cuda_tests --test sequences --test paged --test swap --test merged_mtp --test ik_ring \
-        --test long_context -- --nocapture --test-threads=1
-    [ $offload -eq 1 ] && MICRINF_OFFLOAD_CPU_EXPERTS=0 group offload cuda_tests --test offload_sequences -- \
+    group model cuda_tests --test model --test model_draft_rows -- --nocapture --test-threads=1 --skip offload::
+    [ $offload -eq 1 ] && MICRINF_OFFLOAD_CPU_EXPERTS=0 group offload cuda_tests --test model -- offload:: \
         --nocapture --test-threads=1
 else
     names+=(model)

@@ -12,7 +12,7 @@
 //!     n-gram rows + 1 embedding row) and per 2048-token chunk (1 thread; 8 threads as the n-gram planning).
 //!
 //!   cargo run --release -p micrinf-engine-metal --example ngram_c8_tier -- ...
-use micrinf_engine_metal::engine::ngram::{open_nocache, RowFmt, C8_RECORD};
+use micrinf_engine_metal::weights::ngram::{open_nocache, RowFmt, C8_RECORD};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -71,7 +71,7 @@ fn bench(reads: usize, threads: usize, pick: &(dyn Fn(&mut Rng, &mut [u8]) + Syn
 }
 
 fn cpubench() {
-    use micrinf_engine_metal::c8::{embed_row, Layout, TTensor, Tag};
+    use micrinf_engine_metal::weights::trellis::{embed_row, Layout, TTensor, Tag};
     let mut r = Rng(77);
     let signs: [i8; 128] = std::array::from_fn(|_| if r.next().is_multiple_of(2) { 1 } else { -1 });
     let c8 = RowFmt::c8(&signs);

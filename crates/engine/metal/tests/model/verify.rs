@@ -10,9 +10,9 @@
 //! along its path, with and without the presence penalty; committing a root path (the main chain, side branches,
 //! the root alone) continues exactly like plain decoding, and the path's captured feature rows move to rows 0..k.
 use crate::prompt;
-use micrinf_engine_metal::engine::sums::{set_sums, Sums};
-use micrinf_engine_metal::engine::{Engine, EngineOpts, TREE_MAX_ROWS, VERIFY_BLOCK_ROWS};
-use micrinf_engine_metal::npy::f16_to_f32;
+use micrinf_engine_metal::device::choose::sums::{set_sums, Sums};
+use micrinf_engine_metal::run::{Engine, EngineOpts, TREE_MAX_ROWS, VERIFY_BLOCK_ROWS};
+use micrinf_engine_metal::weights::npy::f16_to_f32;
 
 const CAPTURE: [usize; 5] = [20, 24, 28, 32, 36];
 
@@ -30,7 +30,7 @@ fn engine(dir: &std::path::Path) -> Engine {
 /// Feature rows of the last prefill / verify call as float.
 fn features(e: &Engine) -> (usize, Vec<f32>) {
     let f = e.spec_features().expect("features captured");
-    let n = f.rows * micrinf_engine_metal::dflash::FEAT;
+    let n = f.rows * micrinf_engine_metal::draft::dflash2::FEAT;
     let all = f.buf.to_vec::<u16>();
     (f.pos0, all[f.offset / 2..f.offset / 2 + n].iter().map(|&h| f16_to_f32(h)).collect())
 }
@@ -78,7 +78,7 @@ fn block_verify_commits_like_decode_steps() {
 
 /// relative L2 difference of feature slot `j` of rows `ra..ra + n` of `a` and `rb..` of `b`
 fn rel(a: &[f32], ra: usize, b: &[f32], rb: usize, n: usize, ja: usize, jb: usize) -> f64 {
-    let w = micrinf_engine_metal::dflash::FEAT;
+    let w = micrinf_engine_metal::draft::dflash2::FEAT;
     let (mut d, mut s) = (0f64, 0f64);
     for r in 0..n {
         for i in 0..2048 {
@@ -174,7 +174,7 @@ fn path(r: usize) -> Vec<usize> {
 fn tree_features(e: &Engine) -> Vec<u16> {
     e.settle().unwrap();
     let f = e.spec_features().expect("features captured");
-    let n = f.rows * micrinf_engine_metal::dflash::FEAT;
+    let n = f.rows * micrinf_engine_metal::draft::dflash2::FEAT;
     f.buf.to_vec::<u16>()[f.offset / 2..f.offset / 2 + n].to_vec()
 }
 
@@ -243,7 +243,7 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
             assert!(same, "n {n} p {p}: row {r}: logits differ from the decode step's");
         }
         // commits of root paths, then plain decoding on
-        let fw = micrinf_engine_metal::dflash::FEAT;
+        let fw = micrinf_engine_metal::draft::dflash2::FEAT;
         for keep_path in [
             vec![0],
             vec![0, 1, 2, 3, 4, 5],
@@ -370,7 +370,7 @@ fn trees_of_several_sequences() {
     let mut e = Engine::new(&o).unwrap();
     e.set_capture(&CAPTURE).unwrap();
     e.enable_tree().unwrap();
-    let fw = micrinf_engine_metal::dflash::FEAT;
+    let fw = micrinf_engine_metal::draft::dflash2::FEAT;
     let cases = [(601usize, 21u32, 0.0f32), (2302, 22, 1.5), (903, 23, 0.0)];
     // per pass and sequence: (parents, rows on the greedy path from the root, the path that is kept)
     type Tree = (&'static [i32], usize, &'static [usize]);

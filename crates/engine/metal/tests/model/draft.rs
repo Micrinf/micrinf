@@ -1,4 +1,4 @@
-//! The DFlash2 draft forward on Metal (src/dflash, kernels/dflash.metal) against a CPU reference written from the
+//! The DFlash2 draft forward on Metal (src/dflash, kernels/draft_dflash2.metal) against a CPU reference written from the
 //! algorithm (f64 accumulation, the draft's matrices as the engine quantizes them: INT8 `dequantize_q8`), on the real
 //! draft weights (`dflash2/` of the model folder) and synthetic target features; the target model is not loaded.
 //!
@@ -7,10 +7,10 @@
 //! the matrices).
 use std::path::{Path, PathBuf};
 
-use micrinf_engine_metal::dflash::draft::{dequantize_q8, rope_rows};
-use micrinf_engine_metal::dflash::{Candidates, Checkpoint, DraftModel, FeatRows, FEAT, H, HD, NH, NKV, RANK};
-use micrinf_engine_metal::gpu::Gpu;
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::device::gpu::Gpu;
+use micrinf_engine_metal::draft::dflash2::draft::{dequantize_q8, rope_rows};
+use micrinf_engine_metal::draft::dflash2::{Candidates, Checkpoint, DraftModel, FeatRows, FEAT, H, HD, NH, NKV, RANK};
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 /// The model (held while the test runs), the GPU and the draft folder.
 fn setup() -> Option<(crate::common::Model, Gpu, PathBuf)> {
@@ -218,7 +218,7 @@ fn close_c(what: &str, a: &[f32], b: &[f32], tol: f64, ctol: f64) {
 }
 
 /// fp16 feature rows -> a GPU buffer and their float values
-fn features(gpu: &Gpu, rows: usize, rng: &mut Rng) -> (micrinf_engine_metal::gpu::Buffer, Vec<f32>) {
+fn features(gpu: &Gpu, rows: usize, rng: &mut Rng) -> (micrinf_engine_metal::device::gpu::Buffer, Vec<f32>) {
     let h: Vec<u16> = (0..rows * FEAT).map(|_| f32_to_f16(rng.n())).collect();
     let f = h.iter().map(|&x| f16_to_f32(x)).collect();
     (gpu.buffer_from(&h).unwrap(), f)
@@ -318,10 +318,10 @@ fn draft_context_window_and_gaps() {
 }
 
 fn npy_f32(dir: &Path, name: &str) -> Vec<f32> {
-    micrinf_engine_metal::npy::read::<f32>(&dir.join(name), "'<f4'").unwrap().1
+    micrinf_engine_metal::weights::npy::read::<f32>(&dir.join(name), "'<f4'").unwrap().1
 }
 fn npy_i32(dir: &Path, name: &str) -> Vec<i32> {
-    micrinf_engine_metal::npy::read::<i32>(&dir.join(name), "'<i4'").unwrap().1
+    micrinf_engine_metal::weights::npy::read::<i32>(&dir.join(name), "'<i4'").unwrap().1
 }
 
 /// The PyTorch oracle's fixture (see the module documentation): context K / V, block hidden rows, projections, and

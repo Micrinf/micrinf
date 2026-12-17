@@ -1,0 +1,12 @@
+[package]
+name = "micrinf-engine-common"
+description = "Code both the Metal and the CUDA engine use: file formats, the model's sizes, KV layout, statistics, repetition state"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true

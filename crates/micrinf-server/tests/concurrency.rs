@@ -505,7 +505,11 @@ async fn cancel_during_interleave() {
     assert!(after <= 2, "{after} tokens after the cancel");
     assert_eq!(b.end["reason"], "eos");
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
-    let st: Value = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
+    // (an answer goes out just before the server counts the request as done)
+    let (start, mut st) = (Instant::now(), json!({"busy": true}));
+    while st["busy"] == true && start.elapsed() < Duration::from_secs(5) {
+        st = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
+    }
     assert_eq!(st["busy"], false, "{st}");
     // b's conversation continues on its sequence: only the new tokens are sent
     let mut ids = ids_for(&rb, 3);

@@ -1,6 +1,6 @@
 //! Paged KV addressing in the attention kernels.
 //!
-//! Paged KV addressing in the attention kernels (template `LP`, kernels/engine_header.metal `kv_row` / `kv_grp`): with
+//! Paged KV addressing in the attention kernels (template `LP`, kernels/engine.metal `kv_row` / `kv_grp`): with
 //! the pages of a cache scattered by a random page table, every reader gives the bits of the contiguous kernel
 //! (`LP = 0`) on the contiguous cache: kAttnKeys dense and sparse, kIdxScores, kPfAttn (causal NAX, INT8 and fp16 caches),
 //! kLcPfGatherAttn, kMtpSdpa, at pages of 16, 64 and 256 tokens. Random data; needs neither the model nor reference
@@ -11,12 +11,12 @@
 //! with the pages in shuffled slots equals kAttnKeys over the contiguous cache, bit for bit (fp16 and INT8 caches). Random data; needs neither the model nor reference files.
 use crate::common;
 use crate::common::XorShift;
-use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::longctx::GATHER_NSG;
-use micrinf_engine_metal::mtp::specs as ms;
-use micrinf_engine_metal::npy::f32_to_f16 as h;
-use micrinf_engine_metal::prefill::kernels::{self as pk, PF_ATTN, PF_LC_GATHER_ATTN};
+use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::specs::mtp as ms;
+use micrinf_engine_metal::specs::prefill::longctx::GATHER_NSG;
+use micrinf_engine_metal::specs::prefill::{self as pk, PF_ATTN, PF_LC_GATHER_ATTN};
 use micrinf_engine_metal::specs::{self, i, spec};
+use micrinf_engine_metal::weights::npy::f32_to_f16 as h;
 
 const NH: usize = 16;
 
@@ -69,7 +69,7 @@ fn perm(r: &mut XorShift, n: usize) -> Vec<i32> {
     p
 }
 
-type Run<'a> = &'a dyn Fn(&micrinf_engine_metal::gpu::Encoder) -> micrinf_engine_metal::gpu::Result<()>;
+type Run<'a> = &'a dyn Fn(&micrinf_engine_metal::device::gpu::Encoder) -> micrinf_engine_metal::device::gpu::Result<()>;
 
 /// Runs the contiguous kernel `f0`, then the paged one `f1` (each in a command buffer of its own).
 fn both(gpu: &Gpu, f0: Run, f1: Run) {
@@ -130,7 +130,7 @@ fn paged_kernels_match_contiguous() {
             let (o0, o1) = (gpu.buffer(NH * D * 2).unwrap(), gpu.buffer(NH * D * 2).unwrap());
             macro_rules! run {
                 ($pl:expr, $k:expr, $v:expr, $tk:expr, $pt:expr, $o:expr) => {
-                    &|e: &micrinf_engine_metal::gpu::Encoder| {
+                    &|e: &micrinf_engine_metal::device::gpu::Encoder| {
                         $pl.run(e, [a(&q), a($k), a($v), a($tk), a(&prm), a(&sc), a($pt)], a(&qg), a($o))
                     }
                 };
@@ -176,7 +176,7 @@ fn paged_kernels_match_contiguous() {
             let (o0, o1) = (gpu.buffer(s * NH * D * 2).unwrap(), gpu.buffer(s * NH * D * 2).unwrap());
             macro_rules! run {
                 ($pl:expr, $k:expr, $v:expr, $pt:expr, $o:expr) => {
-                    &|e: &micrinf_engine_metal::gpu::Encoder| {
+                    &|e: &micrinf_engine_metal::device::gpu::Encoder| {
                         e.dispatch(
                             $pl,
                             &[a(&q), a($k), a($v), a(&qg), a(&mask), a(&prm), a(&sc), a($pt), a($o)],
@@ -231,7 +231,7 @@ fn paged_kernels_match_contiguous() {
             let (o0, o1) = (gpu.buffer(s * NH * D * 2).unwrap(), gpu.buffer(s * NH * D * 2).unwrap());
             macro_rules! run {
                 ($pl:expr, $k:expr, $v:expr, $pt:expr, $o:expr) => {
-                    &|e: &micrinf_engine_metal::gpu::Encoder| {
+                    &|e: &micrinf_engine_metal::device::gpu::Encoder| {
                         e.dispatch(
                             $pl,
                             &[a(&q), a($k), a($v), a(&qg), a(&rs), a(&lpb), a($pt), a($o)],
@@ -267,7 +267,7 @@ fn paged_kernels_match_contiguous() {
             let (o0, o1) = (gpu.buffer(rr * NH * D * 2).unwrap(), gpu.buffer(rr * NH * D * 2).unwrap());
             macro_rules! run {
                 ($pl:expr, $k:expr, $v:expr, $pt:expr, $o:expr) => {
-                    &|e: &micrinf_engine_metal::gpu::Encoder| {
+                    &|e: &micrinf_engine_metal::device::gpu::Encoder| {
                         e.dispatch(
                             $pl,
                             &[a(&q), a($k), a($v), a(&qg), a(&n0), a(&sc), a($pt), a($o)],
@@ -287,7 +287,7 @@ fn paged_kernels_match_contiguous() {
 }
 
 fn bytemuck_u16(v: &[u16]) -> &[u8] {
-    micrinf_engine_metal::gpu::bytes_of(v)
+    micrinf_engine_metal::device::gpu::bytes_of(v)
 }
 
 const P: usize = 64;

@@ -1,0 +1,1048 @@
+//! N-gram embedding table (PLE input), a port of the reference's `NGram::embed`: the resident tiers in RAM (sorted row
+//! ids + rows), the other rows read row by row from the flat shards with `pread` under `F_NOCACHE` (in parallel,
+//! weights/dense.rs, blockio).
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
+};
+
+use crate::device::gpu::{Error, Result};
+use crate::draft::mtp::cycle::ngram_ctx_after;
+use crate::run::config::Config;
+use crate::weights::dense::blockio::{self, BlockBuf};
+use crate::weights::loader::Plan;
+use crate::weights::npy;
+use micrinf_engine_common::format::safetensors::{parse_json, Json};
+pub use micrinf_engine_common::format::trellis::ResIndex;
+
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+const F_NOCACHE: i32 = 48;
+/// Disables the unified buffer cache for reads through `f`.
+pub fn set_nocache(f: &File) {
+    // SAFETY: plain fcntl on an open fd
+    unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) };
+}
+
+/// Opens `path` read-only with the unified buffer cache disabled for it (as the reference's SSD reads).
+pub fn open_nocache(path: &Path) -> Result<File> {
+    let f = File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    set_nocache(&f);
+    Ok(f)
+}
+
+/// One row format, the tail-biting table (fmt2 spec 8.2 Part C: ngram-c8b/ shards in 4 KB blocks, of 132-byte records at
+/// 8 bits per value or 68-byte records at 4 bits, as its format.json says; resident tier ngram-c8b-tiers/), used when
+/// ngram-c8b/format.json exists ([`Store::locate`]). Rows stay in their stored format in RAM and on disk and are decoded
+/// on the CPU when a token looks them up ([`RowFmt::decode`]).
+///
+/// How one stored row becomes `dim` values.
+pub enum RowFmt {
+    /// tail-biting record (one 128-value segment of k = 8 or 4 bits per value): 4 k words (16 k bytes, LE), the fp16 row
+    /// scale (LE), 2 zero bytes; state t = the 16-bit window at bit k t of the cyclic word stream, value_t =
+    /// CB[state_t] * scale (f32), row = signs * H (values) (unnormalized 128-point Hadamard; no table-wide scale)
+    C8(Box<C8Rows>),
+}
+
+/// The constants of [`RowFmt::C8`]: bits per value (8 or 4), their codebook (3INST, the C8 or the C5 constants) as
+/// float32 and the table's signs.
+pub struct C8Rows {
+    k: usize,
+    cb: Box<[f32; 1 << 16]>,
+    signs: [f32; 128],
+}
+
+pub use micrinf_engine_common::format::trellis::{C8_FORMAT, C8_RECORD};
+/// Row reads in flight of a lookup
+const READS: usize = 64;
+/// Default resident rows of the C8 tier (~0.4 GB: the best-ranked rows of resident-rank.npy)
+pub const C8_RESIDENT_ROWS: usize = 3_030_303;
+
+/// Value type of a lookup: float32, or fp16 bits (u16: each value `f32_to_f16` of the float32 one).
+pub trait Val: Copy + Default + Send + Sync {
+    fn of(v: f32) -> Self;
+}
+
+impl Val for f32 {
+    #[inline(always)]
+    fn of(v: f32) -> f32 {
+        v
+    }
+}
+
+impl Val for u16 {
+    #[inline(always)]
+    fn of(v: f32) -> u16 {
+        npy::f32_to_f16(v)
+    }
+}
+
+impl RowFmt {
+    /// C8 rows (fmt2 spec 8.2 Part C) with the table's sign vector (128 values of +-1).
+    pub fn c8(signs: &[i8; 128]) -> RowFmt {
+        RowFmt::tail(8, signs)
+    }
+
+    /// Tail-biting rows of `k` bits per value: 8 (the C8 constants) or 4 (C5).
+    pub fn tail(k: usize, signs: &[i8; 128]) -> RowFmt {
+        let codec = tail_codec(k);
+        let cb: Vec<f32> = (0..1u32 << 16).map(|s| npy::f16_to_f32(codec.value(s))).collect();
+        RowFmt::C8(Box::new(C8Rows {
+            k,
+            cb: cb.into_boxed_slice().try_into().expect("65536 codebook values"),
+            signs: signs.map(|v| v as f32),
+        }))
+    }
+
+    /// Bytes of one stored row of `dim` values.
+    pub fn row_bytes(&self) -> usize {
+        match self {
+            RowFmt::C8(c) => 16 * c.k + 4,
+        }
+    }
+
+    /// Short name of the row format.
+    pub fn describe(&self) -> String {
+        match self {
+            RowFmt::C8(c) if c.k == 8 => "C8 trellis".into(),
+            RowFmt::C8(c) => format!("{}-bit tail-biting trellis", c.k),
+        }
+    }
+
+    /// Values of the stored row `row` (at least [`Self::row_bytes`] bytes) into `out` (`dim` values).
+    #[inline]
+    pub fn decode<T: Val>(&self, row: &[u8], out: &mut [T]) {
+        match self {
+            RowFmt::C8(c) => {
+                let n = 16 * c.k;
+                c.decode(&row[..n], u16::from_le_bytes([row[n], row[n + 1]]), out)
+            }
+        }
+    }
+}
+
+impl C8Rows {
+    /// The 128 values of a row from its words (16 k bytes) and fp16 scale bits.
+    #[inline]
+    pub fn decode<T: Val>(&self, w: &[u8], scale: u16, out: &mut [T]) {
+        let scale = npy::f16_to_f32(scale);
+        let mut v = [0f32; 128];
+        if self.k == 8 {
+            for (t, x) in v.iter_mut().enumerate() {
+                let st = w[t] as usize | (w[(t + 1) & 127] as usize) << 8;
+                *x = self.cb[st] * scale;
+            }
+        } else {
+            // two states per byte: at its bits 0 and 4
+            for (b, x) in v.chunks_exact_mut(2).enumerate() {
+                let z = w[b] as usize | (w[(b + 1) & 63] as usize) << 8 | (w[(b + 2) & 63] as usize) << 16;
+                x[0] = self.cb[z & 0xFFFF] * scale;
+                x[1] = self.cb[(z >> 4) & 0xFFFF] * scale;
+            }
+        }
+        crate::weights::trellis::fwht(&mut v);
+        for ((o, x), s) in out.iter_mut().zip(v).zip(self.signs) {
+            *o = T::of(x * s);
+        }
+    }
+}
+
+/// The codec of a tail-biting table of `k` bits per value.
+fn tail_codec(k: usize) -> crate::weights::codec::Codec {
+    match k {
+        8 => crate::weights::trellis::Tag::C8.codec(),
+        4 => crate::weights::trellis::Tag::S1.codec(),
+        _ => panic!("n-gram rows of {k} bits"),
+    }
+}
+
+/// Where the table is and how its rows are stored.
+pub struct Store {
+    /// directory of the shard files
+    pub dir: PathBuf,
+    /// (file name, data offset, rows) per shard, in row order
+    pub shards: Vec<(String, u64, i64)>,
+    /// directory of resident.bin + resident-ids.npy (tiers 0+1)
+    pub tiers: PathBuf,
+    pub fmt: RowFmt,
+    pub dim: usize,
+    /// rows per block of `block` bytes in a shard file (row r at data offset + (r / rpb) block + (r % rpb) row
+    /// bytes): the tail-biting tables 31 or 60 rows per 4096 bytes, the other formats 1 row per row bytes
+    pub rpb: usize,
+    pub block: usize,
+}
+
+impl Store {
+    /// The C8 table of `wd`/ngram-c8b; a model folder without it is an old edition, which has to be downloaded again.
+    pub fn locate(c: &Config, wd: &Path) -> Result<Store> {
+        if wd.join("ngram-c8b/format.json").exists() {
+            return Store::c8(c, wd);
+        }
+        Err(Error(format!(
+            "{}: no ngram-c8b/format.json: this model folder is an old edition (FP8 or 6-bit n-gram table), which this \
+             version no longer reads; download the model again",
+            wd.display()
+        )))
+    }
+
+    /// The C8 table of `wd`/ngram-c8b (format.json checked against the shard files and the model's n-gram heads),
+    /// resident tier in `wd`/ngram-c8b-tiers.
+    pub fn c8(c: &Config, wd: &Path) -> Result<Store> {
+        let dir = wd.join("ngram-c8b");
+        let p = dir.join("format.json");
+        let bad = |m: &str| Error(format!("{}: {m}", p.display()));
+        let text = std::fs::read(&p).map_err(|e| bad(&e.to_string()))?;
+        let j = parse_json(&text, "format.json")?;
+        let num = |v: Option<&Json>, what: &str| match v {
+            Some(Json::Num(n)) => Ok(*n),
+            _ => Err(bad(&format!("{what}: missing or not a non-negative integer"))),
+        };
+        match j.get("format") {
+            Some(Json::Str(f)) if f == C8_FORMAT => {}
+            Some(Json::Str(f)) => return Err(bad(&format!("format {f:?}, expected {C8_FORMAT:?}"))),
+            _ => return Err(bad("no format")),
+        }
+        let geo = ["record_bytes", "records_per_block", "block_bytes", "data_offset", "rate_bits"]
+            .map(|k| num(j.get(k), k))
+            .into_iter()
+            .collect::<Result<Vec<u64>>>()?;
+        let (bits, consts) = match geo[..] {
+            [132, 31, 4096, 4096, 1024] => (8, crate::weights::codec::Inst3Consts::C8),
+            [68, 60, 4096, 4096, 512] => (4, crate::weights::codec::Inst3Consts::C5),
+            _ => {
+                return Err(bad(&format!(
+                    "record_bytes / records_per_block / block_bytes / data_offset / rate_bits {geo:?}, this engine \
+                     reads [132, 31, 4096, 4096, 1024] and [68, 60, 4096, 4096, 512]"
+                )))
+            }
+        };
+        let rpb = geo[1];
+        let k = crate::weights::store::inst3_consts(j.get("consts").ok_or_else(|| bad("no consts"))?)
+            .map_err(|m| bad(&m))?;
+        if k != consts {
+            return Err(bad(&format!("consts {k:?}, expected {consts:?} at {bits} bits per value")));
+        }
+        // (the JSON reader keeps non-negative integers only: the signs list is read from the text)
+        let signs = signs_of(&text).ok_or_else(|| bad("signs: expected a list of 128 values of +-1"))?;
+        let Some(Json::Arr(files)) = j.get("shards") else { return Err(bad("shards: missing or not a list")) };
+        let mut shards = Vec::new();
+        let mut next = 0u64;
+        for f in files {
+            let Some(Json::Str(name)) = f.get("file") else { return Err(bad("shards: an entry without a file")) };
+            if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                return Err(bad(&format!("shards: bad file name {name:?}")));
+            }
+            let (first, rows) = (num(f.get("first_id"), "first_id")?, num(f.get("rows"), "rows")?);
+            if first != next {
+                return Err(bad(&format!("{name}: first_id {first}, expected {next} (shards in id order)")));
+            }
+            let want = 4096 + rows.div_ceil(rpb) * 4096;
+            let len = std::fs::metadata(dir.join(name)).map_err(|e| bad(&format!("{name}: {e}")))?.len();
+            if len != want {
+                return Err(bad(&format!("{name}: {len} bytes, expected {want} for {rows} rows")));
+            }
+            shards.push((name.clone(), 4096u64, rows as i64));
+            next += rows;
+        }
+        let heads = (c.ngram.max(1) - 1) * c.heads_per_ngram;
+        if heads * 128 != c.ple_dim {
+            return Err(bad(&format!(
+                "rows of 128 values: the model's {heads} n-gram heads of the PLE input ({}) need {}",
+                c.ple_dim,
+                c.ple_dim / heads.max(1)
+            )));
+        }
+        let need: i64 = c.ngram_sizes.iter().sum();
+        if (next as i64) < need {
+            return Err(bad(&format!("{next} rows, the model's n-gram heads need {need}")));
+        }
+        Ok(Store {
+            dir,
+            shards,
+            tiers: wd.join("ngram-c8b-tiers"),
+            fmt: RowFmt::tail(bits, &signs),
+            dim: 128,
+            rpb: rpb as usize,
+            block: 4096,
+        })
+    }
+}
+
+/// The `"signs": [..]` list of a C8 format.json text as 128 values of +-1.
+fn signs_of(text: &[u8]) -> Option<[i8; 128]> {
+    let t = std::str::from_utf8(text).ok()?;
+    let a = t.find("\"signs\"")?;
+    let b = a + t[a..].find('[')?;
+    let e = b + t[b..].find(']')?;
+    let v: Vec<i8> = t[b + 1..e]
+        .split(',')
+        .map(|x| x.trim().parse::<i8>().ok().filter(|&v| v == 1 || v == -1))
+        .collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
+/// The resident ids and the stored rows to keep of a tail-biting table's tier in `tiers` (resident-ids.npy, resident.bin
+/// of `rb`-byte records, resident-rank.npy) within a budget of `budget` rows: all rows (read by `plan`) when they fit, else the
+/// best-ranked `budget` (idx = sort(rank[:budget])), gathered now from resident.bin in sequential chunks.
+fn c8_resident(tiers: &Path, rb: usize, budget: usize, plan: &mut Plan) -> Result<(Vec<i32>, Vec<u8>)> {
+    let (ip, bp, rp) = (tiers.join("resident-ids.npy"), tiers.join("resident.bin"), tiers.join("resident-rank.npy"));
+    if !ip.exists() {
+        eprintln!("warning: {} missing: every n-gram row is read from the SSD", ip.display());
+        return Ok((vec![], vec![]));
+    }
+    let (_, ids) = npy::read::<i32>(&ip, "'<i4'")?;
+    let n = ids.len();
+    let len = std::fs::metadata(&bp).map_err(|e| Error(format!("{}: {e}", bp.display())))?.len() as usize;
+    if len != n * rb {
+        return Err(Error(format!("{}: {len} bytes, expected {n} records of {rb}", bp.display())));
+    }
+    if budget >= n {
+        let f = plan.open(&bp)?;
+        let mut res = vec![0u8; len];
+        // SAFETY: the heap block of `res` does not move with the NGram, and nothing reads it before the plan ran
+        unsafe { plan.add(f, 0, res.as_mut_ptr(), len)? };
+        return Ok((ids, res));
+    }
+    let (_, rank) = npy::read::<i32>(&rp, "'<i4'")?;
+    if rank.len() != n {
+        return Err(Error(format!("{}: {} entries, expected {n}", rp.display(), rank.len())));
+    }
+    let mut idx: Vec<usize> = rank[..budget].iter().map(|&r| r as usize).collect();
+    idx.sort_unstable();
+    if idx.windows(2).any(|w| w[0] == w[1]) || idx.last().is_some_and(|&i| i >= n) {
+        return Err(Error(format!("{}: not a permutation of the resident rows", rp.display())));
+    }
+    let t = std::time::Instant::now();
+    let f = open_nocache(&bp)?;
+    let mut res = vec![0u8; budget * rb];
+    const CHUNK: usize = 1 << 19; // records per read (66 MB)
+    let mut buf = vec![0u8; CHUNK * rb];
+    let (mut k, mut c0) = (0usize, 0usize);
+    while k < budget {
+        c0 = c0.max(idx[k] / CHUNK * CHUNK);
+        let m = CHUNK.min(n - c0);
+        f.read_exact_at(&mut buf[..m * rb], (c0 * rb) as u64)?;
+        while k < budget && idx[k] < c0 + m {
+            let o = (idx[k] - c0) * rb;
+            res[k * rb..(k + 1) * rb].copy_from_slice(&buf[o..o + rb]);
+            k += 1;
+        }
+        c0 += m;
+    }
+    eprintln!("n-gram tier: {budget} of {n} rows in {:.2} s", t.elapsed().as_secs_f64());
+    Ok((idx.iter().map(|&i| ids[i]).collect(), res))
+}
+
+/// The n-gram table and the context of the selected sequence.
+pub struct NGram {
+    table: Arc<NGramTable>,
+    /// the last n - 1 tokens (the reference `LayerCache::ple_ctx`); empty = start of the sequence
+    pub ctx: Vec<i64>,
+}
+
+impl std::ops::Deref for NGram {
+    type Target = NGramTable;
+    fn deref(&self) -> &NGramTable {
+        &self.table
+    }
+}
+
+/// The table: shared with the threads that read rows ahead (run/prefill.rs).
+pub struct NGramTable {
+    files: Vec<File>,
+    /// (file index, data offset, rows) per shard, in row order
+    shards: Vec<(usize, u64)>,
+    starts: Vec<i64>,
+    offsets: Vec<i64>,
+    /// resident row of a table row id (replaces a binary search in the sorted resident ids)
+    index: ResIndex,
+    /// resident rows, in the stored format
+    res: Vec<u8>,
+    fmt: RowFmt,
+    dim: usize,
+    /// bytes of a stored row
+    rb: usize,
+    /// rows per block, block bytes in the shard files ([`Store::rpb`])
+    rpb: usize,
+    block: usize,
+    mult: Vec<i64>,
+    sizes: Vec<i64>,
+    eos: i64,
+    n: usize,
+    hpn: usize,
+    /// rows read from the SSD, kept (off unless [`NGram::set_row_cache`])
+    rcache: Option<RowCache>,
+}
+
+/// A bounded cache of n-gram rows read from the SSD ((file, offset) -> row), cleared when full.
+pub(crate) struct RowCache {
+    map: std::sync::RwLock<std::collections::HashMap<(usize, u64), Box<[u8]>>>,
+    cap: usize,
+}
+
+/// Result of [`NGramTable::lookup`]: the rows and the context after the batch.
+pub struct Lookup<T> {
+    pub out: Vec<T>,
+    pub ctx: Vec<i64>,
+}
+
+impl Drop for NGramTable {
+    fn drop(&mut self) {
+        // SAFETY: both blocks are still allocated
+        unsafe {
+            crate::device::mlock::forget(self.index.as_ptr());
+            crate::device::mlock::forget(self.res.as_ptr());
+        }
+    }
+}
+
+impl NGram {
+    /// Opens the shards of `store` ([`Store::locate`]); the read of the resident tiers (resident.bin) is added to
+    /// `plan`: the table must not be used before the plan ran.
+    pub fn new(c: &Config, store: Store, plan: &mut Plan) -> Result<NGram> {
+        if c.ngram < 2 || c.ngram > 8 {
+            return Err(Error(format!("n-gram size {} (2..8 supported)", c.ngram)));
+        }
+        let (dir, tiers, dim) = (store.dir.as_path(), store.tiers.as_path(), store.dim);
+        let rb = store.fmt.row_bytes();
+        let mut files: Vec<File> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut shards = Vec::new();
+        let mut starts = Vec::new();
+        let mut start = 0i64;
+        for (file, offset, rows) in &store.shards {
+            let fi = match names.iter().position(|n| n == file) {
+                Some(i) => i,
+                None => {
+                    files.push(open_nocache(&dir.join(file))?);
+                    names.push(file.clone());
+                    files.len() - 1
+                }
+            };
+            shards.push((fi, *offset));
+            starts.push(start);
+            start += rows;
+        }
+        starts.push(start);
+        let mut offsets = Vec::new();
+        let mut acc = 0;
+        for s in &c.ngram_sizes {
+            offsets.push(acc);
+            acc += s;
+        }
+        let budget = std::env::var("MICRINF_NGRAM_RESIDENT_ROWS").ok().and_then(|v| v.parse().ok());
+        let (res_ids, res) = c8_resident(tiers, rb, budget.unwrap_or(C8_RESIDENT_ROWS), plan)?;
+        let t = std::time::Instant::now();
+        let total = (*starts.last().unwrap()).max(acc).max(res_ids.last().map_or(0, |&r| r as i64 + 1)) as usize;
+        let index = ResIndex::build(&res_ids, total)?;
+        if !res_ids.is_empty() {
+            eprintln!(
+                "n-gram resident index: {} rows of {total}, {:.1} MB, built in {:.0} ms",
+                res_ids.len(),
+                index.bytes() as f64 / 1e6,
+                1e3 * t.elapsed().as_secs_f64()
+            );
+        }
+        eprintln!(
+            "n-gram table: {} ({}, {rb} bytes per row, {:.2} GB in RAM)",
+            store.fmt.describe(),
+            dir.display(),
+            res.len() as f64 / 1e9
+        );
+        if crate::stats::on() {
+            crate::stats::set_resident_rows(res_ids.len() as u64);
+        }
+        drop(res_ids);
+        // every prefill chunk and decode step reads 16 random rows per token of the resident tiers (an index lookup,
+        // a row of res): keep them out of the compressor / swap (crate::device::mlock)
+        // SAFETY: the two heap blocks, owned by the NGram (forgotten by its Drop)
+        unsafe {
+            use crate::device::mlock::{register, Kind, Prio};
+            register(index.as_ptr(), index.bytes(), Kind::Cpu, Prio::Ngram);
+            register(res.as_ptr(), res.len(), Kind::Cpu, Prio::Ngram);
+        }
+        let table = NGramTable {
+            files,
+            shards,
+            starts,
+            offsets,
+            index,
+            res,
+            fmt: store.fmt,
+            dim,
+            rb,
+            rpb: store.rpb,
+            block: store.block,
+            mult: c.ngram_mult.clone(),
+            sizes: c.ngram_sizes.clone(),
+            eos: c.eos,
+            n: c.ngram,
+            hpn: c.heads_per_ngram,
+            rcache: None,
+        };
+        Ok(NGram { table: Arc::new(table), ctx: vec![] })
+    }
+
+    /// A handle of the table for another thread.
+    pub fn table(&self) -> Arc<NGramTable> {
+        self.table.clone()
+    }
+
+    /// The current context (n - 1 tokens; the start of a sequence = n - 1 eos)
+    pub fn ctx0(&self) -> Vec<i64> {
+        if self.ctx.is_empty() {
+            vec![self.eos; self.n - 1]
+        } else {
+            self.ctx.clone()
+        }
+    }
+
+    /// Embedding (float32, head-major) of the token `id` that follows `ctx`; updates `ctx`.
+    pub fn embed(&mut self, id: i64) -> Result<Vec<f32>> {
+        self.embed_batch(&[id as u32])
+    }
+
+    /// Embeddings of consecutive tokens (as `embed` for each in order, [ids.len(), width] float32); updates `ctx`.
+    pub fn embed_batch(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        let ctx = self.ctx0();
+        let r = self.lookup::<f32>(&ctx, ids)?;
+        Ok(self.commit(r))
+    }
+
+    /// Applies the context of a [`Lookup`] (the lookups must be committed in order).
+    pub fn commit<T>(&mut self, r: Lookup<T>) -> Vec<T> {
+        self.ctx = r.ctx;
+        r.out
+    }
+
+    /// Keeps up to `rows` rows read from the SSD in RAM (0: off). The values are the same; repeated n-grams (several
+    /// sequences on a shared prefix, repeated phrases) skip the uncached preads (~75 us each, ms under SSD load).
+    /// Before the table is shared ([`Self::table`]).
+    pub fn set_row_cache(&mut self, rows: usize) {
+        let t = Arc::get_mut(&mut self.table).expect("the row cache is set before the table is shared");
+        t.rcache = (rows > 0).then(|| RowCache { map: Default::default(), cap: rows });
+    }
+}
+
+impl NGramTable {
+    /// Bytes of one stored row (one pread)
+    pub fn row_bytes(&self) -> usize {
+        self.rb
+    }
+
+    /// Short name of the row format.
+    pub fn format(&self) -> String {
+        self.fmt.describe()
+    }
+
+    /// Number of output values per token: (n - 1) * heads_per_ngram heads of `dim`.
+    pub fn width(&self) -> usize {
+        (self.n - 1) * self.hpn * self.dim
+    }
+
+    /// Row ids of the token `id` that follows the n - 1 tokens `ctx`: `f(head, row)` for each of its (n - 1) hpn heads.
+    #[inline(always)]
+    fn rows_of(&self, ctx: &[i64], id: i64, mut f: impl FnMut(usize, i64)) {
+        let (n, hpn, eos) = (self.n, self.hpn, self.eos);
+        debug_assert_eq!(ctx.len(), n - 1);
+        let mut hist = [0i64; 8];
+        let t = n;
+        hist[..n - 1].copy_from_slice(ctx);
+        hist[n - 1] = id;
+        // segment start = (last eos strictly before position) + 1
+        let mut seg = [0i64; 8];
+        let mut last = -1i64;
+        for p in 0..t {
+            seg[p] = last + 1;
+            if hist[p] == eos {
+                last = p as i64;
+            }
+        }
+        let shifted = |p: usize, s: usize| -> i64 {
+            if s == 0 {
+                return hist[p];
+            }
+            if p >= s && (p as i64 - seg[p]) >= s as i64 {
+                hist[p - s]
+            } else {
+                eos
+            }
+        };
+        let p = t - 1;
+        for ng in 2..=n {
+            let mut mixed = (shifted(p, 0) as u64).wrapping_mul(self.mult[0] as u64);
+            for q in 1..ng {
+                mixed ^= (shifted(p, q) as u64).wrapping_mul(self.mult[q] as u64);
+            }
+            let mi = mixed as i64;
+            for h in 0..hpn {
+                let head = (ng - 2) * hpn + h;
+                let sz = self.sizes[head];
+                f(head, ((mi % sz) + sz) % sz + self.offsets[head]);
+            }
+        }
+    }
+
+    /// Rows of the token `id` that follows the n - 1 tokens `ctx` (one token's (n - 1) hpn heads of `dim` values): the
+    /// resident ones decoded into `out`, the missing ones appended to `miss` as (offset in `out` + `base`, row).
+    fn plan_rows<T: Val>(&self, ctx: &[i64], id: i64, out: &mut [T], base: usize, miss: &mut Vec<(usize, i64)>) {
+        let (dim, rb) = (self.dim, self.rb);
+        self.rows_of(ctx, id, |head, r| {
+            let dst = head * dim;
+            match self.index.get(r as usize) {
+                Some(i) => self.fmt.decode(&self.res[i * rb..(i + 1) * rb], &mut out[dst..dst + dim]),
+                None => miss.push((base + dst, r)),
+            }
+        });
+    }
+
+    /// Usage statistics of a lookup (crate::stats): token i follows `full[i .. i + n - 1]`.
+    fn record(&self, full: &[i64], tokens: usize) {
+        let k = self.n - 1;
+        let mut v = Vec::with_capacity(tokens * k * self.hpn);
+        for i in 0..tokens {
+            self.rows_of(&full[i..i + k], full[i + k], |h, r| {
+                v.push((h as u8, r as u32, self.index.get(r as usize).is_some()))
+            });
+        }
+        crate::stats::ngram(tokens, &v);
+    }
+
+    /// [`Self::lookup`] as fp16 bits (each value `f32_to_f16` of the float32 one).
+    pub fn lookup_f16(&self, ctx: &[i64], ids: &[u32]) -> Result<Lookup<u16>> {
+        self.lookup(ctx, ids)
+    }
+
+    fn locate(&self, r: i64) -> (usize, u64) {
+        let sh = self.starts.partition_point(|&s| s <= r) - 1;
+        let (fi, off) = self.shards[sh];
+        let r = (r - self.starts[sh]) as usize;
+        (fi, off + ((r / self.rpb) * self.block + (r % self.rpb) * self.rb) as u64)
+    }
+
+    /// Rows of `ids` following the context `ctx` (n - 1 tokens; [`NGram::ctx0`]): [ids.len(), width] values, the
+    /// resident ones from RAM ([`Self::plan`]), the others from the SSD ([`Self::fill_misses`]).
+    pub fn lookup<T: Val>(&self, ctx: &[i64], ids: &[u32]) -> Result<Lookup<T>> {
+        let mut out = vec![T::default(); ids.len() * self.width()];
+        let miss = self.plan(ctx, ids, &mut out);
+        self.fill_misses(&miss, &mut out, &AtomicBool::new(false))?;
+        self.count(ctx, ids);
+        Ok(Lookup { out, ctx: ngram_ctx_after(ctx, ids, ids.len(), self.n - 1) })
+    }
+
+    /// The first half of a lookup of `ids` after `ctx`: writes the resident rows to `out` ([ids.len(), width] values)
+    /// and returns the missing ones for [`Self::fill_misses`]. On up to 8 threads for batches of >= 512 tokens (every
+    /// token's context is known up front).
+    pub fn plan<T: Val>(&self, ctx: &[i64], ids: &[u32], out: &mut [T]) -> Vec<(usize, i64)> {
+        let w = self.width();
+        let k = self.n - 1;
+        assert_eq!(out.len(), ids.len() * w, "n-gram rows: output size");
+        // token i follows full[i .. i + n - 1]
+        let full: Vec<i64> = ctx.iter().copied().chain(ids.iter().map(|&t| t as i64)).collect();
+        let np = (ids.len() / 256).clamp(1, 8);
+        let per = ids.len().div_ceil(np);
+        let plan = |i0: usize, o: &mut [T]| -> Vec<(usize, i64)> {
+            let mut miss = Vec::new();
+            for (j, oj) in o.chunks_mut(w).enumerate() {
+                let i = i0 + j;
+                self.plan_rows(&full[i..i + k], full[i + k], oj, i * w, &mut miss);
+            }
+            miss
+        };
+        if np == 1 {
+            return plan(0, out);
+        }
+        let parts: Vec<Vec<(usize, i64)>> = std::thread::scope(|s| {
+            let hs: Vec<_> =
+                out.chunks_mut(per * w).enumerate().map(|(c, o)| s.spawn(move || plan(c * per, o))).collect();
+            hs.into_iter().map(|h| h.join().expect("n-gram planning thread")).collect()
+        });
+        parts.concat()
+    }
+
+    /// Counts the lookups of `ids` after `ctx` in the usage statistics (crate::stats), when they are on.
+    pub fn count(&self, ctx: &[i64], ids: &[u32]) {
+        if crate::stats::on() {
+            let full: Vec<i64> = ctx.iter().copied().chain(ids.iter().map(|&t| t as i64)).collect();
+            self.record(&full, ids.len());
+        }
+    }
+
+    /// Rows of tokens with their own contexts (a tree verify pass, run/tree.rs): `rows[j] = (ctx, id)`, the token
+    /// `id` following the n - 1 tokens `ctx`; the same values as [`NGram::lookup`] of `id` after `ctx`
+    /// ([rows.len(), width]). The table's state is not touched.
+    pub fn lookup_rows<T: Val>(&self, rows: &[(Vec<i64>, u32)]) -> Result<Vec<T>> {
+        let w = self.width();
+        let k = self.n - 1;
+        let mut out = vec![T::default(); rows.len() * w];
+        let mut miss = Vec::new();
+        for (j, (c, id)) in rows.iter().enumerate() {
+            if c.len() != k {
+                return Err(Error(format!("n-gram context of {} tokens ({k})", c.len())));
+            }
+            self.plan_rows(c, *id as i64, &mut out[j * w..(j + 1) * w], j * w, &mut miss);
+        }
+        self.fill_misses(&miss, &mut out, &AtomicBool::new(false))?;
+        Ok(out)
+    }
+
+    /// Reads the table rows `miss` (output offset, a multiple of `dim`; row id) that the planning did not find resident
+    /// into `out`: every different row once (38 % of a 2,048-token chunk's are repeats, the median of 32 prompts), on
+    /// up to [`READS`] threads (latency-bound: ~75 us a read), each decoding what it read; the repeats are copied.
+    /// Setting `stop` ends the reads with an error.
+    pub fn fill_misses<T: Val>(&self, miss: &[(usize, i64)], out: &mut [T], stop: &AtomicBool) -> Result<()> {
+        let d = blockio::distinct(miss.iter().copied());
+        let mut slots: Vec<Option<&mut [T]>> = out.chunks_mut(self.dim).map(Some).collect();
+        let reads =
+            d.first.iter().map(|&(dst, r)| (r, slots[dst / self.dim].take().expect("one read per row"))).collect();
+        blockio::each(reads, READS, |(r, o), b| match stop.load(Ordering::Relaxed) {
+            false => self.read_row(r, b, o),
+            true => Err(Error("n-gram reads stopped".into())),
+        })?;
+        for (dst, src) in d.again {
+            out.copy_within(src..src + self.dim, dst);
+        }
+        Ok(())
+    }
+
+    /// The values of the table row `r`, read from its shard (or the row cache).
+    fn read_row<T: Val>(&self, r: i64, b: &mut BlockBuf, out: &mut [T]) -> Result<()> {
+        let (fi, off) = self.locate(r);
+        if let Some(c) = &self.rcache {
+            if let Some(r) = c.map.read().unwrap().get(&(fi, off)) {
+                self.fmt.decode(r, out);
+                return Ok(());
+            }
+        }
+        let row = b.read(&self.files[fi], off, self.rb).map_err(|e| Error(format!("n-gram pread: {e}")))?;
+        self.fmt.decode(row, out);
+        if let Some(c) = &self.rcache {
+            let mut m = c.map.write().unwrap();
+            if m.len() >= c.cap {
+                m.clear();
+            }
+            m.insert((fi, off), row.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("micrinf-ngram-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_npy_i4(path: &Path, ids: &[i32]) {
+        let mut h = format!("{{'descr': '<i4', 'fortran_order': False, 'shape': ({},), }}", ids.len());
+        while (10 + h.len() + 1) % 64 != 0 {
+            h.push(' ');
+        }
+        h.push('\n');
+        let mut b = b"\x93NUMPY\x01\x00".to_vec();
+        b.extend_from_slice(&(h.len() as u16).to_le_bytes());
+        b.extend_from_slice(h.as_bytes());
+        for &i in ids {
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// cpp-meta.txt of a small model: n = 3, 2 heads per n-gram of 128 values (PLE input 512), 168 table rows.
+    const META: &str =
+        "config layer_types 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1\n\
+config ngram_size 3\nconfig heads_per_ngram 2\n\
+config ple_embed_dim 512\nconfig eos_token_id 7\nngram_mult 23703573157769 20109073645365 8052911324071\n\
+ngram_heads 37 41 43 47\n";
+
+    /// Opens the table of the model directory `d` as the engine does (Store::locate, NGram::new, the plan run).
+    fn open(d: &Path) -> NGram {
+        let cfg = Config::load(&d.join("cpp-meta.txt")).unwrap();
+        let mut plan = Plan::new();
+        let ng = NGram::new(&cfg, Store::locate(&cfg, d).unwrap(), &mut plan).unwrap();
+        plan.run().unwrap();
+        ng
+    }
+
+    fn tokens(rng: &mut Rng, n: usize) -> Vec<u32> {
+        (0..n).map(|i| if i % 97 == 5 { 7 } else { (rng.next() % 1000) as u32 }).collect()
+    }
+
+    /// Lookups of `toks` (fp16 from ctx0, then float32 through embed_batch), checked against `want(row) -> values`;
+    /// returns (resident rows, other rows) looked up.
+    fn check_lookups(ng: &mut NGram, toks: &[u32], want: impl Fn(i64) -> Vec<f32>) -> (usize, usize) {
+        let ctx0 = ng.ctx0();
+        let w = ng.width();
+        let l16 = ng.lookup_f16(&ctx0, toks).unwrap();
+        let (mut hit, mut miss) = (0, 0);
+        let full: Vec<i64> = ctx0.iter().copied().chain(toks.iter().map(|&t| t as i64)).collect();
+        let mut exp = vec![0f32; toks.len() * w];
+        for i in 0..toks.len() {
+            ng.rows_of(&full[i..i + 2], full[i + 2], |head, r| {
+                exp[i * w + head * 128..i * w + head * 128 + 128].copy_from_slice(&want(r));
+                if ng.index.get(r as usize).is_some() {
+                    hit += 1
+                } else {
+                    miss += 1
+                }
+            });
+        }
+        assert_eq!(l16.out, exp.iter().map(|&v| npy::f32_to_f16(v)).collect::<Vec<_>>());
+        assert_eq!(l16.ctx, full[full.len() - 2..]);
+        let e32 = ng.embed_batch(toks).unwrap();
+        assert_eq!(
+            e32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(ng.ctx, l16.ctx);
+        (hit, miss)
+    }
+
+    /// A table of `k` bits per value (fmt2 spec 8.2 Part C: ngram-c8b/ block shards of `rows` random records, format.json; with `res`
+    /// the resident tier: resident.bin, resident-ids.npy, resident-rank.npy = the reverse order) in `d`; returns the
+    /// records (132 or 68 bytes each) and the signs.
+    fn write_c8(d: &Path, k: usize, rows: &[usize], res: &[i32], seed: u64) -> (Vec<Vec<u8>>, [i8; 128]) {
+        let (rb, rpb, consts) = match k {
+            8 => (132, 31, "293839371, 3955853116, 2684329983, 545596238"),
+            _ => (68, 60, "936265119, 888060807, 2415894527, 820322888"),
+        };
+        let (cd, td) = (d.join("ngram-c8b"), d.join("ngram-c8b-tiers"));
+        std::fs::create_dir_all(&cd).unwrap();
+        std::fs::create_dir_all(&td).unwrap();
+        let mut rng = Rng(seed);
+        let n: usize = rows.iter().sum();
+        let recs: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..16 * k).map(|_| rng.next() as u8).collect();
+                r.extend(npy::f32_to_f16(1e-3 + (rng.next() % 1000) as f32 * 1e-5).to_le_bytes());
+                r.extend([0, 0]);
+                r
+            })
+            .collect();
+        let signs: [i8; 128] = std::array::from_fn(|_| if rng.next().is_multiple_of(2) { 1 } else { -1 });
+        let (mut r0, mut sh) = (0, vec![]);
+        for (i, &r) in rows.iter().enumerate() {
+            let name = format!("ngram-c8b-{i:03}.bin");
+            let mut f = vec![b' '; 4096];
+            for (i, rec) in recs[r0..r0 + r].iter().enumerate() {
+                if i % rpb == 0 {
+                    f.resize(4096 + (i / rpb + 1) * 4096, 0);
+                }
+                let o = 4096 + (i / rpb) * 4096 + (i % rpb) * rb;
+                f[o..o + rb].copy_from_slice(rec);
+            }
+            std::fs::write(cd.join(&name), f).unwrap();
+            sh.push(format!("{{\"file\": \"{name}\", \"first_id\": {r0}, \"rows\": {r}}}"));
+            r0 += r;
+        }
+        let sg: Vec<String> = signs.iter().map(|v| v.to_string()).collect();
+        let fj = format!(
+            "{{\"rows_total\": {n}, \"cols\": 128, \"rate_bits\": {}, \"tail_biting\": true, \"consts\": \
+             [{consts}], \"signs\": [{}], \"record_bytes\": {rb}, \
+             \"format\": \"fmt2-ngram-c8-block-v1\", \"records_per_block\": {rpb}, \"block_bytes\": 4096, \
+             \"data_offset\": 4096, \"shards\": [{}]}}",
+            128 * k,
+            sg.join(", "),
+            sh.join(", ")
+        );
+        std::fs::write(cd.join("format.json"), fj).unwrap();
+        std::fs::write(d.join("cpp-meta.txt"), META).unwrap();
+        if !res.is_empty() {
+            write_npy_i4(&td.join("resident-ids.npy"), res);
+            let rank: Vec<i32> = (0..res.len() as i32).rev().collect();
+            write_npy_i4(&td.join("resident-rank.npy"), &rank);
+            std::fs::write(
+                td.join("resident.bin"),
+                res.iter().map(|&r| recs[r as usize].clone()).collect::<Vec<_>>().concat(),
+            )
+            .unwrap();
+        }
+        (recs, signs)
+    }
+
+    /// The spec's lookup of a C8 record: states (codec), values * scale, unnormalized Hadamard (f64 matrix), signs.
+    fn c8_row_ref(rec: &[u8], signs: &[i8; 128]) -> Vec<f64> {
+        let n = rec.len() - 4;
+        let codec = tail_codec(n / 16);
+        let words: Vec<u32> = rec[..n].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let v: Vec<f64> = codec.states(&words).iter().map(|&s| npy::f16_to_f32(codec.value(s)) as f64).collect();
+        let sc = npy::f16_to_f32(u16::from_le_bytes([rec[n], rec[n + 1]])) as f64;
+        (0..128usize)
+            .map(|i| {
+                let h: f64 = (0..128usize).map(|j| if (i & j).count_ones() % 2 == 0 { v[j] } else { -v[j] }).sum();
+                signs[i] as f64 * h * sc
+            })
+            .collect()
+    }
+
+    #[test]
+    fn c8_decode_matches_the_spec() {
+        for (k, rb) in [(8, 132), (4, 68)] {
+            decode_matches_the_spec(k, rb);
+        }
+    }
+
+    fn decode_matches_the_spec(k: usize, rb: usize) {
+        let d = tmp(&format!("c8dec{k}"));
+        let (recs, signs) = write_c8(&d, k, &[70], &[], 3);
+        let fmt = RowFmt::tail(k, &signs);
+        assert_eq!(fmt.row_bytes(), rb);
+        let codec = tail_codec(k);
+        for (r, rec) in recs.iter().enumerate() {
+            let mut out = vec![0f32; 128];
+            fmt.decode(rec, &mut out);
+            let want = c8_row_ref(rec, &signs);
+            let n2: f64 = want.iter().map(|v| v * v).sum();
+            let e2: f64 = out.iter().zip(&want).map(|(&a, b)| (a as f64 - b).powi(2)).sum();
+            assert!(e2 <= 1e-12 * n2, "row {r}: rel err {}", (e2 / n2).sqrt());
+            // fp16 lookups: bit-identical with the embedding row path of the dense C8 tensors
+            let ws: Vec<u32> = rec[..rb - 4].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let vals: Vec<u16> = codec.states(&ws).iter().map(|&s| codec.value(s)).collect();
+            let mut e = vec![0u16; 128];
+            crate::weights::trellis::embed_row(
+                &vals,
+                npy::f16_to_f32(u16::from_le_bytes([rec[rb - 4], rec[rb - 3]])),
+                &signs,
+                &mut e,
+            );
+            let mut h = vec![0u16; 128];
+            fmt.decode(rec, &mut h);
+            assert_eq!(h, e, "row {r}");
+        }
+    }
+
+    #[test]
+    fn c8_store_lookups() {
+        store_lookups(8, 132, "C8 trellis");
+        store_lookups(4, 68, "4-bit tail-biting trellis");
+    }
+
+    fn store_lookups(bits: usize, rb: usize, name: &str) {
+        let d = tmp(&format!("c8store{bits}"));
+        let res: Vec<i32> = (0..300).filter(|r| r % 3 == 1 || r % 7 == 0).collect();
+        let (recs, signs) = write_c8(&d, bits, &[130, 170], &res, 9);
+        let fmt = RowFmt::tail(bits, &signs);
+        let want = |r: i64| {
+            let mut o = vec![0f32; 128];
+            fmt.decode(&recs[r as usize], &mut o);
+            o
+        };
+        let ng = open(&d);
+        assert_eq!((ng.row_bytes(), ng.width(), ng.format()), (rb, 512, name.to_string()));
+        assert_eq!(ng.res.len(), res.len() * rb);
+        let mut rng = Rng(5);
+        let toks = tokens(&mut rng, 700);
+        let (hit, miss) = check_lookups(&mut open(&d), &toks, want);
+        assert!(hit > 100 && miss > 100, "hit {hit} miss {miss}");
+        // rows read from the shards kept in the row cache: the same values (twice: filled, then hit)
+        let mut ng = open(&d);
+        ng.set_row_cache(1000);
+        let toks = tokens(&mut rng, 300);
+        for _ in 0..2 {
+            ng.ctx.clear();
+            check_lookups(&mut ng, &toks, want);
+        }
+        assert!(!ng.rcache.as_ref().unwrap().map.read().unwrap().is_empty());
+        // a smaller budget: the best-ranked rows (rank = reverse order: the last `k` resident ids)
+        let k = 40;
+        let mut plan = Plan::new();
+        let (ids, rows) = c8_resident(&d.join("ngram-c8b-tiers"), rb, k, &mut plan).unwrap();
+        assert_eq!(ids, res[res.len() - k..]);
+        assert_eq!(rows, ids.iter().map(|&r| recs[r as usize].clone()).collect::<Vec<_>>().concat());
+        // without the tier: every row from the shards, same values
+        std::fs::remove_file(d.join("ngram-c8b-tiers/resident-ids.npy")).unwrap();
+        let (hit, _) = check_lookups(&mut open(&d), &toks, want);
+        assert_eq!(hit, 0);
+        // a shard of the wrong size is refused
+        let p = d.join("ngram-c8b/ngram-c8b-001.bin");
+        let mut b = std::fs::read(&p).unwrap();
+        b.truncate(b.len() - 4096);
+        std::fs::write(&p, b).unwrap();
+        let cfg = Config::load(&d.join("cpp-meta.txt")).unwrap();
+        assert!(Store::locate(&cfg, &d).is_err());
+    }
+
+    /// Inputs read ahead on their own thread (run/prefill.rs): the rows of the direct lookups, whenever they are asked
+    /// for; a dropped reading stops; a failed one reports its error to the caller.
+    #[test]
+    fn read_ahead_inputs() {
+        use crate::run::prefill::*;
+        use crate::run::{verify::EmbTable, H};
+        let d = tmp("ahead");
+        write_c8(&d, 8, &[70, 98], &[3, 50, 120], 12);
+        let mut emb = format!(
+            r#"{{"model.embed_tokens.weight":{{"dtype":"F16","shape":[1000,{H}],"data_offsets":[0,{}]}}}}"#,
+            2000 * H
+        )
+        .into_bytes();
+        emb.splice(0..0, (emb.len() as u64).to_le_bytes());
+        emb.extend((0..1000 * H).flat_map(|i| ((i / H * 7 + i % H) as u16).to_le_bytes()));
+        std::fs::write(d.join("e.safetensors"), emb).unwrap();
+        let st = crate::weights::dense::DenseFile::new(
+            micrinf_engine_common::format::safetensors::SafeTensors::open(&d.join("e.safetensors")).unwrap(),
+        );
+        let ng = open(&d);
+        let src = Source { emb: Arc::new(EmbTable::of(&st).unwrap()), ngram: Some(ng.table()) };
+        let mut rng = Rng(77);
+        let toks = tokens(&mut rng, 700);
+        let ctx = [11i64, 12];
+        let want = ng.lookup_f16(&ctx, &toks).unwrap().out;
+        let r = Reading::start(src.clone(), &toks, &ctx).unwrap();
+        assert!(r.serves(&toks, &ctx) && r.serves(&toks[..512], &ctx));
+        assert!(
+            !r.serves(&toks, &[11, 13]) && !r.serves(&toks[1..], &ctx) && !r.serves(&[&toks[..], &[1]].concat(), &ctx)
+        );
+        let e = r.embeddings().unwrap();
+        assert_eq!(e.len(), 700 * H);
+        for (row, &t) in e.chunks(H).zip(&toks) {
+            assert!(row.iter().enumerate().all(|(j, &v)| v == (t as usize * 7 + j) as u16));
+        }
+        assert_eq!(r.ngram().unwrap().unwrap(), want);
+        // the n-gram rows first, or nothing at all
+        let r = Reading::start(src.clone(), &toks, &ctx).unwrap();
+        assert_eq!(r.ngram().unwrap().unwrap(), want);
+        for _ in 0..20 {
+            drop(Reading::start(src.clone(), &toks, &ctx).unwrap());
+        }
+        // no n-gram layers
+        let r = Reading::start(Source { ngram: None, ..src.clone() }, &toks[..9], &ctx).unwrap();
+        assert_eq!(r.embeddings().unwrap(), e[..9 * H]);
+        assert!(r.ngram().unwrap().is_none());
+        // a token outside the table; the other rows still arrive
+        let r = Reading::start(src, &[5, 1000], &ctx).unwrap();
+        assert!(r.embeddings().is_err());
+        assert!(r.ngram().is_ok());
+        // shards that lost their rows
+        for f in std::fs::read_dir(d.join("ngram-c8b")).unwrap() {
+            let p = f.unwrap().path();
+            if p.extension().is_some_and(|e| e == "bin") {
+                std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(4096).unwrap();
+            }
+        }
+        let src = Source { emb: Arc::new(EmbTable::of(&st).unwrap()), ngram: Some(ng.table()) };
+        let r = Reading::start(src, &toks, &ctx).unwrap();
+        assert!(r.embeddings().is_ok());
+        assert!(r.ngram().is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

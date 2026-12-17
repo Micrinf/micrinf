@@ -10,10 +10,10 @@
 //! 32,768), with ties. Needs neither the model nor reference files.
 use crate::common;
 use crate::common::XorShift;
-use micrinf_engine_metal::gpu::{Arg, Buffer};
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::prefill::kernels::{self as pk, PF_BLOCK_GROUPS, PF_LC_SELECT_LIST, PF_LIMITS};
+use micrinf_engine_metal::device::gpu::{Arg, Buffer};
+use micrinf_engine_metal::specs::prefill::{self as pk, PF_BLOCK_GROUPS, PF_LC_SELECT_LIST, PF_LIMITS};
 use micrinf_engine_metal::specs::{self, b, i, spec};
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 const KG: usize = 512;
 

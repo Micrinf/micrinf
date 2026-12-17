@@ -25,12 +25,12 @@ use std::path::Path;
 
 use crate::common;
 
+use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_metal::{
-    codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
-    engine::weights::EmbedTable,
-    npy::{f16_to_f32, f32_to_f16, Npz},
-    safetensors::SafeTensors,
-    store::Format,
+    weights::codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
+    weights::dense::EmbedTable,
+    weights::npy::{f16_to_f32, f32_to_f16, Npz},
+    weights::store::Format,
 };
 
 fn small() -> Npz {
@@ -296,13 +296,13 @@ fn embed_f16_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The C8 tensor vectors (`t8_*`): one 8 x 256 tensor in both layouts read through c8::C8Table from a safetensors file
+/// The C8 tensor vectors (`t8_*`): one 8 x 256 tensor in both layouts read through trellis::C8Table from a safetensors file
 /// with the `fmt2_c8` table: the decoded weights W = (CB * scale) H diag(signs) (f64 here; the reference's f32 W
 /// rounding is matched to 1 ulp), the rotated mat-vec y = scale * CB x' (x' = H (signs * x)) and the embedding row
 /// lookup (rows1) of row 5; the table's checks (version, rate, constants, layout, listing).
 #[test]
 fn c8_tensor_vectors() {
-    use micrinf_engine_metal::c8::{self, C8Table, Layout, Tag};
+    use micrinf_engine_metal::weights::trellis::{self, C8Table, Layout, Tag};
     let z = small();
     let (s4, w4) = z.get::<u32>("t8_words_rows4", "'<u4'").unwrap();
     let (s1, w1) = z.get::<u32>("t8_words_rows1", "'<u4'").unwrap();
@@ -380,15 +380,15 @@ fn c8_tensor_vectors() {
     for r in 0..rows {
         assert!((ys[0][r] - yref[r] as f64).abs() <= 1e-6 * yref[r].abs() as f64, "y[{r}] {} vs {}", ys[0][r], yref[r]);
     }
-    // the engine's f32 rotation of the fp16-rounded input (c8::rotate) stays within fp16 rounding of x
-    let xr = c8::rotate(&x.iter().map(|&v| f32_to_f16(v)).collect::<Vec<_>>(), &signs);
+    // the engine's f32 rotation of the fp16-rounded input (trellis::rotate) stays within fp16 rounding of x
+    let xr = trellis::rotate(&x.iter().map(|&v| f32_to_f16(v)).collect::<Vec<_>>(), &signs);
     let mut x64 = x.iter().zip(&signs).map(|(&v, &s)| v * s as f32).collect::<Vec<f32>>();
-    c8::fwht(&mut x64);
+    trellis::fwht(&mut x64);
     assert!(xr.iter().zip(&x64).all(|(a, b)| (a - b).abs() <= 1e-3 * 16.0), "rotation");
     // embedding row 5 (rows1): signs * H (value * scale), f32 then fp16
     let mut e = vec![0u16; cols];
     let wr5 = &w1[5 * 2 * 32..6 * 2 * 32];
-    c8::embed_row(&tb.row_values(wr5, 0), sc[5], &signs, &mut e);
+    trellis::embed_row(&tb.row_values(wr5, 0), sc[5], &signs, &mut e);
     for c in 0..cols {
         assert_eq!(e[c], f32_to_f16(r5[c]), "row 5 col {c}");
     }
@@ -437,7 +437,7 @@ fn write_safetensors_meta(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u
 /// s1 at 384: the stage-1 heads): every pair of the table parses to its codec, the others are refused.
 #[test]
 fn dense_table_384() {
-    use micrinf_engine_metal::c8::{C8Table, Tag};
+    use micrinf_engine_metal::weights::trellis::{C8Table, Tag};
     let dir = std::env::temp_dir().join(format!("micrinf-t384-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dense.safetensors");
@@ -492,7 +492,7 @@ fn dense_table_384() {
 /// with `ng_records`): engine decode (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
 #[test]
 fn ngram_c8_vectors() {
-    use micrinf_engine_metal::engine::ngram::RowFmt;
+    use micrinf_engine_metal::weights::ngram::RowFmt;
     let Some(path) = common::data("fmt2_testvectors.npz") else { return };
     let z = Npz::open(&path).unwrap();
     if !z.names().any(|n| n == "ng_records") {
@@ -525,7 +525,7 @@ fn ngram_c8_vectors() {
 /// Mixed-rate dense projections and an external embedding, from the v3 reference archive.
 #[test]
 fn mixed_dense_vectors() {
-    use micrinf_engine_metal::c8::C8Table;
+    use micrinf_engine_metal::weights::trellis::C8Table;
     let Some(path) = common::data("fmt2_testvectors.npz") else { return };
     let z = Npz::open(&path).unwrap();
     if !z.names().any(|n| n == "es_file") {

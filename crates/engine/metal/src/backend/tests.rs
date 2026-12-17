@@ -70,7 +70,7 @@ fn spec_pick_matches_target() {
 // ------------------------------------------------------------------ presence penalty: MTP vs plain decoding
 //
 // A toy base model over V tokens (vocabulary A = token ids) whose logits depend on the last token, with the
-// presence penalty applied exactly as the engine applies it (engine/penalty.rs): `gen` is the bitmap (tokens
+// presence penalty applied exactly as the engine applies it (ops/head.rs): `gen` is the bitmap (tokens
 // recorded through `add`, i.e. Engine::penalty_add after every emitted token), and verify row m also penalizes
 // the drafts ids[1..=m] (Engine's SpecBase::verify). Drafts come from a deterministic toy drafter. The emitted
 // sequences of `mtp::cycle` + `Pick` must follow the distribution of plain penalized sampling.
@@ -79,10 +79,10 @@ fn spec_pick_matches_target() {
 // (engine/script.rs, fed like Engine::penalty_add) and row m of a verify pass takes its flag from
 // `Script::row_flags` over the drafts (as Engine::penalty_drafts), plain decoding from the state itself.
 
-use crate::engine::repeat::History;
-use crate::engine::script::Script;
-use crate::mtp::cycle::{BusView, Drafter, SpecBase};
-use crate::mtp::SpecStats;
+use crate::draft::mtp::cycle::{BusView, Drafter, SpecBase};
+use crate::draft::mtp::SpecStats;
+use crate::run::repeat::History;
+use crate::run::script::Script;
 
 const V: usize = 5;
 /// token texts: Hangul, a Latin word, punctuation, an opening bracket, a Latin letter
@@ -91,7 +91,7 @@ const TEXT: [&str; V] = ["가", " go", "·", "(", "b"];
 /// the script-switch penalty `b` on the Latin-initial tokens when `flag` is set
 fn latin(mut l: Vec<f32>, flag: bool, b: f32) -> Vec<f32> {
     for (t, x) in l.iter_mut().enumerate() {
-        if flag && crate::engine::script::latin_initial(TEXT[t].as_bytes()) {
+        if flag && crate::run::script::latin_initial(TEXT[t].as_bytes()) {
             *x -= b;
         }
     }
@@ -206,14 +206,14 @@ impl SpecBase for Toy {
     fn chunk(&self) -> usize {
         64
     }
-    fn prefill(&mut self, ids: &[u32], last: bool) -> crate::gpu::Result<Option<u32>> {
+    fn prefill(&mut self, ids: &[u32], last: bool) -> crate::device::gpu::Result<Option<u32>> {
         // prompt: nothing generated yet
         let l = penalized(*ids.last().unwrap(), &self.gen, &[], self.p);
         let l = dry(latin(l, self.script.penalize(), self.b), &self.dry_list(&[]));
         self.rows = vec![banned(l, &self.ban, self.once_done)];
         Ok(last.then(|| argmax(&self.rows[0])))
     }
-    fn verify(&mut self, ids: &[u32]) -> crate::gpu::Result<Vec<u32>> {
+    fn verify(&mut self, ids: &[u32]) -> crate::device::gpu::Result<Vec<u32>> {
         let flags: [bool; 8] = self.script.row_flags(ids[1..].iter().map(|&d| TEXT[d as usize].as_bytes()));
         self.rows = (0..ids.len())
             .map(|m| {
@@ -223,7 +223,7 @@ impl SpecBase for Toy {
             .collect();
         Ok(self.rows.iter().map(|r| argmax(r)).collect())
     }
-    fn commit(&mut self, _: &[u32], _: usize) -> crate::gpu::Result<()> {
+    fn commit(&mut self, _: &[u32], _: usize) -> crate::device::gpu::Result<()> {
         Ok(())
     }
     fn bus(&self) -> Option<BusView<'_>> {
@@ -253,11 +253,11 @@ fn toy_draft(t: u32) -> u32 {
 }
 
 impl Drafter<Toy> for ToyDrafter {
-    fn update(&mut self, _: &Toy, next: &[u32], draft: bool) -> crate::gpu::Result<Option<u32>> {
+    fn update(&mut self, _: &Toy, next: &[u32], draft: bool) -> crate::device::gpu::Result<Option<u32>> {
         self.last = next.last().copied();
         Ok(if draft { Some(toy_draft(self.last.unwrap())) } else { None })
     }
-    fn chain(&mut self, token: u32) -> crate::gpu::Result<u32> {
+    fn chain(&mut self, token: u32) -> crate::device::gpu::Result<u32> {
         Ok(toy_draft(token))
     }
     fn offset(&self) -> usize {
@@ -299,14 +299,24 @@ fn toy_generate(s: &Sampling, k: usize, prompt: &[u32], n: usize, rng: &mut Rng)
     let mut dr = ToyDrafter { last: None };
     let mut pol = Pick { s, rng, rev: &rev, greedy, probe: None };
     let (g0, mut d) =
-        crate::mtp::cycle::prefill(&mut base, &mut dr, prompt, &mut pol, &mut |_, _| {}, &|| false).unwrap().unwrap();
+        crate::draft::mtp::cycle::prefill(&mut base, &mut dr, prompt, &mut pol, &mut |_, _| {}, &|| false)
+            .unwrap()
+            .unwrap();
     base.add(g0);
     let mut out = vec![g0];
     let mut st = SpecStats::default();
     while out.len() < n {
-        let c =
-            crate::mtp::cycle::cycle(&mut base, &mut dr, *out.last().unwrap(), d, k, n - out.len(), &mut pol, &mut st)
-                .unwrap();
+        let c = crate::draft::mtp::cycle::cycle(
+            &mut base,
+            &mut dr,
+            *out.last().unwrap(),
+            d,
+            k,
+            n - out.len(),
+            &mut pol,
+            &mut st,
+        )
+        .unwrap();
         for &t in &c.emitted {
             base.add(t);
             out.push(t);
@@ -434,8 +444,7 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
         let switch = |e: &HashMap<Vec<u32>, f64>| -> f64 {
             let hit = |q: &[u32]| {
                 (1..q.len()).any(|i| {
-                    script_of(&q[..i]).penalize()
-                        && crate::engine::script::latin_initial(TEXT[q[i] as usize].as_bytes())
+                    script_of(&q[..i]).penalize() && crate::run::script::latin_initial(TEXT[q[i] as usize].as_bytes())
                 })
             };
             e.iter().filter(|(q, _)| hit(q)).map(|x| x.1).sum()

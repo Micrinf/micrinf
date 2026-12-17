@@ -1,11 +1,11 @@
 //! The prefill module compiles every kernel for the model's shapes in one library (src/prefill/mod.rs `Prefill::new`),
 //! for both KV cache formats.
 use crate::common;
-use micrinf_engine_metal::gpu::{Arg, Buffer};
-use micrinf_engine_metal::kv::KvCache;
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::prefill::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
-use micrinf_engine_metal::store;
+use micrinf_engine_metal::context::KvCache;
+use micrinf_engine_metal::device::gpu::{Arg, Buffer};
+use micrinf_engine_metal::run::chunk::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::weights::store;
 
 #[test]
 fn prefill_library_builds() {

@@ -1,4 +1,4 @@
-//! Presence-penalty kernels of the two-stage lm_head (`kPenTopk`, `kPenArgmax`, kernels/misc.metal; see
+//! Presence-penalty kernels of the two-stage lm_head (`kPenTopk`, `kPenArgmax`, kernels/head.metal; see
 //! src/engine/penalty.rs) against a CPU reference on synthetic logits (vocabulary A size, 3 verify rows), with no
 //! model: candidate sets, final logits (bit for bit), greedy pick, the per-row verify drafts, the claim that the
 //! final top-k equals a full-vocabulary penalized top-k (including penalized tokens leaving and unpenalized ones
@@ -14,9 +14,9 @@
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 use crate::common;
 use crate::common::Rng;
-use micrinf_engine_metal::gpu::{Arg, Buffer};
-use micrinf_engine_metal::mtp::specs::{self, i, Kernels};
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::device::gpu::{Arg, Buffer};
+use micrinf_engine_metal::specs::mtp::{self as specs, i, Kernels};
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 use std::collections::HashSet;
 
 const V: usize = 148_000; // the crafted cases below are tuned for this size (kernels take any V: also checked at 148_104)
@@ -218,10 +218,10 @@ struct Gpus {
     k: Kernels,
 }
 
-fn tb() -> Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> {
+fn tb() -> Vec<(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)> {
     vec![("V", i(V)), ("BLOCK", i(BLOCK)), ("TOPK", i(TOPK))]
 }
-fn ta() -> Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> {
+fn ta() -> Vec<(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)> {
     vec![("V", i(V)), ("VP", i(V))]
 }
 
@@ -681,7 +681,7 @@ fn penalty_kernel_cost() {
                    args: &[Arg],
                    grid: [usize; 3],
                    tg: [usize; 3],
-                   t: &[(&'static str, micrinf_engine_metal::mlx_kernel::TArg)]|
+                   t: &[(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)]|
          -> f64 {
             let p = g.k.get(name, t).unwrap();
             let mut best = f64::MAX;

@@ -1,0 +1,486 @@
+//! Which kernel route runs where: the choices that depend on what the GPU can do (neural accelerators, the machine's
+//! setting of the sums, [`sums`]) and on the shapes: trellis accumulation, the A1 linears, the expert tiles of verify
+//! passes and the prefill routes.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::run::verify::TMAX;
+use micrinf_engine_common::model::H;
+use sums::Sums;
+
+/// Accumulation of the trellis GEMVs (kernels/trellis.metal `FA`): 0 fp16 blocks of 8 (as the routed experts), 1 f32 in
+/// value order, 2 the A1 canonical order (seg_canon: the multi-row passes may run on the neural accelerators, kC8Can),
+/// 3 f32 in two chains (even / odd values), 4 f32 blocks of 8. Default: 1 or 2 by tensor ([`c8_fa_of`]) and by the
+/// machine's setting (the `sums` module below); `MICRINF_C8_FA` overrides it for all tensors (read once), [`set_c8_fa`] for tests
+/// (before an engine is built: its pipelines carry the value).
+static C8_FA: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+const C8_FA_DEFAULT: usize = BY_TENSOR;
+
+/// [`c8_fa`]: [`c8_fa_of`] chooses.
+pub(crate) const BY_TENSOR: usize = 5;
+
+/// The accumulation variant of the trellis GEMVs.
+pub(crate) fn c8_fa() -> usize {
+    let v = C8_FA.load(Ordering::Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    let v =
+        std::env::var("MICRINF_C8_FA").ok().and_then(|s| s.parse().ok()).filter(|&v| v <= 5).unwrap_or(C8_FA_DEFAULT);
+    C8_FA.store(v, Ordering::Relaxed);
+    v
+}
+
+/// Sets the accumulation variant (0..=5: [`C8_FA`], 5 by tensor) for engines built from now on (tests / experiments).
+pub fn set_c8_fa(v: usize) {
+    assert!(v <= 5, "C8 accumulation variant {v}");
+    C8_FA.store(v, Ordering::Relaxed);
+}
+
+/// Passes of at least this many rows compute the trellis projections that sum in the canonical order (FA 2) on the
+/// matrix units of the GPU (kC8Can), with the same result as on its plain cores; MICRINF_C8_NAX (rows; 0: never),
+/// default 3.
+pub(crate) fn c8_nax_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MICRINF_C8_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+}
+
+/// Whether `s` rows of a K x N trellis projection run on kC8Can (`prefill::c8_nax_fits`: the prefill tile of kC8Nax).
+pub(crate) fn c8_can_fits(k: usize, n: usize, s: usize) -> bool {
+    c8_fa_of(k, n) == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
+}
+
+/// The accumulation of a K x N tensor, the same for every row count (a decode step and a verify row give the same
+/// numbers). The wide projections of the hidden state (qkvz, query, the lm_head's stage 1) take the canonical order:
+/// from 3 rows on the neural accelerators compute them in the time of the weights' read. The other tensors are faster
+/// in value order up to 8 rows, the size of the draft's trees. M5 Air, 3.8-bit model, GPU ms of a verify pass of 1 / 3
+/// / 4 / 8 / 16 rows: value order 24.6 / 30.6 / 34.2 / 51.7 / 91.9, canonical 25.5 / 33.4 / 35.9 / 46.1 / 63.9, this
+/// choice (with the fp16 linears', `a1f16_fits`) 24.7 / 30.4 / 32.9 / 44.9 / 74.2.
+pub(crate) fn c8_fa_of(k: usize, n: usize) -> usize {
+    match c8_fa() {
+        BY_TENSOR if k == H && n >= 4 * H && sums::sums() == Sums::Mixed => 2,
+        BY_TENSOR => 1,
+        fa => fa,
+    }
+}
+
+/// The accumulation of the lm_head's rescored rows (kC8Rows, kC8RowsM)
+pub(crate) fn c8_fa_rows() -> usize {
+    match c8_fa() {
+        BY_TENSOR => 1,
+        fa => fa,
+    }
+}
+
+/// Most rows of one kC8MvN / kC8MvNInject dispatch of the verify / merged passes and the DFlash2 draft's lm_head
+/// stage (one weight decode for all its rows; any row count gives the same arithmetic per row):
+/// MICRINF_C8_ROWS (1..=16), default 8. M5 Air, GPU ms of a verify pass with 8 / 16 rows per dispatch: 3.8-bit model
+/// 12 rows 57.8 / 57.6, 16 rows 71.2 / 75.9; 1.9-bit model 12 rows 55.1 / 58.9, 16 rows 65.1 / 68.1; 1 to 8 rows the same.
+pub(crate) fn c8_chunk() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MICRINF_C8_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 16))
+}
+
+/// `s` rows in dispatches of at most [`c8_chunk`] rows, sizes as even as possible: (first row, rows) per dispatch.
+pub(crate) fn c8_chunks(s: usize) -> impl Iterator<Item = (usize, usize)> {
+    let n = s.div_ceil(c8_chunk()).max(1);
+    let (q, rem) = (s / n, s % n);
+    (0..n).scan(0, move |r0, j| {
+        let r = q + (j < rem) as usize;
+        let c = (*r0, r);
+        *r0 += r;
+        Some(c)
+    })
+}
+
+/// A1 linears in the group-partials order (kA1Q8 ORD 1) with the ALU twin kA1Q8A for passes of at most the given
+/// rows: (on, max ALU rows); MICRINF_A1Q8_ALU (0: off, 1 / 2: rows; default 1)
+pub(crate) fn a1q8_alu() -> (bool, usize) {
+    static X: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+    *X.get_or_init(|| {
+        let v = std::env::var("MICRINF_A1Q8_ALU").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize);
+        (v > 0, v.min(2))
+    })
+}
+/// A1: the fp16 linears (HLin: PLE key / value, ba, kv, indexer q, router; K % 128 == 0, N % 16 == 0) of decode steps
+/// and verify / merged / tree passes on kA1Q8 W16 (the neural accelerators in the canonical order; 1 row: its ALU twin
+/// kA1Q8A W16, see [`a1f16_alu`]). Default: those of 640 outputs or more; the router (256) and ba (64) are faster on
+/// their old kernels up to 8 rows. With the plain cores' setting (the `sums` module below): none. MICRINF_A1F16: 0 none, 1 all.
+pub(crate) fn a1f16_fits(k: usize, n: usize) -> bool {
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let g = k / 128;
+    let forced = *MIN.get_or_init(|| match std::env::var("MICRINF_A1F16").as_deref() {
+        Ok("0") => Some(usize::MAX),
+        Ok("1") => Some(0),
+        _ => None,
+    });
+    let min = forced.unwrap_or(match sums::sums() {
+        sums::Sums::Mixed => 640,
+        sums::Sums::Cores => usize::MAX,
+    });
+    n >= min && k.is_multiple_of(128) && n.is_multiple_of(16) && (g <= 32 || g.is_multiple_of(32))
+}
+/// kA1Q8A W16 for a 1-row pass of an fp16 linear (MICRINF_A1F16_ALU: 0 / 1, default 1: 2-bit step 23.4-23.6 ms with
+/// the neural accelerators at 1 row, 23.0-23.4 with the ALU twin)
+pub(crate) fn a1f16_alu(s: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    s == 1 && a1q8_alu().0 && *ON.get_or_init(|| std::env::var("MICRINF_A1F16_ALU").map(|v| v != "0").unwrap_or(true))
+}
+/// K chunks of kA1Q8 for a K x N matrix (part of the canonical order: a function of the shape only): the smallest power
+/// of two (<= 8, whole 128-groups per chunk) that gives at least MICRINF_A1Q8_SG simdgroups (default 0: no split; 512
+/// measured slower at 1 row)
+pub(crate) fn a1q8_split(k: usize, n: usize) -> usize {
+    static SG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let sg = *SG.get_or_init(|| std::env::var("MICRINF_A1Q8_SG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let mut sp = 1;
+    while sp < 8 && (n / 16) * sp < sg && k.is_multiple_of(128 * sp * 2) {
+        sp *= 2;
+    }
+    sp
+}
+/// Blocks of 16 rows per threadgroup of the A1 NAX kernels for a pass of `s` rows (one weight decode for up to 64
+/// rows; the block count changes no bits): 1 / 2 / 4; MICRINF_A1MB caps it (default 4)
+pub(crate) fn a1_mb(s: usize) -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("MICRINF_A1MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
+    let b = s.div_ceil(16);
+    (if b <= 1 {
+        1
+    } else if b <= 2 {
+        2
+    } else {
+        4
+    })
+    .min(cap.max(1))
+}
+/// The MB values of [`a1_mb`]
+pub(crate) const A1_MBS: [usize; 3] = [1, 2, 4];
+
+/// Smallest verify pass whose routed experts run grouped by expert (kVExpAG / kVHad / kVExpBG)
+pub(crate) const GROUPED_MIN: usize = 3;
+
+/// Grouped verify passes of at least this many rows run their routed experts as expert tiles (kXGroup) instead of
+/// kVExpAG / kVExpBG: the picks grouped by expert on the GPU, column tiles of at most 8 rows (one decode per tile, per
+/// row bit-identical with kExpA / kExpB: only real tiles do work). M5 Air, synthetic 3.8bit routing, gate/up ms per
+/// layer kVExpAG -> column tiles: 8 rows 0.358 -> 0.339, 16 rows 0.674 -> 0.577.
+pub(crate) const XTILE_MIN: usize = 6;
+
+/// Expert tile configuration of a pass: column tiles of at most `cap` rows (no expert reaches `smin`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct XCfg {
+    pub smin: usize,
+    pub cap: usize,
+}
+
+/// The expert tiles of a grouped pass of `s` rows (None: kVExpAG / kVExpBG): column tiles from XTILE_MIN rows.
+pub(crate) fn xcfg(s: usize) -> Option<XCfg> {
+    (s >= XTILE_MIN).then_some(XCfg { smin: TMAX + 1, cap: 16 })
+}
+
+/// Routes of the prefill chunks.
+pub(crate) mod prefill {
+    /// Routed experts with fewer rows than this in a chunk run as column tiles on the ALU (kPfColA / kPfColB: one weight
+    /// decode per 8 rows) instead of kGroupedNax2's 16-row fragments; MICRINF_PF_COLMIN (default 5, 0: off; 2-bit prefill
+    /// of 38 / 119 / 410 tokens 98 / 172 / 404 -> 81 / 154 / 385 ms, 2048 the same; 3: 83 / 156, 8: 86 / 163)
+    pub(crate) fn col_min() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("MICRINF_PF_COLMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
+    }
+
+    /// kPfColA / kPfColB arithmetic: fp16 pair products per 8 values (1) or the A1 canonical order (0);
+    /// MICRINF_PF_COLFAST (default 1)
+    pub(crate) fn col_fast() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("MICRINF_PF_COLFAST").map(|v| v != "0").unwrap_or(true))
+    }
+
+    /// Rows from which every trellis projection is dequantized first (measured at 2,048 only)
+    pub(crate) const DEQ_ROWS: usize = 2048;
+
+    pub(crate) const fn mm_fits(k: usize, n: usize) -> bool {
+        k.is_multiple_of(64) && n.is_multiple_of(128)
+    }
+
+    /// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as kC8Deq + an fp16 GEMM,
+    /// `nax` every one that fits kC8Nax natively, `auto` (default) natively when it fits, rotating the chunk's rows costs
+    /// less than dequantizing the weights (rows x rotations < N) and the chunk has fewer than DEQ_ROWS rows (from there on
+    /// kPfMm's product of the dequantized weights is faster).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum C8Route {
+        Deq,
+        Nax,
+        Auto,
+    }
+
+    impl C8Route {
+        pub(crate) fn from_env() -> C8Route {
+            match std::env::var("MICRINF_C8_PREFILL").as_deref() {
+                Ok("deq") => C8Route::Deq,
+                Ok("nax") => C8Route::Nax,
+                _ => C8Route::Auto,
+            }
+        }
+    }
+
+    /// MLX gemm_thin_nax split for M rows: (SN, KS)
+    pub(crate) fn thin_split(m: usize) -> (usize, usize) {
+        if m < 2048 {
+            (1, 4)
+        } else {
+            (2, 2)
+        }
+    }
+
+    /// Whether a trellis projection (K, N, first tensor's rows N0) fits kC8Nax: K a multiple of 512 (whole 64-column
+    /// blocks of 16 segments x 4 states down to 4 segments x 16 states), every tensor's rows a multiple of the 64-row tile.
+    pub(crate) fn c8_nax_fits(k: usize, n: usize, n0: usize) -> bool {
+        k.is_multiple_of(512) && n0.is_multiple_of(C8_NAX[1]) && (n - n0).is_multiple_of(C8_NAX[1])
+    }
+
+    /// kC8Nax tile: BM tokens, BN rows, NSG simdgroups (MLX's staged qmm tile; larger token tiles and 8 simdgroups were
+    /// slower on the M5)
+    pub(crate) const C8_NAX: [usize; 3] = [64, 64, 4];
+}
+
+pub mod sums {
+    //! Which of two settings the engine computes its sums with, chosen once per machine.
+    //!
+    //! [`Sums::Cores`]: every tensor in value order on the plain GPU cores. [`Sums::Mixed`] (the default): the wide
+    //! projections of the hidden state in the canonical order, which a verify pass of 3 or more rows computes on the matrix
+    //! units (`c8_fa_of`, `a1f16_fits`). Which one is faster depends on the chip. The setting
+    //! fixes the order of the sums, so decode steps and verify passes must share it: it is settled before the first request
+    //! and the same with and without DFlash2.
+    //!
+    //! The first start with DFlash2 trees measures verify passes of 4 and 8 rows with both ([`Engine::measure_sums`]) and
+    //! saves the choice in the cache directory, one for each version, model, macOS build and GPU ([`key`]). A start without
+    //! DFlash2 uses what is saved; a choice that cannot be saved is not used, so that both always share one. Saved
+    //! conversations name the setting they were computed with (MetalBackend::arithmetic). MICRINF_VERIFY=cores / mixed
+    //! picks one and measures nothing.
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::ops::dense::t_c8mvn;
+    use crate::run::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Sums {
+        Cores,
+        Mixed,
+    }
+
+    static CORES: AtomicBool = AtomicBool::new(false);
+
+    /// The setting of the engines built from now on.
+    pub fn set_sums(s: Sums) {
+        CORES.store(s == Sums::Cores, Ordering::Relaxed);
+    }
+
+    pub fn sums() -> Sums {
+        match CORES.load(Ordering::Relaxed) {
+            true => Sums::Cores,
+            false => Sums::Mixed,
+        }
+    }
+
+    impl Sums {
+        pub fn name(self) -> &'static str {
+            match self {
+                Sums::Cores => "cores",
+                Sums::Mixed => "mixed",
+            }
+        }
+
+        fn parse(s: &str) -> Option<Sums> {
+            [Sums::Cores, Sums::Mixed].into_iter().find(|x| x.name() == s)
+        }
+
+        /// MICRINF_VERIFY (read once)
+        pub fn forced() -> Option<Sums> {
+            static V: std::sync::OnceLock<Option<Sums>> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                let v = std::env::var("MICRINF_VERIFY").ok().filter(|v| !v.is_empty())?;
+                let s = Sums::parse(&v);
+                if s.is_none() {
+                    eprintln!("MICRINF_VERIFY={v} ignored: cores or mixed");
+                }
+                s
+            })
+        }
+    }
+
+    /// GPU ms of verify passes of [`ROWS`] rows, medians
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Measured {
+        pub cores: [f64; 2],
+        pub mixed: [f64; 2],
+    }
+
+    /// Rows of the measured passes, and how often each is measured.
+    const ROWS: [usize; 2] = [4, 8];
+    const TIMES: usize = 5;
+
+    impl Measured {
+        /// The plain cores only if they are at least 3 % faster over both sizes.
+        pub fn choice(&self) -> Sums {
+            let [c, m] = [self.cores, self.mixed].map(|x| x.iter().sum::<f64>());
+            if c > 0.0 && c <= 0.97 * m {
+                Sums::Cores
+            } else {
+                Sums::Mixed
+            }
+        }
+    }
+
+    /// What a saved choice holds for: this version, the model in `dir` (size and time of its weight files), the macOS build
+    /// and the GPU.
+    pub fn key(dir: &Path) -> String {
+        let model = ["dense-remote.safetensors", "d4p-rows4/experts.bin"].map(|f| {
+            let m = std::fs::metadata(dir.join(f)).ok();
+            let t = m.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+            format!("{}:{}", m.map_or(0, |m| m.len()), t.map_or(0, |t| t.as_nanos()))
+        });
+        let os = crate::device::mlock::sysctl_string("kern.osversion").unwrap_or_default();
+        let gpu = crate::device::gpu::default_name().unwrap_or_default();
+        format!("{} | {} | {os} | {gpu}", env!("CARGO_PKG_VERSION"), model.join(" "))
+    }
+
+    /// The saved choices, a line each: the setting's name, a space, the key; the latest last.
+    const FILE: &str = "verify-sums.txt";
+    /// Choices kept (older versions, models and macOS builds fall out).
+    const KEPT: usize = 16;
+
+    /// The choice saved in `dir` for `key` (None: none, or unreadable).
+    pub fn load(dir: &Path, key: &str) -> Option<Sums> {
+        let s = std::fs::read_to_string(dir.join(FILE)).ok()?;
+        s.lines().filter_map(|l| l.split_once(' ')).filter(|l| l.1 == key).find_map(|l| Sums::parse(l.0))
+    }
+
+    /// Saves the choice beside those for other keys. False: it could not be written, and the next start will not know it.
+    #[must_use]
+    pub fn save(dir: &Path, key: &str, s: Sums) -> bool {
+        let old = std::fs::read_to_string(dir.join(FILE)).unwrap_or_default();
+        let others = |l: &&str| l.split_once(' ').is_some_and(|(v, k)| Sums::parse(v).is_some() && k != key);
+        let mut lines: Vec<String> = old.lines().filter(others).map(str::to_string).collect();
+        lines.drain(..lines.len().saturating_sub(KEPT - 1));
+        lines.push(format!("{} {key}", s.name()));
+        let tmp = dir.join(format!("{FILE}.{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir);
+        let r = std::fs::write(&tmp, lines.join("\n") + "\n").and_then(|()| std::fs::rename(&tmp, dir.join(FILE)));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r.is_ok()
+    }
+
+    impl Engine {
+        /// Verify passes of [`ROWS`] rows with both settings, alternating; None: the model has no tensor they treat
+        /// differently, or the engine was not built with the default. For a fresh engine (no conversation yet), which it leaves
+        /// as it was.
+        pub fn measure_sums(&mut self) -> Result<Option<Measured>> {
+            let wide: Vec<QLin> = self
+                .layers
+                .iter()
+                .map(|l| match &l.mixer {
+                    Mixer::Lin(w) => w.qkvz,
+                    Mixer::Attn(w) => w.q,
+                })
+                .chain([self.lm_s1])
+                .collect();
+            if sums() != Sums::Mixed || wide.is_empty() || self.pos > 0 || self.mapped(self.slot) < ROWS[1] {
+                return Ok(None);
+            }
+            let built = self.pipes.len();
+            // the engine has the kernels of its own setting: those of the other one that it lacks, for the measurement only
+            set_sums(Sums::Cores);
+            let r = self.add_rows_kernels(&wide).and_then(|()| self.time_sums());
+            set_sums(Sums::Mixed);
+            self.forget_lists();
+            self.pipes.truncate(built);
+            self.pidx.retain(|_, i| *i < built);
+            self.clear_spec();
+            self.ngram.ctx.clear();
+            r.map(Some)
+        }
+
+        fn add_rows_kernels(&mut self, wide: &[QLin]) -> Result<()> {
+            let mut new: Vec<TArgs> = Vec::new();
+            for t in wide.iter().flat_map(|l| ROWS.map(|r| t_c8mvn(l, r).0)) {
+                if !self.pidx.contains_key(&pkey("kC8MvN", &t)) && !new.contains(&t) {
+                    new.push(t);
+                }
+            }
+            let insts: Vec<Instance> = new.iter().map(|t| spec("kC8MvN").instance(t, &[])).collect();
+            for (t, p) in new.iter().zip(specs::build(&self.gpu, &insts)?) {
+                self.pidx.insert(pkey("kC8MvN", t), self.pipes.len());
+                self.pipes.push(p);
+            }
+            Ok(())
+        }
+
+        fn time_sums(&mut self) -> Result<Measured> {
+            let mut ms = [[[0.0; TIMES + 1]; 2]; 2];
+            // (the first round brings the weights in and does not count)
+            for i in 0..=TIMES {
+                for (a, s) in [Sums::Cores, Sums::Mixed].into_iter().enumerate() {
+                    set_sums(s);
+                    self.forget_lists();
+                    for (b, rows) in ROWS.into_iter().enumerate() {
+                        ms[a][b][i] = self.time_pass(rows)?;
+                    }
+                }
+            }
+            let median = |x: &mut [f64; TIMES + 1]| {
+                x[1..].sort_by(f64::total_cmp);
+                x[1 + TIMES / 2]
+            };
+            let [cores, mixed] = ms.map(|mut a| [median(&mut a[0]), median(&mut a[1])]);
+            Ok(Measured { cores, mixed })
+        }
+
+        /// GPU ms of a tree pass of `rows` rows in a line, which is not committed.
+        fn time_pass(&mut self, rows: usize) -> Result<f64> {
+            let ids: Vec<u32> = (0..rows as u32).map(|i| 1000 + 777 * i).collect();
+            let parents: Vec<i32> = (0..rows as i32).map(|i| i - 1).collect();
+            self.spec_verify_tree(&ids, &parents)?;
+            let ms = self.tree_gpu_ms();
+            self.clear_spec();
+            Ok(ms)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rule_and_saved_choice() {
+            let of = |c: f64, m: f64| Measured { cores: [c, 2.0 * c], mixed: [m, 2.0 * m] }.choice();
+            assert_eq!(of(34.0, 33.0), Sums::Mixed);
+            assert_eq!(of(33.0, 33.5), Sums::Mixed, "within 3 %");
+            assert_eq!(of(30.0, 33.0), Sums::Cores);
+            assert_eq!(of(0.0, 33.0), Sums::Mixed, "no measurement");
+            assert_eq!(of(f64::NAN, 33.0), Sums::Mixed);
+
+            let d = std::env::temp_dir().join(format!("micrinf-sums-{}", std::process::id()));
+            assert_eq!(load(&d, "a 1"), None, "no file");
+            assert!(save(&d, "a 1", Sums::Cores));
+            assert_eq!(load(&d, "a 1"), Some(Sums::Cores));
+            assert_eq!(load(&d, "a 2"), None, "another machine or version");
+            // one choice per key
+            assert!(save(&d, "a 2", Sums::Mixed) && save(&d, "a 1", Sums::Mixed) && save(&d, "a 1", Sums::Cores));
+            assert_eq!((load(&d, "a 1"), load(&d, "a 2")), (Some(Sums::Cores), Some(Sums::Mixed)));
+            for s in ["", "a 1", "fast a 1\n", "cores\n", "\u{0}\u{1}"] {
+                std::fs::write(d.join(FILE), s).unwrap();
+                assert_eq!(load(&d, "a 1"), None, "{s:?}");
+            }
+            (0..40).for_each(|k| assert!(save(&d, &format!("k {k}"), Sums::Mixed)));
+            assert_eq!((load(&d, "k 0"), load(&d, "k 39")), (None, Some(Sums::Mixed)));
+            assert_eq!(std::fs::read_to_string(d.join(FILE)).unwrap().lines().count(), KEPT);
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing but the file");
+            let _ = std::fs::remove_dir_all(&d);
+            // a place that cannot be written
+            assert!(!save(Path::new("/dev/null/x"), "a 1", Sums::Cores));
+            assert_eq!(load(Path::new("/dev/null/x"), "a 1"), None);
+        }
+    }
+}

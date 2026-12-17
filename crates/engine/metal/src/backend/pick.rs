@@ -7,7 +7,7 @@ use super::*;
 /// under the target distribution p of the row; on rejection sample from p with d removed, renormalised; the bonus
 /// row samples from p): every emitted token is distributed exactly as plain sampling from p. With a presence penalty
 /// the verify row m's logits (and greedy token) already include it, for the tokens emitted before the cycle plus the
-/// drafts of rows 1..=m (engine/penalty.rs): p is the penalized distribution plain decoding would use.
+/// drafts of rows 1..=m (ops/head.rs): p is the penalized distribution plain decoding would use.
 pub(super) struct Pick<'a> {
     pub(super) s: &'a Sampling,
     pub(super) rng: &'a mut Rng,

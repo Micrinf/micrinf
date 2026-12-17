@@ -1,14 +1,14 @@
 //! Dense projections: the trellis tensors, then the INT8 linears.
 //!
-//! Trellis dense tensor kernels (kernels/c8.metal) on random tensors of the model's shapes against the CPU reference
+//! Trellis dense tensor kernels (kernels/dense.metal) on random tensors of the model's shapes against the CPU reference
 //! (src/c8.rs; bit-exact with the reference encoder's vectors, formats/reference_vectors.rs):
-//! * kC8Rot: x' = H (signs * x) bit for bit with c8::rotate (fp16 x', every row and tensor);
+//! * kC8Rot: x' = H (signs * x) bit for bit with trellis::rotate (fp16 x', every row and tensor);
 //! * kC8MvN: one-hot x' read every weight of chosen columns back bit for bit (C8 and the stage-1 codec); R = 2..16 rows
 //!   bit-identical per row with R = 1; random x' within rounding of an f64 reference;
 //! * the fused decode kernels (kC8Mv plain / swiglu with two tensors, kC8MvInject, kC8HyperX + kC8MvN, kC8HyperUp) are
 //!   bit-identical with kC8Rot + kC8MvN (+ the epilogue's fp16 ops on the CPU; kC8HyperUp's mix within fp16 rounding);
 //! * kC8Rows (rows1) bit-identical with kC8MvN on the same rows (rows4);
-//! * prefill: kC8Deq bit-exact with c8::embed_row; kPfC8Rot bit-exact with c8::rotate (row count from prm); kC8Nax
+//! * prefill: kC8Deq bit-exact with trellis::embed_row; kPfC8Rot bit-exact with trellis::rotate (row count from prm); kC8Nax
 //!   (NAX GEMM on x', fused pairs, row counts not a multiple of the tile) within fp16 output rounding of an f64
 //!   reference.
 //!
@@ -17,11 +17,11 @@
 //! emulation of the canonical order (seg_canon's order per 128-group, group partials added in order from 0).
 use crate::common;
 use crate::common::Rng;
-use micrinf_engine_metal::c8::{self, Layout, TTensor, Tag};
-use micrinf_engine_metal::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
-use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
 use micrinf_engine_metal::specs::{self, b, i, spec, Instance};
+use micrinf_engine_metal::weights::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::weights::trellis::{self, Layout, TTensor, Tag};
 
 /// A random trellis tensor (rows4): words, scales, signs (+ its rows1 words).
 #[derive(Clone)]
@@ -191,7 +191,7 @@ fn rotation_and_gemv(gpu: &Gpu) {
             std::iter::once(rot_inst(k, nt, 0)).chain(MVN_R.iter().map(|&rr| mvn_inst(k, n, n0, rr, ck))).collect(),
         );
 
-        // rotation: 3 rows, bit for bit with c8::rotate
+        // rotation: 3 rows, bit for bit with trellis::rotate
         let rows = 3;
         let x = r.h(rows * k, 2.0);
         let xb = gpu.buffer_from(&x).unwrap();
@@ -199,7 +199,7 @@ fn rotation_and_gemv(gpu: &Gpu) {
         for row in 0..rows {
             for (p, part) in parts.iter().enumerate() {
                 let want: Vec<u16> =
-                    c8::rotate(&x[row * k..(row + 1) * k], &part.signs).iter().map(|&v| f32_to_f16(v)).collect();
+                    trellis::rotate(&x[row * k..(row + 1) * k], &part.signs).iter().map(|&v| f32_to_f16(v)).collect();
                 assert_eq!(xr[(row * nt + p) * k..][..k], want[..], "{name}: x' row {row} tensor {p}");
             }
         }
@@ -437,10 +437,10 @@ fn rescoring_rows(gpu: &Gpu) {
 }
 
 /// kC8Deq (prefill): the fp16 original-domain weights of a two-tensor pair, every row bit for bit with the CPU
-/// reference (c8::embed_row: signs * H (value * scale) in f32, one fp16 rounding).
+/// reference (trellis::embed_row: signs * H (value * scale) in f32, one fp16 rounding).
 #[test]
 fn c8_dequant_rows() {
-    use micrinf_engine_metal::prefill::kernels::{build as pf_build, PF_C8_DEQ};
+    use micrinf_engine_metal::specs::prefill::{build as pf_build, PF_C8_DEQ};
     let Some(gpu) = common::gpu() else { return };
     let mut r = Rng(17);
     for (k, n0, n1) in [(2048, 512, 512), (256, 64, 0), (8192, 32, 0), (4096, 64, 0)] {
@@ -455,21 +455,21 @@ fn c8_dequant_rows() {
         for row in 0..n {
             let sg = if row < n0 { &t.signs[..k] } else { &t.signs[k..] };
             let mut want = vec![0u16; k];
-            c8::embed_row(&t.t.row_values(&t.words, row), t.scales[row], sg, &mut want);
+            trellis::embed_row(&t.t.row_values(&t.words, row), t.scales[row], sg, &mut want);
             assert_eq!(got[row * k..(row + 1) * k], want[..], "{n} x {k}: row {row}");
         }
         eprintln!("kC8Deq {n} x {k}: bit-exact");
     }
 }
 
-/// kPfC8Rot bit-exact with c8::rotate (in kC8Nax's column order); kC8Nax (tile configurations `NAX_VARIANTS`) within half an fp16 ulp (+ 1e-4 |y|max) of an f64 reference on x', also with one
+/// kPfC8Rot bit-exact with trellis::rotate (in kC8Nax's column order); kC8Nax (tile configurations `NAX_VARIANTS`) within half an fp16 ulp (+ 1e-4 |y|max) of an f64 reference on x', also with one
 /// x' for both tensors of a pair (shared signs).
 /// The tile configurations BM-BN-NSG of kC8Nax that are tested.
 const NAX_VARIANTS: &str = "64-64-4,128-64-8,64-64-2";
 
 #[test]
 fn c8_prefill_nax() {
-    use micrinf_engine_metal::prefill::kernels::{build as pf_build, PF_C8_NAX, PF_C8_ROT};
+    use micrinf_engine_metal::specs::prefill::{build as pf_build, PF_C8_NAX, PF_C8_ROT};
     let Some(gpu) = common::gpu() else { return };
     // tile configurations BM-BN-NSG
     let variants: Vec<Vec<usize>> =
@@ -518,7 +518,7 @@ fn c8_prefill_nax() {
         }
         for row in 0..s {
             for j in 0..nt {
-                let want = c8::rotate(&xh[row * k..(row + 1) * k], &t.signs[j * k..(j + 1) * k]);
+                let want = trellis::rotate(&xh[row * k..(row + 1) * k], &t.signs[j * k..(j + 1) * k]);
                 let got = &xg[(row * nt + j) * k..(row * nt + j + 1) * k];
                 assert!(got.iter().zip(&want).all(|(&g, &w)| g == f32_to_f16(w)), "kPfC8Rot {n} x {k}: row {row}");
             }
@@ -660,7 +660,7 @@ fn c8_canonical_nax_rows() {
 /// kernel gives, bit for bit; the single tensors against the CPU reference's weights.
 #[test]
 fn c8_three_bit_and_mixed_rate_pairs() {
-    use micrinf_engine_metal::prefill::kernels::{build as pf_build, PF_C8_DEQ};
+    use micrinf_engine_metal::specs::prefill::{build as pf_build, PF_C8_DEQ};
     let Some(gpu) = common::gpu() else { return };
     let mut r = Rng(31);
     let can = |k: usize, n: usize, n0: usize, ck: usize| {
@@ -795,7 +795,7 @@ fn c8_three_bit_and_mixed_rate_pairs() {
         for row in 0..n {
             let (tt, rr) = if row < n0 { (&a, row) } else { (&c, row - n0) };
             let mut want = vec![0u16; k];
-            c8::embed_row(&tt.t.row_values(&tt.words, rr), tt.scales[rr], &tt.signs, &mut want);
+            trellis::embed_row(&tt.t.row_values(&tt.words, rr), tt.scales[rr], &tt.signs, &mut want);
             assert_eq!(got[row * k..(row + 1) * k], want[..], "{name}: kC8Deq row {row}");
         }
         eprintln!("{name}: kC8MvN, kC8Mv, kC8Can, kC8Deq = the single tensors");

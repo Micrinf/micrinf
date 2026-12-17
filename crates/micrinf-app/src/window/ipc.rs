@@ -1,0 +1,351 @@
+//! Messages from the page: `window.ipc.postMessage` (JSON `{cmd, ...}`).
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use super::models::adopt_folder;
+use super::server::current_model;
+use super::{App, UserEvent};
+use crate::chat::{self, history};
+use crate::quick::{self, hotkey, selection};
+use crate::server::apply;
+use crate::server::daemon;
+use crate::settings::{self, Settings};
+
+impl App {
+    pub(super) fn on_ipc(self: &Arc<Self>, msg: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(msg) else { return };
+        let me = self.clone();
+        match v["cmd"].as_str().unwrap_or("") {
+            "init" => {
+                let s = settings::load();
+                let levels = json!({"notice": chat::NOTICE_AT, "compact": chat::COMPACT_AT});
+                self.emit(json!({"ev": "settings", "effort": s.chat_effort(), "settings": s, "levels": levels}));
+                let may_start = !self.menubar_only.load(Ordering::SeqCst);
+                let update = self.update.lock().unwrap().clone();
+                self.emit(json!({"ev": "update", "update": update}));
+                if let Some(k) = self.hotkey_failed.lock().unwrap().take() {
+                    self.emit(json!({"ev": "hotkey_failed", "shortcut": k}));
+                }
+                std::thread::spawn(move || me.connect(may_start));
+            }
+            "get_settings" => self.send_settings(),
+            "estimate" => {
+                if let Ok(s) = serde_json::from_value::<Settings>(v["settings"].clone()) {
+                    let model = current_model(&s);
+                    let custom = v["custom"].as_str().unwrap_or("").to_string();
+                    std::thread::spawn(move || {
+                        let plan = me.context_plan(&s, model.as_deref(), &custom);
+                        me.emit(json!({"ev": "estimate", "estimate": settings::estimate(&s, model.as_deref()),
+                                       "plan": plan}));
+                    });
+                }
+            }
+            "set_context" => {
+                let text =
+                    v["max_context"].as_str().map(str::to_string).unwrap_or_else(|| v["max_context"].to_string());
+                match settings::parse_context(&text).filter(|n| (4096..=settings::MAX_CONTEXT_LIMIT).contains(n)) {
+                    Some(n) => {
+                        std::thread::spawn(move || me.change_context(n));
+                    }
+                    None => self.emit(json!({"ev": "ctx_changed", "ok": false, "kind": "invalid",
+                                             "message": "4K – 1M (e.g. 300K, 1M, 200000)"})),
+                }
+            }
+            "save_settings" => self.save_settings(&v),
+            // the chat's effort and thinking display, remembered for the next chat and start
+            "set_effort" => {
+                if let Some(e) = v["effort"].as_str().filter(|e| settings::EFFORTS.contains(e)) {
+                    settings::update(|s| s.last_effort = e.to_string());
+                }
+            }
+            "set_thinking_view" => {
+                if let Some(m) = v["view"].as_str().filter(|m| settings::THINKING_VIEWS.contains(m)) {
+                    settings::update(|s| s.thinking_view = m.to_string());
+                }
+            }
+            // the display language (Settings, top right): applies at once, no Save needed
+            "set_ui_lang" => {
+                if let Some(l) = v["lang"].as_str().filter(|l| settings::UI_LANGS.contains(l)) {
+                    settings::update(|s| s.ui_lang = l.to_string());
+                }
+            }
+            "restart_server" => me.restart_server(),
+            "pick_folder" => {
+                let field = v["field"].as_str().unwrap_or("").to_string();
+                let prompt = v["prompt"].as_str().unwrap_or("Choose a folder").to_string();
+                std::thread::spawn(move || {
+                    if let Some(dir) = daemon::choose_folder(&prompt) {
+                        me.emit(json!({"ev": "picked", "field": field, "path": dir}));
+                    }
+                });
+            }
+            "retry" | "start_server" => {
+                std::thread::spawn(move || me.connect(true));
+            }
+            "stop_server" => self.stop_and_report(),
+            "download" => {
+                // only a model the user clicked, and only one that is published
+                let m = micrinf_models::by_repo(v["repo"].as_str().unwrap_or("")).filter(|m| m.available);
+                if let Some(m) = m {
+                    std::thread::spawn(move || me.download(m));
+                }
+            }
+            "select_model" => self.select_model(v["repo"].as_str().unwrap_or(""), v["restart"].as_bool() == Some(true)),
+            "set_lang_mode" => {
+                self.set_lang_mode(v["mode"].as_str().unwrap_or(""), v["restart"].as_bool() == Some(true))
+            }
+            "cancel_download" => {
+                if let Some(c) = self.download.lock().unwrap().as_mut() {
+                    let _ = c.kill();
+                }
+            }
+            "connect_info" => self.emit(json!({"ev": "connect", "snippets": self.snippets()})),
+            "connect_status" => self.connect_status(json!({})),
+            "connect_apply" => {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                let make_default = v["make_default"].as_bool() == Some(true);
+                std::thread::spawn(move || {
+                    let r = apply::apply(&apply::Paths::user(), &id, &me.target(), make_default);
+                    let msg = match r {
+                        Ok(a) => {
+                            let m = match &a.backup {
+                                Some(b) => format!("Applied to {} (backup: {})", a.path.display(), b.display()),
+                                None => format!("Created {}", a.path.display()),
+                            };
+                            me.applied_files.lock().unwrap().insert(id.clone(), a);
+                            json!({"id": id, "ok": true, "msg": m})
+                        }
+                        Err(e) => json!({"id": id, "ok": false, "msg": e}),
+                    };
+                    me.connect_status(json!({"result": msg}));
+                });
+            }
+            "connect_undo" => {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                let a = self.applied_files.lock().unwrap().get(&id).cloned();
+                let msg = match a.map(|a| apply::undo(&a).map(|()| a)) {
+                    Some(Ok(a)) => {
+                        self.applied_files.lock().unwrap().remove(&id);
+                        json!({"id": id, "ok": true, "msg": format!("Restored {}", a.path.display())})
+                    }
+                    Some(Err(e)) => json!({"id": id, "ok": false, "msg": e}),
+                    None => json!({"id": id, "ok": false, "msg": "nothing to undo"}),
+                };
+                self.connect_status(json!({"result": msg}));
+            }
+            "copy" => {
+                use std::io::Write;
+                let text = v["text"].as_str().unwrap_or("").to_string();
+                if let Ok(mut c) =
+                    std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn()
+                {
+                    if let Some(mut i) = c.stdin.take() {
+                        let _ = i.write_all(text.as_bytes());
+                    }
+                    let _ = c.wait();
+                }
+            }
+            "quit_app" => {
+                let _ = self.proxy.send_event(UserEvent::Exit);
+            }
+            "last_reply" => {
+                *self.last_rate.lock().unwrap() = v["rate"].as_str().unwrap_or("").to_string();
+                self.update_tray();
+            }
+            "pick_model" => {
+                std::thread::spawn(move || {
+                    if let Some(dir) = daemon::choose_folder(&format!(
+                        "Choose the Micrinf models folder, or a model folder ({})",
+                        daemon::MODELS[0].name()
+                    )) {
+                        settings::update(|s| adopt_folder(s, &dir));
+                        me.connect(true);
+                    }
+                });
+            }
+            "send" => {
+                let Some(server) = self.state.lock().unwrap().server.clone() else {
+                    return self.emit(json!({"ev": "error", "id": v["id"], "msg": "not connected to the server", "refused": true, "messages": []}));
+                };
+                let id = v["id"].as_u64().unwrap_or(0);
+                let history: Vec<Value> = v["messages"].as_array().cloned().unwrap_or_default();
+                let effort = v["effort"].as_str().unwrap_or("off").to_string();
+                let set = settings::load();
+                // auto-compact: the page summarizes first, then sends the message into the continued chat
+                let used = v["ctx"].as_u64().unwrap_or(0) as usize;
+                if set.auto_compact && chat::compact_due(&history, used, self.server_context()) {
+                    return self.emit(json!({"ev": "auto_compact", "id": id}));
+                }
+                std::thread::spawn(move || {
+                    let turn = chat::Turn { server, id, history, effort, settings: set };
+                    me.generating.store(true, Ordering::SeqCst);
+                    me.update_tray();
+                    chat::turn(turn, &me.active, &|mut e| {
+                        // the page's one-line notice (80 %), from the server's token count of this turn
+                        if e["ev"] == "done" {
+                            let n = |k: &str| e["usage"][k].as_u64().unwrap_or(0) as usize;
+                            let used = n("prompt_tokens") + n("completion_tokens");
+                            e["ctx_notice"] = json!(chat::context_notice(used, me.server_context()));
+                        }
+                        me.emit(e)
+                    });
+                    me.generating.store(false, Ordering::SeqCst);
+                    me.update_tray();
+                });
+            }
+            "compact" => {
+                let Some(server) = self.state.lock().unwrap().server.clone() else {
+                    return self
+                        .emit(json!({"ev": "compacted", "id": v["id"], "error": "not connected to the server"}));
+                };
+                let max_context = self.server_context();
+                let c = chat::Compact {
+                    server,
+                    id: v["id"].as_u64().unwrap_or(0),
+                    history: v["messages"].as_array().cloned().unwrap_or_default(),
+                    tokens: v["tokens"].as_u64().unwrap_or(0) as usize,
+                    max_context,
+                };
+                std::thread::spawn(move || {
+                    me.generating.store(true, Ordering::SeqCst);
+                    me.update_tray();
+                    chat::compact(c, &me.active, &|e| me.emit(e));
+                    me.generating.store(false, Ordering::SeqCst);
+                    me.update_tray();
+                });
+            }
+            "stop" => chat::stop(&self.active),
+            "chats" => self.emit(json!({"ev": "chats", "items": history::list(&history::dir())})),
+            "save_chat" => {
+                let r =
+                    history::from_page(&v["chat"]).and_then(|mut c| history::save(&history::dir(), &mut c).map(|()| c));
+                match r {
+                    Ok(c) => self.emit(json!({"ev": "chat_saved", "id": c.id, "title": c.title, "created": c.created})),
+                    Err(e) => self.emit(json!({"ev": "chat_saved", "id": v["chat"]["id"], "error": e})),
+                }
+            }
+            "load_chat" => match history::load(&history::dir(), v["id"].as_str().unwrap_or("")) {
+                Ok(c) => self.emit(json!({"ev": "chat", "chat": c})),
+                Err(e) => self.emit(json!({"ev": "chat", "error": e})),
+            },
+            "delete_chat" => {
+                let r = history::delete(&history::dir(), v["id"].as_str().unwrap_or(""));
+                self.emit(json!({"ev": "chats", "items": history::list(&history::dir()), "error": r.err()}));
+            }
+            "open_log" => {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg("-t")
+                    .arg(daemon::state_dir().join("server.log"))
+                    .spawn();
+            }
+            "quit" => match v["action"].as_str().unwrap_or("") {
+                a @ ("stop" | "keep") if v["remember"].as_bool() == Some(true) => {
+                    let a = a.to_string();
+                    settings::update(|s| s.on_quit = a);
+                    self.on_ipc(&json!({"cmd": "quit", "action": v["action"]}).to_string());
+                }
+                "stop" => {
+                    self.state.lock().unwrap().quit_decided = true;
+                    self.emit(json!({"ev": "stopping"}));
+                    std::thread::spawn(move || {
+                        me.stop_server();
+                        let _ = me.proxy.send_event(UserEvent::Exit);
+                    });
+                }
+                "keep" => {
+                    self.state.lock().unwrap().quit_decided = true;
+                    let _ = self.proxy.send_event(UserEvent::Exit);
+                }
+                _ => {}
+            },
+            "open_url" => {
+                let url = v["url"].as_str().unwrap_or("");
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+                }
+            }
+            "dismiss_update" => {
+                let version = v["version"].as_str().unwrap_or("").to_string();
+                settings::update(|s| s.update_dismissed = version);
+                *self.update.lock().unwrap() = None;
+                self.emit(json!({"ev": "update", "update": null}));
+                self.update_tray();
+            }
+            // a button (`index`) or a typed `request`, about the selected `text`, after earlier `turns` or none
+            "quick_run" => {
+                quick::cancel(&self.quick_active);
+                let s = settings::load();
+                let lang = if s.ui_lang == "en" { "en" } else { "ko" };
+                let text = v["text"].as_str().unwrap_or("");
+                let buttons = quick::buttons(&s.quick_actions, lang);
+                let request = |v: &Value| match v["request"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+                    Some(r) => Some(r.to_string()),
+                    None => {
+                        let (_, p) = buttons.get(v["index"].as_u64()? as usize)?;
+                        Some(quick::button_request(p, text, lang))
+                    }
+                };
+                // what was asked and answered before, if this request goes on from it
+                let turns: Option<Vec<(String, String)>> = v["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| Some((request(t)?, t["answer"].as_str()?.to_string())))
+                    .collect();
+                let (Some(request), Some(turns)) = (request(&v), turns) else {
+                    // (changed in Settings while the panel was open)
+                    let msg = if lang == "en" {
+                        "This button has changed. Open the panel again."
+                    } else {
+                        "버튼이 바뀌었습니다. 작은 창을 다시 열어 주세요."
+                    };
+                    return self.emit_quick(json!({"ev": "error", "msg": msg}));
+                };
+                let messages = quick::conversation(&turns, &request, text, lang);
+                let id = self.quick_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let stopped = chat::begin(&self.quick_active, id);
+                self.emit_quick(json!({"ev": "run", "id": id}));
+                std::thread::spawn(move || {
+                    // (looking for a server may take seconds: not on the thread that draws the app)
+                    let server = me.state.lock().unwrap().server.clone();
+                    let Some(server) = server.or_else(|| daemon::find_running().map(|(s, _)| s)) else {
+                        let msg = if lang == "en" {
+                            "The model server is not running. Start it in the Micrinf app first."
+                        } else {
+                            "서버가 실행 중이지 않습니다. 먼저 Micrinf 앱에서 서버를 시작해 주세요."
+                        };
+                        return me.emit_quick(json!({"ev": "error", "id": id, "msg": msg}));
+                    };
+                    quick::run(&server, id, &stopped, messages, s.max_tokens, &me.quick_active, &|e| me.emit_quick(e));
+                });
+            }
+            "quick_settings" => {
+                let _ = self.proxy.send_event(UserEvent::QuickSettings);
+            }
+            "quick_stop" => quick::cancel(&self.quick_active),
+            // Settings records new keys: the current shortcut must reach the page, not open the panel
+            "quick_record" => {
+                let s = if v["on"].as_bool() == Some(true) { String::new() } else { settings::load().quick_shortcut };
+                hotkey::set(&s);
+            }
+            "quick_resize" => {
+                if let Some(h) = v["height"].as_f64() {
+                    let _ = self.proxy.send_event(UserEvent::QuickResize(h));
+                }
+            }
+            "quick_close" => {
+                let _ = self.proxy.send_event(UserEvent::QuickClose);
+            }
+            "quick_open_accessibility" => {
+                let _ = self.proxy.send_event(UserEvent::QuickClose);
+                std::thread::spawn(|| {
+                    selection::prompt_accessibility();
+                });
+            }
+            "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
+            _ => {}
+        }
+    }
+}

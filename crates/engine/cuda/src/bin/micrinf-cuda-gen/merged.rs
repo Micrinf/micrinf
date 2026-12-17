@@ -5,7 +5,7 @@
 //!   mtp    merged k = 1 MTP cycles (`merged_cycle`: every stream verifies its token + its draft in one pass)
 //!   alone  B = 1 only: the single-stream path, MTP k = 1 cycles (`spec::cycle`) and plain steps
 //! Every stream decodes `--n` tokens after its prompt (EOS ignored, so B stays constant); the first passes of each B
-//! (graph capture) are not timed. Prompts are prefilled one by one (not timed) into sequences 0.. (engine_seq.rs,
+//! (graph capture) are not timed. Prompts are prefilled one by one (not timed) into sequences 0.. (context/seq.rs,
 //! each of the engine's capacity).
 use micrinf_engine_cuda::engine::batch::multi::MStream;
 use micrinf_engine_cuda::engine::{Engine, Step};

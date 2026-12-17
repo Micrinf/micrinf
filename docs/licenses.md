@@ -10,7 +10,7 @@ in `NOTICE`. This page summarizes what applies to which part of the repository a
 | everything under `crates/`, `tools/`, `docs/`, `docker/` | Apache-2.0, Copyright The Micrinf Authors | `LICENSE`; kernel sources carry an SPDX header (except the verbatim MLX header `nax.metal`) |
 | Metal kernels ported from Apple MLX (`crates/engine/metal/...`, listed in NOTICE) | MIT (Apple Inc.) for the ported portions | the MLX notice is in NOTICE and in each file |
 | `crates/engine/metal/kernels/nax.metal` | MIT (Apple Inc.), verbatim MLX header | |
-| CUDA kernels ported from those Metal kernels (`crates/engine/cuda/kernels/kernels.cu`, `common.cuh`) | Apache-2.0, with the MLX-derived portions under MIT | listed in NOTICE |
+| CUDA kernels ported from those Metal kernels (`crates/engine/cuda/kernels/`: `common.cuh`, `dense.cuh`, `hyper.cuh`, `attention.cuh`, `deltanet.cuh`, `head.cuh`) | Apache-2.0, with the MLX-derived portions under MIT | listed in NOTICE |
 | CUDA routed-expert kernels (`crates/engine/cuda/kernels/trellis.cuh`) | Apache-2.0 | Micrinf's own code (trellis codebook, rows4 layout, format kernels) |
 
 No code from TensorRT, TensorRT-LLM, TensorRT-Edge-LLM, CUTLASS / CuTe DSL or any prebuilt NVIDIA binary (cubins,
