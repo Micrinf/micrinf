@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Support for the formats of earlier model editions is gone (the FP8 and the first trellis n-gram table, the 4-bit
+  `lm_head` copy, INT8 and INT4 dense layers, the first expert records). Every published model keeps working. A folder
+  of an earlier edition is refused with a message that says to download the model again.
+- The 6-bit CUDA model is retired.
+- CUDA: with several answers at once, the engine read past the end of a buffer while it started, and kept about 1 GB
+  of GPU memory for data it never used. Both came from the 4-bit `lm_head` copy.
+
 ## 0.3.3 - 2026-12-17
 
 A quick panel for text selected in any app, a smaller model, and faster prompts and answers on the Mac. New editions of

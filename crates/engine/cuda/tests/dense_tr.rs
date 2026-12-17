@@ -10,7 +10,11 @@ use micrinf_engine_cuda::params::*;
 use micrinf_engine_cuda::util::{f16_to_f32, f32_to_f16};
 
 fn dir() -> Option<std::path::PathBuf> {
-    std::env::var("MICRINF_TEST_TR_DIR").ok().map(Into::into)
+    let d = std::env::var("MICRINF_TEST_TR_DIR").ok().map(Into::into);
+    if d.is_none() {
+        eprintln!("MICRINF_TEST_TR_DIR not set: skipped");
+    }
+    d
 }
 fn raw(d: &std::path::Path, tag: &str, k: &str) -> Vec<u8> {
     std::fs::read(d.join(format!("{tag}_{k}.raw"))).unwrap_or_else(|e| panic!("{tag}_{k}: {e}"))

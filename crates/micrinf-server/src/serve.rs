@@ -428,6 +428,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     }
     let paths = model::resolve(a.model.as_deref())?;
     let speculate = speculation(&mut a, &paths.model_dir, kind == "metal")?;
+    #[cfg(target_os = "macos")]
     let dflash = speculate == "dflash2";
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;

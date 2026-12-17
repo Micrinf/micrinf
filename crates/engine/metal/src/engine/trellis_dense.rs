@@ -1,5 +1,5 @@
 //! Trellis-coded dense projections (src/c8.rs, kernels/c8.metal) in the decode step: template arguments, grids and
-//! the encoders that replace the INT8 GEMVs of a [`QLin`] with a trellis tensor (`QLin::c8`).
+//! the encoders of the trellis linears ([`QLin`]).
 //!
 //! Every decode kernel rotates its input per threadgroup (x' = H (signs * x)); the lm_head rotates the final hidden
 //! state once into `act.xlm` (shared by both stages when their signs agree) for the stage-1 scan (kC8MvN, 4-bit
@@ -107,7 +107,7 @@ fn ta(v: &[(&'static str, usize)]) -> TArgs {
 
 /// kC8Mv of `l` (XF 0 plain, 1 swiglu input)
 pub(super) fn t_c8mv(l: &QLin, xf: usize) -> (TArgs, [usize; 3]) {
-    let c = l.c8.unwrap();
+    let c = l.c8;
     let rps = 32 / lanes(l.k);
     let rp = c8_rp(l.n, rps, c.n0);
     let t =
@@ -144,7 +144,7 @@ pub(crate) fn t_c8rot(k: usize, nt: usize, xf: usize) -> TArgs {
 }
 /// kC8MvN of `l` for `r` rows of x'
 pub(super) fn t_c8mvn(l: &QLin, r: usize) -> (TArgs, [usize; 3]) {
-    let c = l.c8.unwrap();
+    let c = l.c8;
     c8_mvn_args(l.k, l.n, c.n0, r, l.ck())
 }
 /// kC8MvN of a K-column tensor of N rows (fused pair: split at N0; `ck`: bits per weight, 0 and 1 are the legacy 8- and 4-bit selectors) for `r` rows of x'
@@ -184,7 +184,7 @@ pub(crate) fn t_c8rows_m(m: usize, mpr: usize, xs: usize, bits: usize) -> (TArgs
 }
 /// tensors of a trellis [`QLin`] (2: a fused pair)
 fn nt(l: &QLin) -> usize {
-    1 + (l.c8.unwrap().n0 < l.n) as usize
+    1 + (l.c8.n0 < l.n) as usize
 }
 /// rows of one kC8MvN dispatch of the MTP head
 pub(crate) const C8_ROWS: usize = 4;
@@ -211,56 +211,35 @@ pub(crate) fn c8_chunks(s: usize) -> impl Iterator<Item = (usize, usize)> {
 }
 
 impl Reg {
-    /// The decode kernels of a projection `l` read plainly (INT8 kQmv or kC8Mv XF 0).
+    /// The decode kernels of a projection `l` read plainly (kC8Mv XF 0).
     pub(super) fn add_ql(&mut self, l: &QLin) {
-        match l.c8 {
-            Some(_) => self.add("kC8Mv", t_c8mv(l, 0).0, &[]),
-            None => self.add("kQmv", t_qmv(l.k, l.n, l.bits), &[]),
-        }
+        self.add("kC8Mv", t_c8mv(l, 0).0, &[]);
     }
     /// out_proj / o_proj + inject
     pub(super) fn add_inject(&mut self, l: &QLin) {
-        match l.c8 {
-            Some(_) => self.add("kC8MvInject", t_c8inj(l).0, &[]),
-            None => self.add("kQmvInject", t_inject(l.k, l.n), &[]),
-        }
+        self.add("kC8MvInject", t_c8inj(l).0, &[]);
     }
     /// a hyper-connection's down and up (both inject variants of up)
     pub(super) fn add_hyper(&mut self, h: &HyperW) {
-        match h.down.c8 {
-            Some(_) => {
-                self.add("kC8HyperX", vec![], &[]);
-                self.add("kC8MvN", t_c8mvn(&h.down, 1).0, &[]);
-            }
-            None => self.add("kQmvHyperDown", t_hdown(h.down.k, h.down.n), &[]),
-        }
+        self.add("kC8HyperX", vec![], &[]);
+        self.add("kC8MvN", t_c8mvn(&h.down, 1).0, &[]);
         for comb in [true, false] {
-            match h.up.c8 {
-                Some(_) => self.add("kC8HyperUp", t_c8hup(&h.up, comb).0, &[]),
-                None => self.add("kQmvHyperUp", t_hup(comb), &[]),
-            }
+            self.add("kC8HyperUp", t_c8hup(&h.up, comb).0, &[]);
         }
     }
     /// the shared expert's down projection (swiglu input)
     pub(super) fn add_swiglu(&mut self, l: &QLin) {
-        match l.c8 {
-            Some(_) => self.add("kC8Mv", t_c8mv(l, 1).0, &[]),
-            None => self.add("kQmvSwiglu", t_swiglu_qmv(), &[]),
-        }
+        self.add("kC8Mv", t_c8mv(l, 1).0, &[]);
     }
     /// The multi-row (verify / merged) kernels of a trellis projection read with input transform `xf` (0 plain, 1
     /// swiglu; 2 hyper down, 3 hyper up), `inject`: out_proj / o_proj.
     pub(super) fn add_multi(&mut self, l: &QLin, xf: usize, inject: bool) {
-        if l.c8.is_none() {
-            return;
-        }
         match xf {
             2 => self.add("kC8HyperX", vec![], &[]),
             _ => self.add("kC8Rot", t_c8rot(l.k, nt(l), xf), &[]),
         }
         if c8_fa_of(l.k, l.n) == 2 && c8_nax_min() > 0 {
-            let c = l.c8.unwrap();
-            self.add("kC8Can", t_c8can(l.k, l.n, c.n0, l.ck(), inject as usize, 1).0, &[]);
+            self.add("kC8Can", t_c8can(l.k, l.n, l.c8.n0, l.ck(), inject as usize, 1).0, &[]);
         }
         for r in 1..=c8_chunk() {
             match inject {
@@ -282,40 +261,30 @@ impl Reg {
         for r in 1..=c8_chunk() {
             self.add("kC8MvN", t_c8mvn(s1, r).0, &[]);
         }
-        if lm8.c8.is_some() {
-            for s in 1..=rows {
-                self.add("kC8RowsM", t_c8rows_m(s * mpr, mpr, xs, lm8.bits).0, &[]);
-            }
+        for s in 1..=rows {
+            self.add("kC8RowsM", t_c8rows_m(s * mpr, mpr, xs, lm8.bits).0, &[]);
         }
     }
     /// the trellis lm_head kernels (stage 1 `s1`, stage 2 rows of `lm8`, `m` candidates)
     pub(super) fn add_lm(&mut self, s1: &QLin, lm8: &QLin, m: usize) {
         self.add("kC8Rot", t_c8rot(H, 1, 0), &[]);
         self.add("kC8MvN", t_c8mvn(s1, 1).0, &[]);
-        match lm8.c8 {
-            Some(_) => self.add("kC8Rows", t_c8rows(m, lm8.bits).0, &[]),
-            None => self.add("kQ8RowsScatter", vec![("K", i(H as i64)), ("M", i(m as i64))], &[]),
-        }
+        self.add("kC8Rows", t_c8rows(m, lm8.bits).0, &[]);
     }
 }
 
 impl Engine {
-    /// Whether the lm_head is trellis-coded (stage 1 or stage 2).
-    pub fn has_trellis_lm(&self) -> bool {
-        self.lm_s1.is_some() || self.lm8.c8.is_some()
-    }
-
-    /// Bits per weight of the trellis stage-1 head (3 or 4; 4 without one): the `CK` of its kernels, for the MTP head
-    /// and the DFlash 2 draft that read it.
+    /// Bits per weight of the trellis stage-1 head (3 or 4): the `CK` of its kernels, for the MTP head and the DFlash 2
+    /// draft that read it.
     pub fn lm_s1_bits(&self) -> usize {
-        self.lm_s1.map_or(4, |l| l.bits)
+        self.lm_s1.bits
     }
 
     /// x' of `s` rows of `x` for the trellis projection `l` (input transform `xf`, kC8Rot) into `xr` ([s][NT][K]); ends
     /// with a barrier.
     pub(super) fn c8_rot_rows(&self, enc: &Recorder, l: &QLin, xf: usize, x: Arg, xr: Arg, s: usize) -> Result<()> {
         // (the norm weights and the inverse rms belong to the kernel's rms input, which no caller here has)
-        let (sg, dm) = (self.wa(l.c8.unwrap().sg), Arg::from(&self.vf.as_ref().unwrap().dummy));
+        let (sg, dm) = (self.wa(l.c8.sg), Arg::from(&self.vf.as_ref().unwrap().dummy));
         self.d(enc, "kC8Rot", &t_c8rot(l.k, nt(l), xf), &[x, sg, dm, xr, dm], [nt(l) * 256, s, 1], [256, 1, 1])?;
         enc.barrier();
         Ok(())
@@ -324,7 +293,7 @@ impl Engine {
     /// y [s][N] = W x'_r for the `s` rows of x' in `xr` (kC8Rot output), in dispatches of up to [`c8_chunk`] rows
     pub(super) fn c8_mv_rows(&self, enc: &Recorder, l: &QLin, xr: Arg, y: Arg, s: usize) -> Result<()> {
         if c8_nax(l, s) {
-            let (t, g, tg) = t_c8can(l.k, l.n, l.c8.unwrap().n0, l.ck(), 0, s);
+            let (t, g, tg) = t_c8can(l.k, l.n, l.c8.n0, l.ck(), 0, s);
             let dm = self.vrows(0);
             return self.d(enc, "kC8Can", &t, &[self.wa(l.w), self.wa(l.s), xr, self.vrows(s), dm, dm, y], g, tg);
         }
@@ -363,26 +332,11 @@ impl Engine {
                 Mixer::Attn(w) => all.extend([w.q, w.o]),
             }
         }
-        all.iter().filter_map(|l| l.c8.map(|c| [l.k, l.n, c.n0, l.ck()])).collect()
-    }
-
-    /// Whether any dense projection or the lm_head is a trellis tensor.
-    pub(super) fn has_trellis_dense(&self) -> bool {
-        let hyper = |h: &HyperW| h.down.c8.is_some() || h.up.c8.is_some();
-        hyper(&self.mixer)
-            || self.lm8.c8.is_some()
-            || self.lm_s1.is_some()
-            || self.layers.iter().any(|l| {
-                let mix = match &l.mixer {
-                    Mixer::Lin(w) => w.qkvz.c8.is_some() || w.out.c8.is_some(),
-                    Mixer::Attn(w) => w.q.c8.is_some() || w.o.c8.is_some(),
-                };
-                mix || hyper(&l.attn_hc) || hyper(&l.mlp_hc) || l.moe.sgu.c8.is_some() || l.moe.sdown.c8.is_some()
-            })
+        all.iter().map(|l| [l.k, l.n, l.c8.n0, l.ck()]).collect()
     }
 
     fn c8w<'a>(&'a self, l: &QLin) -> [Arg<'a>; 3] {
-        [self.wa(l.w), self.wa(l.s), self.wa(l.c8.unwrap().sg)]
+        [self.wa(l.w), self.wa(l.s), self.wa(l.c8.sg)]
     }
 
     /// y = W x of a trellis projection (XF 0 plain, 1 swiglu of x = [g, u])
@@ -412,7 +366,7 @@ impl Engine {
         inv: Arg,
         s: usize,
     ) -> Result<()> {
-        let sg = self.wa(l.c8.unwrap().sg);
+        let sg = self.wa(l.c8.sg);
         self.d(enc, "kC8HyperX", &[], &[sg, hx, norm, xr, inv], [4 * 256, s, 1], [256, 1, 1])
     }
 
@@ -465,15 +419,15 @@ impl Engine {
         m: usize,
         select: impl FnOnce(&Recorder) -> Result<()>,
     ) -> Result<()> {
-        let s1 = self.lm_s1.as_ref().unwrap();
+        let s1 = &self.lm_s1;
         let a = &self.act;
         let rot = t_c8rot(H, 1, 0);
         let xr = |j: usize| Arg { buf: &a.xlm, offset: j * H * 2 };
         let inv = Arg::from(&a.inv);
-        self.d(enc, "kC8Rot", &rot, &[x, self.wa(s1.c8.unwrap().sg), x, xr(0), inv], [256, 1, 1], [256, 1, 1])?;
-        let second = self.lm8.c8.filter(|_| !self.lm_share);
-        if let Some(c) = second {
-            self.d(enc, "kC8Rot", &rot, &[x, self.wa(c.sg), x, xr(1), inv], [256, 1, 1], [256, 1, 1])?;
+        self.d(enc, "kC8Rot", &rot, &[x, self.wa(s1.c8.sg), x, xr(0), inv], [256, 1, 1], [256, 1, 1])?;
+        let second = !self.lm_share;
+        if second {
+            self.d(enc, "kC8Rot", &rot, &[x, self.wa(self.lm8.c8.sg), x, xr(1), inv], [256, 1, 1], [256, 1, 1])?;
         }
         enc.barrier();
         let (t, g) = t_c8mvn(s1, 1);
@@ -481,21 +435,9 @@ impl Engine {
         enc.barrier();
         select(enc)?;
         let l8 = &self.lm8;
-        match l8.c8 {
-            Some(_) => {
-                let (t, g) = t_c8rows(m, l8.bits);
-                let x2 = xr(second.is_some() as usize);
-                self.d(enc, "kC8Rows", &t, &[self.wa(l8.w), self.wa(l8.s), x2, cand, logits], g, [256, 1, 1])?
-            }
-            None => self.d(
-                enc,
-                "kQ8RowsScatter",
-                &[("K", i(H as i64)), ("M", i(m as i64))],
-                &[x, self.wa(l8.w), self.wa(l8.s), self.wa(l8.b), cand, logits],
-                [m.div_ceil(8) * 256, 1, 1],
-                [256, 1, 1],
-            )?,
-        }
+        let (t, g) = t_c8rows(m, l8.bits);
+        let x2 = xr(second as usize);
+        self.d(enc, "kC8Rows", &t, &[self.wa(l8.w), self.wa(l8.s), x2, cand, logits], g, [256, 1, 1])?;
         enc.barrier();
         Ok(())
     }

@@ -1,7 +1,6 @@
 //! Kernel specs of the MTP module (its own list, independent of `crate::specs`): the MTP layer kernels
 //! (kernels/mtp_kernels.metal, header kernels/mtp_header.metal), the multi-row kernels of the base verify pass
-//! (kernels/verify.metal), kernels/lmhead.metal `kQ8Rows` with MPR < M and the DFlash2 draft model's kernels
-//! (kernels/dflash.metal, src/dflash).
+//! (kernels/verify.metal) and the DFlash2 draft model's kernels (kernels/dflash.metal, src/dflash).
 //!
 //! Same conventions as [`crate::specs::KernelSpec`]: an MLX `fast::metal_kernel` body plus its signature (inputs then
 //! outputs bound to buffer indices 0.., attributes the body names). Every body here was checked against the MLX op /
@@ -9,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::gpu::{Error, Gpu, Pipeline, Result};
-use crate::kernels::{lmhead, nax, own};
+use crate::kernels::{nax, own};
 use crate::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
 
 use Dtype::{F16, F32, I32, U16, U32, U8};
@@ -24,7 +23,7 @@ use TKind::{Bool as B, Int as N, Type as T};
 
 #[derive(Debug)]
 pub struct MtpSpec {
-    /// body identifier (`kMtpQmv`, `kQ8Rows`)
+    /// body identifier (`kMtpGemv`, `kBlockTopkR`)
     pub source: &'static str,
     /// MLX kernel name (prefix of the host names)
     pub name: &'static str,
@@ -55,16 +54,6 @@ pub static SPECS: &[MtpSpec] = &[
         launch: "grid (TG R,1,1) tg (TG,1,1), TG = AXIS <= 4096 ? ceil(AXIS/128)*32 : 1024",
     },
     MtpSpec {
-        source: "kMtpQmv",
-        name: "mtp_qmv",
-        inputs: QMV_IN,
-        outputs: &[("y", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("K", N), ("N", N), ("BITS", N), ("MR", N), ("XM", N), ("EPI", N)],
-        body: own::kMtpQmv,
-        launch: "grid (32, N/4, ceil(R/MR)) tg (32,2,1)",
-    },
-    MtpSpec {
         source: "kA1Q8",
         name: "a1_q8",
         inputs: QMV_IN,
@@ -83,56 +72,6 @@ pub static SPECS: &[MtpSpec] = &[
         tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("NR", N), ("W16", B)],
         body: own::kA1Q8A,
         launch: "grid (128, ceil(N/(4 RS)), 1) tg (128,1,1)",
-    },
-    MtpSpec {
-        source: "kA1HDown",
-        name: "a1_hdown",
-        inputs: &[("w", U32), ("s", F16), ("b", F16), ("hn", F16), ("nw", F16), ("nr", I32)],
-        outputs: &[("act", F16), ("inv_out", F32)],
-        header: &[own::kMtpHeader, nax::kNaxHeader, own::kA1Lib],
-        tparams: &[("K", N), ("N", N), ("SPLIT", N), ("HNF", B), ("MB", N), ("ORD", N)],
-        body: own::kA1HDown,
-        launch: "grid (32 SPLIT, N/16, ceil(R/16)) tg (32 SPLIT,1,1)",
-    },
-    MtpSpec {
-        source: "kA1HUp",
-        name: "a1_hup",
-        inputs: &[
-            ("uw", U32),
-            ("us", F16),
-            ("ub", F16),
-            ("act", F16),
-            ("hn", F16),
-            ("bi", F16),
-            ("nw", F16),
-            ("inv", F32),
-            ("nr", I32),
-        ],
-        outputs: &[("mixed", F16), ("inj", F16)],
-        header: &[own::kMtpHeader, nax::kNaxHeader, own::kA1Lib],
-        tparams: &[("K", N), ("H", N), ("COMB", B), ("HNF", B), ("MB", N)],
-        body: own::kA1HUp,
-        launch: "grid (128, H/16, ceil(R/16)) tg (128,1,1)",
-    },
-    MtpSpec {
-        source: "kMQmv",
-        name: "m_qmv",
-        inputs: QMV_IN,
-        outputs: &[("y", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("K", N), ("N", N), ("BITS", N), ("MR", N), ("XM", N), ("EPI", N), ("RS", N), ("PF", B)],
-        body: own::kMQmv,
-        launch: "grid (32, N/RS, ceil(R/MR)) tg (32,2,1)",
-    },
-    MtpSpec {
-        source: "kMtpHyperUp",
-        name: "mtp_hyper_up",
-        inputs: &[("uw", U32), ("us", F16), ("ub", F16), ("dn", F16), ("hn", F16), ("bi", F16), ("nr", I32)],
-        outputs: &[("mixed", F16), ("inj", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("K", N), ("H", N), ("NS", N), ("COMB", B), ("MR", N)],
-        body: own::kMtpHyperUp,
-        launch: "grid (32, H, ceil(R/MR)) tg (32,2,1)",
     },
     MtpSpec {
         source: "kMtpGemv",
@@ -185,26 +124,6 @@ pub static SPECS: &[MtpSpec] = &[
         launch: "grid (E R,1,1) tg (E,1,1)",
     },
     MtpSpec {
-        source: "kMtpExpA",
-        name: "mtp_exp_a",
-        inputs: &[("x", F16), ("idx", I32), ("w", U32), ("s", F16), ("b", F16)],
-        outputs: &[("h", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("MR", N), ("KE", N)],
-        body: own::kMtpExpA,
-        launch: "grid ((512/16)*256, P, 1) tg (256,1,1)",
-    },
-    MtpSpec {
-        source: "kMtpExpB",
-        name: "mtp_exp_b",
-        inputs: &[("h", F16), ("idx", I32), ("w", U32), ("s", F16), ("b", F16)],
-        outputs: &[("y", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("MR", N)],
-        body: own::kMtpExpB,
-        launch: "grid ((2048/32)*256, P, 1) tg (256,1,1)",
-    },
-    MtpSpec {
         source: "kMtpCombine",
         name: "mtp_combine",
         inputs: &[("y", F16), ("w", F16), ("sh", F16), ("sg", F16), ("inj", F16), ("h0", F16)],
@@ -233,26 +152,6 @@ pub static SPECS: &[MtpSpec] = &[
         tparams: &[("V", N), ("VP", N)],
         body: own::kMtpArgmax,
         launch: "grid (1024, R, 1) tg (1024,1,1)",
-    },
-    MtpSpec {
-        source: "kMtpDeq8",
-        name: "mtp_deq8",
-        inputs: &[("w", U32), ("s", F16), ("b", F16)],
-        outputs: &[("out", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[],
-        body: own::kMtpDeq8,
-        launch: "grid (N*K,1,1)",
-    },
-    MtpSpec {
-        source: "kMtpQuant4",
-        name: "mtp_quant4",
-        inputs: &[("w", F16)],
-        outputs: &[("q", U32), ("scales", F16), ("biases", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[],
-        body: own::kMtpQuant4,
-        launch: "grid (N*K/4,1,1) tg (1024,1,1)",
     },
     // ------------------------------------------------------------------ base verify pass (kernels/verify.metal)
     MtpSpec {
@@ -377,85 +276,6 @@ pub static SPECS: &[MtpSpec] = &[
         launch: "grid (NB*256, R, 1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kVQmvSplitHn",
-        name: "v_qmv_split_hn",
-        inputs: &[("w", U32), ("scales", F16), ("biases", F16), ("hx", F16), ("nw", F16)],
-        outputs: &[("inv_out", Dtype::F32), ("act", F16)],
-        header: &[crate::kernels::own::HEADER],
-        tparams: &[("K", N), ("N", N), ("SPLIT", N), ("MR", N), ("HNB", B)],
-        body: own::kVQmvSplitHn,
-        launch: "grid (32*SPLIT, N/4, 1) tg (32*SPLIT,1,1), exactly MR rows",
-    },
-    MtpSpec {
-        source: "kVQmvInjS",
-        name: "v_qmv_inj_s",
-        inputs: &[("w", U32), ("scales", F16), ("biases", F16), ("x", F16), ("h0", F16), ("inj", F16)],
-        outputs: &[("hx", F16)],
-        header: &[],
-        tparams: &[("K", N), ("N", N), ("SPLIT", N), ("MR", N)],
-        body: own::kVQmvInjS,
-        launch: "grid (32*SPLIT, N/4, 1) tg (32*SPLIT,1,1), exactly MR rows",
-    },
-    MtpSpec {
-        source: "kMQmvSplitHn",
-        name: "m_qmv_split_hn",
-        inputs: &[("w", U32), ("scales", F16), ("biases", F16), ("hx", F16), ("nw", F16)],
-        outputs: &[("inv_out", Dtype::F32), ("act", F16)],
-        header: &[crate::kernels::own::HEADER],
-        tparams: &[("K", N), ("N", N), ("SPLIT", N), ("MR", N), ("HNB", B)],
-        body: own::kMQmvSplitHn,
-        launch: "grid (32*SPLIT, N/4, 1) tg (32*SPLIT,1,1), exactly MR rows",
-    },
-    MtpSpec {
-        source: "kVHnRows",
-        name: "v_hn_rows",
-        inputs: &[("hx", F16), ("nw", F16)],
-        outputs: &[("inv_out", Dtype::F32), ("hn", F16)],
-        header: &[crate::kernels::own::HEADER],
-        tparams: &[("K", N)],
-        body: own::kVHnRows,
-        launch: "grid (256, R, 1) tg (256,1,1)",
-    },
-    MtpSpec {
-        source: "kRowsCopy",
-        name: "rows_copy",
-        inputs: &[("in", F16)],
-        outputs: &[("out", F16)],
-        header: &[],
-        tparams: &[("V", N), ("VIN", N)],
-        body: own::kRowsCopy,
-        launch: "grid (V, R, 1)",
-    },
-    MtpSpec {
-        source: "kMQmvInjS",
-        name: "m_qmv_inj_s",
-        inputs: &[("w", U32), ("scales", F16), ("biases", F16), ("x", F16), ("h0", F16), ("inj", F16)],
-        outputs: &[("hx", F16)],
-        header: &[],
-        tparams: &[("K", N), ("N", N), ("SPLIT", N), ("MR", N)],
-        body: own::kMQmvInjS,
-        launch: "grid (32*SPLIT, N/4, 1) tg (32*SPLIT,1,1), exactly MR rows",
-    },
-    MtpSpec {
-        source: "kVHyperUpW",
-        name: "v_hyper_up_w",
-        inputs: &[
-            ("uw", U32),
-            ("us", F16),
-            ("ub", F16),
-            ("act", F16),
-            ("hx", F16),
-            ("nw", F16),
-            ("inv", Dtype::F32),
-            ("bi", F16),
-        ],
-        outputs: &[("mixed", F16), ("inj", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("K", N), ("H", N), ("NS", N), ("COMB", B), ("MR", N)],
-        body: own::kVHyperUpW,
-        launch: "grid (32, H, 1) tg (32,NSG,1), exactly MR rows",
-    },
-    MtpSpec {
         source: "kVGemvM",
         name: "v_gemv_m",
         inputs: &[("w", F16), ("x", F16), ("nr", I32)],
@@ -464,25 +284,6 @@ pub static SPECS: &[MtpSpec] = &[
         tparams: &[("K", N), ("N", N), ("BM", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N), ("MR", N)],
         body: own::kVGemvM,
         launch: "grid (NTG*32, 1, BM*ceil(R/MR)) tg (32,1,BM), BN = 1 tiles only",
-    },
-    MtpSpec {
-        source: "kMHyperUpW",
-        name: "m_hyper_up_w",
-        inputs: &[
-            ("uw", U32),
-            ("us", F16),
-            ("ub", F16),
-            ("act", F16),
-            ("hx", F16),
-            ("nw", F16),
-            ("inv", Dtype::F32),
-            ("bi", F16),
-        ],
-        outputs: &[("mixed", F16), ("inj", F16)],
-        header: &[own::kMtpHeader],
-        tparams: &[("K", N), ("H", N), ("NS", N), ("COMB", B), ("MR", N)],
-        body: own::kMHyperUpW,
-        launch: "grid (32, H, 1) tg (32,NSG,1), exactly MR rows",
     },
     MtpSpec {
         source: "kMGemvM",
@@ -514,17 +315,6 @@ pub static SPECS: &[MtpSpec] = &[
         body: own::kVAddTile,
         launch: "grid (H, R*NS, 1)",
     },
-    // ------------------------------------------------------------------ base verify pass (kernels/lmhead.metal, S rows)
-    MtpSpec {
-        source: "kQ8Rows",
-        name: "q8_rows",
-        inputs: &[("x", F16), ("w", U32), ("s", F16), ("b", F16), ("idx", I32)],
-        outputs: &[("y", F16)],
-        header: &[],
-        tparams: &[("K", N), ("M", N), ("MPR", N), ("OutT", T)],
-        body: lmhead::kQ8Rows,
-        launch: "grid (((M+7)/8)*256,1,1) tg (256,1,1); S rows: M = S*MPR, row r reads x[r / MPR]",
-    },
     // ------------------------------------------------------------------ DFlash2 draft (kernels/dflash.metal)
     MtpSpec {
         source: "kDfLinear",
@@ -545,16 +335,6 @@ pub static SPECS: &[MtpSpec] = &[
         tparams: &[("K", N), ("N", N)],
         body: own::kDfLinear,
         launch: "grid (32, N/4, ceil(R/8)) tg (32,2,1)",
-    },
-    MtpSpec {
-        source: "kDfLm4W",
-        name: "df_lm4w",
-        inputs: &[("w", U32), ("s", F16), ("b", F16), ("x", F16), ("nr", I32)],
-        outputs: &[("y", F16)],
-        header: &[own::kDfHeader],
-        tparams: &[("K", N), ("N", N), ("NT", N)],
-        body: own::kDfLm4W,
-        launch: "grid (32, 2 ceil(N / (16 NT)), 1) tg (32,2,1)",
     },
     MtpSpec {
         source: "kDfLinearW",
@@ -595,26 +375,6 @@ pub static SPECS: &[MtpSpec] = &[
         tparams: &[("K", N), ("N", N), ("OT", T)],
         body: own::kDfLinearN,
         launch: "grid (128, ceil(N / 64), ceil(R / 16)) tg (128,1,1)",
-    },
-    MtpSpec {
-        source: "kDfLm4A",
-        name: "df_lm4a",
-        inputs: &[("w", U32), ("s", F16), ("b", F16), ("x", F16), ("nr", I32)],
-        outputs: &[("y", F16)],
-        header: &[own::kDfHeader, nax::kNaxHeader],
-        tparams: &[("K", N), ("N", N)],
-        body: own::kDfLm4A,
-        launch: "grid (128, ceil(N / (4 RS)), 1) tg (128,1,1)",
-    },
-    MtpSpec {
-        source: "kDfLm4N",
-        name: "df_lm4n",
-        inputs: &[("w", U32), ("s", F16), ("b", F16), ("x", F16), ("nr", I32)],
-        outputs: &[("y", F16)],
-        header: &[own::kDfHeader, nax::kNaxHeader],
-        tparams: &[("K", N), ("N", N), ("MB", N), ("ORD", N)],
-        body: own::kDfLm4N,
-        launch: "grid (128, ceil(N / 64), 1) tg (128,1,1)",
     },
     MtpSpec {
         source: "kDfRms",
@@ -853,14 +613,5 @@ pub fn rms_tg(axis: usize) -> usize {
         1024
     } else {
         axis.div_ceil(128) * 32
-    }
-}
-
-/// Rows per kMtpQmv / kMtpHyperUp pass: 1, 4 or 8 (register use grows with MR).
-pub fn mr_for(rows: usize) -> usize {
-    match rows {
-        0 | 1 => 1,
-        2..=4 => 4,
-        _ => 8,
     }
 }

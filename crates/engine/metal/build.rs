@@ -13,7 +13,7 @@ use std::{env, fmt::Write as _, fs, path::Path, path::PathBuf};
 
 const MARK: &str = "// ===== ";
 /// Kernel files that become a module of their own (the rest form `kernels::own`).
-const MODULES: [&str; 4] = ["deltanet", "lmhead", "nax", "trellis"];
+const MODULES: [&str; 3] = ["deltanet", "nax", "trellis"];
 
 fn metal_files(dir: &Path) -> Vec<PathBuf> {
     println!("cargo:rerun-if-changed={}", dir.display());

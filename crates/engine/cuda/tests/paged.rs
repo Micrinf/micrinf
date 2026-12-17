@@ -7,6 +7,7 @@
 //! - two sequences sharing a long prefix (default 20K tokens; MICRINF_P2_PREFIX) through shared pages (copy-on-write of
 //!   the partial last page) and through copied pages (P2a) give the tokens of separate runs, each continuing after
 //!   the other wrote; the KV bytes in use are reported.
+//!
 //! Loads the model: runs only with `MICRINF_TEST_MODEL=<model dir>` (under the GPU lock):
 //!   MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda --test paged -- --nocapture --test-threads=1
 #![cfg(target_os = "linux")]

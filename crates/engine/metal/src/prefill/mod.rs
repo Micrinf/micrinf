@@ -9,13 +9,12 @@
 //!
 //! | kernel | replaces (reference / MLX op) |
 //! |---|---|
-//! | `kPfQ8Gemm` | INT8 g128 `Linear` (`affine_qmm_t_nax`; MLX takes other routes for M <= 32: not exact there) |
 //! | `kPfF16Gemm` | fp16 `Linear` with N > 64 and M > 64 (`steel_gemm_fused_nax`; MLX's NAX split-K for router / indexer qk at 64 < M < 1024 is not ported) |
 //! | `kPfThinGemm` | fp16 `Linear` with N <= 64 or M <= 64 (`gemm_thin_nax`: in_proj_ba, block_inject) |
 //! | `kPfGemv` | shared_expert_gate (`mx::matmul` with N = 1 = MLX gemv over the rows) |
 //! | `kPfRms` | `Model::rms` (rms_single_row) |
-//! | `kPfHyperAct`, `kPfHyperMix`, `kPfInject` | hyper-connection element-wise ops, `h0 + y * inj` |
-//! | `kPfInjectRms`, `kPfMoeCombineRms` | `h0 + y * inj` (mixer) / the MoE combine, each fused with the `Model::rms` of the hyper-connection that follows (same arithmetic as `kPfInject` / `kPfMoeCombine` + `kPfRms`) |
+//! | `kPfHyperAct`, `kPfHyperMix` | hyper-connection element-wise ops, `h0 + y * inj` |
+//! | `kPfInjectRms`, `kPfMoeCombineRms` | `h0 + y * inj` (mixer) / the MoE combine, each fused with the `Model::rms` of the hyper-connection that follows (same arithmetic as `h0 + y * inj` / `kPfMoeCombine` + `kPfRms`) |
 //! | `kPfPleGate`, `kPfPleConv` | `Model::ple` (gate, dilated short conv with the 9-row state) |
 //! | `kPfGdnPrep`, `kPfGdnChunk` / `kPfGdnPre` + `kPfGdnScan`, `kPfGdnOut` | DeltaNet (conv + silu, l2norm, `gated_delta_update` = MLX `gated_delta_fused_nax`, RMSNormGated); large chunks split the delta rule into steps of 32 rows: what needs no state (all steps in parallel), then the walk of the state (other order of the sums) |
 //! | `kPfAttnPrep`, `kPfAttn` | q/k norm, RoPE, KV append, causal SDPA (`attention_nax_dsplit`) + gate |
@@ -109,15 +108,15 @@ pub mod dims {
 }
 use dims::*;
 
-/// An INT8 g128 linear in the engine's weight arena: (w, scales, biases), K inputs, N outputs; or (`c8`: the rows of
-/// the first tensor) a trellis tensor (src/c8.rs): (words rows4, f32 row scales, i8 signs; a fused pair's second
-/// tensor from row c8 on, its signs K further on; `one_x`: the pair shares its signs, one x' serves both).
+/// A trellis linear in the engine's weight arena (src/c8.rs), K inputs, N outputs: (words rows4, f32 row scales, i8
+/// signs; `c8`: the rows of the first tensor, a fused pair's second tensor from row c8 on, its signs K further on;
+/// `one_x`: the pair shares its signs, one x' serves both).
 #[derive(Clone, Copy)]
 pub struct QW<'a> {
     pub w: [Arg<'a>; 3],
     pub k: usize,
     pub n: usize,
-    pub c8: Option<usize>,
+    pub c8: usize,
     pub bits: usize,
     pub one_x: bool,
 }
@@ -559,7 +558,7 @@ impl Prefill {
     pub fn new(gpu: &Gpu, cap: usize, rows: usize, kv: KvCache, codecs: &[crate::codec::Codec]) -> Result<Self> {
         let kq = kv.kq() as i64;
         let gemm = GemmCfg::pick(H, H);
-        let mut insts: Vec<PfInstance> = Q8_SHAPES.iter().map(|&(k, n)| gemm.instance(k, n)).collect();
+        let mut insts: Vec<PfInstance> = Vec::new();
         insts.extend(F16_SHAPES.iter().map(|&(k, n)| gemm.instance_f16(k, n)));
         insts.extend(
             F16_SHAPES.iter().filter(|&&(k, n)| mm_fits(k, n)).map(|&(k, n)| PF_MM.instance(&[k as i64, n as i64])),
@@ -591,7 +590,6 @@ impl Prefill {
         insts.push(PF_HYPER_ACT.instance(&[HL as i64, ns]));
         insts.push(PF_HYPER_MIX.instance(&[h, ns, 1]));
         insts.push(PF_HYPER_MIX.instance(&[h, ns, 0]));
-        insts.push(PF_INJECT.instance(&[h, ns]));
         insts.push(PF_PLE_GATE.instance(&[h, ns]));
         insts.push(PF_PLE_CONV.instance(&[HC as i64]));
         insts.push(PF_ROUTER.instance(&[E as i64, TOPK as i64]));
@@ -807,7 +805,7 @@ impl Prefill {
     /// i32) for the GEMM.
     fn linear_c8(&self, enc: &dyn Enc, s: usize, prm_m: Arg, x: Arg, w: QW, y: Arg) -> Result<()> {
         let scratch = self.c8.as_ref().expect("Prefill::enable_c8");
-        let n0 = w.c8.unwrap();
+        let n0 = w.c8;
         enc.barrier();
         // rotations of the chunk's rows: 1 for one tensor or a pair with shared signs, else 2
         let nt = if n0 < w.n && !w.one_x { 2 } else { 1 };
@@ -863,24 +861,14 @@ impl Prefill {
         f16_gemm(enc, p, self.gemm, s, w.n, x, ws, prm_m, y)
     }
 
-    /// y[m, n] = x[m, k] W^T (INT8 g128 or trellis) with the row count read from `prm` (one i32), for the shapes of
-    /// Q8_SHAPES.
+    /// y[m, n] = x[m, k] W^T (trellis) with the row count read from `prm` (one i32), for the shapes of Q8_SHAPES.
     pub fn linear_q8_rows(&self, enc: &dyn Enc, m: usize, prm_m: Arg, x: Arg, w: QW, y: Arg) -> Result<()> {
-        if w.c8.is_some() {
-            return self.linear_c8(enc, m, prm_m, x, w, y);
-        }
-        let p = self.pipe(&PF_Q8_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
-        q8_gemm(enc, p, self.gemm, m, w.n, x, w.w, prm_m, y)
+        self.linear_c8(enc, m, prm_m, x, w, y)
     }
 
-    /// y[s, n] = x[s, k] W^T (INT8 g128).
+    /// y[s, n] = x[s, k] W^T (trellis).
     pub fn linear_q8(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, x: Arg, w: QW, y: Arg) -> Result<()> {
-        if w.c8.is_some() {
-            return self.linear_c8(enc, s, prm(c, slot::S), x, w, y);
-        }
-        assert!(Q8_SHAPES.contains(&(w.k, w.n)), "no q8 GEMM for {}x{}", w.k, w.n);
-        let p = self.pipe(&PF_Q8_GEMM, &[w.k as i64, w.n as i64, self.gemm.bm as i64, self.gemm.wm as i64]);
-        q8_gemm(enc, p, self.gemm, s, w.n, x, w.w, prm(c, slot::S), y)
+        self.linear_c8(enc, s, prm(c, slot::S), x, w, y)
     }
 
     /// y[s, n] = x[s, k] W^T (fp16 W), with MLX's kernel choice: thin for N <= 64 or M <= 64, else the regular GEMM.
@@ -936,11 +924,6 @@ impl Prefill {
         enc.dispatch(p, &[up, hn, bi, mixed, inj], [H, m, 1], [256, 1, 1])
     }
 
-    /// hx += y * inj for rows 0..m (kPfInject).
-    pub fn inject_rows(&self, enc: &dyn Enc, m: usize, y: Arg, inj: Arg, hx: Arg) -> Result<()> {
-        enc.dispatch(self.pipe(&PF_INJECT, &[H as i64, NS as i64]), &[y, inj, hx], [H, m, 1], [256, 1, 1])
-    }
-
     /// y[r] = mat[r, :H] . vec for rows r < s (MLX gemv with the activations as the matrix: `mx::matmul(x, W^T)`, W
     /// [1, H]).
     pub fn gemv_rows(&self, enc: &dyn Enc, s: usize, mat: Arg, vec: Arg, y: Arg) -> Result<()> {
@@ -980,7 +963,8 @@ impl Prefill {
             self.rms(enc, s * NS, a(&c.hx), h.norm, a(&c.hn))?;
             enc.barrier();
         }
-        if let (Some(scratch), Some(dn), Some(un), true) = (&self.c8, h.down.c8, h.up.c8, self.is_large(s)) {
+        if let (Some(scratch), true) = (&self.c8, self.is_large(s)) {
+            let (dn, un) = (h.down.c8, h.up.c8);
             // both projections with the steps after them in one pass each
             let deq = |w: QW, n0: usize| {
                 let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64, w.bits as i64]);
@@ -1023,12 +1007,6 @@ impl Prefill {
     fn inject_rms(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, norm: Arg) -> Result<()> {
         let p = self.pipe(&PF_INJECT_RMS, &[H as i64, NS as i64]);
         enc.dispatch(p, &[a(&c.y), a(&c.inj), norm, a(&c.hx), a(&c.hn)], [512 * s * NS, 1, 1], [512, 1, 1])?;
-        enc.barrier();
-        Ok(())
-    }
-
-    pub fn inject(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize) -> Result<()> {
-        self.inject_rows(enc, s, a(&c.y), a(&c.inj), a(&c.hx))?;
         enc.barrier();
         Ok(())
     }

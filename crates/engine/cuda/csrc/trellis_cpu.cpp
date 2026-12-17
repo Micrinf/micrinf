@@ -509,10 +509,6 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
         break;
     switch (bits)
     {
-        TRELLIS_CPU_CASE(2, 2, 0)
-        TRELLIS_CPU_CASE(3, 3, 0)
-        TRELLIS_CPU_CASE(4, 4, 0)
-        TRELLIS_CPU_CASE(6, 6, 0)
         // fmt2 tail-biting segments of `bits` bits
         TRELLIS_CPU_CASE(192, 0, 192)
         TRELLIS_CPU_CASE(256, 0, 256)
@@ -543,7 +539,7 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
 #undef TRELLIS_CPU_INST
     default:
         throw std::invalid_argument(
-            "trellis_cpu::gemv: bits must be 2, 3, 4, 6, an fmt2 segment size or kINST + one");
+            "trellis_cpu::gemv: bits must be an fmt2 segment size or kINST + one");
     }
 }
 

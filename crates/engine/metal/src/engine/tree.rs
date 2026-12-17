@@ -171,15 +171,6 @@ impl Engine {
         insts.push(sp("kTAttnPrep").instance(&self.t_tprep(self.capacity)));
         insts.push(sp("kTIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64))]));
         insts.push(sp("kTPleConv").instance(&[("HC", i(HC as i64))]));
-        let mpr = self.vf.as_ref().unwrap().mpr;
-        for s in 1..=TMAX {
-            insts.push(sp("kQ8Rows").instance(&[
-                ("K", i(H as i64)),
-                ("M", i((s * mpr) as i64)),
-                ("MPR", i(mpr as i64)),
-                ("OutT", t(Dtype::F16)),
-            ]));
-        }
         let c = &self.cfg;
         let cd = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let tw = c.lin_dk + c.lin_dv + 2;
@@ -284,7 +275,7 @@ impl Engine {
     fn tlin(&self, enc: &Recorder, li: usize, w: &LinW, gs: &[TreeG], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
-        self.vqmv(enc, &w.qkvz, self.qw(&w.qkvz), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qkvz), s)?;
+        self.vqmv(enc, &w.qkvz, 0, Arg::from(&v.mixed), Arg::from(&v.qkvz), s)?;
         self.vgemv(enc, &w.ba, Arg::from(&v.mixed), Arg::from(&v.ba), s)?;
         enc.barrier();
         let c = &self.cfg;
@@ -322,7 +313,7 @@ impl Engine {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
         let cap = self.capacity;
-        self.vqmv(enc, &w.q, self.qw(&w.q), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qg), s)?;
+        self.vqmv(enc, &w.q, 0, Arg::from(&v.mixed), Arg::from(&v.qg), s)?;
         self.vgemv(enc, &w.kv, Arg::from(&v.mixed), Arg::from(&v.kv), s)?;
         self.vgemv(enc, &w.iqk, Arg::from(&v.mixed), Arg::from(&v.qk), s)?;
         enc.barrier();
@@ -473,7 +464,7 @@ impl Engine {
             }
         }
         let block = s > SMAX || s >= self.block_min;
-        let grouped = s >= self.grouped_min.max(2);
+        let grouped = s >= GROUPED_MIN;
         let key = TKey {
             block,
             grouped,

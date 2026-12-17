@@ -4,7 +4,6 @@
 //! Checks: output == plain greedy decoding, accept counting, rollback of every state, MTP cache rows == base positions
 //! after each update, chained drafts at the right offsets and rewound; a block drafter (DFlash2-style: a whole block
 //! of drafts per update) with acceptance stopping at every position of the block.
-//! Run: cargo test --release --test mtp_cycle
 use micrinf_engine_metal::gpu::Result;
 use micrinf_engine_metal::mtp::cycle::{accept_len, generate, BusView, Drafter, SpecBase};
 use micrinf_engine_metal::mtp::rollback::{ngram_ctx_after, ple_conv_after, state_slot, SpecLog, StateSlots};

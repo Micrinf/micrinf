@@ -2,7 +2,7 @@
 //! Linux only (on other targets, the macOS build of the workspace, nothing is compiled and the crate is empty):
 //! - the CUDA kernels: kernels/kernels.cu compiled with nvcc into one fatbin embedded by src/kernels.rs, plus
 //!   `kernels_meta.rs` (the architectures and the toolkit version, for the engine's start-up checks);
-//! - the CPU expert kernels (csrc/: trellis and INT8 / INT4 dots, AVX2 on x86_64) for the Offload strategy.
+//! - the CPU expert kernels (csrc/: trellis, AVX2 on x86_64) for the Offload strategy.
 //!
 //! Only kernels/, csrc/ and the variables below rerun this script (Rust edits do not rerun nvcc).
 //! Environment: NVCC (path of nvcc; default $CUDA_HOME/bin/nvcc, /usr/local/cuda/bin/nvcc, then nvcc on PATH),
@@ -17,18 +17,22 @@ fn main() {
     kernels();
     println!("cargo:rerun-if-changed=csrc/trellis_cpu.cpp");
     println!("cargo:rerun-if-changed=csrc/trellis_cpu.h");
-    println!("cargo:rerun-if-changed=csrc/cpu_dots.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
+    // optimized, this one file takes minutes: not where only the checks run (MICRINF_CUDA_SKIP=1)
     cc::Build::new()
         .cpp(true)
         .file("csrc/trellis_cpu.cpp")
-        .file("csrc/cpu_dots.cpp")
         .flag_if_supported("-std=c++17")
-        .opt_level(3)
+        .opt_level(if skip() { 0 } else { 3 })
         .warnings(false)
         .compile("micrinf_trellis_cpu");
+}
+
+/// MICRINF_CUDA_SKIP=1: a build for checks on a machine without nvcc.
+fn skip() -> bool {
+    std::env::var("MICRINF_CUDA_SKIP").is_ok_and(|v| v == "1")
 }
 
 /// The CUDA kernels (fatbin + kernels_meta.rs in OUT_DIR); an empty fatbin off Linux or with MICRINF_CUDA_SKIP=1.
@@ -55,7 +59,7 @@ fn kernels() {
         .unwrap();
     };
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "linux" || std::env::var("MICRINF_CUDA_SKIP").map(|v| v == "1").unwrap_or(false) {
+    if target_os != "linux" || skip() {
         std::fs::write(&fatbin, []).unwrap();
         write_meta(&[], (0, 0));
         return;

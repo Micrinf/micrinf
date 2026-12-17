@@ -3,7 +3,7 @@
 //!
 //! The pass is the verify pass (engine/verify.rs) with per-row sequence addressing:
 //! - rows are grouped by sequence: group g = rows [r0, r0 + n) of sequence `seqs[g]`;
-//! - everything weight-bound runs over all rows at once exactly as in the verify pass (INT8 / fp16 linears, hyper
+//! - everything weight-bound runs over all rows at once exactly as in the verify pass (trellis / fp16 linears, hyper
 //!   connections, router, shared expert, routed experts over the 8 x rows (row, expert) pairs, lm_head stage 1 / 2);
 //! - per-row stages bind the row's sequence: the attention kernels (KV append + RoPE at the row's position, indexer
 //!   query / group key / scores / top-k, SDPA) get the sequence's K / V / indexer buffers and the row's parameters;
@@ -178,7 +178,7 @@ impl Engine {
 
     fn mlin(&self, enc: &Recorder, li: usize, w: &LinW, gs: &[G], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
-        self.vqmv(enc, &w.qkvz, self.qw(&w.qkvz), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qkvz), s)?;
+        self.vqmv(enc, &w.qkvz, 0, Arg::from(&v.mixed), Arg::from(&v.qkvz), s)?;
         self.vgemv(enc, &w.ba, Arg::from(&v.mixed), Arg::from(&v.ba), s)?;
         enc.barrier();
         let (sscr, cscr) = v.st_scr[li].as_ref().unwrap();
@@ -221,7 +221,7 @@ impl Engine {
     fn mattn(&self, enc: &Recorder, li: usize, w: &AttnW, gs: &[G], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let cap = self.capacity;
-        self.vqmv(enc, &w.q, self.qw(&w.q), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qg), s)?;
+        self.vqmv(enc, &w.q, 0, Arg::from(&v.mixed), Arg::from(&v.qg), s)?;
         self.vgemv(enc, &w.kv, Arg::from(&v.mixed), Arg::from(&v.kv), s)?;
         self.vgemv(enc, &w.iqk, Arg::from(&v.mixed), Arg::from(&v.qk), s)?;
         enc.barrier();
@@ -321,15 +321,9 @@ impl Engine {
         enc.barrier();
         // the MoE stage only depends on the number of rows; routed experts per sequence (vmoe with the groups set):
         // kVExpA / kVExpB for a sequence of 2 rows (consecutive tokens share ~45 % of their experts), the (row, expert)
-        // pairs otherwise (different sequences share ~2 %, v0.2 A1b; kVExpAN / kVExpBN for 3-4 rows lost to the pairs,
-        // v0.2 C2, and are not built). A1: passes of GROUPED_MIN+ rows take the grouped expert tiles over all their rows
-        // (canonical NAX tiles for experts several rows picked, across sequences): bit-identical with the per-sequence
-        // kernels, since every expert kernel sums in the canonical order
-        let a1g = super::verify::a1nax().0 && s >= GROUPED_MIN;
-        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: a1g };
-        if !a1g {
-            *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
-        }
+        // pairs otherwise (different sequences share ~2 %, v0.2 A1b)
+        let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: false };
+        *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
         for (li, l) in self.layers.iter().enumerate() {
             if let Some(p) = &l.ple {
                 self.mple(enc, p, gs, s)?;
@@ -340,7 +334,7 @@ impl Engine {
                 Mixer::Attn(w) => self.mattn(enc, li, w, gs, s)?,
             }
             self.vhyper(enc, &l.mlp_hc, s)?;
-            self.vmoe(enc, li, &l.moe, vk, if a1g { None } else { Some(false) })?;
+            self.vmoe(enc, li, &l.moe, vk, Some(false))?;
         }
         self.vhyper(enc, &self.mixer, s)?;
         v.mgrp.borrow_mut().clear();
@@ -672,47 +666,12 @@ impl Engine {
         Ok(())
     }
 
-    /// kMQmv instances for every INT8 / 4-bit linear of the pass at the current rows per simdgroup (once).
+    /// The multi-row fp16 GEMV instances of the pass (once).
     pub(super) fn build_mqmv(&mut self) -> Result<()> {
         if self.vf.as_ref().unwrap().mq_built {
             return Ok(());
         }
-        let mut ls: Vec<(QLin, usize)> = Vec::new();
-        for l in &self.layers {
-            match &l.mixer {
-                Mixer::Lin(w) => ls.push((w.qkvz, 0)),
-                Mixer::Attn(w) => ls.push((w.q, 0)),
-            }
-            ls.push((l.moe.sgu, 0));
-            ls.push((l.moe.sdown, 1));
-        }
-        ls.push((QLin::lm4(self.vocab_a), 0));
         let mut insts = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (l, xm) in ls {
-            if !seen.insert((l.k, l.n, l.bits, xm)) {
-                continue;
-            }
-            // 8-bit: half inputs (PF), up to MMAX rows per weight pass; 4-bit (lm_head): vector weight loads, <= SMAX
-            let mmax = if l.bits == 8 { MMAX } else { SMAX };
-            for m in 1..=mmax {
-                let mut t = t_mqmv(l.k, l.n, l.bits, xm, 0, m);
-                t.push(("RS", i(4)));
-                t.push(("PF", b(l.bits == 8)));
-                insts.push(ms::spec("kMQmv").instance(&t));
-            }
-        }
-        // split-K multi-row kernels with the weights converted once (hyper-connection down, out_proj / o_proj), the
-        // hyper-connection up and the fp16 multi-row GEMVs with unrolled loops
-        if let Some(h) = self.layers.first().map(|l| &l.attn_hc) {
-            for m in 1..=MMAX {
-                for hnb in [false, true] {
-                    insts.push(ms::spec("kMQmvSplitHn").instance(&t_vsplit(h.down.k, h.down.n, m, hnb)));
-                }
-                insts.push(ms::spec("kMHyperUpW").instance(&t_mhup(true, m)));
-                insts.push(ms::spec("kMHyperUpW").instance(&t_mhup(false, m)));
-            }
-        }
         let mut hl: Vec<HLin> = Vec::new();
         for l in &self.layers {
             if let Some(p) = &l.ple {
@@ -737,28 +696,6 @@ impl Engine {
                     }
                 }
             }
-        }
-        let mut seen = std::collections::HashSet::new();
-        for l in &self.layers {
-            let o = match &l.mixer {
-                Mixer::Lin(w) => w.out,
-                Mixer::Attn(w) => w.o,
-            };
-            if seen.insert((o.k, o.n)) {
-                for m in 1..=MMAX {
-                    insts.push(ms::spec("kMQmvInjS").instance(&t_vinj(&o, VISPLIT, m)));
-                }
-            }
-        }
-        // lm_head stage 2 over the candidates of up to MMAX rows
-        let mpr = self.vf.as_ref().unwrap().mpr;
-        for s in SMAX + 1..=MMAX {
-            insts.push(ms::spec("kQ8Rows").instance(&[
-                ("K", i(H as i64)),
-                ("M", i((s * mpr) as i64)),
-                ("MPR", i(mpr as i64)),
-                ("OutT", t(Dtype::F16)),
-            ]));
         }
         let v = self.vf.as_mut().unwrap();
         v.k.extend(&self.gpu, &insts)?;

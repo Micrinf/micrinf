@@ -4,15 +4,6 @@ use std::path::Path;
 use crate::util::{Error, Result};
 
 #[derive(Clone, Debug)]
-pub struct Shard {
-    pub idx: usize,
-    pub file: String,
-    pub offset: u64,
-    pub rows: i64,
-    pub dim: usize,
-}
-
-#[derive(Clone, Debug)]
 pub struct Config {
     pub hidden: usize,
     pub layers: usize,
@@ -45,8 +36,6 @@ pub struct Config {
     pub ple_layers: Vec<usize>,
     pub ngram_mult: Vec<i64>,
     pub ngram_sizes: Vec<i64>,
-    pub ngram_scale: f32,
-    pub shards: Vec<Shard>,
 }
 
 impl Config {
@@ -84,8 +73,6 @@ impl Config {
             ple_layers: vec![],
             ngram_mult: vec![],
             ngram_sizes: vec![],
-            ngram_scale: 1.0,
-            shards: vec![],
         };
         let bad = |l: &str| Error(format!("cpp-meta: bad line {l:?}"));
         for line in text.lines() {
@@ -100,22 +87,6 @@ impl Config {
                 }
                 Some("ngram_heads") => {
                     c.ngram_sizes = it.map(|v| v.parse().map_err(|_| bad(line))).collect::<Result<_>>()?
-                }
-                Some("ngram_scale") => {
-                    c.ngram_scale = it.next().ok_or_else(|| bad(line))?.parse().map_err(|_| bad(line))?
-                }
-                Some("ngram_shard") => {
-                    let f: Vec<&str> = it.collect();
-                    if f.len() != 5 {
-                        return Err(bad(line));
-                    }
-                    c.shards.push(Shard {
-                        idx: f[0].parse().map_err(|_| bad(line))?,
-                        file: f[1].to_string(),
-                        offset: f[2].parse().map_err(|_| bad(line))?,
-                        rows: f[3].parse().map_err(|_| bad(line))?,
-                        dim: f[4].parse().map_err(|_| bad(line))?,
-                    });
                 }
                 _ => {}
             }
@@ -168,7 +139,6 @@ impl Config {
         if c.linear.len() != c.layers {
             return Err(Error("cpp-meta: layer_types size mismatch".into()));
         }
-        c.shards.sort_by_key(|s| s.idx);
         Ok(c)
     }
 }

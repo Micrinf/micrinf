@@ -954,7 +954,7 @@ fn decode_unit(e: &mut Engine, sq: &mut Seqs, t: &mut Task, ev: &Sender<Ev>) -> 
     let eos = [e.cfg.eos as u32, 248046];
     let s = t.s.clone();
     let kmax = if t.mtp { e.kmax } else { 0 };
-    if let Some(d) = dlast.filter(|_| t.mtp && e.pos + kmax + 1 <= e.capacity) {
+    if let Some(d) = dlast.filter(|_| t.mtp && e.pos + kmax < e.capacity) {
         // a chained draft continues the head's output rows of this sequence's last pass: only right after it
         let k = if sq.last_mtp == Some(slot) { kmax } else { 1 };
         let rng = &mut t.rng;

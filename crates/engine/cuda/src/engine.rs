@@ -63,7 +63,7 @@ pub struct EngineOpts {
     pub model_dir: PathBuf,
     /// expert store (default `model_dir`/d4p-rows4)
     pub store: Option<PathBuf>,
-    /// directory for derived files (the 4-bit lm_head copy); None: rebuilt every start
+    /// directory for derived files (the KV swap files by default)
     pub cache_dir: Option<PathBuf>,
     /// KV capacity in tokens (preallocated)
     pub capacity: usize,
@@ -197,8 +197,6 @@ const KG: usize = 512;
 const PEN_HEAD: usize = 8;
 /// rows with a script-switch flag (rows past it: never penalized)
 const SCR_ROWS: usize = 8;
-/// bumped when the lm4 builder changes (invalidates cached copies)
-const LM4_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug)]
 struct QLin {
@@ -342,7 +340,7 @@ struct Act {
     scr: DevBuf,
     /// banned tokens and DRY penalty lists (engine_guard.rs)
     gd: DevBuf,
-    /// 0..V (exact lm_head mode: every row from the INT8 weights)
+    /// 0..V (exact lm_head mode: every row from the rescoring weights)
     iota: Option<DevBuf>,
 }
 
@@ -388,11 +386,8 @@ pub struct Engine {
     pub cuda: Cuda,
     pub cfg: Config,
     st: SafeTensors,
-    /// lm_head source hash computed at load (when the dense file is closed early)
-    lm4_src: Option<(u64, u64)>,
     _arena: DevBuf,
     lm8: QLin,
-    lm4: [DevBuf; 3],
     /// lm_head stage 1 trellis-coded (lm_head.s1), decoded to FP16 [vocab A][H]: the approximate logits by FP16 GEMV
     lm1h: Option<DevBuf>,
     /// lm_head stage 1 run directly from its trellis codes (s1: rows4, 512 bits), and the rotated hidden rows of
@@ -811,6 +806,7 @@ impl Engine {
         }
         let dense_path = wd.join("dense-remote.safetensors");
         let st = SafeTensors::open(&dense_path)?;
+        reject_affine_int8(&st, &dense_path)?;
         let mut plan = Plan::new();
         let dfile = plan.open(&dense_path)?;
         // ---------------------------------------------------------------- dense arena (fused projections contiguous)
@@ -902,11 +898,12 @@ impl Engine {
         } else if std::env::var("MICRINF_EMBED_RAM").map(|v| v == "1").unwrap_or(false) {
             load_embedding_ram(&st)?;
         }
-        let lm_rows = if c8t.is_c8(lmb) {
-            crate::c8::dense_shape(&st, &c8t, lmb)?.0
-        } else {
-            st.info("lm_head.weight")?.shape[0]
-        };
+        if !c8t.is_c8(lmb) {
+            return Err(Error(format!(
+                "{lmb} is not trellis-coded: this model edition is no longer supported, download the current one"
+            )));
+        }
+        let lm_rows = crate::c8::dense_shape(&st, &c8t, lmb)?.0;
         if vocab_a != lm_rows || vocab_a % 4 != 0 {
             return Err(Error(format!(
                 "vocab_map has {vocab_a} entries; lm_head rows must match and be a multiple of 4"
@@ -1134,7 +1131,7 @@ impl Engine {
                 t.elapsed().as_secs_f64()
             );
         }
-        // lm_head stage 1 trellis-coded (tag s1, instead of lm_head-q4.bin): run directly from its codes (lm1t), or
+        // lm_head stage 1 trellis-coded (tag s1): run directly from its codes (lm1t), or
         // (not mul1 / not rows4 512 bits: the Mac editions) its rows decoded to FP16, an FP16 GEMV
         let mut lm1t = None;
         let lm1h = match c8t.get(lmb, "s1") {
@@ -1173,7 +1170,11 @@ impl Engine {
                     Some(b)
                 }
             }
-            None => None,
+            None => {
+                return Err(Error(format!(
+                    "{lmb}: no trellis-coded stage 1 ({lmb}.s1_*): this model edition is no longer supported, download the current one"
+                )))
+            }
         };
         let lm_same_signs = match (lm1t.as_ref(), c8t.dense(lmb)) {
             (Some(l), Some((tag, _))) => {
@@ -1194,10 +1195,8 @@ impl Engine {
         }
         // MICRINF_EMBED_RAM: everything the engine needs from the dense file is read now; close it before the store
         // loads (its memory can go when it lives on a transient file system)
-        let mut lm4_src = None;
         let mut st = st;
         if EMBED_RAM.get().is_some() {
-            lm4_src = if c8t.is_c8(lmb) { None } else { Some(lm4_source(&st)?) };
             st.file = std::fs::File::open("/dev/null")?;
             eprintln!("dense model file closed (embedding table in RAM)");
         }
@@ -1416,12 +1415,6 @@ impl Engine {
                 false => None,
             },
         };
-        // the 4-bit stage-1 copy (unused when stage 1 is trellis-coded: lm1h)
-        let lm4 = if lm1h.is_some() || lm1t.is_some() {
-            [DevBuf::new(256)?, DevBuf::new(256)?, DevBuf::new(256)?]
-        } else {
-            [DevBuf::new(vocab_a * H / 2)?, DevBuf::new(vocab_a * H / 128 * 2)?, DevBuf::new(vocab_a * H / 128 * 2)?]
-        };
         let mut pen_h = vec![0u32; PEN_HEAD + pen_words];
         pen_h[1..PEN_HEAD].fill(u32::MAX);
         let mut pen_rev = vec![-1i32; cfg.vocab.max(1)];
@@ -1484,10 +1477,8 @@ impl Engine {
             cuda,
             cfg,
             st,
-            lm4_src,
             _arena: arena,
             lm8,
-            lm4,
             lm1h,
             lm1t,
             lm_xr: DevBuf::new(2 * 64 * 2048 * 4)?,
@@ -1542,9 +1533,6 @@ impl Engine {
             kvp: None,
             kv_cap: cap,
         };
-        if e.lm1h.is_none() && e.lm1t.is_none() {
-            e.init_lm4(o)?;
-        }
         // offload (10 GB class GPUs): smaller prefill chunks and no FP16 weight copies (prefill dequantizes per GEMM)
         let rows = match std::env::var("MICRINF_PREFILL_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(r) => r,
@@ -1793,14 +1781,8 @@ impl Engine {
         }
         let (free2, _) = self.cuda.mem_info()?;
         eprintln!(
-            "offload: {:.2} GB of VRAM slots (int8 {} int4 {} trellis4 {} trellis6 {} trellis3 {} trellis2 {} fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}{cpu_note}",
+            "offload: {:.2} GB of VRAM slots (fmt2 {} over {nl} layers), {:.2} GB free; CPU experts: {} per pass on {} threads{}{cpu_note}",
             budget as f64 / 1e9,
-            slots[1],
-            slots[4],
-            slots[2],
-            slots[3],
-            slots[5],
-            slots[6],
             slots[7..].iter().sum::<usize>(),
             free2 as f64 / 1e9,
             if off._cpu.is_some() { off.opts.cpu_budget } else { 0 },
@@ -2140,133 +2122,6 @@ impl Engine {
                 off.rebalanced.1 as f64 / 1e9
             ) + if off._cpu.is_none() { "; CPU experts off" } else { "" }
         })
-    }
-
-    // ------------------------------------------------------------------------------------------------- lm4
-    fn init_lm4(&mut self, o: &EngineOpts) -> Result<()> {
-        let sizes: Vec<usize> = self.lm4.iter().map(|b| b.len).collect();
-        let total: usize = sizes.iter().sum();
-        let mf = o.weights_dir().join(crate::lm4::FILE);
-        let try_file = |path: &std::path::Path, base: u64| -> Result<bool> {
-            let Ok(f) = std::fs::File::open(path) else { return Ok(false) };
-            if f.metadata()?.len() != base + total as u64 {
-                return Ok(false);
-            }
-            let mut off = base;
-            for b in &self.lm4 {
-                let mut v = vec![0u8; b.len];
-                f.read_exact_at(&mut v, off)?;
-                b.write(0, &v)?;
-                off += b.len as u64;
-            }
-            Ok(true)
-        };
-        if self.lm8.f16 {
-            // the rescoring rows are trellis-coded (no INT8 lm_head to derive from or check against): stage 1 from the
-            // model's lm_head-q4.bin as it is (evaluation; it only picks the candidates the coded rows rescore)
-            let ok = crate::lm4::Header::read(&mf).is_some_and(|h| {
-                h.rows as usize == self.vocab_a
-                    && h.cols as usize == H
-                    && h.sizes.iter().zip(&sizes).all(|(a, b)| *a == *b as u64)
-            });
-            if ok && try_file(&mf, crate::lm4::HEADER as u64)? {
-                eprintln!("lm4: {} (not checked: the rescoring rows are trellis-coded)", mf.display());
-                return Ok(());
-            }
-            return Err(Error(format!(
-                "trellis-coded lm_head without lm_head.s1: stage 1 needs a fitting {}",
-                mf.display()
-            )));
-        }
-        if let Some(h) = crate::lm4::Header::read(&mf) {
-            // used only when derived from this model's INT8 lm_head (content hash of weight, scales, biases)
-            let src = match self.lm4_src {
-                Some(x) => x,
-                None => lm4_source(&self.st)?,
-            };
-            let fits = h.rows as usize == self.vocab_a
-                && h.cols as usize == H
-                && h.sizes.iter().zip(&sizes).all(|(a, b)| *a == *b as u64);
-            if fits && src == (h.src_hash, h.src_bytes) && try_file(&mf, crate::lm4::HEADER as u64)? {
-                eprintln!("lm4: {}", mf.display());
-                return Ok(());
-            }
-            eprintln!("warning: {} was derived from a different lm_head; not used", mf.display());
-        }
-        let cache = o.cache_dir.as_ref().and_then(|d| {
-            let md = std::fs::metadata(o.weights_dir().join("dense-remote.safetensors")).ok()?;
-            let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-            Some(d.join(format!("lm4-cuda{LM4_VERSION}-{}-{mt}.bin", md.len())))
-        });
-        if let Some(c) = &cache {
-            if try_file(c, 0)? {
-                eprintln!("lm4: cache {}", c.display());
-                return Ok(());
-            }
-        }
-        let t = Instant::now();
-        let groups = (self.vocab_a * H / 128) as i32;
-        let p = Lm4P {
-            w8: self.lm8.w,
-            s8: self.lm8.s,
-            b8: self.lm8.b,
-            q4: self.lm4[0].ptr,
-            s4: self.lm4[1].ptr,
-            b4: self.lm4[2].ptr,
-            groups,
-        };
-        launch(
-            self.cuda.func("lm4_build")?,
-            [(groups as u32).div_ceil(8), 1, 1],
-            [256, 1, 1],
-            0,
-            &self.cuda.stream,
-            &p,
-        )?;
-        self.cuda.stream.sync()?;
-        eprintln!("lm4 built on the GPU in {:.2} s", t.elapsed().as_secs_f64());
-        if let Some(c) = cache {
-            let r = (|| -> Result<()> {
-                if let Some(d) = c.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
-                let tmp = c.with_extension("tmp");
-                let mut all = Vec::with_capacity(total);
-                for b in &self.lm4 {
-                    all.extend(b.bytes(0, b.len)?);
-                }
-                std::fs::write(&tmp, &all)?;
-                std::fs::rename(&tmp, &c)?;
-                Ok(())
-            })();
-            if let Err(e) = r {
-                eprintln!("warning: lm4 cache not written: {e}");
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes the engine's lm4 (the 4-bit lm_head copy) as the model directory's `lm_head-q4.bin` (with the hash of
-    /// the INT8 lm_head it was derived from).
-    pub fn write_lm4_file(&self, path: &std::path::Path) -> Result<()> {
-        let mut parts = Vec::new();
-        for f in ["weight", "scales", "biases"] {
-            let t = self.st.info(&format!("lm_head.{f}"))?;
-            let mut v = vec![0u8; (t.end - t.begin) as usize];
-            self.st.file.read_exact_at(&mut v, t.begin)?;
-            parts.push(v);
-        }
-        let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-        let sections: Vec<Vec<u8>> = self.lm4.iter().map(|b| b.bytes(0, b.len)).collect::<Result<_>>()?;
-        let h = crate::lm4::Header {
-            rows: self.vocab_a as u64,
-            cols: H as u64,
-            sizes: [sections[0].len() as u64, sections[1].len() as u64, sections[2].len() as u64],
-            src_hash: crate::lm4::hash64(&refs),
-            src_bytes: refs.iter().map(|p| p.len() as u64).sum(),
-        };
-        crate::lm4::write(path, &h, &sections)?;
-        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------------- launch helpers
@@ -2633,8 +2488,7 @@ impl Engine {
         let blocks = l.n.div_ceil(rows);
         let direct = ["qmv8_direct", "qmv8_injectd", "qmv8_adde", "qmv8_pre"].iter().any(|d| name.starts_with(d));
         let smem = if direct { 0 } else { (n * (l.k + l.k / 16) * 4) as u32 };
-        let pairs = if p.eidx != 0 { 8 } else { 1 };
-        self.k(name, [blocks as u32, pairs, 1], [256, 1, 1], smem, &p)
+        self.k(name, [blocks as u32, 1, 1], [256, 1, 1], smem, &p)
     }
     /// FP16 GEMV for `n` rows (input rows of `xrs`, output rows of `yrs` elements).
     #[allow(clippy::too_many_arguments)]
@@ -3086,15 +2940,9 @@ impl Engine {
             self.cuda.stream.wait(&self.pf_done)?;
             self.pf_pending.set(false);
         }
-        if self.pf_top > 0
-            && n == 1
-            && self.concurrent
-            && !self.gm.get()
-            && self.prof.borrow().is_none()
-            && self.off.is_some()
-            && li.is_some_and(|l| l + 1 < self.layers.len())
-        {
-            let (o, li) = (self.off.as_ref().unwrap(), li.unwrap());
+        let can_prefetch =
+            self.pf_top > 0 && n == 1 && self.concurrent && !self.gm.get() && self.prof.borrow().is_none();
+        if let Some((o, li)) = self.off.as_ref().zip(li.filter(|&l| can_prefetch && l + 1 < self.layers.len())) {
             self.cuda.stream.d2d(self.pf_x.ptr, a.mixed.ptr, 2048 * 2)?;
             self.pf_fork.record(&self.cuda.stream)?;
             self.side[2].wait(&self.pf_fork)?;
@@ -3237,11 +3085,6 @@ impl Engine {
     fn enc_lm_w(&self, n: usize, v: usize, words: (u64, u64, u64, usize)) -> Result<()> {
         let a = &self.act;
         let nu = n as u32;
-        let lm16 = self
-            .batch
-            .as_ref()
-            .filter(|b| self.gm.get() && n >= b.lm16_from && v == self.vocab_a)
-            .and_then(|b| b.lm16.as_ref());
         // rotated rows of the final hidden state for the trellis-coded stages (stage 1: region 0, stage 2: region 1)
         let xr1 = self.lm_xr.ptr;
         let xr2 = if self.lm_same_signs { xr1 } else { self.lm_xr.at(64 * 2048 * 4) };
@@ -3272,22 +3115,6 @@ impl Engine {
         } else if let Some(w) = &self.lm1h {
             // stage 1 trellis-coded: the FP16 rows of vocabulary A's first v entries
             self.gemv(&HLin { w: w.ptr, n: v, k: H }, a.mixed.ptr, a.logits.ptr, None, n, H, v)?;
-        } else if let (Some(w), Some(pf)) = (lm16, self.pf.as_ref()) {
-            // large GEMM passes: stage 1 as one GEMM on the fp16 copy of the 4-bit weights
-            self.timed("gemm_lm16", &|| pf.blas.gemm(a.mixed.ptr, w.ptr, a.logits.ptr, n, v, H, v, false))?;
-        }
-        for (o, c) in
-            row_chunks(if lm16.is_some() || self.lm1h.is_some() || self.lm1t.is_some() { 0 } else { n }, lm_rows_max())
-        {
-            let p = Qmv4P {
-                w: self.lm4[0].ptr,
-                s: self.lm4[1].ptr,
-                b: self.lm4[2].ptr,
-                x: a.mixed.at(o * H * 2),
-                y: a.logits.at(o * v * 2),
-                n: v as i32,
-            };
-            self.k(Self::rname("qmv4_lm", c), [v.div_ceil(32) as u32, 1, 1], [256, 1, 1], 0, &p)?;
         }
         let nb = v.div_ceil(BLOCK);
         let (pen, scr, gd, rs) = words;
@@ -3296,10 +3123,7 @@ impl Engine {
             PenTopkP { approx: a.logits.ptr, pen, scr, gd, cand: a.cand.ptr, v: v as i32, prs: rs, srs: rs, grs: rs };
         self.k("pen_topk", [nb as u32, nu, 1], [256, 1, 1], 0, &p)?;
         let l8 = self.lm8;
-        if l8.tn != 0 && !self.lm_same_signs {
-            let rp = TrRotP { x: a.mixed.ptr, sg: l8.b, out: xr2, xrs: H as i32 };
-            self.k("tr_rot_rows", [nu, 1, 1], [256, 1, 1], 0, &rp)?;
-        } else if l8.tn != 0 && self.lm1t.is_none() {
+        if l8.tn != 0 && (!self.lm_same_signs || self.lm1t.is_none()) {
             let rp = TrRotP { x: a.mixed.ptr, sg: l8.b, out: xr2, xrs: H as i32 };
             self.k("tr_rot_rows", [nu, 1, 1], [256, 1, 1], 0, &rp)?;
         }
@@ -3331,8 +3155,7 @@ impl Engine {
                 logits: a.logits.at(r * v * 2),
                 m: m as i32,
             };
-            let kn = if l8.f16 { "h_rows_scatter" } else { "q8_rows_scatter" };
-            self.k(kn, [m.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+            self.k("h_rows_scatter", [m.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
         }
         let p = PenArgmaxP {
             vmap: a.vmap.ptr,
@@ -3452,13 +3275,13 @@ impl Engine {
             let t_ = p + 1;
             let ng = t_ / 4;
             let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_ % 4 == 0 { (t_ / 4) as i32 - 1 } else { -1 };
+            let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
             let prm: [i32; 8] = [p as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, pt];
             self.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&prm);
             if ng > KG && sparse_from == n {
                 sparse_from = r;
             }
-            group |= t_ % 4 == 0;
+            group |= t_.is_multiple_of(4);
         }
         if ple && n > 1 {
             // the n-gram rows of a multi-row pass together (the rows missing from RAM read by a pool of threads, the
@@ -3656,8 +3479,8 @@ impl Engine {
         v[..self.vocab_a.min(v.len())].iter().map(|&h| f16_to_f32(h)).collect()
     }
 
-    /// The lm_head candidates of the last step: (logit, vocabulary-A index) of the per-2048-block top 64 (exact INT8
-    /// logits, presence and script-switch penalty applied), deduplicated. Every top-k with k <= 64 of the full logits is among them.
+    /// The lm_head candidates of the last step: (logit, vocabulary-A index) of the per-2048-block top 64 (exact
+    /// stage-2 logits, presence and script-switch penalty applied), deduplicated. Every top-k with k <= 64 of the full logits is among them.
     pub fn candidates(&self) -> Result<Vec<(f32, usize)>> {
         let m = self.vocab_a.div_ceil(BLOCK) * TOPK;
         let vals = &self.act.cand_vals;
@@ -3936,7 +3759,7 @@ pub fn upload_inst3(cuda: &Cuda, t: &store::Inst3) -> Result<()> {
     }
     crate::cuda::copy_h2d(p, &flat)?;
     let (p, _) = cuda.global("c_inst3_max")?;
-    crate::cuda::copy_h2d(p, &(t.max_code as i32).to_le_bytes())
+    crate::cuda::copy_h2d(p, &t.max_code.to_le_bytes())
 }
 
 /// Most rows of one INT8 GEMV launch in batched passes (MICRINF_QMV_ROWS: 16, 8 or 4; default 16).
@@ -3957,18 +3780,6 @@ fn gemm_part(bit: u32) -> bool {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("MICRINF_BATCH_GEMM_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(31)) & bit
         != 0
-}
-
-/// Most rows of one 4-bit lm_head launch (MICRINF_LM_ROWS: 8, 4, 2 or 1; default 8).
-fn lm_rows_max() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *R.get_or_init(|| {
-        std::env::var("MICRINF_LM_ROWS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|r| [1, 2, 4, 8].contains(r))
-            .unwrap_or(8)
-    })
 }
 
 fn tr_smem(k: usize, r: usize) -> usize {
@@ -4039,6 +3850,20 @@ impl Snapshot {
     }
 }
 
+/// Models whose dense file holds affine INT8 tensors (`<name>.weight` with `<name>.scales`) are older editions: an
+/// error naming the first such tensor.
+pub(crate) fn reject_affine_int8(st: &SafeTensors, file: &std::path::Path) -> Result<()> {
+    for n in st.tensors.keys() {
+        if let Some(base) = n.strip_suffix(".scales").filter(|b| st.tensors.contains_key(&format!("{b}.weight"))) {
+            return Err(Error(format!(
+                "{}: {base} is stored as affine INT8: this model edition is no longer supported, download the current one",
+                file.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Every tensor of the dense file except the embedding table (read per token) and vocab_map, grouped so that the
 /// fused projections (qkv + z, b + a, k + v, shared gate + up) are contiguous (as micrinf-engine's weights.rs).
 ///
@@ -4064,11 +3889,14 @@ pub(crate) fn dense_groups(st: &SafeTensors, layers: usize, lm_full: bool) -> Ve
     };
     for i in 0..layers {
         let p = format!("model.layers.{i}.");
-        let q = ["weight", "scales", "biases"];
-        fuse(&[format!("{p}linear_attn.in_proj_qkv"), format!("{p}linear_attn.in_proj_z")], &q, &mut groups);
+        fuse(&[format!("{p}linear_attn.in_proj_qkv"), format!("{p}linear_attn.in_proj_z")], &["weight"], &mut groups);
         fuse(&[format!("{p}linear_attn.in_proj_b"), format!("{p}linear_attn.in_proj_a")], &["weight"], &mut groups);
         fuse(&[format!("{p}self_attn.k_proj"), format!("{p}self_attn.v_proj")], &["weight"], &mut groups);
-        fuse(&[format!("{p}mlp.shared_expert.gate_proj"), format!("{p}mlp.shared_expert.up_proj")], &q, &mut groups);
+        fuse(
+            &[format!("{p}mlp.shared_expert.gate_proj"), format!("{p}mlp.shared_expert.up_proj")],
+            &["weight"],
+            &mut groups,
+        );
     }
     let mut rest: Vec<String> = st
         .tensors
@@ -4098,63 +3926,21 @@ pub(crate) fn prefill_buffer_bytes(rows: usize, cap: usize) -> usize {
 }
 
 /// The embedding table in RAM (MICRINF_EMBED_RAM=1: the model file is not read after the start, so it may live on a
-/// transient file system): the fp16 rows, or the INT8 rows with their scales and biases.
+/// transient file system): the fp16 rows.
 static EMBED_RAM: std::sync::OnceLock<EmbedRam> = std::sync::OnceLock::new();
 /// The trellis-coded embedding rows on the SSD (fmt2_c8 v3 "storage": "ssd"), read per token.
 static EMBED_SSD: std::sync::OnceLock<crate::c8::SsdRows> = std::sync::OnceLock::new();
 
 enum EmbedRam {
     F16(Vec<u16>),
-    Int8 { q: Vec<u8>, s: Vec<u16>, b: Vec<u16> },
-}
-
-fn read_tensor(st: &SafeTensors, name: &str) -> Result<Vec<u8>> {
-    let t = st.info(name)?;
-    let mut v = vec![0u8; (t.end - t.begin) as usize];
-    st.file.read_exact_at(&mut v, t.begin)?;
-    Ok(v)
 }
 
 fn load_embedding_ram(st: &SafeTensors) -> Result<()> {
-    let e = if st.tensors.contains_key("model.embed_tokens.scales") {
-        let h = |v: Vec<u8>| v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        EmbedRam::Int8 {
-            q: read_tensor(st, "model.embed_tokens.weight")?,
-            s: h(read_tensor(st, "model.embed_tokens.scales")?),
-            b: h(read_tensor(st, "model.embed_tokens.biases")?),
-        }
-    } else {
-        let t = st.info("model.embed_tokens.weight")?;
-        let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
-        st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
-        EmbedRam::F16(v)
-    };
-    let _ = EMBED_RAM.set(e);
+    let t = st.info("model.embed_tokens.weight")?;
+    let mut v = vec![0u16; ((t.end - t.begin) / 2) as usize];
+    st.file.read_exact_at(crate::util::as_bytes_mut(&mut v), t.begin)?;
+    let _ = EMBED_RAM.set(EmbedRam::F16(v));
     Ok(())
-}
-
-/// One INT8 embedding row (MLX affine 8-bit, group 128: w = scale q + bias) as fp16: each
-/// value computed in f32 and rounded once.
-fn dequant_embed_row(q: &[u8], s: &[u16], b: &[u16], out: &mut [u16]) {
-    for (g, (qs, os)) in q.chunks_exact(128).zip(out.chunks_exact_mut(128)).enumerate() {
-        let (sc, bi) = (f16_to_f32(s[g]), f16_to_f32(b[g]));
-        for (o, &x) in os.iter_mut().zip(qs) {
-            *o = f32_to_f16(x as f32 * sc + bi);
-        }
-    }
-}
-
-/// Content hash and size of the INT8 lm_head (weight, scales, biases) that a 4-bit copy must derive from.
-fn lm4_source(st: &SafeTensors) -> Result<(u64, u64)> {
-    let mut parts = Vec::new();
-    for f in ["weight", "scales", "biases"] {
-        let t = st.info(&format!("lm_head.{f}"))?;
-        let mut v = vec![0u8; (t.end - t.begin) as usize];
-        st.file.read_exact_at(&mut v, t.begin)?;
-        parts.push(v);
-    }
-    let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-    Ok((crate::lm4::hash64(&refs), refs.iter().map(|p| p.len() as u64).sum::<u64>()))
 }
 
 /// One row of the fp16 embedding table, read from the file (or the RAM copy).
@@ -4164,35 +3950,11 @@ fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()>
     if let Some(r) = EMBED_SSD.get() {
         return r.row(token, out);
     }
-    match EMBED_RAM.get() {
-        Some(EmbedRam::F16(v)) => {
-            out.copy_from_slice(v.get(token * n..(token + 1) * n).ok_or_else(oob)?);
-            return Ok(());
-        }
-        Some(EmbedRam::Int8 { q, s, b }) => {
-            let g = n / 128;
-            let qr = q.get(token * n..(token + 1) * n).ok_or_else(oob)?;
-            dequant_embed_row(qr, &s[token * g..(token + 1) * g], &b[token * g..(token + 1) * g], out);
-            return Ok(());
-        }
-        None => {}
-    }
-    let t = st.info("model.embed_tokens.weight")?;
-    if let Ok(ts) = st.info("model.embed_tokens.scales") {
-        // INT8 rows: n bytes, n / 128 fp16 scales and biases
-        let tb = st.info("model.embed_tokens.biases")?;
-        let g = n / 128;
-        if t.begin + ((token + 1) * n) as u64 > t.end {
-            return Err(oob());
-        }
-        let mut q = vec![0u8; n];
-        st.file.read_exact_at(&mut q, t.begin + (token * n) as u64)?;
-        let (mut sc, mut bi) = (vec![0u16; g], vec![0u16; g]);
-        st.file.read_exact_at(crate::util::as_bytes_mut(&mut sc), ts.begin + (token * g * 2) as u64)?;
-        st.file.read_exact_at(crate::util::as_bytes_mut(&mut bi), tb.begin + (token * g * 2) as u64)?;
-        dequant_embed_row(&q, &sc, &bi, out);
+    if let Some(EmbedRam::F16(v)) = EMBED_RAM.get() {
+        out.copy_from_slice(v.get(token * n..(token + 1) * n).ok_or_else(oob)?);
         return Ok(());
     }
+    let t = st.info("model.embed_tokens.weight")?;
     let row = 2 * n;
     if t.begin + ((token + 1) * row) as u64 > t.end {
         return Err(oob());
@@ -4204,36 +3966,4 @@ fn read_embedding(st: &SafeTensors, token: usize, out: &mut [u16]) -> Result<()>
 /// The text bytes of token `id` (empty without token texts or out of range).
 fn token_text(text: &Option<TokenBytes>, id: u32) -> &[u8] {
     text.as_ref().and_then(|t| t.0.get(id as usize)).map(|b| &b[..]).unwrap_or(&[])
-}
-
-#[cfg(test)]
-mod embed_tests {
-    /// INT8 embedding rows against the reference decode (test vectors in MICRINF_TEST_FMT2_DIR): each value the fp16
-    /// rounding of the reference's f32.
-    #[test]
-    fn int8_embedding_rows() {
-        let Ok(dir) = std::env::var("MICRINF_TEST_FMT2_DIR") else {
-            eprintln!("MICRINF_TEST_FMT2_DIR not set: skipped");
-            return;
-        };
-        let dir = std::path::PathBuf::from(dir);
-        let rd = |n: &str| std::fs::read(dir.join(n)).unwrap();
-        let u16s = |b: Vec<u8>| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
-        let (q, sc, bi) = (rd("embed_q.u8"), u16s(rd("embed_s.f16")), u16s(rd("embed_b.f16")));
-        let want: Vec<f32> =
-            rd("embed_deq.f32").chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        let rows = q.len() / 2048;
-        for r in 0..rows {
-            let mut out = vec![0u16; 2048];
-            super::dequant_embed_row(
-                &q[r * 2048..(r + 1) * 2048],
-                &sc[r * 16..(r + 1) * 16],
-                &bi[r * 16..(r + 1) * 16],
-                &mut out,
-            );
-            for j in 0..2048 {
-                assert_eq!(out[j], super::f32_to_f16(want[r * 2048 + j]), "row {r} column {j}");
-            }
-        }
-    }
 }

@@ -3,15 +3,13 @@
 //! plus the per-token state slots the commit of a prefix needs (src/mtp/rollback.rs), and [`SpecBase`] for
 //! `mtp::cycle`.
 //!
-//! Per layer the weight-heavy parts run multi-row (weights read once for the S rows): the INT8 linears through
-//! `kMtpQmv` (per row = MLX qmv_fast = the decode kQmv) and `kVQmvInjS` (out_proj / o_proj + inject, split-K), the
-//! hyper-connections through `kVQmvSplitHn` (RMS + down + the up input's silu, split-K) + kGemvHn per row +
-//! `kVHyperUpW` (= the decode kQmvHyperDown / kGemvHn / kQmvHyperUp, which are exact fusions of the same ops), the
-//! fp16 linears through `kVGemvM` / `kMtpGemv` (MLX gemv per row; the router per row with the decode kGemvF16), the
+//! Per layer the weight-heavy parts run multi-row (weights read once for the S rows): the trellis linears through
+//! the kC8* kernels (kC8Rot, kC8MvN, kC8Can, kC8MvNInject), the hyper-connections through kC8HyperX / kC8MvN +
+//! kGemvHn per row + kC8HyperMix, the fp16 linears through `kVGemvM` / `kMtpGemv` (MLX gemv per row; the router per row with the decode kGemvF16), the
 //! DeltaNet steps of the S rows through `kVDeltaStep`, routed experts through `kVExpA` / `kVExpB` for S = 2 (one
 //! trellis decode per distinct expert for both rows) or the decode kernels kExpA / kExpB over the 8 S (row, expert)
-//! pairs, the two-stage lm_head through `kMtpQmv` 4-bit + `kPenTopk` + `kQ8Rows` + `kMtpScatter` + `kPenArgmax` (with the
-//! presence penalty, engine/penalty.rs).
+//! pairs, the two-stage lm_head through the trellis kernels + `kPenTopk` + `kPenArgmax` (with the presence
+//! penalty, engine/penalty.rs).
 //! Everything else per token (attention, indexer, PLE conv, MoE combine, FP16 expert) uses the decode kernels row by
 //! row with per-row parameters.
 //!
@@ -38,7 +36,7 @@ pub const SMAX: usize = 4;
 /// Max rows of a block verify pass (one sequence: a DFlash2 block, the anchor + 7 drafts; [`Engine::set_verify_rows`]).
 /// Its multi-row kernels run in chunks of at most [`SMAX`] rows (every row's arithmetic is a decode step's as before).
 pub const VMAX: usize = crate::dflash::MAX_BLOCK;
-/// Smallest verify pass whose routed experts run grouped by expert (kVExpAG / kVHad / kVExpBG; [`Engine::set_grouped_min`])
+/// Smallest verify pass whose routed experts run grouped by expert (kVExpAG / kVHad / kVExpBG)
 pub const GROUPED_MIN: usize = 3;
 /// Grouped verify passes of at least this many rows run their routed experts as expert tiles (kXGroup) instead of
 /// kVExpAG / kVExpBG: the picks grouped by expert on the GPU, column tiles of at most 8 rows (one decode per tile, per
@@ -46,49 +44,16 @@ pub const GROUPED_MIN: usize = 3;
 /// layer kVExpAG -> column tiles: 8 rows 0.358 -> 0.339, 16 rows 0.674 -> 0.577.
 pub const XTILE_MIN: usize = 6;
 
-/// Expert tile configuration of a pass: experts with at least `smin` rows on canonical NAX tiles of at most `cap` rows,
-/// the others on column tiles.
+/// Expert tile configuration of a pass: column tiles of at most `cap` rows (no expert reaches `smin`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct XCfg {
     pub smin: usize,
     pub cap: usize,
-    /// the kernels of the staged tiles
-    pub kind: XKind,
 }
 
-/// Kernels of the staged expert tiles of a pass
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum XKind {
-    /// column tiles only (no expert reaches `smin`)
-    Col,
-    /// exact: the neural accelerators in the A1 canonical order (kXCanA / kXCanB, tiles of at most 16 rows), per row
-    /// bit-identical with kExpA / kExpB
-    Can,
-}
-
-/// A1 expert tiles of exact grouped passes: (on, smallest expert rows); MICRINF_A1NAX (0 / 1, default 1),
-/// MICRINF_A1NAX_SMIN (default 3). Experts picked by at least SMIN rows of the pass run on kXCanA / kXCanB, the others
-/// on column tiles; both in the A1 canonical order, so the split changes no bits.
-pub(super) fn a1nax() -> (bool, usize) {
-    static X: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
-    *X.get_or_init(|| {
-        let v = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        // the NAX twins form the canonical order: off when the routed experts take the half2 order
-        (crate::store::a1_experts() && v("MICRINF_A1NAX", 1) != 0, v("MICRINF_A1NAX_SMIN", 3).max(1))
-    })
-}
-
-/// The expert tiles of a grouped pass of `s` rows (None: kVExpAG / kVExpBG). Exact passes: A1 canonical NAX tiles for
-/// experts of [`a1nax`]'s SMIN+ rows (from GROUPED_MIN rows), column tiles otherwise.
+/// The expert tiles of a grouped pass of `s` rows (None: kVExpAG / kVExpBG): column tiles from XTILE_MIN rows.
 pub(super) fn xcfg(s: usize) -> Option<XCfg> {
-    let (can, csmin) = a1nax();
-    Some(if can && s >= GROUPED_MIN {
-        XCfg { smin: csmin, cap: 16, kind: XKind::Can }
-    } else if s >= XTILE_MIN {
-        XCfg { smin: TMAX + 1, cap: 16, kind: XKind::Col }
-    } else {
-        return None;
-    })
+    (s >= XTILE_MIN).then_some(XCfg { smin: TMAX + 1, cap: 16 })
 }
 /// Max rows of a merged decode pass (engine/multi.rs: rows of up to SMAX sequences, each at most SMAX rows).
 pub const MMAX: usize = 8;
@@ -141,8 +106,6 @@ pub(crate) struct Verify {
     inj: Buffer,
     /// hyper up input rows silu(dn / 4) and per-row stream 1/rms (kVQmvSplitHn)
     hact: Buffer,
-    /// the bus rows' hyper-connection hn (kVHnRows) [TMAX][4 H]
-    hn: Buffer,
     hinv: Buffer,
     // PLE
     knr: Buffer,
@@ -201,9 +164,8 @@ pub(crate) struct Verify {
     mlast: Vec<Option<(usize, usize)>>,
     /// embedding rows read for merged passes and their MTP head pass (token -> fp16 row)
     memb: weights::EmbCache,
-    /// a merged pass is being recorded (engine/multi.rs): the multi-row kernels for up to MMAX rows (kMQmv with half
-    /// inputs for the INT8 linears and the 4-bit lm_head, kMGemvM, the split-K kernels with the weights converted
-    /// once, in 4-row chunks, routed experts per sequence)
+    /// a merged pass is being recorded (engine/multi.rs): the multi-row kernels for up to MMAX rows (kMGemvM, routed
+    /// experts per sequence)
     merged: std::cell::Cell<bool>,
     /// expert tiles (kXGroup): grouped picks, staged / column tiles, their counts, grouped input rows (gate/up,
     /// down; 32 rows of padding)
@@ -211,8 +173,6 @@ pub(crate) struct Verify {
     xst: Buffer,
     xct: Buffer,
     xcnt: Buffer,
-    xgx: Buffer,
-    xghs: Buffer,
     /// groups (first row, rows) of the merged pass being recorded (per-sequence routed-expert kernels)
     mgrp: std::cell::RefCell<Vec<(usize, usize)>>,
     /// merged-pass kernel instances built
@@ -246,19 +206,6 @@ pub(crate) enum BusSrc {
 }
 
 type TA = Vec<(&'static str, TArg)>;
-fn t_mqmv(k: usize, n: usize, bits: usize, xm: usize, epi: usize, mr: usize) -> TA {
-    vec![
-        ("K", i(k as i64)),
-        ("N", i(n as i64)),
-        ("BITS", i(bits as i64)),
-        ("MR", i(mr as i64)),
-        ("XM", i(xm as i64)),
-        ("EPI", i(epi as i64)),
-    ]
-}
-fn t_mhup(comb: bool, mr: usize) -> TA {
-    vec![("K", i(256)), ("H", i(H as i64)), ("NS", i(4)), ("COMB", b(comb)), ("MR", i(mr as i64))]
-}
 /// kVGemvM template arguments (None: the MLX tiles use BN > 1, take kMtpGemv per row)
 fn t_vgemv(n: usize, k: usize, mr: usize) -> Option<TA> {
     let c = ms::gemv_cfg(n, k);
@@ -279,24 +226,9 @@ fn t_vgemv(n: usize, k: usize, mr: usize) -> Option<TA> {
 fn t_vdelta(nt: usize) -> TA {
     vec![("NK", i(16)), ("NV", i(32)), ("DK", i(128)), ("DV", i(128)), ("NT", i(nt as i64))]
 }
-const VSPLIT: usize = 8;
-/// simdgroups per 4 output rows of the verify pass's out_proj / o_proj (kVQmvInjS)
-const VISPLIT: usize = 2;
-fn t_vinj(l: &QLin, split: usize, mr: usize) -> TA {
-    vec![("K", i(l.k as i64)), ("N", i(l.n as i64)), ("SPLIT", i(split as i64)), ("MR", i(mr as i64))]
-}
 pub(super) fn t_xgroup(rows: usize, c: XCfg) -> TA {
     vec![("R", i(rows as i64)), ("SMIN", i(c.smin as i64)), ("CAP", i(c.cap as i64))]
 }
-pub(super) fn t_xgather(w: usize, div: usize) -> TA {
-    vec![("W", i(w as i64)), ("DIV", i(div as i64))]
-}
-fn t_vsplit(k: usize, n: usize, mr: usize, hnb: bool) -> TA {
-    vec![("K", i(k as i64)), ("N", i(n as i64)), ("SPLIT", i(VSPLIT as i64)), ("MR", i(mr as i64)), ("HNB", b(hnb))]
-}
-/// Verify passes of at least this many rows form the hyper-connections' normalized rows once per row (kVHnRows)
-/// instead of in every threadgroup of the down projection (M5 Air, 3.8bit: 2 rows -1 %, 8 rows -3 %, 16 rows -3 %).
-const HN_MIN: usize = 2;
 impl Engine {
     /// Allocates the verify buffers and compiles its kernels (idempotent).
     pub fn enable_verify(&mut self) -> Result<()> {
@@ -309,20 +241,6 @@ impl Engine {
         let mpr = nb * TOPK;
         let sp = ms::spec;
         let mut insts: Vec<ms::Instance> = Vec::new();
-        let sp_inj = |l: &QLin, split: usize, m: usize| sp("kVQmvInjS").instance(&t_vinj(l, split, m));
-        let qmv = |l: &QLin, xm: usize, epi: usize, insts: &mut Vec<ms::Instance>| {
-            if a1q8_fits(l) {
-                for mb in A1_MBS {
-                    insts.push(sp("kA1Q8").instance(&t_a1q8(l, xm, epi, mb)));
-                }
-                for nr in 1..=2 {
-                    insts.push(sp("kA1Q8A").instance(&t_a1q8a(l, xm, epi, nr)));
-                }
-            }
-            for m in 1..=SMAX {
-                insts.push(sp("kMtpQmv").instance(&t_mqmv(l.k, l.n, l.bits, xm, epi, m)));
-            }
-        };
         let gemv = |l: &HLin, insts: &mut Vec<ms::Instance>| {
             if a1f16_fits(l.k, l.n) {
                 for mb in A1_MBS {
@@ -345,47 +263,17 @@ impl Engine {
                 gemv(&p.val, &mut insts);
             }
             match &l.mixer {
-                Mixer::Lin(w) => {
-                    qmv(&w.qkvz, 0, 0, &mut insts);
-                    gemv(&w.ba, &mut insts);
-                    qmv(&w.out, 0, 1, &mut insts);
-                    for m in 1..=SMAX {
-                        insts.push(sp_inj(&w.out, VISPLIT, m));
-                    }
-                }
+                Mixer::Lin(w) => gemv(&w.ba, &mut insts),
                 Mixer::Attn(w) => {
-                    qmv(&w.q, 0, 0, &mut insts);
                     gemv(&w.kv, &mut insts);
                     gemv(&w.iqk, &mut insts);
-                    qmv(&w.o, 0, 1, &mut insts);
-                    for m in 1..=SMAX {
-                        insts.push(sp_inj(&w.o, VISPLIT, m));
-                    }
                 }
             }
             gemv(&l.moe.router, &mut insts);
-            qmv(&l.moe.sgu, 0, 0, &mut insts);
-            qmv(&l.moe.sdown, 1, 0, &mut insts);
         }
-        let l4 = QLin::lm4(v);
-        if a1lm_on() {
-            for mb in A1_MBS {
-                insts.push(sp("kDfLm4N").instance(&t_a1lm(v, mb)));
-            }
-            insts.push(sp("kDfLm4A").instance(&t_a1lma(v)));
-        }
-        qmv(&l4, 0, 0, &mut insts);
         insts.push(sp("kMtpRouter").instance(&[("E", i(256)), ("K", i(8))]));
         let rows = self.verify_rows.clamp(SMAX, VMAX);
         let scr = SCR.max(rows - 1);
-        for s in 1..=rows {
-            insts.push(sp("kQ8Rows").instance(&[
-                ("K", i(H as i64)),
-                ("M", i((s * mpr) as i64)),
-                ("MPR", i(mpr as i64)),
-                ("OutT", t(Dtype::F16)),
-            ]));
-        }
         insts.push(sp("kBlockTopkR").instance(&[
             ("V", i(v as i64)),
             ("BLOCK", i(BLOCK as i64)),
@@ -404,25 +292,6 @@ impl Engine {
         }
         if self.capture.is_some() {
             insts.push(sp("kDfCapture").instance(&t_capture()));
-        }
-        if let Some(h) = self.layers.first().map(|l| &l.attn_hc) {
-            insts.push(sp("kVHnRows").instance(&[("K", i(h.down.k as i64))]));
-            if a1h_fits(h) {
-                for mb in A1_MBS {
-                    if mb <= 2 {
-                        insts.push(sp("kA1HDown").instance(&t_a1hdown(h, false, mb)));
-                    }
-                    insts.push(sp("kA1HUp").instance(&t_a1hup(true, false, mb)));
-                    insts.push(sp("kA1HUp").instance(&t_a1hup(false, false, mb)));
-                }
-            }
-            for m in 1..=SMAX {
-                for hnb in [false, true] {
-                    insts.push(sp("kVQmvSplitHn").instance(&t_vsplit(h.down.k, h.down.n, m, hnb)));
-                }
-                insts.push(sp("kVHyperUpW").instance(&t_mhup(true, m)));
-                insts.push(sp("kVHyperUpW").instance(&t_mhup(false, m)));
-            }
         }
         // MTP prefill rows through GEMMs (mtp_kv_rows)
         insts.push(sp("kMtpRms").instance(&[
@@ -465,7 +334,6 @@ impl Engine {
             c8y: f16b(TMAX * HC)?,
             hx: f16b(TMAX * HC)?,
             hact: f16b(TMAX * 256)?,
-            hn: f16b(TMAX * HC)?,
             hinv: g.buffer(TMAX * 4 * 4)?,
             bi: f16b(TMAX * 8)?,
             mixed: f16b(TMAX * H)?,
@@ -521,8 +389,6 @@ impl Engine {
             xst: g.buffer(XTILES * 16)?,
             xct: g.buffer(XTILES * 16)?,
             xcnt: g.buffer(16)?,
-            xgx: f16b((8 * TMAX + 32) * H)?,
-            xghs: f16b((8 * TMAX + 32) * 512)?,
             mgrp: Default::default(),
             mq_built: false,
             rows,
@@ -562,74 +428,14 @@ impl Engine {
         Arg { buf: &self.vf.as_ref().unwrap().ntab, offset: 4 * s }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn vqmv(
-        &self,
-        enc: &Recorder,
-        l: &QLin,
-        w: [Arg; 3],
-        xm: usize,
-        epi: usize,
-        x: Arg,
-        a0: Option<Arg>,
-        a1: Option<Arg>,
-        y: Arg,
-        s: usize,
-    ) -> Result<()> {
+    /// y = W x of `s` rows through the trellis projection `l` (input transform `xm`)
+    fn vqmv(&self, enc: &Recorder, l: &QLin, xm: usize, x: Arg, y: Arg, s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
-        if l.c8.is_some() {
-            if epi != 0 {
-                return Err(Error("trellis projection with a GEMV epilogue in a multi-row pass".into()));
-            }
-            // (the barrier first: the x' scratch is shared by every trellis projection of the pass)
-            enc.barrier();
-            let xr = Arg::from(&v.c8x);
-            self.c8_rot_rows(enc, l, xm, x, xr, s)?;
-            return self.c8_mv_rows(enc, l, xr, y, s);
-        }
-        let dm = Arg::from(&v.dummy);
-        let args = [w[0], w[1], w[2], x, a0.unwrap_or(dm), a1.unwrap_or(dm), Arg { buf: &v.ntab, offset: 4 * s }, y];
-        if l.bits == 4 && xm == 0 && epi == 0 && a1lm_on() {
-            // A1: the 4-bit lm_head stage, every row in the decode step's order
-            let a4 = [w[0], w[1], w[2], x, Arg { buf: &v.ntab, offset: 4 * s }, y];
-            if s == 1 && a1lm_alu() {
-                return self.vd(enc, "kDfLm4A", &t_a1lma(l.n), &a4, [128, l.n.div_ceil(8), 1], [128, 1, 1]);
-            }
-            let mb = a1_mb(s);
-            let grid = [128, l.n.div_ceil(64), s.div_ceil(16 * mb)];
-            return self.vd(enc, "kDfLm4N", &t_a1lm(l.n, mb), &a4, grid, [128, 1, 1]);
-        }
-        if a1q8_fits(l) {
-            // A1: every row in the canonical order (decode steps run the same kernel)
-            if a1q8_use_alu(l, s) {
-                let (grid, tg) = a1q8a_grid(l);
-                return self.vd(enc, "kA1Q8A", &t_a1q8a(l, xm, epi, s), &args, grid, tg);
-            }
-            let mb = a1_mb(s);
-            let (grid, tg) = a1q8_grid(l, s, mb);
-            return self.vd(enc, "kA1Q8", &t_a1q8(l, xm, epi, mb), &args, grid, tg);
-        }
-        // merged passes (engine/multi.rs): kMQmv (4 output rows per simdgroup; 8-bit: half inputs vector-loaded, up to
-        // MMAX rows per weight pass; the 4-bit lm_head: vector weight loads, up to SMAX rows per weight pass)
-        let merged = v.merged.get();
-        let mr = |s: usize| s.clamp(1, if merged && l.bits == 8 { MMAX } else { SMAX });
-        if merged {
-            let mut t = t_mqmv(l.k, l.n, l.bits, xm, epi, mr(s));
-            t.push(("RS", i(4)));
-            t.push(("PF", b(l.bits == 8)));
-            return self.vd(enc, "kMQmv", &t, &args, [32, l.n / 4, s.div_ceil(mr(s))], [32, 2, 1]);
-        }
-        self.vd(
-            enc,
-            "kMtpQmv",
-            &t_mqmv(l.k, l.n, l.bits, xm, epi, mr(s)),
-            &args,
-            [32, l.n / 4, s.div_ceil(mr(s))],
-            [32, 2, 1],
-        )
-    }
-    fn qw(&self, l: &QLin) -> [Arg<'_>; 3] {
-        [self.wa(l.w), self.wa(l.s), self.wa(l.b)]
+        // (the barrier first: the x' scratch is shared by every trellis projection of the pass)
+        enc.barrier();
+        let xr = Arg::from(&v.c8x);
+        self.c8_rot_rows(enc, l, xm, x, xr, s)?;
+        self.c8_mv_rows(enc, l, xr, y, s)
     }
 
     fn vgemv(&self, enc: &Recorder, l: &HLin, x: Arg, y: Arg, s: usize) -> Result<()> {
@@ -683,66 +489,8 @@ impl Engine {
     /// hyper-connection of the S bus rows -> vf.mixed (+ vf.inj)
     fn vhyper(&self, enc: &Recorder, h: &HyperW, s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
-        if a1h_fits(h) {
-            // A1: hn rows, then down (split-K, chunk partials in chunk order) + inject per row, then up + mix, every row
-            // in the decode step's order
-            let a = [Arg::from(&v.hx), self.wa(h.norm), Arg::from(&v.hinv), Arg::from(&v.hn)];
-            self.vd(enc, "kVHnRows", &[("K", i(h.down.k as i64))], &a, [256, s, 1], [256, 1, 1])?;
-            enc.barrier();
-            let nr = Arg { buf: &v.ntab, offset: 4 * s };
-            let d = &h.down;
-            let dm = Arg::from(&v.dummy);
-            let a = [self.wa(d.w), self.wa(d.s), self.wa(d.b), Arg::from(&v.hn), dm, nr, Arg::from(&v.hact), dm];
-            let mb = a1_mb(s).min(2);
-            let grid = [32 * A1_HSPLIT, d.n / 16, s.div_ceil(16 * mb)];
-            self.vd(enc, "kA1HDown", &t_a1hdown(h, false, mb), &a, grid, [32 * A1_HSPLIT, 1, 1])?;
-            if let Some(inj) = &h.inject {
-                // the rows' inject GEMVs in one dispatch (grid z = rows; per row the decode kernel)
-                let c = gemv_cfg(inj.n, inj.k);
-                let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
-                let args = [self.wa(inj.w), Arg::from(&v.hx), self.wa(h.norm), Arg::from(&v.bi)];
-                let (g, t) = ([ntg * 32, c[1], c[0] * s], [32, c[1], c[0]]);
-                self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k, true), &args, g, t)?;
-            }
-            enc.barrier();
-            let comb = h.inject.is_some();
-            let u = &h.up;
-            let a = [
-                self.wa(u.w),
-                self.wa(u.s),
-                self.wa(u.b),
-                Arg::from(&v.hact),
-                Arg::from(&v.hn),
-                Arg::from(if comb { &v.bi } else { &v.dummy }),
-                Arg::from(&v.dummy),
-                Arg::from(&v.dummy),
-                nr,
-                Arg::from(&v.mixed),
-                Arg::from(if comb { &v.inj } else { &v.dummy }),
-            ];
-            let mb = a1_mb(s);
-            self.vd(enc, "kA1HUp", &t_a1hup(comb, false, mb), &a, [128, H / 16, s.div_ceil(16 * mb)], [128, 1, 1])?;
-            enc.barrier();
-            return Ok(());
-        }
-        // down (RMS fused, multi-row, split-K) + inject per row with the decode kernel, all concurrent; then up + mix
+        // down (x' and 1/rms of every row) + the inject GEMVs per row with the decode kernel, all concurrent; then up + mix
         let d = &h.down;
-        let args = [
-            self.wa(d.w),
-            self.wa(d.s),
-            self.wa(d.b),
-            Arg::from(&v.hx),
-            self.wa(h.norm),
-            Arg::from(&v.hinv),
-            Arg::from(&v.hact),
-        ];
-        // the rows' normalized hn and 1/rms once (kVHnRows) for passes of HN_MIN+ rows, else formed on the fly in every
-        // threadgroup of the down projection; the inject GEMVs (decode kernel per row) run beside it
-        let hnb = s >= HN_MIN && d.c8.is_none();
-        if hnb {
-            let a = [Arg::from(&v.hx), self.wa(h.norm), Arg::from(&v.hinv), Arg::from(&v.hn)];
-            self.vd(enc, "kVHnRows", &[("K", i(d.k as i64))], &a, [256, s, 1], [256, 1, 1])?;
-        }
         if let Some(inj) = &h.inject {
             // the rows' inject GEMVs in one dispatch (grid z = rows; per row the decode kernel)
             let c = gemv_cfg(inj.n, inj.k);
@@ -751,128 +499,40 @@ impl Engine {
             let (g, t) = ([ntg * 32, c[1], c[0] * s], [32, c[1], c[0]]);
             self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k, true), &args, g, t)?;
         }
-        if hnb {
-            enc.barrier();
-        }
-        // merged passes (engine/multi.rs): weights converted once for the rows, in chunks of at most SMAX rows
-        let merged = v.merged.get();
-        let src = if merged && s >= 2 { "kMQmvSplitHn" } else { "kVQmvSplitHn" };
-        // chunks of at most SMAX rows (a block verify pass has up to VMAX)
-        let ch = SMAX.min(s);
-        if d.c8.is_some() {
-            // (x' and 1/rms of every row, beside the inject GEMVs; the x' scratch is free since the caller's barrier)
-            let xr = Arg::from(&v.c8x);
-            self.c8_hyper_x(enc, d, Arg::from(&v.hx), self.wa(h.norm), xr, Arg::from(&v.hinv), s)?;
-            enc.barrier();
-            self.c8_mv_rows(enc, d, xr, Arg::from(&v.hact), s)?;
-        }
-        for c0 in (0..s).step_by(ch).filter(|_| d.c8.is_none()) {
-            let c = ch.min(s - c0);
-            let mut a = args;
-            a[3] = if hnb { at(&v.hn, c0 * HC * 2) } else { at(&v.hx, c0 * HC * 2) };
-            a[5] = at(&v.hinv, c0 * 4 * 4);
-            a[6] = at(&v.hact, c0 * 256 * 2);
-            let src = if c >= 2 { src } else { "kVQmvSplitHn" };
-            self.vd(enc, src, &t_vsplit(d.k, d.n, c, hnb), &a, [32 * VSPLIT, d.n / 4, 1], [32 * VSPLIT, 1, 1])?;
-        }
+        // (x' and 1/rms of every row, beside the inject GEMVs; the x' scratch is free since the caller's barrier)
+        let xr = Arg::from(&v.c8x);
+        self.c8_hyper_x(enc, d, Arg::from(&v.hx), self.wa(h.norm), xr, Arg::from(&v.hinv), s)?;
+        enc.barrier();
+        self.c8_mv_rows(enc, d, xr, Arg::from(&v.hact), s)?;
         enc.barrier();
         let comb = h.inject.is_some();
         let u = &h.up;
-        if u.c8.is_some() {
-            let (xr, up) = (Arg::from(&v.c8x), Arg::from(&v.c8y));
-            self.c8_rot_rows(enc, u, 3, Arg::from(&v.hact), xr, s)?;
-            self.c8_mv_rows(enc, u, xr, up, s)?;
-            enc.barrier();
-            let a = [
-                up,
-                Arg::from(&v.hx),
-                self.wa(h.norm),
-                Arg::from(&v.hinv),
-                Arg::from(if comb { &v.bi } else { &v.dummy }),
-            ];
-            let o = [Arg::from(&v.mixed), Arg::from(if comb { &v.inj } else { &v.dummy })];
-            self.d(
-                enc,
-                "kC8HyperMix",
-                &t_c8mix(comb),
-                &[a[0], a[1], a[2], a[3], a[4], o[0], o[1]],
-                [H, s, 1],
-                [256, 1, 1],
-            )?;
-            enc.barrier();
-            return Ok(());
-        }
-        let args = [
-            self.wa(u.w),
-            self.wa(u.s),
-            self.wa(u.b),
-            Arg::from(&v.hact),
-            Arg::from(&v.hx),
-            self.wa(h.norm),
-            Arg::from(&v.hinv),
-            Arg::from(if comb { &v.bi } else { &v.dummy }),
-            Arg::from(&v.mixed),
-            Arg::from(if comb { &v.inj } else { &v.dummy }),
-        ];
-        let src = if merged && s >= 2 { "kMHyperUpW" } else { "kVHyperUpW" };
-        for c0 in (0..s).step_by(ch) {
-            let c = ch.min(s - c0);
-            let mut a = args;
-            a[3] = at(&v.hact, c0 * 256 * 2);
-            a[4] = at(&v.hx, c0 * HC * 2);
-            a[6] = at(&v.hinv, c0 * 4 * 4);
-            if comb {
-                a[7] = at(&v.bi, c0 * 8);
-                a[9] = at(&v.inj, c0 * 8);
-            }
-            a[8] = at(&v.mixed, c0 * H * 2);
-            let src = if c >= 2 { src } else { "kVHyperUpW" };
-            self.vd(enc, src, &t_mhup(comb, c), &a, [32, H, 1], [32, 2, 1])?;
-        }
+        let (xr, up) = (Arg::from(&v.c8x), Arg::from(&v.c8y));
+        self.c8_rot_rows(enc, u, 3, Arg::from(&v.hact), xr, s)?;
+        self.c8_mv_rows(enc, u, xr, up, s)?;
+        enc.barrier();
+        let a =
+            [up, Arg::from(&v.hx), self.wa(h.norm), Arg::from(&v.hinv), Arg::from(if comb { &v.bi } else { &v.dummy })];
+        let o = [Arg::from(&v.mixed), Arg::from(if comb { &v.inj } else { &v.dummy })];
+        self.d(
+            enc,
+            "kC8HyperMix",
+            &t_c8mix(comb),
+            &[a[0], a[1], a[2], a[3], a[4], o[0], o[1]],
+            [H, s, 1],
+            [256, 1, 1],
+        )?;
         enc.barrier();
         Ok(())
     }
 
-    /// hyper-connection of the S bus rows -> vf.mixed (+ vf.inj)
-    /// out_proj / o_proj of the S rows + inject into the bus rows (multi-row, split-K: K = 4096 gives few simdgroups)
+    /// out_proj / o_proj of the S rows + inject into the bus rows
     fn vinject(&self, enc: &Recorder, o: &QLin, x: Arg, s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
-        if o.c8.is_some() {
-            enc.barrier();
-            let xr = Arg::from(&v.c8x);
-            self.c8_rot_rows(enc, o, 0, x, xr, s)?;
-            return self.c8_inject_rows(enc, o, xr, Arg::from(&v.hx), Arg::from(&v.inj), s);
-        }
-        if a1q8_fits(o) {
-            let (hx, inj) = (Arg::from(&v.hx), Arg::from(&v.inj));
-            let args = [self.wa(o.w), self.wa(o.s), self.wa(o.b), x, hx, inj, Arg { buf: &v.ntab, offset: 4 * s }, hx];
-            if a1q8_use_alu(o, s) {
-                let (grid, tg) = a1q8a_grid(o);
-                return self.vd(enc, "kA1Q8A", &t_a1q8a(o, 0, 1, s), &args, grid, tg);
-            }
-            let mb = a1_mb(s);
-            let (grid, tg) = a1q8_grid(o, s, mb);
-            return self.vd(enc, "kA1Q8", &t_a1q8(o, 0, 1, mb), &args, grid, tg);
-        }
-        let split = VISPLIT;
-        let args = [self.wa(o.w), self.wa(o.s), self.wa(o.b), x, Arg::from(&v.hx), Arg::from(&v.inj), Arg::from(&v.hx)];
-        let merged = v.merged.get();
-        let src = if merged && s >= 2 { "kMQmvInjS" } else { "kVQmvInjS" };
-        // merged passes: up to MMAX rows per weight pass (8 rows on the M5 Air: 5.3 -> 4.4 ms of the 40 layers; the
-        // hyper-connection down kernel stays at SMAX: 4.9 -> 7.7 ms at MR 8)
-        let ch = if merged { MMAX } else { SMAX }.min(s);
-        for c0 in (0..s).step_by(ch) {
-            let c = ch.min(s - c0);
-            let mut a = args;
-            // x [rows][K], hx / h0 [rows][4 N], inj [rows][4]
-            a[3] = Arg { buf: x.buf, offset: x.offset + c0 * o.k * 2 };
-            a[4] = at(&v.hx, c0 * 4 * o.n * 2);
-            a[5] = at(&v.inj, c0 * 8);
-            a[6] = at(&v.hx, c0 * 4 * o.n * 2);
-            let src = if c >= 2 { src } else { "kVQmvInjS" };
-            self.vd(enc, src, &t_vinj(o, split, c), &a, [32 * split, o.n / 4, 1], [32 * split, 1, 1])?;
-        }
-        Ok(())
+        enc.barrier();
+        let xr = Arg::from(&v.c8x);
+        self.c8_rot_rows(enc, o, 0, x, xr, s)?;
+        self.c8_inject_rows(enc, o, xr, Arg::from(&v.hx), Arg::from(&v.inj), s)
     }
 
     fn vprm(&self, r: usize) -> Arg<'_> {
@@ -916,7 +576,7 @@ impl Engine {
     fn vlin(&self, enc: &Recorder, li: usize, w: &LinW, k: VKey) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let s = k.s;
-        self.vqmv(enc, &w.qkvz, self.qw(&w.qkvz), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qkvz), s)?;
+        self.vqmv(enc, &w.qkvz, 0, Arg::from(&v.mixed), Arg::from(&v.qkvz), s)?;
         self.vgemv(enc, &w.ba, Arg::from(&v.mixed), Arg::from(&v.ba), s)?;
         enc.barrier();
         let ls = &self.state[li];
@@ -951,7 +611,7 @@ impl Engine {
         let v = self.vf.as_ref().unwrap();
         let s = k.s;
         let cap = self.capacity;
-        self.vqmv(enc, &w.q, self.qw(&w.q), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.qg), s)?;
+        self.vqmv(enc, &w.q, 0, Arg::from(&v.mixed), Arg::from(&v.qg), s)?;
         self.vgemv(enc, &w.kv, Arg::from(&v.mixed), Arg::from(&v.kv), s)?;
         self.vgemv(enc, &w.iqk, Arg::from(&v.mixed), Arg::from(&v.qk), s)?;
         enc.barrier();
@@ -1031,7 +691,7 @@ impl Engine {
     }
 
     /// `exp`: routed-expert kernels (None: the verify pass's choice; Some(true): one decode per distinct expert,
-    /// kVExpA / kVExpAN; Some(false): kExpA / kExpB over the pairs, merged passes of rows of different sequences, which
+    /// kVExpA; Some(false): kExpA / kExpB over the pairs, merged passes of rows of different sequences, which
     /// share almost no experts: the dedupe kernels only cost there)
     fn vmoe(&self, enc: &Recorder, li: usize, m: &MoeW, k: VKey, exp: Option<bool>) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
@@ -1059,7 +719,7 @@ impl Engine {
                 self.d(enc, "kGemvF16", &t_gemv_rz(l.n, l.k), &args, [ntg * 32, c[1], c[0] * s], [32, c[1], c[0]])?;
             }
         }
-        self.vqmv(enc, &m.sgu, self.qw(&m.sgu), 0, 0, Arg::from(&v.mixed), None, None, Arg::from(&v.sgu), s)?;
+        self.vqmv(enc, &m.sgu, 0, Arg::from(&v.mixed), Arg::from(&v.sgu), s)?;
         // the rows' shared-expert gates and expert inputs in one dispatch each (per row the decode kernels)
         let args = [Arg::from(&v.mixed), self.wa(m.sgate), Arg::from(&v.sg)];
         self.d(enc, "kDot", &t_dot(8), &args, [512, s, 1], [512, 1, 1])?;
@@ -1086,12 +746,10 @@ impl Engine {
         ];
         // S = 2: one weight decode per distinct expert for both rows when both picked it (kVExpA / kVExpB, per row =
         // kExpA / kExpB); other S run the 8 S pairs independently
-        // merged passes (exp = Some): kVExpAN / kVExpBN for S > 2, the same for R rows
-        // verify passes of grouped_min+ rows (exp = None / Some(true)): grouped by expert (kVExpAG / kVExpBG)
+        // verify passes of GROUPED_MIN+ rows (exp = None / Some(true)): grouped by expert (kVExpAG / kVExpBG)
         let grouped = k.grouped && exp != Some(false);
         let xc = if grouped && v.mgrp.borrow().is_empty() { xcfg(s) } else { None };
         let dedupe = s == 2 && exp != Some(false) && !grouped;
-        let dn = exp == Some(true) && s > 2 && !grouped;
         // merged-pass profile (engine/multi.rs): routed expert kernels left out
         // merged passes: per group (sequence) of rows, kVExpA for a group of 2 rows (one decode per expert both rows
         // picked: consecutive tokens share ~45 % of their experts), kExpA over the pairs otherwise
@@ -1115,29 +773,18 @@ impl Engine {
                 }
             }
         } else if let Some(c) = xc {
-            // expert tiles: column tiles, A1 canonical NAX tiles for experts of c.smin+ rows
+            // expert tiles: column tiles
             let a = [at(&v.idx, io), Arg::from(&v.xgp), Arg::from(&v.xst), Arg::from(&v.xct), Arg::from(&v.xcnt)];
             self.d(enc, "kXGroup", &t_xgroup(s, c), &a, [256, 1, 1], [256, 1, 1])?;
             enc.barrier();
             let (gp, cnt) = (Arg::from(&v.xgp), Arg::from(&v.xcnt));
             let bank = [Arg::from(&bk.emap), Arg::from(&bk.gv), Arg::from(&bk.gs), Arg::from(&v.h)];
-            if c.smin <= s {
-                let a = [Arg::from(&v.xh), gp, Arg::from(&v.xgx)];
-                self.d(enc, "kXGather", &t_xgather(H, 8), &a, [H / 8, 8 * s, 1], [H / 8, 1, 1])?;
-                enc.barrier();
-                let stg = [&[Arg::from(&v.xgx), gp, Arg::from(&v.xst), cnt][..], &bank].concat();
-                // (an XKind::Col configuration never reaches its smin)
-                self.d(enc, "kXCanA", &[], &stg, [64 * 512, 8 * s, 1], [512, 1, 1])?;
-            }
             let col = [&[Arg::from(&v.xh), gp, Arg::from(&v.xct), cnt][..], &bank].concat();
             self.d(enc, "kXColA", &[("RP", i(EXP_RP as i64))], &col, exp_a_grid(8 * s), [256, 1, 1])?;
         } else if grouped {
             self.d(enc, "kVExpAG", &t_exp_ag(s), &args, exp_a_grid(8 * s), [256, 1, 1])?;
         } else if dedupe {
             self.d(enc, "kVExpA", &[("RP", i(EXP_RP as i64))], &args, exp_a_grid(8 * s), [256, 1, 1])?;
-        } else if dn {
-            let ta = [("RP", i(EXP_RP as i64)), ("R", i(s as i64))];
-            self.d(enc, "kVExpAN", &ta, &args, exp_a_grid(8 * s), [256, 1, 1])?;
         } else {
             self.d(enc, "kExpA", &t_exp_a(), &args, exp_a_grid(8 * s), [256, 1, 1])?;
         }
@@ -1160,7 +807,7 @@ impl Engine {
         // the shared expert's down projection: beside the routed experts' second half, which are the pass's longest
         // stages, instead of before their first (2 to 8 rows about 2 % faster)
         let sd = &m.sdown;
-        self.vqmv(enc, sd, self.qw(sd), 1, 0, Arg::from(&v.sgu), None, None, Arg::from(&v.sh), s)?;
+        self.vqmv(enc, sd, 1, Arg::from(&v.sgu), Arg::from(&v.sh), s)?;
         let args = [
             Arg::from(&v.h),
             Arg::from(&bk.sdn),
@@ -1191,16 +838,9 @@ impl Engine {
                 [256, 1, 1],
             )?;
             enc.barrier();
-            if let Some(c) = xc {
+            if xc.is_some() {
                 let (gp, cnt) = (Arg::from(&v.xgp), Arg::from(&v.xcnt));
                 let bank = [Arg::from(&bk.dmap), Arg::from(&bk.dv), Arg::from(&bk.ds), Arg::from(&v.y)];
-                if c.smin <= s {
-                    let a = [Arg::from(&v.hs), gp, Arg::from(&v.xghs)];
-                    self.d(enc, "kXGather", &t_xgather(512, 1), &a, [512 / 8, 8 * s, 1], [512 / 8, 1, 1])?;
-                    enc.barrier();
-                    let stg = [&[Arg::from(&v.xghs), gp, Arg::from(&v.xst), cnt][..], &bank].concat();
-                    self.d(enc, "kXCanB", &[], &stg, [32 * 512, 8 * s, 1], [512, 1, 1])?;
-                }
                 let col = [&[Arg::from(&v.hs), gp, Arg::from(&v.xct), cnt][..], &bank].concat();
                 self.d(enc, "kXColB", &[("RB", i(EXP_RB as i64))], &col, exp_b_grid(8 * s), [256, 1, 1])?;
             } else {
@@ -1216,9 +856,6 @@ impl Engine {
             }
         } else if dedupe {
             self.d(enc, "kVExpB", &[("RB", i(EXP_RB as i64))], &args, exp_b_grid(8 * s), [256, 1, 1])?;
-        } else if dn {
-            let tb = [("RB", i(EXP_RB as i64)), ("R", i(s as i64))];
-            self.d(enc, "kVExpBN", &tb, &args, exp_b_grid(8 * s), [256, 1, 1])?;
         } else {
             self.d(enc, "kExpB", &t_exp_b(), &args, exp_b_grid(8 * s), [256, 1, 1])?;
         }
@@ -1288,20 +925,17 @@ impl Engine {
         self.d(enc, "kGemvF16", &t_gemv(n, k, true), &[w, x, idx, prm, y], [ntg * 32, c[1], c[0]], [32, c[1], c[0]])
     }
 
-    /// lm_head stage 1 of the `s` rows of vf.mixed -> vf.logits: the 4-bit copy, or the trellis `s1` (x' rows at
-    /// vf.c8x; stage 2's own x' MMAX H halves further on when its signs differ)
+    /// lm_head stage 1 of the `s` rows of vf.mixed -> vf.logits: the trellis `s1` (x' rows at vf.c8x; stage 2's own x'
+    /// MMAX H halves further on when its signs differ)
     pub(super) fn lm_stage1_rows(&self, enc: &Recorder, s: usize) -> Result<()> {
         let vf = self.vf.as_ref().unwrap();
-        let Some(s1) = &self.lm_s1 else {
-            let l4 = QLin::lm4(self.vocab_a);
-            let w4 = [Arg::from(&self.lm4[0]), Arg::from(&self.lm4[1]), Arg::from(&self.lm4[2])];
-            return self.vqmv(enc, &l4, w4, 0, 0, Arg::from(&vf.mixed), None, None, Arg::from(&vf.logits), s);
-        };
+        let s1 = &self.lm_s1;
         enc.barrier();
         let (xr, dm, x) = (Arg::from(&vf.c8x), Arg::from(&vf.dummy), Arg::from(&vf.mixed));
-        if let (Some(c), false) = (self.lm8.c8, self.lm_share) {
+        if !self.lm_share {
             let x2 = Arg { buf: &vf.c8x, offset: TMAX * H * 2 };
-            self.d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, self.wa(c.sg), x, x2, dm], [256, s, 1], [256, 1, 1])?;
+            let sg = self.wa(self.lm8.c8.sg);
+            self.d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, sg, x, x2, dm], [256, s, 1], [256, 1, 1])?;
         }
         self.c8_rot_rows(enc, s1, 0, x, xr, s)?;
         self.c8_mv_rows(enc, s1, xr, Arg::from(&vf.logits), s)
@@ -1311,22 +945,10 @@ impl Engine {
     pub(super) fn lm_stage2_rows(&self, enc: &Recorder, m: usize) -> Result<()> {
         let vf = self.vf.as_ref().unwrap();
         let l8 = self.lm8;
-        if l8.c8.is_some() {
-            let x2 = Arg { buf: &vf.c8x, offset: if self.lm_share { 0 } else { TMAX * H * 2 } };
-            let (t, g) = t_c8rows_m(m, vf.mpr, H, l8.bits);
-            let args = [self.wa(l8.w), self.wa(l8.s), x2, Arg::from(&vf.cand), Arg::from(&vf.exact)];
-            return self.d(enc, "kC8RowsM", &t, &args, g, [256, 1, 1]);
-        }
-        let tq: TA = vec![("K", i(H as i64)), ("M", i(m as i64)), ("MPR", i(vf.mpr as i64)), ("OutT", t(Dtype::F16))];
-        let args = [
-            Arg::from(&vf.mixed),
-            self.wa(l8.w),
-            self.wa(l8.s),
-            self.wa(l8.b),
-            Arg::from(&vf.cand),
-            Arg::from(&vf.exact),
-        ];
-        self.vd(enc, "kQ8Rows", &tq, &args, [m.div_ceil(8) * 256, 1, 1], [256, 1, 1])
+        let x2 = Arg { buf: &vf.c8x, offset: if self.lm_share { 0 } else { TMAX * H * 2 } };
+        let (t, g) = t_c8rows_m(m, vf.mpr, H, l8.bits);
+        let args = [self.wa(l8.w), self.wa(l8.s), x2, Arg::from(&vf.cand), Arg::from(&vf.exact)];
+        self.d(enc, "kC8RowsM", &t, &args, g, [256, 1, 1])
     }
 
     /// The lm_head over the pass's `s` rows; `pens`: (first row, rows, guards) of each sequence.
@@ -1411,20 +1033,14 @@ impl Engine {
             // routed experts of GROUPED_MIN+ rows grouped by expert (kVExpAG / kVHad / kVExpBG: one decode per chunk
             // of up to 8 rows that picked an expert, inputs read from device memory, so the occupancy of the pairs
             // kernels); consecutive tokens share many experts (17.8 distinct of 32 pairs at 4 rows, 28.6 of 64 at 8
-            // on an English answer). M5 Air, 3.8bit, interleaved medians vs kVExpAN (3-4 rows) / pairs (5+): 3 rows
+            // on an English answer). M5 Air, 3.8bit, interleaved medians vs pairs: 3 rows
             // 35.8 -> 34.1, 4 rows 42.7 -> 39.5, 6 rows 68.7 -> 58.6, 8 rows 87.8 -> 74.1 ms; 2 rows unchanged
-            // (kVExpA stays). kVExpAN / kVExpBN below GROUPED_MIN only ([`Engine::set_grouped_min`]).
+            // (kVExpA stays).
             let dedupe = (3..=SMAX).contains(&k.s);
             self.vmoe(enc, li, &l.moe, k, if dedupe { Some(true) } else { None })?;
         }
         self.vhyper(enc, &self.mixer, s)?;
         self.vlm(enc, pens, s)
-    }
-
-    /// Verify passes of at least `rows` rows run their routed experts grouped by expert (kVExpAG / kVExpBG: one
-    /// weight decode per chunk of up to 8 rows that picked the expert); default [`GROUPED_MIN`].
-    pub fn set_grouped_min(&mut self, rows: usize) {
-        self.grouped_min = rows;
     }
 
     // ------------------------------------------------------------------ verify / commit
@@ -1477,7 +1093,7 @@ impl Engine {
             }
         }
         let block = s > SMAX || s >= self.block_min;
-        let grouped = s >= self.grouped_min.max(2);
+        let grouped = s >= GROUPED_MIN;
         let key = VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % 4, sparse_from, block, grouped };
         if !self.vf.as_ref().unwrap().icbs.contains_key(&key) {
             // a block verify pass (3+ rows, `Engine::set_block_min`) runs the merged passes' multi-row kernels
@@ -1786,16 +1402,13 @@ impl Engine {
             p[36] = cache.offset as i32;
         }
         let w = &head.w;
-        let q = |l: &crate::mtp::weights::QLin| match l.c8 {
-            Some(c) => PQW {
-                w: [w.arg(l.w), w.arg(l.s), w.arg(c.sg)],
-                k: l.k,
-                n: l.n,
-                bits: 8,
-                c8: Some(c.n0),
-                one_x: c.one_x,
-            },
-            None => PQW { w: [w.arg(l.w), w.arg(l.s), w.arg(l.b)], k: l.k, n: l.n, bits: 8, c8: None, one_x: false },
+        let q = |l: &crate::mtp::weights::QLin| PQW {
+            w: [w.arg(l.w), w.arg(l.s), w.arg(l.c8.sg)],
+            k: l.k,
+            n: l.n,
+            bits: 8,
+            c8: l.c8.n0,
+            one_x: l.c8.one_x,
         };
         let pa = |i: usize| Arg { buf: &c.prm, offset: 4 * i };
         let rms = |enc: &crate::gpu::Encoder, axis: usize, x: &Buffer, wo: usize, y: &Buffer| -> Result<()> {
@@ -1845,14 +1458,12 @@ impl Engine {
     }
 }
 
-/// The engine's lm_head INT8, its 4-bit copy and the vocabulary map as shared buffer handles: the MTP head uses them
-/// without a second copy (0.47 GB).
+/// The engine's lm_head and the vocabulary map as shared buffer handles: the MTP head uses them without a second copy.
 pub struct SharedHead {
     arena: Buffer,
     lm8: QLin,
-    lm_s1: Option<QLin>,
+    lm_s1: QLin,
     lm_share: bool,
-    lm4: [Buffer; 3],
     vmap: Buffer,
     vocab_a: usize,
 }
@@ -1860,26 +1471,20 @@ pub struct SharedHead {
 impl SharedHead {
     pub fn lm_head(&self) -> crate::mtp::LmHead<'_> {
         let a = |o: usize| Arg { buf: &self.arena, offset: o };
-        let tr = |l: &QLin| l.c8.map(|c| [a(l.w), a(l.s), a(c.sg)]);
+        let tr = |l: &QLin| [a(l.w), a(l.s), a(l.c8.sg)];
         crate::mtp::LmHead {
-            s1: self.lm_s1.as_ref().and_then(tr),
+            s1: tr(&self.lm_s1),
             c8: tr(&self.lm8),
             rescore_bits: self.lm8.bits,
-            s1_bits: self.lm_s1.map_or(4, |l| l.bits),
+            s1_bits: self.lm_s1.bits,
             share: self.lm_share,
-            w8: a(self.lm8.w),
-            s8: a(self.lm8.s),
-            b8: a(self.lm8.b),
-            w4: Arg::from(&self.lm4[0]),
-            s4: Arg::from(&self.lm4[1]),
-            b4: Arg::from(&self.lm4[2]),
             vmap: Arg::from(&self.vmap),
             vocab_a: self.vocab_a,
         }
     }
 }
 
-/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle; F16 or INT8 rows,
+/// Rows of the embedding table read from dense-remote.safetensors (an independent file handle; F16 or trellis rows,
 /// [`weights::EmbedTable`]).
 pub struct EmbTable {
     file: std::fs::File,
@@ -1909,7 +1514,6 @@ impl Engine {
             lm8: self.lm8,
             lm_s1: self.lm_s1,
             lm_share: self.lm_share,
-            lm4: self.lm4.clone(),
             vmap: self.act.vmap.clone(),
             vocab_a: self.vocab_a,
         }

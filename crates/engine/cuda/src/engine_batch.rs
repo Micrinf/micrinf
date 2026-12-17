@@ -109,10 +109,6 @@ pub(super) struct Batch {
     pub(super) gt: DevBuf,
     pub(super) gup: DevBuf,
     pub(super) gy: DevBuf,
-    /// fp16 copy of the 4-bit lm_head (stage 1 of the lm_head of GEMM passes of `lm16_from` rows or more as one GEMM;
-    /// MICRINF_BATCH_LM16_MIN, default 12, 0 = never)
-    pub(super) lm16: Option<DevBuf>,
-    pub(super) lm16_from: usize,
     /// merged passes with drafts (engine_multi.rs): the pending pass of each sequence, its rows (first, count) in the
     /// last pass, the GEMM threshold of such passes
     mpend: Vec<Option<multi::MPend>>,
@@ -256,48 +252,10 @@ impl Engine {
             gt: DevBuf::zeroed(BM * 512 * 2)?,
             gup: DevBuf::zeroed(BM * HC * 2)?,
             gy: DevBuf::zeroed(BM * H * 2)?,
-            lm16: None,
-            lm16_from: match std::env::var("MICRINF_BATCH_LM16_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
-                Some(0) => usize::MAX,
-                Some(m) => m,
-                None => 12,
-            },
             mpend: Vec::new(),
             mlast: Vec::new(),
             gemm_multi: multi::gemm_multi_from_env(),
         });
-        self.batch_lm16()?;
-        Ok(())
-    }
-
-    /// The fp16 copy of the 4-bit lm_head for GEMM passes of `lm16_from` rows or more (when the memory holds it).
-    fn batch_lm16(&mut self) -> Result<()> {
-        let b = self.batch.as_mut().unwrap();
-        // (stage 1 trellis-coded: its FP16 rows serve every pass, enc_lm_w)
-        if b.lm16_from <= BM && b.gemm_from <= BM && self.pf.is_some() && self.lm1h.is_none() {
-            let n = self.vocab_a * H;
-            let (free, _) = self.cuda.mem_info()?;
-            if free > n * 2 + (2 << 30) {
-                let out = DevBuf::new(n * 2)?;
-                let groups = (n / 128) as i32;
-                let p = Lm4DeqP { q4: self.lm4[0].ptr, s4: self.lm4[1].ptr, b4: self.lm4[2].ptr, out: out.ptr, groups };
-                launch(
-                    self.cuda.func("lm4_deq_f16")?,
-                    [(groups as u32).div_ceil(8), 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &self.cuda.stream,
-                    &p,
-                )?;
-                self.cuda.stream.sync()?;
-                eprintln!(
-                    "batch: fp16 lm_head copy ({:.2} GB) for passes of {}+ rows",
-                    (n * 2) as f64 / 1e9,
-                    b.lm16_from
-                );
-                b.lm16 = Some(out);
-            }
-        }
         Ok(())
     }
 
@@ -345,18 +303,11 @@ impl Engine {
             gt: DevBuf::zeroed(BM * 512 * 2)?,
             gup: DevBuf::zeroed(BM * HC * 2)?,
             gy: DevBuf::zeroed(BM * H * 2)?,
-            lm16: None,
-            // the fp16 lm_head copy for GEMM passes of 12+ rows, as batch_init (MICRINF_BATCH_LM16_MIN; 0 = never)
-            lm16_from: match std::env::var("MICRINF_BATCH_LM16_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
-                Some(0) => usize::MAX,
-                Some(m) => m,
-                None => 12,
-            },
             mpend: Vec::new(),
             mlast: Vec::new(),
             gemm_multi: multi::gemm_multi_from_env(),
         });
-        self.batch_lm16()
+        Ok(())
     }
 
     /// Drops the merged-pass scratch (its rows address caches of the old capacity).
@@ -1024,7 +975,7 @@ impl Engine {
             0,
             &PfAttnPrepP { a, p0: p0 as i32, pt: 0 },
         )?;
-        let g0 = (p0 + 3) / 4;
+        let g0 = p0.div_ceil(4);
         let g1 = (p0 + n) / 4;
         if g1 > g0 {
             let a = IdxGroupP {

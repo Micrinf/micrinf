@@ -1,28 +1,27 @@
-//! A whole model folder against the reader, without a GPU and without loading the model (MICRINF_REAL_MODEL = the model
-//! folder; MICRINF_REAL_SAMPLE = a folder of reference-decoded rows, optional):
+//! The files of the model folder against the reader, without a GPU and without loading the model:
 //! * the expert store: `store.json` accepted ([`check_store_json`]), every record of the index of its format's size,
 //!   4096-aligned, in order, inside `experts.bin`, and every format a trellis format of the table;
-//! * the dense file: the trellis table parses (the tensors by tag and rate), the shared expert's pair has two rates;
-//! * with the sample folder (`list.txt` with "<layer> <expert> <format>" per line, `<layer>_<expert>.gu.f32` rows 0, 1, 2,
-//!   3, 511, 512, 1023 of gate_up and `.dn.f32` rows 0, 1, 2, 3, 2047 of down, as the reference decoder gives them): those
-//!   records decode bit for bit.
+//! * the dense file: the trellis table parses (the tensors by tag and rate), every layer has the shared expert's pair;
+//! * with `real_store_sample/` in `MICRINF_TEST_DATA` (`list.txt` with "<layer> <expert> <format>" per line,
+//!   `<layer>_<expert>.gu.f32` rows 0, 1, 2, 3, 511, 512, 1023 of gate_up and `.dn.f32` rows 0, 1, 2, 3, 2047 of down,
+//!   as the reference decoder gives them): those records decode bit for bit.
 //!
-//! Run:  MICRINF_REAL_MODEL=<folder> cargo test --release -p micrinf-engine-metal --test real_store -- --nocapture
-use std::{os::unix::fs::FileExt, path::Path};
+use std::os::unix::fs::FileExt;
 
 use micrinf_engine_metal::{
-    c8::{C8Table, Tag},
+    c8::C8Table,
     npy::f16_to_f32,
     safetensors::SafeTensors,
     store::{check_store_json, codecs_of, read_index, Format},
 };
 
+/// The model folder; the lock of `common::model` is not needed (the files are only read).
 fn model() -> Option<std::path::PathBuf> {
-    let d = std::env::var("MICRINF_REAL_MODEL").ok();
+    let d = crate::common::model_dir();
     if d.is_none() {
-        eprintln!("skipped: MICRINF_REAL_MODEL not set");
+        eprintln!("skipped: MICRINF_TEST_MODEL not set");
     }
-    d.map(Into::into)
+    d
 }
 
 #[test]
@@ -65,24 +64,28 @@ fn dense_table() {
         assert!(x.cols.is_power_of_two() && x.cols >= 128);
     }
     eprintln!("trellis tensors (tag, bits per segment) -> count: {by:?}");
-    // the shared expert's gate_proj / up_proj (fused by the engine into one projection) have their own rates
-    let bits = |b: &str| t.get(b, Tag::C5).unwrap().codec.nb;
+    // the shared expert's gate_proj / up_proj, which the engine fuses into one projection, exist in every layer (their
+    // rates differ from model to model)
+    let mut rates = std::collections::BTreeSet::new();
     for l in 0..40 {
         let m = format!("model.layers.{l}.mlp.shared_expert");
-        let (g, u) = (bits(&format!("{m}.gate_proj")), bits(&format!("{m}.up_proj")));
-        assert_eq!((g, u), (512, 640), "layer {l}");
+        let of = |n: &str| t.projection(&format!("{m}.{n}")).unwrap_or_else(|| panic!("layer {l}: no {n}"));
+        let (g, u) = (of("gate_proj"), of("up_proj"));
+        assert_eq!((g.tag, g.cols), (u.tag, u.cols), "layer {l}");
+        rates.insert((g.codec.nb, u.codec.nb));
     }
-    eprintln!("shared gate_proj 512 bits, up_proj 640 bits in every layer (a fused pair of two rates)");
+    eprintln!("shared expert (gate_proj, up_proj) bits per segment: {rates:?}");
 }
 
 #[test]
 fn sampled_records_against_the_reference() {
-    let (Some(dir), Ok(sample)) = (model(), std::env::var("MICRINF_REAL_SAMPLE")) else { return };
+    let Some(dir) = model() else { return };
+    let Some(sample) = crate::common::data("real_store_sample") else { return };
     let st = dir.join("d4p-rows4");
     let index = read_index(&st.join("index.npy")).unwrap();
     let table = check_store_json(&std::fs::read(st.join("store.json")).unwrap(), &index).unwrap();
     let bin = std::fs::File::open(st.join("experts.bin")).unwrap();
-    let sample = Path::new(&sample);
+    let sample = sample.as_path();
     let bits = |p: String| -> Vec<u32> {
         std::fs::read(sample.join(p))
             .unwrap()

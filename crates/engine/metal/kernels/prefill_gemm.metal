@@ -39,16 +39,6 @@
 //   8-bit / half / compile-time K, N): bit-identical to mx.quantized_matmul for M > 16 and at MLX's speed. The gain
 //   for prefill comes from what surrounds it (no host syncs, fused epilogues, concurrent dispatch), not the GEMM.
 //
-// ===== kPfQ8Gemm
-  // y[M, N] = x[M, K] W^T, W in MLX affine 8-bit g128 layout: w uint32 [N, K/4] (byte j of word i = column 4 i + j,
-  // w = u * s + b), s / b half [N, K/128]; x half [M, K] row-major; y half [M, N]; float accumulation, weights
-  // dequantized to half exactly as MLX (half(s * float(u) + b)). prm int [1] = M (runtime). Template: K, N, BM, WM
-  // (BM / WM rows per simdgroup, 16 = MLX). BN = BK = 64. Grid (N / 64 * WM * 32, ceil(M / BM), 1), threadgroup
-  // (WM * 32, 1, 1).
-  threadgroup half Ws[2 * 64 * (64 + 8)];
-  pf_mm_t_nax_staged<K, N, BM, 64, 64, BM / WM, true>(w, s, b, x, y, Ws, prm[0], threadgroup_position_in_grid,
-                                                       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-
 // ===== kPfF16Gemm
   // y[M, N] = x[M, K] W^T with fp16 W [N, K] (the unquantized projections: in_proj_ba, kv_proj, indexer qk_proj,
   // router (+ shared_expert_gate row)): kPfQ8Gemm's staged NAX structure with a plain fp16 weight loader. N % 64 == 0

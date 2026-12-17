@@ -11,9 +11,7 @@
 //! weight  = codebook(state_t) * row scale
 //! ```
 //!
-//! * free-first-state streams (formats 2, 3, 5, 6): `nb = 128 k`, so p_t = k t (a 16-bit first state, then 127 k-bit
-//!   steps), `nw = ceil((127 k + 16) / 32)`; the windows never reach word nw (the cyclic read is never used);
-//! * tail-biting streams (fmt2, formats 64..127, their 3INST variant 192..255 and the extended ids 256..443): `nb = n`
+//! * tail-biting streams (fmt2: formats 192..255 and the extended ids 256..443): `nb = n`
 //!   bits per segment for the rate code c (n = [`RATE_BITS`]`[c]`, 1 .. 8 bits per weight), `nw = n / 32`, the last
 //!   windows wrap around to word 0; for the fractional rates (1.25, 1.5, 2.5, 3.5 bits) the steps p_t - p_(t-1)
 //!   alternate floor and ceil of n / 128 (1.25 bits: 1, 1, 1, 2). The rate codes are not ordered by their bits: 10 and
@@ -32,14 +30,14 @@
 use crate::npy::{f16_to_f32, f32_to_f16};
 
 /// Stream bits per 128-value segment of the tail-biting rate codes 0..11 (1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8, 1, 1.25
-/// bits / weight). Codes 0..7 appear in the record ids 64..255, all twelve in the extended ids 256..443.
+/// bits / weight). Codes 0..7 appear in the record ids 192..255, all twelve in the extended ids 256..443.
 pub const RATE_BITS: [usize; 12] = [192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 128, 160];
 
 /// The lengths of the `rate_bits` list a store's `store.json` may carry: the codes 0..7, 0..9 or 0..11 (each a prefix
 /// of [`RATE_BITS`]).
 pub const RATE_LISTS: [usize; 3] = [FMT2_CODES, 10, RATE_BITS.len()];
 
-/// Rate codes of the record ids 64..255 (3 bits each in the id): 0..7.
+/// Rate codes of the record ids 192..255 (3 bits each in the id): 0..7.
 pub const FMT2_CODES: usize = 8;
 
 /// Highest tail-biting rate code whose parts use 3INST in the 3INST record ids 192..255 when the store does not say
@@ -127,8 +125,6 @@ impl Codebook {
 /// code and the store's [`Inst3Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
-    /// ids 64..127: every part mul1
-    Mul1,
     /// ids 192..255: 3INST up to the table's max rate code (default [`INST3_MAX_CODE`]), mul1 above
     Inst3,
     /// extended ids 256..443 (rate codes 0..11): 3INST up to the table's max rate code (default 11), mul1 above
@@ -166,7 +162,6 @@ impl Inst3Table {
     /// The codebook of a part of rate code `c` in a record of family `f`.
     pub const fn codebook(&self, f: Family, c: usize) -> Codebook {
         let max = match (f, self.max_rate_code) {
-            (Family::Mul1, _) => return Codebook::Mul1,
             (_, Some(m)) => m,
             (Family::Inst3, None) => INST3_MAX_CODE,
             (Family::Ext, None) => RATE_BITS.len() - 1,
@@ -190,11 +185,6 @@ pub struct Codec {
 }
 
 impl Codec {
-    /// Free-first-state stream of `k` bits per step, mul1 (formats 2, 3, 5, 6).
-    pub const fn free(k: usize) -> Codec {
-        Codec { nb: 128 * k, nw: (127 * k + 16).div_ceil(32), cb: Codebook::Mul1 }
-    }
-
     /// Tail-biting stream of rate code `c` (0..11) with codebook `cb`.
     pub const fn tail(c: usize, cb: Codebook) -> Codec {
         Codec { nb: RATE_BITS[c], nw: RATE_BITS[c] / 32, cb }
@@ -278,21 +268,14 @@ mod tests {
         assert_eq!((0..6).map(|t| c.offset(t)).collect::<Vec<_>>(), [0, 2, 3, 5, 6, 8]);
         assert_eq!(c.nb - c.offset(127), 1);
         assert_eq!((0..4).map(|t| Codec::tail(2, Codebook::Mul1).offset(t)).collect::<Vec<_>>(), [0, 3, 5, 8]);
-        for k in [2, 3, 4, 6] {
-            let f = Codec::free(k);
-            assert!((0..128).all(|t| f.offset(t) == k * t));
-            // the kernels' walk reads words 0 ..= nb / 32: a free stream never wraps
-            assert!(f.nb / 32 < f.nw);
-        }
         let gb: Vec<usize> = (0..RATE_BITS.len()).map(|c| Codec::tail(c, Codebook::Mul1).group_blocks()).collect();
         assert_eq!(gb, [8, 2, 8, 4, 8, 1, 4, 2, 4, 1, 4, 16]);
-        assert_eq!([4, 6, 3, 2].map(|k| Codec::free(k).group_blocks()), [1, 2, 4, 2]);
     }
 
     #[test]
     fn inst3_values() {
         // the rule by rate: 3INST ids up to 3.5 bits by default, mul1 from 4 bits on; a table's max rate code and
-        // constants (QTIP's where it has none); the extended ids up to 8 bits by default; mul1 ids always mul1
+        // constants (QTIP's where it has none); the extended ids up to 8 bits by default
         let t = Inst3Table::DEFAULT;
         let cbs: Vec<Codebook> = (0..8).map(|c| t.codebook(Family::Inst3, c)).collect();
         assert_eq!(cbs, [[Codebook::QTIP; 5].as_slice(), &[Codebook::Mul1; 3]].concat());
@@ -302,7 +285,6 @@ mod tests {
         let cbs: Vec<Codebook> = (0..12).map(|c| t5.codebook(Family::Ext, c)).collect();
         let c5 = Codebook::Inst3(Inst3Consts::C5);
         assert_eq!(cbs, [[c5; 6].as_slice(), &[Codebook::QTIP; 2], &[Codebook::Mul1; 4]].concat());
-        assert!((0..12).all(|c| t5.codebook(Family::Mul1, c) == Codebook::Mul1));
         // the 65,536 values (fp16 bits, little endian) as the reference encoder's numpy code gives them: FNV-1a 64
         for (k, want) in [
             (Inst3Consts::QTIP, 0xfad4_31e7_e926_6898u64),

@@ -16,7 +16,7 @@
 //!
 //! writes the reference of a trellis file: every `c8` tensor decoded (W = (value * scale) H diag(signs), f32) and
 //! stored as INT8 g128 again (MLX affine, as the engine's INT8 tensors; the embedding as F16), the `s1` copies
-//! dropped. An engine on the reference computes the decoded weights up to INT8 rounding (tests/c8_model.rs).
+//! dropped. An engine on the reference computes the decoded weights up to INT8 rounding (tests/model/end_to_end.rs).
 use std::io::{Read, Seek, Write};
 
 use micrinf_engine_metal::{

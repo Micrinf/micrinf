@@ -1,4 +1,4 @@
-//! Parallel weight reads: every large read of a model load (expert store, dense arena, MTP head, lm4, n-gram resident
+//! Parallel weight reads: every large read of a model load (expert store, dense arena, MTP head, n-gram resident
 //! tiers) is added to one [`Plan`] as (file range -> destination memory) pieces, and a pool of threads reads them with
 //! `F_NOCACHE` in the background while the caller builds pipelines and buffers.
 //!
@@ -277,68 +277,6 @@ impl Drop for Loading {
     }
 }
 
-/// 64-bit content hash (not cryptographic) of the concatenation of `parts`, computed in parallel over 1 MiB blocks;
-/// independent of the thread count. Identifies the INT8 lm_head an lm4 file was derived from.
-pub fn hash64(parts: &[&[u8]]) -> u64 {
-    const BLOCK: usize = 1 << 20;
-    let mut h = 0x6d69_6372_696e_6601u64 ^ parts.len() as u64;
-    for part in parts {
-        let nb = part.len().div_ceil(BLOCK);
-        let mut blocks = vec![0u64; nb];
-        let next = AtomicUsize::new(0);
-        let chunk = 16;
-        let out = std::sync::Mutex::new(&mut blocks);
-        std::thread::scope(|s| {
-            for _ in 0..THREADS.min(nb.div_ceil(chunk)).max(1) {
-                s.spawn(|| loop {
-                    let c = next.fetch_add(1, Ordering::Relaxed) * chunk;
-                    if c >= nb {
-                        return;
-                    }
-                    let local: Vec<u64> = (c..(c + chunk).min(nb))
-                        .map(|b| hash_block(&part[b * BLOCK..((b + 1) * BLOCK).min(part.len())]))
-                        .collect();
-                    out.lock().unwrap()[c..c + local.len()].copy_from_slice(&local);
-                });
-            }
-        });
-        h = fmix(h ^ part.len() as u64);
-        for b in blocks {
-            h = fmix(h.rotate_left(23) ^ b);
-        }
-    }
-    h
-}
-
-const P1: u64 = 0x9E37_79B9_7F4A_7C15;
-const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-
-fn fmix(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^ (x >> 33)
-}
-
-fn hash_block(d: &[u8]) -> u64 {
-    let mut l = [P1, P2, P1 ^ P2, P1.wrapping_add(P2)];
-    let mut it = d.chunks_exact(32);
-    for c in &mut it {
-        for k in 0..4 {
-            let w = u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap());
-            l[k] = (l[k] ^ w).wrapping_mul(P1).rotate_left(29);
-        }
-    }
-    let mut tail = [0u8; 32];
-    tail[..it.remainder().len()].copy_from_slice(it.remainder());
-    for k in 0..4 {
-        let w = u64::from_le_bytes(tail[8 * k..8 * k + 8].try_into().unwrap());
-        l[k] = (l[k] ^ w).wrapping_mul(P1).rotate_left(29);
-    }
-    fmix(l[0] ^ l[1].rotate_left(16) ^ l[2].rotate_left(32) ^ l[3].rotate_left(48) ^ (d.len() as u64).wrapping_mul(P2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,16 +321,5 @@ mod tests {
         // SAFETY: allocated above with `layout`, no view of it left
         unsafe { std::alloc::dealloc(direct, layout) };
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn hash_depends_on_content_not_split() {
-        let a: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
-        let h = hash64(&[&a]);
-        assert_eq!(h, hash64(&[&a]));
-        let mut b = a.clone();
-        b[2_500_000] ^= 1;
-        assert_ne!(h, hash64(&[&b]));
-        assert_ne!(h, hash64(&[&a[..1000], &a[1000..]]));
     }
 }

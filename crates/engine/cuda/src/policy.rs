@@ -74,26 +74,15 @@ impl Sizes {
             off += crate::engine::group_bytes(&st, &c8t, &g)? as u64;
         }
         s.dense_dev = off.div_ceil(256) * 256;
-        for part in ["weight", "scales", "biases"] {
-            if let Ok(t) = st.info(&format!("model.embed_tokens.{part}")) {
-                s.embed += t.end - t.begin;
-            }
+        if let Ok(t) = st.info("model.embed_tokens.weight") {
+            s.embed += t.end - t.begin;
         }
         let vocab_a =
             if lm_full { cfg.vocab as u64 } else { st.info("vocab_map").map(|t| (t.end - t.begin) / 4).unwrap_or(0) };
         let h = cfg.hidden as u64;
-        s.lm4 = vocab_a * h / 2 + 2 * (vocab_a * h / 128 * 2);
         // stage 1 trellis-coded (tag s1): its words, or (not run directly: the Mac editions) the FP16 rows
         if let Ok(t) = st.info(if lm_full { "lm_head_full.s1_words" } else { "lm_head.s1_words" }) {
             s.lm4 = t.end - t.begin + vocab_a * 4 + h;
-        }
-        // FP16 prefill copies of the INT8 projections (weights with scales; not lm_head): n * k * 2
-        for (name, t) in &st.tensors {
-            if let Some(p) = name.strip_suffix(".weight") {
-                if p != "lm_head" && st.tensors.contains_key(&format!("{p}.scales")) && t.shape.len() == 2 {
-                    s.f16_copies += (t.shape[0] * t.shape[1] * 4 * 2) as u64;
-                }
-            }
         }
         let sd = store_dir.map(|p| p.to_path_buf()).unwrap_or_else(|| model_dir.join("d4p-rows4"));
         if let Ok(index) = store::read_index(&sd.join("index.npy")) {
@@ -110,7 +99,7 @@ impl Sizes {
                 std::fs::metadata(model_dir.join("mtp").join("experts").join("experts.bin")).map_or(0, |e| e.len());
             s.mtp_head = m.len() + ex + 150_000_000;
         }
-        // the table the engine will read (ngram-trellis/ when present, else ngram-fp8/ + ngram-tiers/)
+        // the table the engine will read (ngram-c8b/)
         if let Ok(ng) = crate::ngram::Store::locate(&cfg, model_dir) {
             s.ngram_resident = std::fs::metadata(ng.resident_path()).map(|m| m.len()).unwrap_or(0);
             s.ngram_full = ng.full_bytes();

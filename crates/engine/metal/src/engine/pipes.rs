@@ -41,77 +41,6 @@ impl Reg {
 }
 
 // template argument lists (shared by registration and dispatch)
-pub(super) fn t_qmv(k: usize, n: usize, bits: usize) -> TArgs {
-    vec![("K", i(k as i64)), ("N", i(n as i64)), ("BITS", i(bits as i64))]
-}
-/// A1: the INT8 linears (8-bit, K % 128 == 0, N % 16 == 0) of decode steps and verify / merged passes on kA1Q8 (the
-/// neural accelerators in the canonical order: a row's bits do not depend on the rows of its pass); MICRINF_A1Q8 (0 /
-/// 1, default 0: opt-in; the default decode is the pre-A1 arithmetic, see `trellis_dense::c8_fa`)
-pub(crate) fn a1q8_fits(l: &QLin) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let g = l.k / 128;
-    *ON.get_or_init(|| std::env::var("MICRINF_A1Q8").is_ok_and(|v| v == "1"))
-        && l.bits == 8
-        && l.c8.is_none()
-        && l.k.is_multiple_of(128)
-        && l.n.is_multiple_of(16)
-        && (g <= 32 || g.is_multiple_of(32))
-}
-/// A1: the 4-bit lm_head stage of decode steps and verify / merged passes on kDfLm4N (the neural accelerators, every
-/// row in one order); MICRINF_A1LM (0 / 1, default 0: opt-in)
-pub(crate) fn a1lm_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MICRINF_A1LM").is_ok_and(|v| v == "1"))
-}
-pub(crate) fn t_a1lm(v: usize, mb: usize) -> TArgs {
-    vec![("K", i(H as i64)), ("N", i(v as i64)), ("MB", i(mb as i64)), ("ORD", i(a1lm_alu() as i64))]
-}
-/// A1 4-bit lm_head stage in the group-partials order (kDfLm4N ORD 1) with its ALU twin kDfLm4A for one row;
-/// MICRINF_A1LM_ALU (0 / 1, default 1)
-pub(crate) fn a1lm_alu() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MICRINF_A1LM_ALU").map(|v| v != "0").unwrap_or(true))
-}
-pub(crate) fn t_a1lma(v: usize) -> TArgs {
-    vec![("K", i(H as i64)), ("N", i(v as i64))]
-}
-/// A1 hyper-connection kernels (kVHnRows, kA1HDown, kA1HUp) for this hyper-connection
-/// (MICRINF_A1H 0 / 1, default 0: opt-in)
-pub(crate) fn a1h_fits(h: &HyperW) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let q8 = |l: &QLin| l.bits == 8 && l.c8.is_none() && l.k.is_multiple_of(128) && l.n.is_multiple_of(16);
-    *ON.get_or_init(|| std::env::var("MICRINF_A1H").is_ok_and(|v| v == "1"))
-        && q8(&h.down)
-        && q8(&h.up)
-        && h.up.k == 256
-        && h.down.k.is_multiple_of(128 * A1_HSPLIT)
-}
-/// K chunks of kA1HDown (simdgroups per threadgroup)
-pub(crate) const A1_HSPLIT: usize = 8;
-/// `hnf`: one row with hn formed on the fly (decode steps: no kVHnRows stage)
-/// (MB blocks of 16 rows: at most 2, threadgroup memory)
-pub(crate) fn t_a1hdown(h: &HyperW, hnf: bool, mb: usize) -> TArgs {
-    let (k, n, sp) = (h.down.k as i64, h.down.n as i64, A1_HSPLIT as i64);
-    let ord = a1h_alu() as i64;
-    vec![("K", i(k)), ("N", i(n)), ("SPLIT", i(sp)), ("HNF", b(hnf)), ("MB", i(mb as i64)), ("ORD", i(ord))]
-}
-/// A1 hyper-connection down projection in the group-partials order inside its K chunks (kA1HDown ORD 1) with the ALU
-/// twin kA1HDownA for decode steps; MICRINF_A1H_ALU (0 / 1, default 0: 23.2 -> 23.7 ms per step, 2-bit Mac model)
-pub(crate) fn a1h_alu() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MICRINF_A1H_ALU").map(|v| v == "1").unwrap_or(false))
-}
-pub(crate) fn t_a1hdowna(h: &HyperW) -> TArgs {
-    vec![("K", i(h.down.k as i64)), ("N", i(h.down.n as i64)), ("SPLIT", i(A1_HSPLIT as i64))]
-}
-pub(crate) fn t_a1hup(comb: bool, hnf: bool, mb: usize) -> TArgs {
-    vec![("K", i(256)), ("H", i(2048)), ("COMB", b(comb)), ("HNF", b(hnf)), ("MB", i(mb as i64))]
-}
-/// kA1Q8 (input transform XM, epilogue EPI: kMtpQmv's; MB blocks of 16 rows per threadgroup; the K split of
-/// [`a1q8_split`])
-pub(crate) fn t_a1q8(l: &QLin, xm: usize, epi: usize, mb: usize) -> TArgs {
-    t_a1q8_kn(l.k, l.n, xm, epi, mb, false)
-}
 /// kA1Q8 for a K x N matrix, `w16`: fp16 weights (W16)
 pub(crate) fn t_a1q8_kn(k: usize, n: usize, xm: usize, epi: usize, mb: usize, w16: bool) -> TArgs {
     let sp = a1q8_split(k, n) as i64;
@@ -129,8 +58,8 @@ pub(crate) fn t_a1q8_kn(k: usize, n: usize, xm: usize, epi: usize, mb: usize, w1
         ("W16", b(w16)),
     ]
 }
-/// A1 INT8 linears in the group-partials order (kA1Q8 ORD 1) with the ALU twin kA1Q8A for passes of at most the
-/// given rows: (on, max ALU rows); MICRINF_A1Q8_ALU (0: off, 1 / 2: rows; default 1)
+/// A1 linears in the group-partials order (kA1Q8 ORD 1) with the ALU twin kA1Q8A for passes of at most the given
+/// rows: (on, max ALU rows); MICRINF_A1Q8_ALU (0: off, 1 / 2: rows; default 1)
 pub(crate) fn a1q8_alu() -> (bool, usize) {
     static X: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
     *X.get_or_init(|| {
@@ -138,27 +67,9 @@ pub(crate) fn a1q8_alu() -> (bool, usize) {
         (v > 0, v.min(2))
     })
 }
-/// kA1Q8A for a pass of `s` rows through `l`: ALU twin on, s within its rows, and a large matrix (K and N >=
-/// MICRINF_A1Q8_ALU_MIN, default 2048: the shared expert's small linears run beside the routed experts' ALU kernels and
-/// stay on the neural accelerators)
-pub(crate) fn a1q8_use_alu(l: &QLin, s: usize) -> bool {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let min =
-        *MIN.get_or_init(|| std::env::var("MICRINF_A1Q8_ALU_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2048));
-    let (on, rows) = a1q8_alu();
-    on && s <= rows && l.k >= min && l.n >= min
-}
-/// kA1Q8A (NR rows)
-pub(crate) fn t_a1q8a(l: &QLin, xm: usize, epi: usize, nr: usize) -> TArgs {
-    t_a1q8a_kn(l.k, l.n, xm, epi, nr, false)
-}
 pub(crate) fn t_a1q8a_kn(k: usize, n: usize, xm: usize, epi: usize, nr: usize, w16: bool) -> TArgs {
     let (xm, epi, nr) = (xm as i64, epi as i64, nr as i64);
     vec![("K", i(k as i64)), ("N", i(n as i64)), ("XM", i(xm)), ("EPI", i(epi)), ("NR", i(nr)), ("W16", b(w16))]
-}
-/// kA1Q8A's grid and threadgroup
-pub(crate) fn a1q8a_grid(l: &QLin) -> ([usize; 3], [usize; 3]) {
-    a1q8a_grid_kn(l.k, l.n)
 }
 pub(crate) fn a1q8a_grid_kn(k: usize, n: usize) -> ([usize; 3], [usize; 3]) {
     let g = k / 128;
@@ -201,10 +112,6 @@ pub(crate) fn a1q8_split(k: usize, n: usize) -> usize {
     }
     sp
 }
-/// kA1Q8's grid and threadgroup for `s` rows (MB `mb`)
-pub(crate) fn a1q8_grid(l: &QLin, s: usize, mb: usize) -> ([usize; 3], [usize; 3]) {
-    a1q8_grid_kn(l.k, l.n, s, mb)
-}
 pub(crate) fn a1q8_grid_kn(k: usize, n: usize, s: usize, mb: usize) -> ([usize; 3], [usize; 3]) {
     let sp = if a1q8_alu().0 { 1 } else { a1q8_split(k, n) };
     let t = if sp >= 4 { 1 } else { 4 / sp };
@@ -227,15 +134,6 @@ pub(crate) fn a1_mb(s: usize) -> usize {
 }
 /// The MB values of [`a1_mb`]
 pub(crate) const A1_MBS: [usize; 3] = [1, 2, 4];
-pub(super) fn t_inject(k: usize, n: usize) -> TArgs {
-    vec![("K", i(k as i64)), ("N", i(n as i64)), ("NS", i(4))]
-}
-pub(super) fn t_hup(comb: bool) -> TArgs {
-    vec![("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(comb))]
-}
-pub(super) fn t_swiglu_qmv() -> TArgs {
-    vec![("K", i(512)), ("N", i(2048))]
-}
 /// MLX gemv_axbpy tile choice (non-transposed kernel) for y[N] = W[N, K] x
 pub(super) fn gemv_cfg(n: usize, k: usize) -> [usize; 6] {
     let (tn, mut sm, mut sn, mut bn) = (4, 1, 32, 1);
@@ -273,11 +171,6 @@ pub(super) fn t_gemv_rz(n: usize, k: usize) -> TArgs {
     v.push(("RZ", b(true)));
     v
 }
-/// simdgroups per 4-row group of the hyper down projection (K split, bit-identical)
-pub(super) const HSPLIT: usize = 8;
-pub(super) fn t_hdown(k: usize, n: usize) -> TArgs {
-    vec![("K", i(k as i64)), ("N", i(n as i64)), ("SPLIT", i(HSPLIT as i64))]
-}
 pub(super) fn t_gemv_hn(n: usize, k: usize, rz: bool) -> TArgs {
     let mut v = t_gemv(n, k, false);
     v.pop();
@@ -298,27 +191,6 @@ pub(super) const EXP_RP: usize = 1;
 pub(super) const EXP_RB: usize = 1;
 pub(super) fn t_exp_a() -> TArgs {
     vec![("RP", i(EXP_RP as i64)), ("XDIV", i(8))]
-}
-/// decode gate/up rows per lane (kExpAW for 2 / 4, kExpA for 1); MICRINF_EXP_MW (default 1)
-pub(super) fn exp_mw() -> usize {
-    static MW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MW.get_or_init(|| match std::env::var("MICRINF_EXP_MW").ok().and_then(|v| v.parse().ok()) {
-        Some(2) => 2,
-        Some(4) => 4,
-        _ => 1,
-    })
-}
-pub(super) fn t_exp_aw() -> TArgs {
-    vec![("MW", i(exp_mw() as i64)), ("XDIV", i(8))]
-}
-/// decode down rows per thread (kExpBW for 2 / 4, kExpB for 1); MICRINF_EXP_MWB (default 1)
-pub(super) fn exp_mwb() -> usize {
-    static MW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MW.get_or_init(|| match std::env::var("MICRINF_EXP_MWB").ok().and_then(|v| v.parse().ok()) {
-        Some(2) => 2,
-        Some(4) => 4,
-        _ => 1,
-    })
 }
 pub(super) fn t_exp_b() -> TArgs {
     vec![("RB", i(EXP_RB as i64))]

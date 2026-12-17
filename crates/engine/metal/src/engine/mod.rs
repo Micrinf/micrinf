@@ -10,7 +10,6 @@ mod blockio;
 pub mod config;
 mod encode;
 mod layer;
-pub mod lm4;
 mod lmhead;
 pub mod longseq;
 pub mod ngram;
@@ -62,7 +61,7 @@ use weights::Arena;
 
 use layer::*;
 pub(crate) use lmhead::check_vocab_a;
-use lmhead::*;
+
 pub use penalty::LoopProbe;
 use pipes::*;
 pub use state::Snapshot;
@@ -71,9 +70,9 @@ pub use state::Snapshot;
 #[derive(Clone, Debug)]
 pub struct EngineOpts {
     /// model directory laid out like the Hugging Face upload (cpp-meta.txt, dense-remote.safetensors, d4p-rows4/,
-    /// ngram-fp8/ + ngram-tiers/ or ngram-trellis/, mtp/, tokenizer/)
+    /// ngram-c8b/ + ngram-c8b-tiers/, mtp/, tokenizer/)
     pub model_dir: PathBuf,
-    /// directory for derived files (the 4-bit lm_head copy, built at the first start); None: rebuilt every start
+    /// directory for derived files (the measured setting of the sums, see backend); None: none kept
     pub cache_dir: Option<PathBuf>,
     /// KV capacity in tokens (preallocated)
     pub capacity: usize,
@@ -210,9 +209,8 @@ pub struct Engine {
     st: SafeTensors,
     arena: Arena,
     lm8: QLin,
-    lm4: [Buffer; 3],
-    /// the trellis lm_head stage 1 (`lm_head.s1`; replaces lm4)
-    lm_s1: Option<QLin>,
+    /// the trellis lm_head stage 1 (`lm_head.s1`)
+    lm_s1: QLin,
     /// lm_head.s1 and lm_head.c8 rotate with the same signs: one x' for both stages
     lm_share: bool,
     mixer: HyperW,
@@ -248,8 +246,6 @@ pub struct Engine {
     verify_rows: usize,
     /// smallest verify pass on the merged multi-row kernels ([`Engine::set_block_min`])
     block_min: usize,
-    /// smallest verify pass whose routed experts run grouped by expert ([`Engine::set_grouped_min`])
-    grouped_min: usize,
     /// DFlash2 target-feature capture ([`Engine::set_capture`]; None: off)
     capture: Option<Capture>,
     /// commit copy still running on the GPU (see `Engine::settle`)
@@ -263,9 +259,6 @@ pub struct Engine {
     pending_copy: std::cell::RefCell<Vec<crate::gpu::Pending>>,
     /// MTP head weights read with the engine (`Engine::open` with_mtp), until taken
     mtp_w: Option<MtpWeights>,
-    /// the MTP head file has trellis-coded projections (the MTP cache prefill runs them through the prefill's
-    /// trellis path: [`Engine::new_prefill`] enables it)
-    mtp_c8: bool,
     /// presence penalty of the current response (engine/penalty.rs)
     pen: penalty::Penalty,
     /// bytes between the router top-k slots of consecutive layers in act.idx (and the verify pass's idx): 0 = one

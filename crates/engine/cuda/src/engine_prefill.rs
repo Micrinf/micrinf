@@ -1042,7 +1042,8 @@ impl Engine {
                 }
                 if !cpu_items.is_empty() {
                     let hp = off.pf_cpu.as_ref().unwrap();
-                    off._cpu.as_ref().unwrap().run_batch(&cpu_items, &cpu_x, &cpu_w, hp.ptr as *mut u16);
+                    // SAFETY: hp is the pinned output buffer of the prefill's CPU rows
+                    unsafe { off._cpu.as_ref().unwrap().run_batch(&cpu_items, &cpu_x, &cpu_w, hp.ptr as *mut u16) };
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     let p = PfScatterP {
                         src: hp.dev,
@@ -1208,24 +1209,6 @@ pub(super) fn pf_bufs(s: usize, cap: usize, base: Option<u64>) -> Result<(PfBufs
     Ok((b, a.off))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The context limit of the prefill attention's shared memory: Thor (227 KB opt-in) takes 1M, an sm_86 GPU
-    /// (99 KB) about 356K, and every capacity up to the limit fits.
-    #[test]
-    fn prefill_attention_smem_limit() {
-        let thor = max_capacity_for_smem(232_448);
-        assert!(thor >= crate::policy::MAX_CONTEXT, "{thor}");
-        let sm86 = max_capacity_for_smem(101_376);
-        assert!((327_680..=393_216).contains(&sm86), "{sm86}");
-        assert!(pf_attn_smem(sm86, 2, true) <= 101_376 - 8 * 1024);
-        assert!(pf_attn_smem(sm86 + 2048, 2, true) > 101_376 - 8 * 1024);
-        assert!(pf_attn_smem(crate::policy::MAX_CONTEXT, 2, false) <= 232_448 - 8 * 1024);
-    }
-}
-
 /// The embedding rows of a chunk: every different token once (a 2,048-token chunk has about 440 of them), read and
 /// decoded on several threads (the trellis table on the SSD costs a pread and a 2,048-point transform per row).
 fn read_embeddings(st: &SafeTensors, vocab: usize, ids: &[u32], rows: &mut [u16]) -> Result<()> {
@@ -1261,4 +1244,22 @@ fn read_embeddings(st: &SafeTensors, vocab: usize, ids: &[u32], rows: &mut [u16]
         rows[r * H..(r + 1) * H].copy_from_slice(&buf[k * H..(k + 1) * H]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The context limit of the prefill attention's shared memory: Thor (227 KB opt-in) takes 1M, an sm_86 GPU
+    /// (99 KB) about 356K, and every capacity up to the limit fits.
+    #[test]
+    fn prefill_attention_smem_limit() {
+        let thor = max_capacity_for_smem(232_448);
+        assert!(thor >= crate::policy::MAX_CONTEXT, "{thor}");
+        let sm86 = max_capacity_for_smem(101_376);
+        assert!((327_680..=393_216).contains(&sm86), "{sm86}");
+        assert!(pf_attn_smem(sm86, 2, true) <= 101_376 - 8 * 1024);
+        assert!(pf_attn_smem(sm86 + 2048, 2, true) > 101_376 - 8 * 1024);
+        assert!(pf_attn_smem(crate::policy::MAX_CONTEXT, 2, false) <= 232_448 - 8 * 1024);
+    }
 }

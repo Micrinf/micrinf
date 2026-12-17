@@ -724,7 +724,7 @@ impl Engine {
     fn stage(&mut self) -> Result<&[HostBuf; 2]> {
         if self.swap.stage.is_none() {
             let s = [HostBuf::new(STAGE)?, HostBuf::new(STAGE)?];
-            if s.iter().any(|b| b.ptr as usize % ALIGN != 0) {
+            if s.iter().any(|b| !(b.ptr as usize).is_multiple_of(ALIGN)) {
                 return Err(Error("KV staging buffers are not page aligned".into()));
             }
             self.swap.stage = Some(s);
@@ -784,7 +784,7 @@ impl Engine {
                 s.h2d(a + o as u64, b.ptr, take)?;
                 o += take;
                 k += 1;
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     s.sync()?;
                 }
             }

@@ -1,23 +1,22 @@
+//! Every kernel instance compiles.
+//!
 //! Every decode kernel spec (crate::specs::SPECS), instantiated with the engine's template values, compiles through
 //! the Rust spec + MLX-style wrapper, alone and all in one library; also reports which bodies need the MLX utils.h
-//! prelude. The MTP / verify kernels are covered by tests/mtp_kernels.rs, the prefill library by tests/prefill_module.rs.
-//! Run:  cargo test --release --test kernel_specs -- --nocapture
-mod common;
-
+//! prelude. The MTP / verify kernels are covered below, the prefill library by kernels/prefill.rs.
+//!
+//! Every MTP kernel instance the head registers compiles (kernels/mtp_*.metal, kernels/verify.metal); no weights
+//! needed.
+use crate::common;
+use micrinf_engine_metal::mlx_kernel::Dtype::F16;
+use micrinf_engine_metal::mlx_kernel::{Dtype, PRELUDE};
+use micrinf_engine_metal::specs::{self, b, i, spec, t, Instance, SPECS};
 use std::time::Instant;
-
-use micrinf_engine_metal::{
-    mlx_kernel::{Dtype::F16, PRELUDE},
-    specs::{self, b, i, spec, t, Instance, SPECS},
-};
 
 /// The decode instantiations of the kernels in kernels/*.metal.
 fn used() -> Vec<Instance> {
     vec![
         spec("kExpA").instance(&[("RP", i(4)), ("XDIV", i(8))], &[]),
         spec("kExpB").instance(&[("RB", i(4))], &[]),
-        spec("kExpAW").instance(&[("MW", i(2)), ("XDIV", i(8))], &[]),
-        spec("kExpBW").instance(&[("MW", i(2))], &[]),
         spec("kVExpA").instance(&[("RP", i(1))], &[]),
         spec("kVExpB").instance(&[("RB", i(1))], &[]),
         spec("kRouterTopK").instance(&[("E", i(256)), ("K", i(8)), ("OutT", t(F16))], &[]),
@@ -28,7 +27,6 @@ fn used() -> Vec<Instance> {
 /// The engine's own decode kernels (kernels/*.metal), one instantiation each.
 fn others() -> Vec<Instance> {
     vec![
-        spec("kQmv").instance(&[("K", i(2048)), ("N", i(12288)), ("BITS", i(8))], &[]),
         spec("kA1Q8").instance(
             &[
                 ("K", i(2048)),
@@ -63,19 +61,6 @@ fn others() -> Vec<Instance> {
             &[("K", i(2048)), ("N", i(640)), ("XM", i(0)), ("EPI", i(0)), ("NR", i(1)), ("W16", b(true))],
             &[],
         ),
-        spec("kA1HDown").instance(
-            &[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8)), ("HNF", b(true)), ("MB", i(1)), ("ORD", i(1))],
-            &[],
-        ),
-        spec("kA1HDownA").instance(&[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8))], &[]),
-        spec("kA1HUp")
-            .instance(&[("K", i(256)), ("H", i(2048)), ("COMB", b(true)), ("HNF", b(true)), ("MB", i(2))], &[]),
-        spec("kVHnRows").instance(&[("K", i(8192))], &[]),
-        spec("kDfLm4N").instance(&[("K", i(2048)), ("N", i(148104)), ("MB", i(2)), ("ORD", i(1))], &[]),
-        spec("kDfLm4A").instance(&[("K", i(2048)), ("N", i(148104))], &[]),
-        spec("kQmvInject").instance(&[("K", i(4096)), ("N", i(2048)), ("NS", i(4))], &[]),
-        spec("kQmvHyperUp").instance(&[("K", i(256)), ("H", i(2048)), ("NS", i(4)), ("COMB", b(true))], &[]),
-        spec("kQmvHyperDown").instance(&[("K", i(8192)), ("N", i(256)), ("SPLIT", i(8))], &[]),
         spec("kGemvHn").instance(
             &[
                 ("K", i(8192)),
@@ -90,7 +75,6 @@ fn others() -> Vec<Instance> {
             ],
             &[],
         ),
-        spec("kQmvSwiglu").instance(&[("K", i(512)), ("N", i(2048))], &[]),
         spec("kGemvF16").instance(
             &[
                 ("K", i(2048)),
@@ -165,19 +149,14 @@ fn others() -> Vec<Instance> {
             &[],
         ),
         spec("kHadamardSin").instance(&[("RZ", b(true))], &[]),
-        // merged passes of 3-4 rows (not built at load; tests/trellis_experts.rs)
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
+        // merged passes of 3-4 rows (not built at load; kernels/experts.rs)
         spec("kVExpAG").instance(&[("RP", i(1)), ("R", i(8))], &[]),
         spec("kVHad").instance(&[], &[]),
         spec("kVExpBG").instance(&[("RB", i(1)), ("R", i(8))], &[]),
         // expert tiles of verify passes
         spec("kXGroup").instance(&[("R", i(16)), ("SMIN", i(5)), ("CAP", i(16))], &[]),
-        spec("kXGather").instance(&[("W", i(2048)), ("DIV", i(8))], &[]),
         spec("kXColA").instance(&[("RP", i(1))], &[]),
         spec("kXColB").instance(&[("RB", i(1))], &[]),
-        spec("kXCanA").instance(&[], &[]),
-        spec("kXCanB").instance(&[], &[]),
         spec("kIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64)), ("LP", i(4))], &[]),
         spec("kIdxQ").instance(&[("ID", i(128)), ("RD", i(64))], &[]),
         spec("kIdxScores").instance(
@@ -191,14 +170,10 @@ fn others() -> Vec<Instance> {
         spec("kMoeCombine").instance(&[("H", i(2048)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]),
         spec("kSwiglu").instance(&[("I", i(512))], &[]),
         spec("kBlockTopkR").instance(&[("V", i(148104)), ("BLOCK", i(2048)), ("TOPK", i(64))], &[]),
-        spec("kQ8RowsScatter").instance(&[("K", i(2048)), ("M", i(73 * 64))], &[]),
-        spec("kArgmax").instance(&[("V", i(148104))], &[]),
         spec("kPenTopk").instance(&[("V", i(148104)), ("BLOCK", i(2048)), ("TOPK", i(64))], &[]),
         spec("kPenArgmax").instance(&[("V", i(148104)), ("VP", i(148104))], &[]),
         spec("kPleGate").instance(&[("H", i(2048)), ("NS", i(4))], &[]),
         spec("kPleConv").instance(&[("HC", i(8192))], &[]),
-        spec("kDeq8").instance(&[("FMA", b(false))], &[]),
-        spec("kQuant4").instance(&[], &[]),
         spec("kPageMap").instance(&[("P", i(64)), ("SR", i(256))], &[]),
         spec("kIdxMask").instance(&[("P", i(16))], &[]),
         // trellis dense tensors (src/c8.rs, kernels/c8.metal)
@@ -274,4 +249,75 @@ fn compile_all_used_kernels() {
     let t0 = Instant::now();
     let p = specs::build(&gpu, &all).unwrap();
     println!("one library with all {} instances: {:.0} ms", p.len(), t0.elapsed().as_secs_f64() * 1e3);
+}
+
+#[test]
+fn all_head_instances_compile() {
+    use micrinf_engine_metal::mtp::specs::{self, b, i, t, Kernels};
+    // every instance the head registers (V = 148104, CAP 4096), without weights
+    let Some(gpu) = common::gpu() else { return };
+    let mut insts = Vec::new();
+    for s in specs::SPECS {
+        let targs: Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> = s
+            .tparams
+            .iter()
+            .map(|(n, kd)| {
+                let v = match (*n, kd) {
+                    (_, specs::TKind::Bool) => b(true),
+                    (_, specs::TKind::Type) => t(Dtype::F16),
+                    ("K", _) => i(2048),
+                    ("N", _) => i(2048),
+                    ("BITS", _) => i(8),
+                    ("MR", _) => i(8),
+                    ("KE", _) => i(8),
+                    ("H", _) => i(2048),
+                    ("NS", _) => i(4),
+                    ("E", _) => i(256),
+                    ("V" | "VP", _) => i(148104),
+                    ("BLOCK", _) => i(2048),
+                    ("TOPK", _) => i(64),
+                    ("MPR", _) => i(4672),
+                    ("M", _) => i(4672),
+                    ("CAP", _) => i(4096),
+                    ("NH", _) => i(16),
+                    ("NKV", _) => i(2),
+                    // (the DFlash2 draft has heads of 128)
+                    ("D", _) if s.source.starts_with("kDf") => i(128),
+                    ("HD" | "D", _) => i(256),
+                    ("RD", _) => i(64),
+                    ("AXIS" | "XS" | "YS", _) => i(8192),
+                    ("WR", _) => i(1),
+                    ("BM", _) => i(4),
+                    ("BN", _) => i(1),
+                    ("SM", _) => i(1),
+                    ("SN", _) => i(32),
+                    ("TM" | "TN", _) => i(4),
+                    ("RP" | "RB", _) => i(4),
+                    ("XDIV", _) => i(8),
+                    ("NK", _) => i(16),
+                    ("NV", _) => i(32),
+                    ("DK" | "DV", _) => i(128),
+                    ("NT", _) => i(3),
+                    ("SPLIT", _) => i(8),
+                    ("NP", _) => i(24),
+                    ("KQ", _) => i(32),
+                    // merged-pass multi-row kernels: output rows per simdgroup
+                    ("RS", _) => i(4),
+                    // A1 kernels: row blocks per threadgroup, rows of the ALU twins
+                    ("MB" | "NR", _) => i(2),
+                    // tree-row indexer kernels, draft attention window
+                    ("ID", _) => i(128),
+                    ("KG", _) => i(64),
+                    ("LP", _) => i(4),
+                    ("WIN", _) => i(2048),
+                    ("SEG", _) => i(16),
+                    _ => i(0),
+                };
+                (*n, v)
+            })
+            .collect();
+        insts.push(s.instance(&targs));
+    }
+    let k = Kernels::build(&gpu, &insts).unwrap();
+    println!("{} MTP spec instances compile", k.len());
 }

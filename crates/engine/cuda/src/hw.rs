@@ -9,7 +9,7 @@
 //! [`effective_available`] is what the budgets start from: min(MemAvailable, cgroup limit - cgroup usage that is not
 //! reclaimable page cache). Overrides for testing: `MICRINF_MEM_LIMIT_GB` (behave as if the process ran in a container
 //! of that size: the limit minus what the system lost since the first query), `MICRINF_CPU_NO_AVX2=1` (as if the CPU
-//! had no AVX2: INT8 / INT4 CPU experts in scalar code, trellis experts on the GPU only), `MICRINF_VRAM_GB` (as if the
+//! had no AVX2: trellis experts on the GPU only), `MICRINF_VRAM_GB` (as if the
 //! GPU had that much device memory: the free memory is reduced by the difference).
 //!
 //! The engine records what it detected and chose (strategy, budgets, the reason) with [`set_info`]; the server shows
@@ -581,7 +581,7 @@ pub fn info_text(v: &Value) -> String {
             }
         ));
     }
-    let g = |x: &Value| x.as_u64().map(|b| gb(b)).unwrap_or_else(|| "–".into());
+    let g = |x: &Value| x.as_u64().map(&gb).unwrap_or_else(|| "–".into());
     if let Some(m) = h.get("memory") {
         let mut s = format!("RAM {} · {} available", g(&m["total_bytes"]), g(&m["available_bytes"]));
         if m["cgroup_limit_bytes"].is_u64() {

@@ -48,16 +48,6 @@ pub struct PfSpec {
     pub launch: &'static str,
 }
 
-pub static PF_Q8_GEMM: PfSpec = PfSpec {
-    name: "pf_q8_gemm",
-    inputs: &[("x", F16), ("w", U32), ("s", F16), ("b", F16), ("prm", I32)],
-    outputs: &[("y", F16)],
-    tparams: &["K", "N", "BM", "WM"],
-    body: own::kPfQ8Gemm,
-    constant: &["prm"],
-    launch: "grid (N/64*WM*32, ceil(M/BM), 1) tg (WM*32, 1, 1); prm = [M]",
-};
-
 /// A trellis dense tensor (src/c8.rs, rows4) dequantized to fp16 in the original domain (kernels/c8.metal kC8Deq):
 /// the trellis projections of a prefill chunk run as fp16 GEMMs on this copy.
 pub static PF_C8_DEQ: PfSpec = PfSpec {
@@ -309,16 +299,6 @@ pub static PF_HYPER_MIX: PfSpec = PfSpec {
     outputs: &[("mixed", F16), ("inj", F16)],
     tparams: &["H", "NS", "COMB"],
     body: own::kPfHyperMix,
-    constant: &[],
-    launch: "grid (H, S, 1) tg (256, 1, 1)",
-};
-
-pub static PF_INJECT: PfSpec = PfSpec {
-    name: "pf_inject",
-    inputs: &[("y", F16), ("inj", F16)],
-    outputs: &[("hx", F16)],
-    tparams: &["H", "NS"],
-    body: own::kPfInject,
     constant: &[],
     launch: "grid (H, S, 1) tg (256, 1, 1)",
 };
@@ -646,7 +626,7 @@ pub fn build_for(gpu: &Gpu, instances: &[PfInstance], codecs: &[crate::codec::Co
     instances.iter().map(|i| gpu.pipeline(&lib, &i.host_name)).collect()
 }
 
-/// INT8 GEMM tile configuration: BM rows per threadgroup, WM simdgroups (BN = BK = 64).
+/// GEMM tile configuration: BM rows per threadgroup, WM simdgroups (BN = BK = 64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmCfg {
     pub bm: usize,
@@ -661,10 +641,6 @@ impl GemmCfg {
     /// prefill shape.
     pub fn pick(_k: usize, _n: usize) -> Self {
         GemmCfg::new(64, 4)
-    }
-    pub fn instance(&self, k: usize, n: usize) -> PfInstance {
-        assert!(k.is_multiple_of(128) && n.is_multiple_of(64), "q8 GEMM needs K % 128 == 0 and N % 64 == 0");
-        PF_Q8_GEMM.instance(&[k as i64, n as i64, self.bm as i64, self.wm as i64])
     }
     pub fn instance_f16(&self, k: usize, n: usize) -> PfInstance {
         assert!(k.is_multiple_of(64) && n.is_multiple_of(64), "fp16 GEMM needs K % 64 == 0 and N % 64 == 0");
@@ -690,21 +666,4 @@ pub fn f16_gemm(
 ) -> Result<()> {
     let (grid, tg) = cfg.launch(m, n);
     enc.dispatch(p, &[x, w, prm, y], grid, tg)
-}
-
-/// y[M, N] = x[M, K] W^T (INT8 g128). `prm` holds `[M]` (i32).
-#[allow(clippy::too_many_arguments)]
-pub fn q8_gemm(
-    enc: &dyn Enc,
-    p: &Pipeline,
-    cfg: GemmCfg,
-    m: usize,
-    n: usize,
-    x: Arg,
-    w: [Arg; 3],
-    prm: Arg,
-    y: Arg,
-) -> Result<()> {
-    let (grid, tg) = cfg.launch(m, n);
-    enc.dispatch(p, &[x, w[0], w[1], w[2], prm, y], grid, tg)
 }

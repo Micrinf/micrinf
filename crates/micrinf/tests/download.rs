@@ -26,7 +26,13 @@ struct Fixture {
     fail_range: Mutex<HashMap<String, Vec<u16>>>,
 }
 
-fn fixture(files: Vec<(&str, Vec<u8>, bool)>) -> Arc<Fixture> {
+/// The files a download looks for in the listing to know the model's current edition (none on the Mac).
+fn edition_files() -> &'static [&'static str] {
+    micrinf_models::by_repo(REPO).map_or(&[], micrinf_models::edition_files)
+}
+
+fn fixture(mut files: Vec<(&str, Vec<u8>, bool)>) -> Arc<Fixture> {
+    files.extend(edition_files().iter().map(|&p| (p, b"{}".to_vec(), false)));
     Arc::new(Fixture {
         files: files.into_iter().map(|(p, d, lfs)| (p.to_string(), d, lfs)).collect(),
         log: Mutex::new(vec![]),
@@ -180,7 +186,9 @@ fn download_resumes_verifies_and_skips() {
     let (ok, events, _) = download(&base, &dir, &[], "secret");
     let mut got: Vec<String> = fx.log.lock().unwrap().iter().map(|l| l.0.clone()).collect();
     got.sort();
-    assert_eq!(got, ["README.md", "tokenizer/tokenizer.json"]);
+    let mut want = [&["README.md", "tokenizer/tokenizer.json"], edition_files()].concat();
+    want.sort();
+    assert_eq!(got, want);
     assert_eq!(std::fs::read(dir.join("tokenizer/tokenizer.json")).unwrap(), b"{\"model\": {}}");
     assert!(!ok && events.last().unwrap()["message"].as_str().unwrap().contains("checks"), "{events:?}");
 

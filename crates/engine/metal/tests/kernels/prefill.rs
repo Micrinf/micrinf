@@ -1,15 +1,11 @@
 //! The prefill module compiles every kernel for the model's shapes in one library (src/prefill/mod.rs `Prefill::new`),
 //! for both KV cache formats.
-//! Run:  cargo test --release --test prefill_module -- --nocapture
-mod common;
-
-use micrinf_engine_metal::{
-    gpu::{Arg, Buffer},
-    kv::KvCache,
-    npy::{f16_to_f32, f32_to_f16},
-    prefill::{ChunkBuffers, HyperArgs, Prefill, FW, QW},
-    store,
-};
+use crate::common;
+use micrinf_engine_metal::gpu::{Arg, Buffer};
+use micrinf_engine_metal::kv::KvCache;
+use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::prefill::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
+use micrinf_engine_metal::store;
 
 #[test]
 fn prefill_library_builds() {
@@ -54,7 +50,7 @@ fn simple_tiles_match_the_staged_ones() {
         |k: usize| gpu.buffer_from(&(0..k).map(|i| if i % 3 == 0 { -1i8 } else { 1 }).collect::<Vec<i8>>()).unwrap();
     let (dsc, dsg, usc, usg) = (scales(256), signs(8192), scales(8192), signs(256));
     let weights = &weights;
-    let qw = |sc, sg, k, n| QW { w: [a(weights), a(sc), a(sg)], k, n, c8: Some(n), bits: 8, one_x: false };
+    let qw = |sc, sg, k, n| QW { w: [a(weights), a(sc), a(sg)], k, n, c8: n, bits: 8, one_x: false };
     let (norm, inj) = (half(8192), half(8192 * 4));
     let c = ChunkBuffers::new(&gpu, 2048, 4096).unwrap();
     let hx = half(2048 * 8192);

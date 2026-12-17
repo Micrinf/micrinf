@@ -6,19 +6,14 @@
 //! * readers (kAttnKeys dense / sparse, kPfAttn, kLcPfGatherAttn, kMtpSdpa): the INT8 kernel on a quantized cache equals
 //!   the fp16 kernel on the dequantized cache bit for bit; kAttnKeys also against a float CPU attention (tolerance).
 //!
-//! Run:  cargo test --release --test kv_cache -- --nocapture
-#[path = "common/attn.rs"]
-mod attn;
-mod common;
-
-use micrinf_engine_metal::{
-    gpu::{Arg, Buffer, Gpu, Pipeline},
-    longctx::GATHER_NSG,
-    mtp::specs::{self as ms, b, i},
-    npy::{f16_to_f32 as f, f32_to_f16 as h},
-    prefill::kernels::{self as pk, PF_ATTN, PF_ATTN_PREP, PF_LC_GATHER_ATTN},
-    specs::{self, spec},
-};
+use crate::common;
+use crate::common::XorShift;
+use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::longctx::GATHER_NSG;
+use micrinf_engine_metal::mtp::specs::{self as ms, b, i};
+use micrinf_engine_metal::npy::{f16_to_f32 as f, f32_to_f16 as h};
+use micrinf_engine_metal::prefill::kernels::{self as pk, PF_ATTN, PF_ATTN_PREP, PF_LC_GATHER_ATTN};
+use micrinf_engine_metal::specs::{self, spec};
 
 const NH: usize = 16;
 const NKV: usize = 2;
@@ -27,25 +22,6 @@ const RD: usize = 64;
 const ID: usize = 128;
 const IH: usize = 4;
 const GROUPS: [usize; 2] = [32, 64];
-
-struct Rng(u64);
-impl Rng {
-    fn u(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn unit(&mut self) -> f32 {
-        (self.u() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    fn sym(&mut self, a: f32) -> f32 {
-        (2.0 * self.unit() - 1.0) * a
-    }
-    fn f16s(&mut self, n: usize, a: f32) -> Vec<u16> {
-        (0..n).map(|_| h(self.sym(a))).collect()
-    }
-}
 
 fn row_bytes(kq: usize) -> usize {
     if kq == 0 {
@@ -83,7 +59,7 @@ fn deq_row(r: &[u8], kq: usize) -> Vec<u16> {
 }
 
 /// Random INT8 cache [NKV][cap][row] and its dequantized fp16 copy [NKV][cap][HD].
-fn random_cache(rng: &mut Rng, cap: usize, kq: usize) -> (Vec<u8>, Vec<u16>) {
+fn random_cache(rng: &mut XorShift, cap: usize, kq: usize) -> (Vec<u8>, Vec<u16>) {
     let rb = row_bytes(kq);
     let mut c8 = vec![0u8; NKV * cap * rb];
     let mut c16 = Vec::with_capacity(NKV * cap * HD);
@@ -142,7 +118,7 @@ fn writers_quantize_exactly() {
     let Some(gpu) = common::gpu() else { return };
     // (contiguous addressing: LP = 0, the page table is not read)
     let ptab = buf(&gpu, &[0i32; 4]);
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
     let rb_ = buf(&gpu, &[(1e7f32).log2()]);
     let (qn, kn) = (buf(&gpu, &rng.f16s(HD, 0.3)), buf(&gpu, &rng.f16s(HD, 0.3)));
     let cap = 64;
@@ -371,7 +347,7 @@ fn readers_match_fp16_on_dequantized_cache() {
     let Some(gpu) = common::gpu() else { return };
     // (contiguous addressing: LP = 0, the page table is not read)
     let ptab = buf(&gpu, &[0i32; 4]);
-    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
     let mut bad = 0;
     for kq in GROUPS {
         // ---- decode kAttnKeys, dense and sparse (also the verify pass)
@@ -379,7 +355,8 @@ fn readers_match_fp16_on_dequantized_cache() {
         let (k8, k16) = random_cache(&mut rng, cap, kq);
         let (v8, v16) = random_cache(&mut rng, cap, kq);
         let (bk8, bk16, bv8, bv16) = (buf(&gpu, &k8), buf(&gpu, &k16), buf(&gpu, &v8), buf(&gpu, &v16));
-        let p = [(false, 0), (false, kq), (true, 0), (true, kq)].map(|(s, q)| attn::Attn::new(&gpu, cap, s, q, 0));
+        let p =
+            [(false, 0), (false, kq), (true, 0), (true, kq)].map(|(s, q)| common::attn::Attn::new(&gpu, cap, s, q, 0));
         let scale = 1.0 / 16.0;
         let sc = buf(&gpu, &[scale]);
         for (sparse, n) in [(false, 300usize), (true, 137)] {
