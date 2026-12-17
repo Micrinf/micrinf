@@ -198,6 +198,8 @@ pub struct CudaBackend {
     seqs: usize,
     /// merged decode passes are possible (several sequences, the Resident strategy)
     merged: bool,
+    /// the Offload strategy (experts streamed from host memory)
+    offload: bool,
 }
 
 impl CudaBackend {
@@ -205,14 +207,14 @@ impl CudaBackend {
     /// engine holds that many sequences (fewer when the memory does not hold them: [`CudaBackend::seqs`]).
     pub fn spawn(opts: EngineOpts) -> Result<CudaBackend> {
         let (tx, rx) = channel::<Cmd>();
-        let (ready_tx, ready_rx) = channel::<Result<(usize, bool)>>();
+        let (ready_tx, ready_rx) = channel::<Result<(usize, bool, bool)>>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cflag = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("micrinf-cuda".into())
             .spawn(move || match Engine::new(&opts).and_then(|mut e| e.seq_init(opts.seqs, opts.kv_pool).map(|_| e)) {
                 Ok(e) => {
-                    let _ = ready_tx.send(Ok((e.seqs(), merged_ok(&e))));
+                    let _ = ready_tx.send(Ok((e.seqs(), merged_ok(&e), e.offload())));
                     worker(e, rx, cflag);
                 }
                 Err(e) => {
@@ -220,8 +222,8 @@ impl CudaBackend {
                 }
             })
             .map_err(|e| Error(format!("engine thread: {e}")))?;
-        let (seqs, merged) = ready_rx.recv().map_err(|_| Error("engine thread exited".into()))??;
-        Ok(CudaBackend { tx: Some(tx), thread: Some(thread), cancel, seqs, merged })
+        let (seqs, merged, offload) = ready_rx.recv().map_err(|_| Error("engine thread exited".into()))??;
+        Ok(CudaBackend { tx: Some(tx), thread: Some(thread), cancel, seqs, merged, offload })
     }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
@@ -316,6 +318,10 @@ impl CudaBackend {
     /// Merged decode passes ([`CudaBackend::run_merged`]) are possible.
     pub fn merged(&self) -> bool {
         self.merged
+    }
+    /// The engine runs the Offload strategy (Resident otherwise).
+    pub fn offload(&self) -> bool {
+        self.offload
     }
     /// Makes `seq` the selected sequence: save / load / drop / load_checkpoint / reset / start / reserve / release act
     /// on it.

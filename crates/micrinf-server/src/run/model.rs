@@ -384,6 +384,29 @@ fn store_mismatch(dir: &Path, index_end: Option<u64>) -> Option<String> {
 /// Every file the engine needs, with plausible sizes, and the model config.
 pub fn check_model(dir: &Path) -> Report {
     let mut r = Report::default();
+    // a folder of an earlier edition (or a retired package): downloading what is missing would not make it current
+    let retired = micrinf_models::retired(dir);
+    let in_place = !retired && micrinf_models::updates_in_place(dir);
+    if retired || micrinf_models::earlier_edition(dir) {
+        let cli = crate::run::brand::CLI;
+        r.errors.push(if in_place {
+            // `download` fetches the current files into this very folder and removes the old ones afterwards
+            format!(
+                "the model in {} is of an earlier edition, which this version does not read: update it in place with \
+                 `{cli} download` (it fetches the current files into this folder and removes the old ones; do not \
+                 delete the folder)",
+                dir.display()
+            )
+        } else {
+            format!(
+                "the model in {} is of an earlier edition or a retired package, which this version does not read: \
+                 download the current model with `{cli} download` (it goes into its own folder; this one can then \
+                 be deleted)",
+                dir.display()
+            )
+        });
+        return r;
+    }
     let mut missing = vec![];
     let store = expert_store_bytes(&dir.join("d4p-rows4/index.npy"));
     let files = REQUIRED_FILES
@@ -649,6 +672,33 @@ mod tests {
         assert!(r.clone().into_result().unwrap_err().to_string().contains("--skip-checks"));
         // a folder of an old edition (FP8 n-gram table) has no C8 table: reported as incomplete
         assert!(r.errors.iter().any(|e| e.contains("ngram-c8b/format.json")), "{r:?}");
+        // a folder of an earlier edition: one clear message, not a list of missing files
+        let old = tmp.join("Qwen4-35B-A3B-Trellis-6bit-Cuda");
+        std::fs::create_dir_all(old.join("ngram-trellis")).unwrap();
+        std::fs::write(old.join("lm_head-q4.bin"), b"x").unwrap();
+        let r = check_model(&old);
+        assert_eq!(r.errors.len(), 1, "{r:?}");
+        assert!(r.errors[0].contains("earlier edition") && r.errors[0].contains("download"), "{r:?}");
+        assert!(!r.errors[0].contains("missing"), "{r:?}");
+        // the retired 6-bit folder: download the current model; this one can be deleted
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(r.errors[0].contains("can then be deleted") && !r.errors[0].contains("in place"), "{r:?}");
+            // a same-name folder of an earlier edition is updated in place and must never be deleted
+            let same = tmp.join(micrinf_models::DEFAULT.name());
+            std::fs::create_dir_all(same.join("ngram-fp8")).unwrap();
+            std::fs::write(same.join("lm_head-q4.bin"), b"x").unwrap();
+            let r = check_model(&same);
+            assert_eq!(r.errors.len(), 1, "{r:?}");
+            assert!(r.errors[0].contains("in place") && r.errors[0].contains("do not delete"), "{r:?}");
+            assert!(!r.errors[0].contains("can then be deleted"), "{r:?}");
+            std::fs::remove_dir_all(&same).unwrap();
+            // a custom folder of an earlier edition has its own download
+            let custom = tmp.join("MyOldEdition");
+            std::fs::create_dir_all(&custom).unwrap();
+            std::fs::write(custom.join("lm_head-q4.bin"), b"x").unwrap();
+            assert!(check_model(&custom).errors[0].contains("can then be deleted"));
+        }
         // with the C8 table: its shard files (from format.json, exact sizes)
         std::fs::create_dir_all(m.join("ngram-c8b")).unwrap();
         std::fs::write(

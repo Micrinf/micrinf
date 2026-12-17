@@ -295,9 +295,19 @@ pub const MODELS: &[Model] = &[
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda",
         label: "2.5-bit",
         memory_gb: 0.0,
-        note: ("the smallest", "가장 작음"),
+        note: ("small", "작음"),
         bytes: 37_000_738_166,
         experts: 10_304_993_792,
+        available: true,
+        heads: BOTH_MODES,
+    },
+    Model {
+        repo: "Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda",
+        label: "1.9-bit",
+        memory_gb: 0.0,
+        note: ("the smallest, lower quality", "가장 작음 · 품질이 낮음"),
+        bytes: 34_167_519_627,
+        experts: 7_803_943_424,
         available: true,
         heads: BOTH_MODES,
     },
@@ -557,7 +567,7 @@ pub fn edition_files(model: &Model) -> &'static [&'static str] {
     #[cfg(not(target_os = "macos"))]
     return match model.label {
         // the mul1-C editions of the CUDA engine
-        "2.5-bit" => &["ngram-c8b/format.json", "embed-c8b/format.json"],
+        "1.9-bit" | "2.5-bit" => &["ngram-c8b/format.json", "embed-c8b/format.json"],
         "3.8-bit" | "5.2-bit" => &["ngram-c8b/format.json"],
         _ => &[],
     };
@@ -575,12 +585,29 @@ pub fn edition_files(model: &Model) -> &'static [&'static str] {
     }
 }
 
-/// Retired Mac packages must not be rediscovered as custom models.
+/// Packages that are no longer published (the 3-bit and 6-bit Mac models, the 6-bit CUDA model).
+const RETIRED: &[&str] =
+    &["Qwen4-35B-A3B-Trellis-3bit-Mac", "Qwen4-35B-A3B-Trellis-6bit-Mac", "Qwen4-35B-A3B-Trellis-6bit-Cuda"];
+
+/// Retired packages must not be rediscovered as custom models, nor started from a remembered choice.
 pub fn retired(dir: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && dir
-            .file_name()
-            .is_some_and(|n| n == "Qwen4-35B-A3B-Trellis-3bit-Mac" || n == "Qwen4-35B-A3B-Trellis-6bit-Mac")
+    dir.file_name().is_some_and(|n| RETIRED.iter().any(|r| n == *r))
+}
+
+/// Linux: a model folder of an earlier edition: it has files of the earlier layout (4-bit `lm_head` copy, FP8 / trellis
+/// n-gram tables) and no C8 n-gram table. This version cannot read it. Never on macOS: the published Mac editions
+/// have no such files, and an updated Mac folder may keep an old `lm_head-q4.bin` beside the current files.
+pub fn earlier_edition(dir: &Path) -> bool {
+    !cfg!(target_os = "macos")
+        && !dir.join("ngram-c8b/format.json").is_file()
+        && LEGACY_PATHS.iter().any(|p| dir.join(p).exists())
+}
+
+/// The folder is a published CUDA edition's own (its name is the repository's), so `micrinf download` brings it up to
+/// date in place: the new files are fetched into it and the earlier layout's files removed afterwards. Not the retired
+/// 6-bit package or a custom folder, which are never updated.
+pub fn updates_in_place(dir: &Path) -> bool {
+    !cfg!(target_os = "macos") && known(dir).is_some_and(|m| m.available && !edition_files(m).is_empty())
 }
 
 /// A full download is committed only after the CLI has verified all files.
@@ -592,7 +619,7 @@ const LEGACY_FILES: &[&str] = &["ngram-trellis/format.json", "ngram-fp8/format.j
 /// ... and what [`obsolete_files`] may delete.
 const LEGACY_PATHS: &[&str] = &["lm_head-q4.bin", "ngram-trellis", "ngram-fp8", "ngram-tiers"];
 
-/// Legacy packages share their repository name with the current edition (Linux: the 2.5 / 3.8 / 5.2-bit CUDA
+/// Legacy packages share their repository name with the current edition (Linux: the 1.9 / 2.5 / 3.8 / 5.2-bit CUDA
 /// editions). A completed update can still have the old files alongside the new ones.
 pub fn needs_update(dir: &Path) -> bool {
     known(dir).is_some_and(|m| m.available && (cfg!(target_os = "macos") || !edition_files(m).is_empty()))
@@ -727,7 +754,8 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 /// The model to start, found in `models` (the models directory) with `remembered` as the default: see the module
 /// documentation. The bool says the folder is not the remembered one (remember it).
 pub fn choose_in(models: &Path, remembered: Option<&Path>) -> Option<(PathBuf, bool)> {
-    if let Some(r) = remembered.filter(|r| r.is_dir() && !retired(r)) {
+    // a same-name folder of an earlier edition stays here: it is updated in place, and the checks below ask for that
+    if let Some(r) = remembered.filter(|r| r.is_dir() && !retired(r) && (updates_in_place(r) || !earlier_edition(r))) {
         // Keep a custom folder selectable, but never auto-start a mixed or incomplete managed package.
         if r.join(INSTALL_PENDING).exists() || (known(r).is_some_and(|m| m.available) && !is_complete(r)) {
             return None;
@@ -782,7 +810,7 @@ mod tests {
         }
     }
 
-    /// Linux: a folder of an updated CUDA edition (2.5 / 3.8 / 5.2-bit) with the earlier layout's files is "legacy";
+    /// Linux: a folder of an updated CUDA edition (1.9 / 2.5 / 3.8 / 5.2-bit) with the earlier layout's files is "legacy";
     /// with the new files it is ready; the earlier files are then offered for deletion, nothing else.
     #[cfg(not(target_os = "macos"))]
     #[test]
@@ -892,6 +920,44 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A same-name folder of an earlier edition is updated in place: it is never skipped for another model, never
+    /// "retired"; the retired 6-bit folder and custom folders are not updated. On macOS nothing is an earlier edition.
+    #[test]
+    fn same_name_legacy_folder_is_updated_in_place() {
+        let root = tmp("in-place");
+        let legacy = |d: &Path| {
+            fake_model(d);
+            std::fs::write(d.join("lm_head-q4.bin"), b"old").unwrap();
+        };
+        #[cfg(not(target_os = "macos"))]
+        {
+            // another model is complete: a remembered legacy folder must not silently switch to it
+            let other = MODELS.iter().find(|m| m.available && !edition_files(m).is_empty()).unwrap();
+            let cur = MODELS.iter().filter(|m| m.available && !edition_files(m).is_empty()).nth(1).unwrap();
+            fake_model(&root.join(cur.name()));
+            fake_edition(&root.join(cur.name()), cur);
+            assert!(is_complete(&root.join(cur.name())));
+            let d = root.join(other.name());
+            legacy(&d);
+            assert!(earlier_edition(&d) && updates_in_place(&d) && !retired(&d));
+            assert_eq!(choose_in(&root, Some(&d)), None);
+            // the retired 6-bit folder and a custom folder are not updated
+            let six = root.join("Qwen4-35B-A3B-Trellis-6bit-Cuda");
+            legacy(&six);
+            let custom = root.join("custom");
+            legacy(&custom);
+            assert!(!updates_in_place(&six) && !updates_in_place(&custom));
+            assert!(earlier_edition(&custom));
+        }
+        #[cfg(target_os = "macos")]
+        for m in MODELS.iter().filter(|m| m.available) {
+            let d = root.join(m.name());
+            legacy(&d);
+            assert!(!earlier_edition(&d) && !updates_in_place(&d), "{}", m.label);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_draft_has_the_same_cost() {
@@ -921,7 +987,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit"]);
+        assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
@@ -957,6 +1023,36 @@ mod tests {
             assert!(!is_complete(&old));
             assert_eq!(choose_in(&models, Some(&old)), None);
         }
+        // a remembered folder of a retired package or of an earlier edition does not start (and does not loop): ask
+        let six = models.join("Qwen4-35B-A3B-Trellis-6bit-Cuda");
+        fake_model(&six);
+        std::fs::write(six.join("lm_head-q4.bin"), b"x").unwrap();
+        assert!(retired(&six) && !is_complete(&six));
+        assert_eq!(choose_in(&models, Some(&six)), None);
+        // the earlier CUDA layouts are recognised on Linux only (the Mac keeps its own upgrade path)
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(earlier_edition(&six));
+            let custom = home.join("my-old-edition");
+            fake_model(&custom);
+            std::fs::create_dir_all(custom.join("ngram-trellis")).unwrap();
+            std::fs::write(custom.join("ngram-trellis/format.json"), b"{}").unwrap();
+            assert!(!retired(&custom) && earlier_edition(&custom));
+            assert_eq!(choose_in(&models, Some(&custom)), None);
+            // with the current n-gram table the old files beside it do not matter
+            std::fs::create_dir_all(custom.join("ngram-c8b")).unwrap();
+            std::fs::write(custom.join("ngram-c8b/format.json"), b"{}").unwrap();
+            assert!(!earlier_edition(&custom));
+            assert_eq!(choose_in(&models, Some(&custom)), Some((custom.clone(), false)));
+        }
+        #[cfg(target_os = "macos")]
+        assert!(!earlier_edition(&six));
+        // and an installed current model is chosen instead of the retired one
+        let cur = MODELS.first().unwrap();
+        fake_model(&models.join(cur.name()));
+        fake_edition(&models.join(cur.name()), cur);
+        assert_eq!(choose_in(&models, Some(&six)), Some((models.join(cur.name()), true)));
+        std::fs::remove_dir_all(models.join(cur.name())).unwrap();
         let last = MODELS.last().unwrap();
         fake_model(&models.join(last.name()));
         fake_edition(&models.join(last.name()), last);

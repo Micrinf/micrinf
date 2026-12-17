@@ -82,6 +82,9 @@ fn checkpoints_and_paged_pool() {
     let mut o = EngineOpts::new(std::path::PathBuf::from(model));
     o.capacity = (2 * pre + 8192).div_ceil(2048) * 2048;
     o.mtp = 1;
+    // Offload: replies are exact only with every expert on the GPU (the CPU takes some misses otherwise); the MTP
+    // drafts, the checkpoints and the pool then run as on the Resident strategy
+    common::exact_experts();
     let mut e = Engine::new(&o).unwrap();
     let n = 32;
 

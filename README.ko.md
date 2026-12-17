@@ -68,7 +68,7 @@
 
 **VRAM·RAM 계층형 오프로딩.** CUDA 엔진은 밀집 가중치와 KV 캐시를 VRAM에 두고, 자주 쓰이는 expert에 GPU 캐시를 우선 배정합니다. expert 가중치는 시스템 RAM에 보관하며, GPU 캐시에 없는 expert는 GPU로 옮기거나 전송·연산 비용에 따라 CPU에서 처리합니다. RAM이 부족하면 가장 적게 쓰이는 expert는 SSD에서 필요할 때 읽습니다. [CUDA 오프로딩 구현](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
 
-**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 37–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB)
+**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 34–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB)
 
 - **Docker 서버 (권장)** — 서버만 컨테이너에서 실행합니다(이미지 약 1 GB, NVIDIA Container Toolkit 필요). 호스트의 `micrinf`가 컨테이너를 켜고 끄며, 로컬 설치와 같은 모델 폴더를 씁니다.
   ```sh
@@ -78,7 +78,7 @@
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
-- 자세한 내용: [docs/cuda.md](docs/cuda.md)
+- 자세한 내용: [docs/cuda.md](docs/cuda.md) · [RTX 3080 속도 비교](#rtx-3080-speeds-ko)
 
 <a id="mac-speeds-ko"></a>
 
@@ -117,6 +117,41 @@
 
 </details>
 
+<a id="rtx-3080-speeds-ko"></a>
+
+## RTX 3080 성능
+
+기본 모델은 **3.8비트**입니다. 아래 수치는 RTX 3080(10 GB)과 RAM 32 GB(x86_64, AVX2) 장비에서 요청 하나를 MTP 없이 처리할 때의 속도입니다. 단위는 초당 토큰입니다.
+
+| 모델 | 입력 2K | 입력 8K | 한국어 생성 | 영어 생성 | 코드 생성 |
+|:--|--:|--:|--:|--:|--:|
+| [1.9비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda)¹ | 1,899 | 2,226 | **129.6** | **132.3** | **129.3** |
+| [2.5비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda) | 1,792 | 2,127 | 120.0 | 117.3 | 114.1 |
+| **[3.8비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) · 기본** | 1,388 | 1,844 | 93.4 | 83.8 | 81.0 |
+| [5.2비트](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda)² | 1,122 | 1,614 | 78.5 | 66.1 | 64.7 |
+
+입력은 프롬프트를 읽는 속도(프롬프트 토큰 수 ÷ 요청부터 첫 토큰까지의 시간), 생성은 첫 토큰 이후 답변을 쓰는 속도입니다. 생각을 끄고 그리디로 512토큰씩 생성했습니다. 기본 설정 그대로 측정했습니다(시작할 때 CPU 보정 포함).
+
+¹ 가장 작은 모델(디스크 34 GB)로 가장 빠르지만 품질이 가장 많이 낮아집니다(KLD-11 `global` 0.3540, 1위 일치율 80.0 %, [양자화 품질](#quantization-quality) 참고).
+
+² 5.2비트는 RAM이 32 GB보다 큰 장비를 권장합니다. 저장소(22 GB)가 측정 장비 32 GB의 대부분을 차지해 실행 중 여유가 약 5 GB뿐이었고, 서버가 스스로 MTP를 꺼서 MTP 표에는 수치가 없습니다.
+
+<details>
+<summary>MTP 속도 · 측정 방법</summary>
+
+| 모델 | 생성 방식 | 한국어 | 영어 | 코드 |
+|:--|:--|--:|--:|--:|
+| 1.9비트 | MTP 그리디 | 153.6 | 149.5 | 157.6 |
+| 2.5비트 | MTP 그리디 | 136.1 | 133.3 | 134.4 |
+| 3.8비트 | MTP 그리디 | 98.5 | 84.9 | 84.4 |
+| 5.2비트 | MTP 그리디 | – | – | – |
+
+- 입력은 이 저장소의 문서와 소스로 만든 2,048토큰과 8,192토큰 프롬프트를 요청부터 첫 토큰까지(토큰 1개 답, 클라이언트 시계)로 따로 측정했습니다. 서버가 보고하는 `prefill_tok_s`는 긴 프롬프트에서 시간 일부를 빼므로 쓰지 않았습니다. 생성은 한국어와 영어로 해시맵을 설명하고 Python 날짜 파서를 작성하는 세 가지 과제로 측정했습니다(Mac 수치와 같은 과제).
+- 각 수치는 3회(5.2비트는 RAM이 빠듯해 5회) 측정의 중앙값이며, 실행마다 서버를 새로 시작했습니다. 방법은 `tools/test/speed.py`를 따릅니다.
+- MTP는 한 번에 토큰 1개를 초안으로 씁니다(기본값). 문맥은 이 GPU의 기본값(128K, 저장소가 작은 1.9비트는 256K), 방식은 Offload(expert 일부는 VRAM, 나머지는 RAM)입니다.
+
+</details>
+
 <a id="quantization-quality"></a>
 
 ### 양자화 품질 · Micrinf 자체 평가
@@ -151,7 +186,7 @@ vLLM BF16은 기존 평가의 기준 점수입니다. Mac 3종과 과제별로 �
 |---|---|---|
 | 설치 | 앱 (brew · dmg) | Docker 서버 · 로컬 설치 |
 | 실행 방식 | 필요한 부분만 메모리, 나머지는 SSD | 자주 쓰는 expert는 VRAM 캐시, expert 저장소는 RAM |
-| 답변 속도 (혼자) | 약 64~75 tok/s (DFlash 2) | 약 60~80 tok/s |
+| 답변 속도 (혼자) | 약 64~75 tok/s (DFlash 2) | 약 81~93 tok/s ([표](#rtx-3080-speeds-ko)) |
 | 동시 요청 | 최대 4 | 2 |
 | 최대 문맥 | 288K (SSD로 1M) | 128K |
 | 메모리 | 약 22 GB (64K) | VRAM 10 GB · RAM 약 19 GB |

@@ -18,6 +18,14 @@
 - Quick panel: long lines of code wrap.
 - CUDA: with several answers at once, the engine read past the end of a buffer while it started, and kept about 1 GB
   of GPU memory for data it never used. Both came from the 4-bit `lm_head` copy.
+- Linux: a remembered folder of the retired 6-bit model, or of a custom earlier-edition folder, no longer blocks the start: the
+  server chooses an installed current model, or asks to download one. A same-name folder of an earlier edition is
+  updated in place by `micrinf download`.
+- CUDA tests: the tests that exist for the Resident strategy only report "not applicable" on an Offload GPU (RTX 3080),
+  and `check-cuda.sh` shows the strategy and counts them.
+- CUDA: the 1.9-bit edition (rate codes 10 and 11 of the mul1 expert records, 384-bit dense and `lm_head` tensors) and its
+  entry in the Linux model list (`Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda`).
+- README: RTX 3080 speeds of the 2.5-, 3.8- and 5.2-bit models, measured the way the Mac figures are.
 
 ## 0.3.3 - 2026-12-17
 

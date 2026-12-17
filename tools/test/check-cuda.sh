@@ -43,8 +43,14 @@ group() { # name command...: runs it, notes passed / failed / skipped
     bad=$(awk '/^test result:/ {n += $6} END {print n + 0}' "$log")
     # a test that cannot run says "skipped" and returns
     skipped=$(grep -c 'skipped' "$log")
+    # a test of what only the Resident strategy does says "not applicable" on an Offload GPU
+    na=$(grep -c 'not applicable' "$log")
+    # the strategy the engine ran with (its "plan:" line)
+    local strategy
+    strategy=$(grep -ohE 'plan: (Resident|Offload)' "$log" | sort -u | sed 's/plan: //' | paste -sd/ -)
     names+=("$name")
-    local counts="$passed passed, $bad failed, $skipped skipped"
+    local counts="$passed passed, $bad failed, $na not applicable (Resident only), $skipped skipped"
+    [ -n "$strategy" ] && counts="$counts; strategy $strategy"
     grep -q '^test result:' "$log" || counts=
     if [ $rc -eq 0 ]; then
         lines+=("ok      $counts")

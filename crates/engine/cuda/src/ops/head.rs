@@ -45,6 +45,7 @@ impl Engine {
                     y: a.logits.at(o * v * 2),
                     n: v as i32,
                     ldy: v as i32,
+                    tn: t.tn,
                 };
                 let kn = match c {
                     1 => "lm1t_r1",

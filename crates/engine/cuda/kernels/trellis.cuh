@@ -9,9 +9,9 @@
 
 // (global namespace: the engine finds them by name, cuModuleGetGlobal)
 //! The store's 3INST table (store.json inst3, uploaded by the engine): per rate code (MULT, ADD, MASK, XOR) and the
-//! highest 3INST rate code (codes 0..9: fmt2 spec 8.2 adds 8 / 9 = 7 / 8 bits); QTIP's constants at codes 0..4 without a
+//! highest 3INST rate code (codes 0..11: fmt2 spec 8.2 adds 8 / 9 = 7 / 8 bits, 10 / 11 = 1.0 / 1.25 bits); QTIP's constants at codes 0..4 without a
 //! table.
-__constant__ uint4 c_inst3[10] = {{89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}};
+__constant__ uint4 c_inst3[12] = {{89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}, {89226354u, 64248484u, 0x8fff8fffu, 0x3b603b60u}};
 __constant__ int c_inst3_max = 4; // tr::kINST_MAX_CODE
 
 namespace tr
@@ -27,14 +27,14 @@ enum Format : int32_t
     kTB_LAST = 127,
     //! part formats of the 3INST codebook start here (partFormat: 192 + the part's rate code c)
     kINST_FIRST = 192,
-    //! extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..9, 3INST parts up to the store's highest
+    //! extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..11, 3INST parts up to the store's highest
     //! 3INST code (mul1 above), the layout of 64..127 with the parts' sizes
     kEXT_FIRST = 256,
     kEXT_LAST = 511,
     //! part formats (partFormat): 64 + c (mul1 tail-biting segments of rate code c), 192 + c (3INST)
 };
-//! Rate codes of the fmt2 parts (tbBits): 0..9.
-constexpr int kTB_CODES = 10;
+//! Rate codes of the fmt2 parts (tbBits): 0..11 (10 / 11: 128 / 160 bits per segment, 1.0 / 1.25 bits per weight).
+constexpr int kTB_CODES = 12;
 //! Highest rate code of a 3INST part without a store table (3.5 bits per weight): records 256..511 use mul1 above.
 constexpr int kINST_MAX_CODE = 4;
 //! Slot classes of the Offload pools (record format 0 is class 0; fmt2 records are grouped by size from class 7 on).
@@ -43,7 +43,7 @@ constexpr int kFORMATS = 32;
 __host__ __device__ __forceinline__ constexpr int tbBits(int c)
 {
     return c == 0 ? 192 : c == 1 ? 256 : c == 2 ? 320 : c == 3 ? 384 : c == 4 ? 448 : c == 5 ? 512 : c == 6 ? 640 : c == 7 ? 768
-        : c == 8 ? 896 : 1024;
+        : c == 8 ? 896 : c == 9 ? 1024 : c == 10 ? 128 : 160;
 }
 //! fmt2 record formats (64..127, 256..511) and the part formats of the 3INST parts (192 + rate code): the kernels ask
 //! it of both a record's format and a part format.
@@ -80,7 +80,7 @@ __host__ __device__ __forceinline__ int32_t partFormat(int32_t f, bool down)
 __host__ __device__ __forceinline__ constexpr int tbCodeOf(int n)
 {
     return n == 192 ? 0 : n == 256 ? 1 : n == 320 ? 2 : n == 384 ? 3 : n == 448 ? 4 : n == 512 ? 5 : n == 640 ? 6 : n == 768 ? 7
-        : n == 896 ? 8 : 9;
+        : n == 896 ? 8 : n == 1024 ? 9 : n == 128 ? 10 : 11;
 }
 //! Rate code of an fmt2 part format (64 + c or 192 + c).
 __host__ __device__ __forceinline__ constexpr int32_t tbCode(int32_t pf)
@@ -176,7 +176,8 @@ __device__ __forceinline__ int32_t trellisPairPad(int32_t p)
 //! for all NR activations (per activation the arithmetic of NR = 1). The record scales carry 1 / sqrt(cols) for an
 //! unnormalized rotation, hence the sqrt(cols). acc[j][r] is the full (warp-summed) result for every lane.
 //! state t is the cyclic 16-bit window at bit tbPos<N>(t). A task decodes half a segment, whose windows start at
-//! word N / 64 h; the window offsets inside the half are compile-time constants, and the words wrap modulo N / 32.
+//! bit N / 2 h (word N / 64 h; for N = 160 the second half starts inside a word: shifted after loading); the window
+//! offsets inside the half are compile-time constants, and the words wrap modulo N / 32.
 template <int32_t N, int32_t kSegments, int32_t NR = 1, bool kINST = false>
 __device__ __forceinline__ void trellisRowsDotTBFixed(uint8_t const* values, float const* scales, int32_t row0,
     half2 const* pairs, int32_t pstride, int32_t lane, float (&acc)[NR][4])
@@ -193,13 +194,36 @@ __device__ __forceinline__ void trellisRowsDotTBFixed(uint8_t const* values, flo
         int32_t const r = (task % (4 * kSegments)) / kSegments;
         int32_t const seg = task % kSegments;
         uint32_t const* w = reinterpret_cast<uint32_t const*>(values) + trellisWord(row0 + r, 0, seg, kWords, kSegments);
-        int32_t const base = half_ * (N / 64);
-#pragma unroll
-        for (int32_t i = 0; i < kHalfWords; ++i)
+        if constexpr (N % 64 == 0)
         {
-            int32_t wi = base + i;
-            wi = wi >= kWords ? wi - kWords : wi;
-            word[k][i] = __ldg(w + wi * 4 * kSegments);
+            int32_t const base = half_ * (N / 64);
+#pragma unroll
+            for (int32_t i = 0; i < kHalfWords; ++i)
+            {
+                int32_t wi = base + i;
+                wi = wi >= kWords ? wi - kWords : wi;
+                word[k][i] = __ldg(w + wi * 4 * kSegments);
+            }
+        }
+        else
+        {
+            // N = 160: the second half starts at bit N / 2 = 80, inside a word. Load one more word and shift the
+            // half's words down to its first bit (funnel shift by the run-time in-word offset, 0 or 16), so that the
+            // window positions below stay compile-time constants.
+            int32_t const bitBase = half_ * (N / 2);
+            int32_t const base = bitBase >> 5;
+            int32_t const sh = bitBase & 31;
+            uint32_t raw[kHalfWords + 1];
+#pragma unroll
+            for (int32_t i = 0; i <= kHalfWords; ++i)
+            {
+                int32_t wi = base + i;
+                wi = wi >= kWords ? wi - kWords : wi;
+                raw[i] = __ldg(w + wi * 4 * kSegments);
+            }
+#pragma unroll
+            for (int32_t i = 0; i < kHalfWords; ++i)
+                word[k][i] = __funnelshift_r(raw[i], raw[i + 1], sh);
         }
     }
     float part[NR][4] = {};

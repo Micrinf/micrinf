@@ -90,6 +90,11 @@ fn swap_and_persist_continue_exactly() {
     let Some((_held, model)) = common::model() else { return };
     let model = PathBuf::from(model);
     let dir = kv_dir("exact");
+    if !common::disk_free(&dir, swap::MIN_FREE + 500_000_000) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    common::exact_experts();
     let mut e = Engine::new(&opts(&model, 16384, &dir)).unwrap();
     let mtp = e.mtp.is_some();
     // 3002 tokens: an incomplete indexer group (2 raw keys) at the swap / persist points
@@ -209,6 +214,12 @@ fn persist_restart_resume_without_prefill() {
         .collect();
     let cap = (sizes.iter().max().unwrap() + 8192).div_ceil(2048) * 2048;
     let dir = kv_dir("resume");
+    // the persisted rows of the longest prompt (about 20 MB per 1000 tokens) and its reading
+    if !common::disk_free(&dir, 500_000_000 + *sizes.iter().max().unwrap() as u64 * 20_000) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    common::exact_experts();
     // first run: prefill, persist (at shutdown), the reference continuation
     let mut runs = Vec::new();
     {
@@ -261,6 +272,11 @@ fn idle_sequence_swapped_out_for_others() {
     let Some((_held, model)) = common::model() else { return };
     let model = PathBuf::from(model);
     let dir = kv_dir("seqs");
+    if !common::disk_free(&dir, swap::MIN_FREE + 500_000_000) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    common::exact_experts();
     let cap = 16384;
     let mut o = opts(&model, cap, &dir);
     o.seqs = 3;

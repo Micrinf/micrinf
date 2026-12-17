@@ -14,7 +14,7 @@ use micrinf_engine_common::format::trellis::Inst3Consts;
 
 /// The 3INST constants of the C8 tensors (MULT, ADD, MASK, XOR).
 pub const C8: [u32; 4] = Inst3Consts::C8.as_array();
-/// The constants of the lm_head stage-1 rows (C5, 512 bits per segment).
+/// The constants of the lm_head stage-1 rows (C5, 384 or 512 bits per segment).
 pub const C5: [u32; 4] = Inst3Consts::C5.as_array();
 
 /// The embedding rows on the SSD (v3 "storage": "ssd"): row t's rows1 words at data offset + t row bytes of `file`,
@@ -112,8 +112,8 @@ pub struct Table {
 impl Table {
     /// The file's table (empty without `fmt2_c8`). An entry is keyed "<base>.<tag>" (the coded parts are
     /// "<base>.<tag>_words / _scales / _signs"); the first v2 drafts keyed by "<base>" alone (tag c8). Tag c8 must be
-    /// 1024 bits with C8 and tag s1 (lm_head stage 1) 512 bits with C5; other tags any fmt2 segment size with the
-    /// constants of their entry.
+    /// 1024 or 896 bits with C8 and tag s1 (lm_head stage 1) 512 or 384 bits with C5; other tags any fmt2 segment size
+    /// with the constants of their entry.
     pub fn of(st: &SafeTensors) -> Result<Table> {
         let Some(text) = st.metadata.get("fmt2_c8") else { return Ok(Table::default()) };
         let bad = |m: String| Error(format!("fmt2_c8: {m}"));
@@ -168,8 +168,8 @@ impl Table {
             let consts = if mul1 { [0; 4] } else { own.unwrap_or(top) };
             let kind = match tag {
                 "c8" => n == 1024 || n == 896,
-                "c5" => matches!(n, 512 | 640 | 768),
-                "s1" => n == 512,
+                "c5" => matches!(n, 384 | 512 | 640 | 768 | 896 | 1024),
+                "s1" => matches!(n, 384 | 512),
                 _ => false,
             };
             let ok = kind && if mul1 { own.is_none() } else { consts == if tag == "c8" { C8 } else { C5 } };
@@ -234,10 +234,10 @@ pub fn decode_dense(st: &SafeTensors, t: &Table, base: &str) -> Result<(usize, u
 }
 
 /// Whether the GPU kernels run a coded tensor straight from its codes (dense_tr.cuh): the mul1 codebook, segments of
-/// 512 .. 1024 bits, 256 .. 8192 columns (a power of two) and a multiple of 4 rows.
+/// 384 .. 1024 bits, 256 .. 8192 columns (a power of two) and a multiple of 4 rows.
 pub fn direct_ok(c: &Coded, rows: usize, cols: usize) -> bool {
     c.mul1
-        && matches!(c.n, 512 | 640 | 768 | 896 | 1024)
+        && matches!(c.n, 384 | 512 | 640 | 768 | 896 | 1024)
         && cols.is_power_of_two()
         && (256..=8192).contains(&cols)
         && rows.is_multiple_of(4)

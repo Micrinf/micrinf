@@ -798,6 +798,8 @@ pub struct Lm1tP {
     pub y: P,
     pub n: i32,
     pub ldy: i32,
+    /// bits per segment of the s1 codes (384 or 512; 0 = 512)
+    pub tn: i32,
 }
 
 /// lm2t_scatter: lm_head stage 2 rescoring rows from the rows1 trellis codes

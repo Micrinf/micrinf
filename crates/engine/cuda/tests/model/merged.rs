@@ -17,13 +17,19 @@ use micrinf_engine_cuda::spec::{self, SpecStats};
 const CAP: usize = 8192;
 
 fn engine(mtp: usize) -> Option<Engine> {
-    let model = common::model_dir()?;
+    let Some(model) = common::model_dir() else {
+        eprintln!("skipped: MICRINF_TEST_MODEL not set");
+        return None;
+    };
     // the exact arithmetic in every pass (the default runs passes of 5+ rows as GEMMs)
     std::env::set_var("MICRINF_MERGED_GEMM_MIN", "0");
     let mut o = EngineOpts::new(model);
     o.capacity = CAP;
     o.mtp = mtp;
     let mut e = Engine::new(&o).unwrap();
+    if !common::resident_only(e.offload()) {
+        return None;
+    }
     assert_eq!(e.seq_init(DEFAULT_SEQS, 0).unwrap(), DEFAULT_SEQS);
     Some(e)
 }
@@ -147,10 +153,7 @@ fn together(e: &mut Engine, prompts: &[Vec<u32>], n: usize, t: f32, seed: u64) -
 #[test]
 fn merged_drafts_match_own_mtp_decode() {
     let _one = common::lock();
-    let Some(mut e) = engine(1) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
+    let Some(mut e) = engine(1) else { return };
     // 2600 tokens: sparse attention; the others dense
     let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
     let n = 48;
@@ -171,10 +174,7 @@ fn merged_drafts_match_own_mtp_decode() {
 #[test]
 fn multi_row_passes_match_decode_steps() {
     let _one = common::lock();
-    let Some(mut e) = engine(1) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
+    let Some(mut e) = engine(1) else { return };
     let prompts = [prompt(700, 1), prompt(2600, 2), prompt(300, 3), prompt(900, 4)];
     let n = 24;
     // reference: decode steps alone

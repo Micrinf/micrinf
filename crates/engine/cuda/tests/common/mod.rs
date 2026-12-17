@@ -8,13 +8,19 @@
 //!   - `trellis_vectors/`: the output of the trellis reference script (`records.txt`, ...)
 //!   - `fmt2_vectors/`: the format's reference vectors exported raw (`list_c5.txt`, `<p>_W.bin`, ...)
 //!   - `mul1_vectors/`: the mul1 reference vectors (fmt2-mul1-testvectors.npz) exported raw
+//!   - `rates_10_11_vectors/`: the rate codes 10 / 11 (mul1): `list_m19.txt`, `cb_mul1.f16`, `seg_c<10|11>.u32 / .u16`,
+//!     `seg_mul1_c<10|11>.f16`, `rec_<id>.bin / .m19.gu.f32 / .m19.dn.f32` (the rows 0 1 2 3 511 512 1023 and 0 1 2 3 2047)
 //!   - `dense_tr_vectors/`: the reference decoder's vectors of the trellis-coded dense tensors (`<tag>_<k>.raw`)
 //!
 //! Options of single tests, not locations: `MICRINF_TEST_CONTEXTS` (the context sizes of `long_context`),
 //! `MICRINF_TEST_RESUME_TOKENS` (the prompt lengths of the resume test of `swap`). Files that tests write (swap
 //! files) go to the temporary folder (`TMPDIR`).
 //!
-//! A test that cannot run prints one line `skipped: <what is missing>` and returns.
+//! A test that cannot run prints one line `skipped: <what is missing>` and returns. A test of something only the
+//! Resident strategy does (merged passes, MTP drafts) prints `not applicable: needs the Resident strategy (Offload on
+//! this GPU)` and returns when the engine chose Offload (`resident_only`): `tools/test/check-cuda.sh` counts these
+//! apart from the skipped ones. Tests that compare two runs bit for bit put every expert on the GPU
+//! (`exact_experts`): the split between GPU and CPU experts follows the cache state and changes the numerics.
 //!
 //! One model at a time: a model test holds the lock of [`model`] while it runs, whatever `--test-threads` says, and the
 //! `MICRINF_*` variables it set are put back when it ends (the engine reads most of them per engine).
@@ -76,6 +82,46 @@ pub fn model() -> Option<(Held, OsString)> {
         return None;
     };
     Some((Held::new(), dir))
+}
+
+/// For a test of what only the Resident strategy does: true to run it; false (after printing why) when the engine
+/// chose Offload. `offload`: the engine's strategy (`Engine::offload`, `CudaBackend::offload`).
+pub fn resident_only(offload: bool) -> bool {
+    if offload {
+        eprintln!("not applicable: needs the Resident strategy (Offload on this GPU)");
+    }
+    !offload
+}
+
+/// Every expert on the GPU for the rest of the test (the variable is put back when the model lock is released). On the
+/// Resident strategy it changes nothing.
+pub fn exact_experts() {
+    std::env::set_var("MICRINF_OFFLOAD_CPU_EXPERTS", "0");
+}
+
+/// Whether the disk of `dir` has `need` bytes free: false (after printing why) when it has not (swap and persisted
+/// files: the engine itself keeps `swap::MIN_FREE` free besides its swap files).
+pub fn disk_free(dir: &std::path::Path, need: u64) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a zeroed statvfs the call fills in.
+    let free = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut s) != 0 {
+            return true;
+        }
+        s.f_bavail as u64 * s.f_frsize as u64
+    };
+    let want = need;
+    if free < want {
+        eprintln!(
+            "skipped: needs {:.1} GB free for the files of the test in {} ({:.1} GB free; set TMPDIR)",
+            want as f64 / 1e9,
+            dir.display(),
+            free as f64 / 1e9
+        );
+    }
+    free >= want
 }
 
 /// A reference file or folder of `MICRINF_TEST_DATA` (see the fixed names above), or None to skip the test.

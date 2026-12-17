@@ -224,7 +224,9 @@ __device__ __forceinline__ void exp_rows_tb(int c, bool inst, const uint8_t* v, 
         case 6: tr::trellisRowsDotTBFixed<640, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
         case 7: tr::trellisRowsDotTBFixed<768, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
         case 8: tr::trellisRowsDotTBFixed<896, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
-        default: tr::trellisRowsDotTBFixed<1024, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 9: tr::trellisRowsDotTBFixed<1024, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        case 10: tr::trellisRowsDotTBFixed<128, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
+        default: tr::trellisRowsDotTBFixed<160, SEG, NR, true>(v, s, row0, x, xstr, lane, acc); break;
         }
         return;
     }
@@ -239,7 +241,9 @@ __device__ __forceinline__ void exp_rows_tb(int c, bool inst, const uint8_t* v, 
     case 6: tr::trellisRowsDotTBFixed<640, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     case 7: tr::trellisRowsDotTBFixed<768, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     case 8: tr::trellisRowsDotTBFixed<896, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
-    default: tr::trellisRowsDotTBFixed<1024, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 9: tr::trellisRowsDotTBFixed<1024, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    case 10: tr::trellisRowsDotTBFixed<128, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
+    default: tr::trellisRowsDotTBFixed<160, SEG, NR>(v, s, row0, x, xstr, lane, acc); break;
     }
 }
 template <int NR, int SEG, int ROWS>

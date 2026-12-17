@@ -1,7 +1,7 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //! Trellis-coded dense tensors run directly on the GPU (kernels/dense_tr.cuh) against the reference decoder
 //! (the format's reference implementation; its vectors raw in `dense_tr_vectors/` of MICRINF_TEST_DATA, skipped without
-//! them or without a CUDA device): every segment size 512 / 640 / 768 / 896 / 1024 bits, 256 / 2048 / 4096 columns, rows4
+//! them or without a CUDA device): every segment size 384 / 512 / 640 / 768 / 896 / 1024 bits, 256 / 2048 / 4096 columns, rows4
 //! and rows1, 1 .. 8 input rows.
 //! Run: MICRINF_TEST_DATA=<folder> cargo test --release -p micrinf-engine-cuda --test kernels dense_tr:: -- --test-threads 1
 use crate::{common::cuda, f32s, r16, u32s};
@@ -20,7 +20,7 @@ fn run<T: Copy>(c: &Cuda, name: &'static str, grid: [u32; 3], smem: u32, p: &T) 
     c.stream.sync().unwrap();
 }
 const ROWS: usize = 16;
-const RATES: [usize; 5] = [512, 640, 768, 896, 1024];
+const RATES: [usize; 6] = [384, 512, 640, 768, 896, 1024];
 const COLS: [usize; 3] = [256, 2048, 4096];
 
 struct T {
@@ -149,30 +149,40 @@ fn gemv_matches_reference() {
 #[test]
 fn lm_head_stages_match_reference() {
     let (Some(d), Some(c)) = (dir(), cuda()) else { return };
-    // stage 1: s1 tensor (rows4, 512 bits, K = 2048)
-    let t = load(&d, 512, 2048);
-    for q in [1usize, 2, 3, 4, 8] {
-        let xh: Vec<u16> =
-            (0..q).flat_map(|i| t.x[(i % 4) * 2048..(i % 4 + 1) * 2048].iter().map(|&v| f32_to_f16(v))).collect();
-        let x = DevBuf::from_slice(&xh).unwrap();
-        let xr = DevBuf::new(q * 2048 * 4).unwrap();
-        run(&c, "tr_rot_rows", [q as u32, 1, 1], 0, &TrRotP { x: x.ptr, sg: t.sg.ptr, out: xr.ptr, xrs: 2048 });
-        let y = DevBuf::zeroed(q * ROWS * 2).unwrap();
-        let p = Lm1tP { w: t.w4.ptr, sc: t.sc.ptr, xr: xr.ptr, y: y.ptr, n: ROWS as i32, ldy: ROWS as i32 };
-        let name = ["", "lm1t_r1", "lm1t_r2", "lm1t_r3", "lm1t_r4", "", "", "", "lm1t_r8"][q];
-        run(&c, name, [1, 1, 1], 0, &p);
-        let got: Vec<u16> = y.to_vec().unwrap();
-        for i in 0..q {
-            let want = &t.y[(i % 4) * ROWS..(i % 4 + 1) * ROWS];
-            let m = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-            for r in 0..ROWS {
-                let e = (f16_to_f32(got[i * ROWS + r]) - want[r]).abs() / m;
-                assert!(e < 4e-3, "lm1t rows {q} row {i} r {r}: {} vs {}", f16_to_f32(got[i * ROWS + r]), want[r]);
+    // stage 1: s1 tensor (rows4, 512 bits, or 384 bits, K = 2048)
+    for s1n in [512usize, 384] {
+        let t = load(&d, s1n, 2048);
+        for q in [1usize, 2, 3, 4, 8] {
+            let xh: Vec<u16> =
+                (0..q).flat_map(|i| t.x[(i % 4) * 2048..(i % 4 + 1) * 2048].iter().map(|&v| f32_to_f16(v))).collect();
+            let x = DevBuf::from_slice(&xh).unwrap();
+            let xr = DevBuf::new(q * 2048 * 4).unwrap();
+            run(&c, "tr_rot_rows", [q as u32, 1, 1], 0, &TrRotP { x: x.ptr, sg: t.sg.ptr, out: xr.ptr, xrs: 2048 });
+            let y = DevBuf::zeroed(q * ROWS * 2).unwrap();
+            let p = Lm1tP {
+                w: t.w4.ptr,
+                sc: t.sc.ptr,
+                xr: xr.ptr,
+                y: y.ptr,
+                n: ROWS as i32,
+                ldy: ROWS as i32,
+                tn: s1n as i32,
+            };
+            let name = ["", "lm1t_r1", "lm1t_r2", "lm1t_r3", "lm1t_r4", "", "", "", "lm1t_r8"][q];
+            run(&c, name, [1, 1, 1], 0, &p);
+            let got: Vec<u16> = y.to_vec().unwrap();
+            for i in 0..q {
+                let want = &t.y[(i % 4) * ROWS..(i % 4 + 1) * ROWS];
+                let m = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for r in 0..ROWS {
+                    let e = (f16_to_f32(got[i * ROWS + r]) - want[r]).abs() / m;
+                    assert!(e < 4e-3, "lm1t rows {q} row {i} r {r}: {} vs {}", f16_to_f32(got[i * ROWS + r]), want[r]);
+                }
             }
         }
     }
-    // stage 2: rows1 words, 512 .. 1024 bits; candidates 3, 0, 15, 7 of the 16 rows
-    for n in [768usize, 896, 1024, 640, 512] {
+    // stage 2: rows1 words, 384 .. 1024 bits; candidates 3, 0, 15, 7 of the 16 rows
+    for n in [768usize, 896, 1024, 640, 512, 384] {
         let t = load(&d, n, 2048);
         let x = DevBuf::from_slice(&t.x[..2048].iter().map(|&v| f32_to_f16(v)).collect::<Vec<u16>>()).unwrap();
         let xr = DevBuf::new(2048 * 4).unwrap();
