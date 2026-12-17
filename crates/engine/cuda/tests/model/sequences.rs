@@ -9,33 +9,16 @@
 //!   kernels; passes of MICRINF_BATCH_GEMM_MIN = 5 rows or more run GEMMs), also when a sequence decodes alone again
 //!   afterwards (its MTP drafts restart);
 //! - a cancel inside a prefill ends the generation, the sequence serves the next one;
-//! - speed: one sequence alone (MTP) and merged passes of 4 and 8 sequences (printed).
+//! - merged passes of 8 sequences (GEMMs) run to the end.
 //!
 //! Loads the model, so it runs only with `MICRINF_TEST_MODEL=<model dir>` (one model at a time):
 //!   MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda --test model sequences:: -- --nocapture
-use crate::common;
+use crate::common::{self, agree, gen, greedy, interleaved, prompt};
 use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, Quota, RunOut, Sampling};
 use micrinf_engine_cuda::engine::EngineOpts;
 
-fn greedy() -> Sampling {
-    Sampling {
-        temperature: 0.0,
-        top_p: 1.0,
-        top_k: 0,
-        presence_penalty: 0.0,
-        script_penalty: 0.0,
-        ban: Default::default(),
-        repeat: Default::default(),
-        seed: None,
-    }
-}
-
 fn sampled(seed: u64) -> Sampling {
     Sampling { temperature: 0.8, top_p: 0.95, top_k: 40, seed: Some(seed), ..greedy() }
-}
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
 }
 
 /// Runs a started generation on `seq` to its end in units of `quota`.
@@ -54,55 +37,9 @@ fn finish(b: &mut CudaBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>) ->
     }
 }
 
-fn gen(b: &mut CudaBackend, from: From, ids: &[u32], n: u32, s: &Sampling) -> (Vec<u32>, f64) {
-    let mut out = Vec::new();
-    let e = b
-        .generate(from, ids, n, s, &mut |ev| {
-            if let GenEvent::Token(t) = ev {
-                out.push(t)
-            }
-        })
-        .unwrap();
-    assert_eq!(e.n_gen, out.len());
-    (out, e.decode_s)
-}
-
-/// Prompts started on sequences 0.., run round robin one unit at a time.
-fn interleaved(b: &mut CudaBackend, jobs: &[(From, Vec<u32>, Sampling)], n: u32, rows: usize) -> Vec<Vec<u32>> {
-    for (q, (from, ids, s)) in jobs.iter().enumerate() {
-        b.select(q).unwrap();
-        b.start(*from, ids, n, s, Vec::new()).unwrap();
-    }
-    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
-    let mut done = vec![false; jobs.len()];
-    let quota = Quota { units: 1, prefill_rows: rows, ..Default::default() };
-    while done.iter().any(|d| !d) {
-        for q in 0..jobs.len() {
-            if done[q] {
-                continue;
-            }
-            let o = &mut outs[q];
-            let r = b
-                .run(q, quota.clone(), &mut |ev| {
-                    if let GenEvent::Token(t) = ev {
-                        o.push(t)
-                    }
-                })
-                .unwrap();
-            match r {
-                RunOut::Yield => {}
-                RunOut::Done(_) => done[q] = true,
-                RunOut::Blocked { need } => panic!("sequence {q} blocked ({need} rows)"),
-            }
-        }
-    }
-    outs
-}
-
 /// Starts the prompts on sequences 0.., prefills each alone to its first token, then decodes them in merged passes
-/// of `group` sequences (the last `alone` tokens of each: alone again, one unit at a time). Returns the tokens and the
-/// merged passes' tokens per second.
-fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone: usize) -> (Vec<Vec<u32>>, f64) {
+/// of `group` sequences (the last `alone` tokens of each: alone again, one unit at a time). Returns the tokens.
+fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone: usize) -> Vec<Vec<u32>> {
     let k = prompts.len();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); k];
     for (q, ids) in prompts.iter().enumerate() {
@@ -123,7 +60,6 @@ fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone
         }
     }
     let mut live: Vec<usize> = (0..k).collect();
-    let (mut toks, t0) = (0usize, std::time::Instant::now());
     while !live.is_empty() {
         let grp: Vec<usize> =
             live.iter().copied().filter(|&q| outs[q].len() + alone < n as usize).take(group).collect();
@@ -135,7 +71,6 @@ fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone
         for (q, ev) in evs {
             if let GenEvent::Token(t) = ev {
                 outs[q].push(t);
-                toks += 1;
             }
         }
         for (q, o) in grp.iter().zip(r) {
@@ -146,16 +81,11 @@ fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone
             }
         }
     }
-    let tok_s = toks as f64 / t0.elapsed().as_secs_f64();
     for q in live {
         let r = finish(b, q, &Quota { units: 1, ..Default::default() }, &mut outs[q]);
         assert!(matches!(r, RunOut::Done(_)));
     }
-    (outs, tok_s)
-}
-
-fn agree(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    outs
 }
 
 #[test]
@@ -243,7 +173,8 @@ fn sequences_on_the_cuda_engine() {
     }
     eprintln!("interleaved: seeded sampled replies equal the sequential ones");
 
-    // smaller prefill chunks (512 rows) interleaved: other chunk boundaries, other prefill numerics (reported)
+    // smaller prefill chunks (512 rows) interleaved: other chunk boundaries, so other prefill numerics: the replies are
+    // only reported (the run proves the chunked units finish without a block)
     for q in 0..prompts.len() {
         b.select(q).unwrap();
         b.reset().unwrap();
@@ -255,13 +186,12 @@ fn sequences_on_the_cuda_engine() {
         "interleaved with 512-row prefill chunks: leading tokens equal to the whole-prompt replies {ag:?} of {n}"
     );
 
-    // ---- merged passes: up to 4 rows run the exact GEMV kernels (D5): 3 rows then alone, 4 rows; 8 rows (GEMM
-    // from MICRINF_BATCH_GEMM_MIN = 5) are reported
-    let (m3, _) = merged(&mut b, &prompts[..3], n, 3, 8);
+    // ---- merged passes: up to 4 rows run the exact GEMV kernels: 3 rows then alone, 4 rows
+    let m3 = merged(&mut b, &prompts[..3], n, 3, 8);
     for q in 0..3 {
         assert_eq!(m3[q], ref1[q], "merged (3 rows, then alone), sequence {q}");
     }
-    let (m4, _) = merged(&mut b, &prompts, n, 4, 0);
+    let m4 = merged(&mut b, &prompts, n, 4, 0);
     for q in 0..4 {
         assert_eq!(m4[q], ref1[q], "merged (4 rows), sequence {q}");
     }
@@ -288,17 +218,9 @@ fn sequences_on_the_cuda_engine() {
     eprintln!("pool: capacity {} rows, per sequence {:?}, free {}", p.capacity, p.seqs, p.free_rows);
     assert_eq!(p.capacity, 8 * 16384);
 
-    // ---- speed: one sequence alone (MTP), merged passes of 4 and 8 sequences
-    b.select(0).unwrap();
-    b.reset().unwrap();
-    let long = 256u32;
-    let (g, dt) = gen(&mut b, From::Live, &prompt(200, 30), long, &greedy());
-    eprintln!("speed: one sequence alone {:.1} tok/s ({} tokens)", (g.len() - 1) as f64 / dt, g.len());
+    // ---- 8 rows: the GEMM passes (MICRINF_BATCH_GEMM_MIN = 5) round differently, so their tokens are not compared;
+    // every sequence must finish with tokens
     let ps: Vec<Vec<u32>> = (0..8).map(|i| prompt(200, 40 + i)).collect();
-    let (_, t4) = merged(&mut b, &ps[..4], 128, 4, 0);
-    eprintln!("speed: merged passes of 4 sequences {t4:.1} tok/s in all");
-    let (_, t8) = merged(&mut b, &ps, 128, 8, 0);
-    eprintln!("speed: merged passes of 8 sequences {t8:.1} tok/s in all");
-    let (_, t2) = merged(&mut b, &ps[..2], 128, 2, 0);
-    eprintln!("speed: merged passes of 2 sequences {t2:.1} tok/s in all");
+    let m8 = merged(&mut b, &ps, 64, 8, 0);
+    assert!(m8.iter().all(|o| !o.is_empty()), "merged passes of 8 sequences: a sequence gave no token");
 }

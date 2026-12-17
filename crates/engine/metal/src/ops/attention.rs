@@ -26,16 +26,23 @@ pub(crate) fn moved(a: Arg<'_>, bytes: usize) -> Arg<'_> {
 }
 
 impl Engine {
-    /// The decode attention of `rows` (kAttnKeys, kAttnJoin); ends with a barrier.
+    /// The decode attention of `rows` (attention_keys_nax, attention_join_gate); ends with a barrier.
     pub(crate) fn attn_rows(&self, enc: &Recorder, rows: &[AttnRow]) -> Result<()> {
         for r in rows {
             let args = [r.q, r.kv[0], r.kv[1], r.toks, r.prm, self.fc(1), r.pt, r.part];
             let t = t_attn_keys(self.capacity, r.sparse, self.kv);
-            self.d(enc, "kAttnKeys", &t, &args, [ATTN_PARTS * 256, 2, 1], [256, 1, 1])?;
+            self.d(enc, "attention_keys_nax", &t, &args, [ATTN_PARTS * 256, 2, 1], [256, 1, 1])?;
         }
         enc.barrier();
         for r in rows {
-            self.d(enc, "kAttnJoin", &t_attn_join(), &[r.part, r.qg, r.og], [16 * 64, 1, 1], [64, 1, 1])?;
+            self.d(
+                enc,
+                "attention_join_gate",
+                &t_attn_join(),
+                &[r.part, r.qg, r.og],
+                [NH * (HD / 4), 1, 1],
+                [HD / 4, 1, 1],
+            )?;
         }
         enc.barrier();
         Ok(())
@@ -43,7 +50,7 @@ impl Engine {
 }
 
 impl Engine {
-    /// Indexer scores of `rows` query rows (kIdxScores) for contexts of up to `cap` tokens: the queries `iq` [rows][512] (buffer rows up to a multiple of
+    /// Indexer scores of `rows` query rows (attention_indexer_scores_nax) for contexts of up to `cap` tokens: the queries `iq` [rows][512] (buffer rows up to a multiple of
     /// [`SCORE_ROWS`]), the parameter rows `prm` `ps` ints apart, the keys `kg` (in a tree pass also `kgt`) -> `sc`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn idx_scores(
@@ -61,7 +68,7 @@ impl Engine {
         for r0 in (0..rows).step_by(SCORE_ROWS) {
             let nr = Arg { buf: &self.act.counts, offset: 4 * SCORE_ROWS.min(rows - r0) };
             let args = [
-                moved(iq, r0 * 1024),
+                moved(iq, r0 * IQ_ROW * 2),
                 kg,
                 kgt.unwrap_or(kg),
                 moved(prm, r0 * 4 * ps),
@@ -71,7 +78,14 @@ impl Engine {
                 moved(sc, r0 * cap),
             ];
             // (the capacity's groups; threadgroups past the rows' groups exit at once: replayable at any length)
-            self.d(enc, "kIdxScores", &t, &args, [(cap / 4).next_multiple_of(32), 1, 1], [32, 1, 1])?;
+            self.d(
+                enc,
+                "attention_indexer_scores_nax",
+                &t,
+                &args,
+                [(cap / RATIO).next_multiple_of(32), 1, 1],
+                [32, 1, 1],
+            )?;
         }
         Ok(())
     }
@@ -105,15 +119,22 @@ impl Engine {
             vc,
             ik,
         ];
-        self.d(enc, "kAttnPrep", &tprep, &args, [18 * 64, 1, 1], [64, 1, 1])?;
+        self.d(enc, "attention_prep", &tprep, &args, [(NH + NKV) * 64, 1, 1], [64, 1, 1])?;
         if sparse {
             let args = [Arg::from(&a.qk), self.wa(w.iqn), Arg::from(&a.prm), self.fc(0), Arg::from(&a.iq)];
-            self.d(enc, "kIdxQ", &[("ID", i(128)), ("RD", i(64))], &args, [4 * 32, 1, 1], [32, 1, 1])?;
+            self.d(
+                enc,
+                "attention_indexer_query",
+                &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+                &args,
+                [4 * 32, 1, 1],
+                [32, 1, 1],
+            )?;
         }
         enc.barrier();
         if v.group_done {
             let args = [ik, self.wa(w.ikn), Arg::from(&a.prm), self.fc(4), pt, kg];
-            self.d(enc, "kIdxGroupKey", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
+            self.d(enc, "attention_indexer_group_key", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
             enc.barrier();
         }
         if sparse {
@@ -121,7 +142,7 @@ impl Engine {
             enc.barrier();
             self.d(
                 enc,
-                "kIdxSel",
+                "attention_indexer_select",
                 &t_idx_sel(false),
                 &[Arg::from(&a.sc), Arg::from(&a.prm), pt, Arg::from(&a.toks)],
                 [1024, 1, 1],
@@ -159,23 +180,31 @@ impl Engine {
         let tprep = t_attn_prep(cap, self.kv);
         for r in 0..s {
             let args = [
-                at(&v.qg, r * 8192 * 2),
-                at(&v.kv, r * 1024 * 2),
-                at(&v.qk, r * 640 * 2),
+                at(&v.qg, r * QG_ROW * 2),
+                at(&v.kv, r * KV_ROW * 2),
+                at(&v.qk, r * QK_ROW * 2),
                 self.wa(w.qn),
                 self.wa(w.kn),
                 self.vprm(r),
                 self.fc(0),
                 pt,
-                at(&v.q, r * 4096 * 2),
+                at(&v.q, r * Q_ROW * 2),
                 kc,
                 vc,
                 ik,
             ];
-            self.d(enc, "kAttnPrep", &tprep, &args, [18 * 64, 1, 1], [64, 1, 1])?;
+            self.d(enc, "attention_prep", &tprep, &args, [(NH + NKV) * 64, 1, 1], [64, 1, 1])?;
             if r >= k.sparse_from {
-                let args = [at(&v.qk, r * 640 * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * 512 * 2)];
-                self.d(enc, "kIdxQ", &[("ID", i(128)), ("RD", i(64))], &args, [4 * 32, 1, 1], [32, 1, 1])?;
+                let args =
+                    [at(&v.qk, r * QK_ROW * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * IQ_ROW * 2)];
+                self.d(
+                    enc,
+                    "attention_indexer_query",
+                    &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+                    &args,
+                    [4 * 32, 1, 1],
+                    [32, 1, 1],
+                )?;
             }
         }
         enc.barrier();
@@ -183,24 +212,24 @@ impl Engine {
         for r in 0..s {
             if (k.pmod + r + 1).is_multiple_of(4) {
                 let args = [ik, self.wa(w.ikn), self.vprm(r), self.fc(4), pt, kg];
-                self.d(enc, "kIdxGroupKey", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
+                self.d(enc, "attention_indexer_group_key", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
                 any = true;
             }
         }
         if any {
             enc.barrier();
         }
-        let scs = (cap / 4) * 4;
-        let tks = (KG * 4 + 4) * 4;
+        let scs = (cap / RATIO) * 4;
+        let tks = RATIO * (KG + 1) * 4;
         if k.sparse_from < s {
             let r = k.sparse_from;
-            let (iq, sc) = (at(&v.iq, r * 512 * 2), at(&v.sc, r * scs));
+            let (iq, sc) = (at(&v.iq, r * IQ_ROW * 2), at(&v.sc, r * scs));
             self.idx_scores(enc, cap, s - r, iq, [kg, pt], None, (self.vprm(r), PRM_STRIDE / 4), sc)?;
             enc.barrier();
             for r in k.sparse_from..s {
                 self.d(
                     enc,
-                    "kIdxSel",
+                    "attention_indexer_select",
                     &t_idx_sel(false),
                     &[at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)],
                     [1024, 1, 1],
@@ -211,15 +240,15 @@ impl Engine {
         }
         let rows: Vec<AttnRow> = (0..s)
             .map(|r| AttnRow {
-                q: at(&v.q, r * 4096 * 2),
+                q: at(&v.q, r * Q_ROW * 2),
                 kv: [kc, vc],
                 pt,
                 sparse: r >= k.sparse_from,
                 toks: at(&v.toks, r * tks),
                 prm: self.vprm(r),
-                qg: at(&v.qg, r * 8192 * 2),
+                qg: at(&v.qg, r * QG_ROW * 2),
                 part: at(&v.part, r * ATTN_PART_BYTES),
-                og: at(&v.og, r * 4096 * 2),
+                og: at(&v.og, r * Q_ROW * 2),
             })
             .collect();
         self.attn_rows(enc, &rows)?;
@@ -243,23 +272,31 @@ impl Engine {
         for &(r, sparse, slot) in &rows {
             let [kc, vc, ik, _, pt] = self.kv_at(li, slot);
             let args = [
-                at(&v.qg, r * 8192 * 2),
-                at(&v.kv, r * 1024 * 2),
-                at(&v.qk, r * 640 * 2),
+                at(&v.qg, r * QG_ROW * 2),
+                at(&v.kv, r * KV_ROW * 2),
+                at(&v.qk, r * QK_ROW * 2),
                 self.wa(w.qn),
                 self.wa(w.kn),
                 self.vprm(r),
                 self.fc(0),
                 pt,
-                at(&v.q, r * 4096 * 2),
+                at(&v.q, r * Q_ROW * 2),
                 kc,
                 vc,
                 ik,
             ];
-            self.d(enc, "kAttnPrep", &tprep, &args, [18 * 64, 1, 1], [64, 1, 1])?;
+            self.d(enc, "attention_prep", &tprep, &args, [(NH + NKV) * 64, 1, 1], [64, 1, 1])?;
             if sparse {
-                let args = [at(&v.qk, r * 640 * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * 512 * 2)];
-                self.d(enc, "kIdxQ", &[("ID", i(128)), ("RD", i(64))], &args, [4 * 32, 1, 1], [32, 1, 1])?;
+                let args =
+                    [at(&v.qk, r * QK_ROW * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * IQ_ROW * 2)];
+                self.d(
+                    enc,
+                    "attention_indexer_query",
+                    &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+                    &args,
+                    [4 * 32, 1, 1],
+                    [32, 1, 1],
+                )?;
             }
         }
         enc.barrier();
@@ -268,15 +305,15 @@ impl Engine {
         for &(r, _, slot) in &rows {
             let [_, _, ik, kg, pt] = self.kv_at(li, slot);
             let args = [ik, self.wa(w.ikn), self.vprm(r), self.fc(4), pt, kg];
-            self.d(enc, "kIdxGroupKey", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
+            self.d(enc, "attention_indexer_group_key", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
         }
         enc.barrier();
-        let scs = (cap / 4) * 4;
-        let tks = (KG * 4 + 4) * 4;
+        let scs = (cap / RATIO) * 4;
+        let tks = RATIO * (KG + 1) * 4;
         if rows.iter().any(|x| x.1) {
             for &(r, _, slot) in rows.iter().filter(|x| x.1) {
                 let [_, _, _, kg, pt] = self.kv_at(li, slot);
-                let (iq, sc) = (at(&v.iq, r * 512 * 2), at(&v.sc, r * scs));
+                let (iq, sc) = (at(&v.iq, r * IQ_ROW * 2), at(&v.sc, r * scs));
                 self.idx_scores(enc, cap, 1, iq, [kg, pt], None, (self.vprm(r), PRM_STRIDE / 4), sc)?;
             }
             enc.barrier();
@@ -284,7 +321,7 @@ impl Engine {
                 let [_, _, _, _, pt] = self.kv_at(li, slot);
                 self.d(
                     enc,
-                    "kIdxSel",
+                    "attention_indexer_select",
                     &t_idx_sel(false),
                     &[at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)],
                     [1024, 1, 1],
@@ -298,15 +335,15 @@ impl Engine {
             .map(|&(r, sparse, slot)| {
                 let [kc, vc, _, _, pt] = self.kv_at(li, slot);
                 AttnRow {
-                    q: at(&v.q, r * 4096 * 2),
+                    q: at(&v.q, r * Q_ROW * 2),
                     kv: [kc, vc],
                     pt,
                     sparse,
                     toks: at(&v.toks, r * tks),
                     prm: self.vprm(r),
-                    qg: at(&v.qg, r * 8192 * 2),
+                    qg: at(&v.qg, r * QG_ROW * 2),
                     part: at(&v.part, r * ATTN_PART_BYTES),
-                    og: at(&v.og, r * 4096 * 2),
+                    og: at(&v.og, r * Q_ROW * 2),
                 }
             })
             .collect();
@@ -316,7 +353,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Attention layer `li` of the tree rows: every row's keys through its token list (kIdxSel, SPARSE kAttnKeys)
+    /// Attention layer `li` of the tree rows: every row's keys through its token list (attention_indexer_select, SPARSE
+    /// attention_keys_nax)
     pub(crate) fn tattn(&self, enc: &Recorder, li: usize, w: &AttnW, gs: &[TreeG], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
@@ -332,57 +370,71 @@ impl Engine {
         for (r, g) in rows() {
             let [kc, vc, ik, _, pt] = self.kv_at(li, g.seq.slot);
             let args = [
-                at(&v.qg, r * 8192 * 2),
-                at(&v.kv, r * 1024 * 2),
-                at(&v.qk, r * 640 * 2),
+                at(&v.qg, r * QG_ROW * 2),
+                at(&v.kv, r * KV_ROW * 2),
+                at(&v.qk, r * QK_ROW * 2),
                 self.wa(w.qn),
                 self.wa(w.kn),
                 self.vprm(r),
                 self.fc(0),
                 pt,
-                at(&v.q, r * 4096 * 2),
+                at(&v.q, r * Q_ROW * 2),
                 kc,
                 vc,
                 ik,
             ];
-            self.vd(enc, "kTAttnPrep", &tprep, &args, [18 * 64, 1, 1], [64, 1, 1])?;
-            let args = [at(&v.qk, r * 640 * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * 512 * 2)];
-            self.d(enc, "kIdxQ", &[("ID", i(128)), ("RD", i(64))], &args, [4 * 32, 1, 1], [32, 1, 1])?;
+            self.vd(enc, "attention_prep_tree", &tprep, &args, [(NH + NKV) * 64, 1, 1], [64, 1, 1])?;
+            let args = [at(&v.qk, r * QK_ROW * 2), self.wa(w.iqn), self.vprm(r), self.fc(0), at(&v.iq, r * IQ_ROW * 2)];
+            self.d(
+                enc,
+                "attention_indexer_query",
+                &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+                &args,
+                [4 * 32, 1, 1],
+                [32, 1, 1],
+            )?;
         }
         enc.barrier();
         for (r, g) in rows() {
             let [_, _, ik, _, _] = self.kv_at(li, g.seq.slot);
-            let args = [ik, self.wa(w.ikn), self.vprm(r), self.fc(4), at(kgt, g.r0 * 256)];
-            self.vd(enc, "kTIdxGroupKey", &[("ID", i(128)), ("RD", i(64))], &args, [32, 1, 1], [32, 1, 1])?;
+            let args = [ik, self.wa(w.ikn), self.vprm(r), self.fc(4), at(kgt, g.r0 * ID * 2)];
+            self.vd(
+                enc,
+                "attention_indexer_group_key_tree",
+                &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+                &args,
+                [32, 1, 1],
+                [32, 1, 1],
+            )?;
         }
         enc.barrier();
-        let scs = (cap / 4) * 4;
-        let tks = (KG * 4 + 4) * 4;
+        let scs = (cap / RATIO) * 4;
+        let tks = RATIO * (KG + 1) * 4;
         for g in gs {
             let [_, _, _, kg, pt] = self.kv_at(li, g.seq.slot);
-            let (iq, sc) = (at(&v.iq, g.r0 * 512 * 2), at(&v.sc, g.r0 * scs));
-            self.idx_scores(enc, cap, g.n, iq, [kg, pt], Some(at(kgt, g.r0 * 256)), (self.vprm(g.r0), PI), sc)?;
+            let (iq, sc) = (at(&v.iq, g.r0 * IQ_ROW * 2), at(&v.sc, g.r0 * scs));
+            self.idx_scores(enc, cap, g.n, iq, [kg, pt], Some(at(kgt, g.r0 * ID * 2)), (self.vprm(g.r0), PI), sc)?;
         }
         enc.barrier();
         for (r, g) in rows() {
             let [_, _, _, _, pt] = self.kv_at(li, g.seq.slot);
             let args = [at(&v.sc, r * scs), self.vprm(r), pt, at(&v.toks, r * tks)];
-            self.d(enc, "kIdxSel", &t_idx_sel(true), &args, [1024, 1, 1], [1024, 1, 1])?;
+            self.d(enc, "attention_indexer_select", &t_idx_sel(true), &args, [1024, 1, 1], [1024, 1, 1])?;
         }
         enc.barrier();
         let rows: Vec<AttnRow> = rows()
             .map(|(r, g)| {
                 let [kc, vc, _, _, pt] = self.kv_at(li, g.seq.slot);
                 AttnRow {
-                    q: at(&v.q, r * 4096 * 2),
+                    q: at(&v.q, r * Q_ROW * 2),
                     kv: [kc, vc],
                     pt,
                     sparse: true,
                     toks: at(&v.toks, r * tks),
                     prm: self.vprm(r),
-                    qg: at(&v.qg, r * 8192 * 2),
+                    qg: at(&v.qg, r * QG_ROW * 2),
                     part: at(&v.part, r * ATTN_PART_BYTES),
-                    og: at(&v.og, r * 4096 * 2),
+                    og: at(&v.og, r * Q_ROW * 2),
                 }
             })
             .collect();
@@ -414,50 +466,60 @@ pub(crate) mod prefill {
             c: &ChunkBuffers,
         ) -> Result<()> {
             let (nh, nkv, hd, cap, kq) = (NH as i64, NKV as i64, HD as i64, self.cap as i64, self.kv.kq() as i64);
-            let (ng, lp) = (t / 4, a(&c.lp));
-            let blocks = s.div_ceil(4);
+            let (ng, lp) = (t / RATIO, a(&c.lp));
+            let blocks = s.div_ceil(RATIO);
             let (counts, rows) = (blocks * UNION * 4, (blocks * (UNION + 1) * 4).next_multiple_of(256));
             // (whole blocks of 4 rows are read)
-            let query = blocks * 4 * NH * HD * 2;
+            let query = blocks * RATIO * NH * HD * 2;
             let room = |b: &&Buffer| self.is_large(s) && rows + query <= b.len() && ng * ID * 2 <= query;
             if let Some(buf) = self.c8.as_ref().filter(room) {
                 // the projections' scratch is free until the output projection: the blocks' groups, their number, and the
                 // group keys in order, then in their place the query rows by KV head
                 let (un, cnt, qr) = (a(buf), Arg { buf, offset: counts }, Arg { buf, offset: rows });
                 let (prm, lim) = (prm(c, slot::ATT), a(&c.rsel));
-                enc.dispatch(self.pipe(&PF_KEY_COPY, &[LPG()]), &[kg, pt, qr], [ID / 4, ng, 1], [ID / 4, 1, 1])?;
+                enc.dispatch(
+                    self.pipe(&ATTENTION_KEY_COPY_PREFILL, &[LPG()]),
+                    &[kg, pt, qr],
+                    [ID / 4, ng, 1],
+                    [ID / 4, 1, 1],
+                )?;
                 enc.barrier();
                 let grid = [ng.div_ceil(128) * 128, s.div_ceil(16), 1];
-                enc.dispatch(self.pipe(&PF_SCORES, &[]), &[a(&c.iq), qr, lp, a(&c.lsc)], grid, [128, 1, 1])?;
+                enc.dispatch(
+                    self.pipe(&ATTENTION_INDEXER_SCORES_PREFILL_NAX, &[]),
+                    &[a(&c.iq), qr, lp, a(&c.lsc)],
+                    grid,
+                    [128, 1, 1],
+                )?;
                 enc.barrier();
-                let p = self.pipe(&PF_LIMITS, &[KG as i64]);
+                let p = self.pipe(&ATTENTION_SELECT_LIMITS_PREFILL, &[KG as i64]);
                 enc.dispatch(p, &[a(&c.lsc), lp, lim], [s * 1024, 1, 1], [1024, 1, 1])?;
                 enc.dispatch(
-                    self.pipe(&PF_QUERY_ROWS, &[nh, nkv, hd]),
+                    self.pipe(&ATTENTION_QUERY_ROWS_PREFILL, &[nh, nkv, hd]),
                     &[a(&c.qa), prm, qr],
                     [HD / 4, NH, s],
                     [HD / 4, NH, 1],
                 )?;
                 enc.barrier();
-                let p = self.pipe(&PF_BLOCK_GROUPS, &[UNION as i64]);
+                let p = self.pipe(&ATTENTION_BLOCK_GROUPS_PREFILL, &[UNION as i64]);
                 enc.dispatch(p, &[a(&c.lsc), lim, lp, un, cnt], [blocks * 1024, 1, 1], [1024, 1, 1])?;
                 enc.barrier();
-                let p = self.pipe(&PF_ATTN_GROUPS, &[nh, nkv, hd, cap, UNION as i64, kq, LPG()]);
+                let p = self.pipe(&ATTENTION_BLOCKED_SPARSE_PREFILL_NAX, &[nh, nkv, hd, cap, UNION as i64, kq, LPG()]);
                 let args = [qr, kc, vc, a(&c.qg), un, cnt, prm, Arg { buf: &c.fprm, offset: 6 * 4 }, pt, a(&c.og)];
                 return enc.dispatch(p, &args, [blocks * 256, NKV, 1], [256, 1, 1]);
             }
             enc.dispatch(
-                self.pipe(&PF_LC_SCORE_NAX, &[LPG()]),
+                self.pipe(&ATTENTION_INDEXER_SCORES_PER_QUERY_PREFILL_NAX, &[LPG()]),
                 &[a(&c.iq), kg, lp, pt, a(&c.lsc)],
                 [ng.div_ceil(128) * 256, s.div_ceil(16), 1],
                 [256, 1, 1],
             )?;
             enc.barrier();
-            let psl = self.pipe(&PF_LC_SELECT_LIST, &[KG as i64, 16, MAXG as i64, 1]);
+            let psl = self.pipe(&ATTENTION_SELECT_PER_QUERY_PREFILL, &[KG as i64, 16, MAXG as i64, 1]);
             enc.dispatch(psl, &[a(&c.lsc), lp, a(&c.words), a(&c.rsel)], [s * 1024, 1, 1], [1024, 1, 1])?;
             enc.barrier();
             let nsg = crate::specs::prefill::longctx::GATHER_NSG;
-            let p = self.pipe(&PF_LC_GATHER_ATTN, &Self::gather_targs(kq));
+            let p = self.pipe(&ATTENTION_PER_QUERY_GATHER_PREFILL, &Self::gather_targs(kq));
             let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.rsel), lp, pt, a(&c.og)];
             enc.dispatch(p, &args, [s * nsg * 32, NKV, 1], [nsg * 32, 1, 1])
         }
@@ -478,16 +540,16 @@ pub(crate) mod prefill {
                 self.c8.as_ref().filter(|b| self.is_large(s) && t <= DENSE && b.len() >= 4 * NKV * DENSE * HD)
             {
                 // (the projections' scratch is free until the output projection)
-                let p = self.pipe(&PF_KV_COPY, &[nkv, hd, cap, DENSE as i64, kq, LPG()]);
+                let p = self.pipe(&ATTENTION_KV_COPY_PREFILL, &[nkv, hd, cap, DENSE as i64, kq, LPG()]);
                 let grid = [HD / 8, t.next_multiple_of(128), 2 * NKV];
                 enc.dispatch(p, &[kc, vc, prm(c, slot::ATT), pt, a(kv)], grid, [HD / 8, 1, 1])?;
                 enc.barrier();
-                let p = self.pipe(&PF_ATTN_TILE, &[nh, nkv, hd, DENSE as i64]);
+                let p = self.pipe(&ATTENTION_TILE_PREFILL_NAX, &[nh, nkv, hd, DENSE as i64]);
                 let args = [a(&c.qa), a(kv), a(&c.qg), prm(c, slot::ATT), scale, a(&c.og)];
                 return enc.dispatch(p, &args, [s.div_ceil(64) * 256, NH, 1], [256, 1, 1]);
             }
             let [bq, bk, wm, wn] = ATT_TILE;
-            let p = self.pipe(&PF_ATTN, &[nh, nkv, hd, cap, bq, bk, wm, wn, 1, 0, kq, LPG()]);
+            let p = self.pipe(&ATTENTION_SPLIT_DIM_PREFILL_NAX, &[nh, nkv, hd, cap, bq, bk, wm, wn, 1, 0, kq, LPG()]);
             let args = [a(&c.qa), kc, vc, a(&c.qg), a(&c.mask), prm(c, slot::ATT), scale, pt, a(&c.og)];
             let tg = (wm * wn) as usize * 32;
             enc.dispatch(p, &args, [s.div_ceil(bq as usize) * tg, NH, 1], [tg, 1, 1])
@@ -507,7 +569,7 @@ pub(crate) mod prefill {
         ) -> Result<()> {
             let fp = |i: usize| Arg { buf: &c.fprm, offset: i * 4 };
             let t = off + s;
-            let qsa = t / 4 > KG;
+            let qsa = t / RATIO > KG;
             let (nh, nkv, hd, rd, id, ih) = (NH as i64, NKV as i64, HD as i64, RD as i64, ID as i64, IH as i64);
             let cap = self.cap as i64;
             let kq = self.kv.kq() as i64;
@@ -516,7 +578,7 @@ pub(crate) mod prefill {
             self.linear_f16(enc, c, s, a(&c.m), l.iqk, a(&c.qk))?;
             enc.barrier();
             enc.dispatch(
-                self.pipe(&PF_ATTN_PREP, &[nh, nkv, hd, rd, cap, id, ih, kq, LPG()]),
+                self.pipe(&ATTENTION_PREP_PREFILL, &[nh, nkv, hd, rd, cap, id, ih, kq, LPG()]),
                 &[
                     a(&c.qg),
                     a(&c.kv),
@@ -536,7 +598,7 @@ pub(crate) mod prefill {
             )?;
             if qsa {
                 enc.dispatch(
-                    self.pipe(&PF_IDX_Q, &[id, rd, ih]),
+                    self.pipe(&ATTENTION_INDEXER_QUERY_PREFILL, &[id, rd, ih]),
                     &[a(&c.qk), l.iqn, prm(c, slot::S_OFF), fp(3), a(&c.iq)],
                     [32, IH, s],
                     [32, 1, 1],
@@ -545,7 +607,7 @@ pub(crate) mod prefill {
             enc.barrier(); // raw indexer keys appended
             let (g0, g1) = new_groups;
             if g1 > g0 {
-                let pg = self.pipe(&PF_IDX_GROUP_KEYS, &[rd, LPG()]);
+                let pg = self.pipe(&ATTENTION_INDEXER_GROUP_KEYS_PREFILL, &[rd, LPG()]);
                 enc.dispatch(
                     pg,
                     &[l.ik, l.ikn, prm(c, slot::GK), fp(4), l.pt, l.kg],

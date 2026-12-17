@@ -132,22 +132,43 @@ impl Drop for FakeServer {
     }
 }
 
+/// The release build of the server (`cargo build --release -p micrinf-server`), or None to skip the test. A build older
+/// than the sources it is made of would test the old server, so that fails; and a missing one fails too where CI is set.
 fn server_binary() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MICRINF_TEST_SERVER") {
         return Some(PathBuf::from(p));
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("target"));
-    ["debug", "release"]
-        .iter()
-        .map(|p| target.join(p).join("micrinf-server"))
-        .filter(|p| p.is_file())
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    let bin = target.join("release/micrinf-server");
+    let Ok(built) = std::fs::metadata(&bin).and_then(|m| m.modified()) else {
+        assert!(std::env::var_os("CI").is_none(), "no micrinf-server binary: cargo build --release -p micrinf-server");
+        return None;
+    };
+    fn newest(dir: &Path) -> std::time::SystemTime {
+        let mut t = std::time::SystemTime::UNIX_EPOCH;
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                t = t.max(newest(&p));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                t = t.max(e.metadata().and_then(|m| m.modified()).unwrap_or(t));
+            }
+        }
+        t
+    }
+    for src in ["micrinf-server/src", "engine/common/src"] {
+        let newer = newest(&root.join("crates").join(src)) > built;
+        assert!(!newer, "{src} is newer than the micrinf-server binary: cargo build --release -p micrinf-server");
+    }
+    Some(bin)
 }
 
 fn start_fake(tmp: &Path, extra: &[&str], env: &[(&str, &str)]) -> Option<FakeServer> {
     let Some(bin) = server_binary() else {
-        eprintln!("skipped: no micrinf-server binary (cargo build -p micrinf-server, or set MICRINF_TEST_SERVER)");
+        eprintln!(
+            "skipped: no micrinf-server binary (cargo build --release -p micrinf-server, or set MICRINF_TEST_SERVER)"
+        );
         return None;
     };
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../micrinf-server/tests/fixtures/model");
@@ -340,39 +361,31 @@ fn run(f: impl FnOnce(&Mutex<Active>, &dyn Fn(Value))) -> Vec<Value> {
     events.into_inner().unwrap()
 }
 
-/// The live context change against the fake server: a server with `POST /engine/v1/context` changes the size
-/// (the status then reports it); an older one answers 404 and the app falls back to restarting it.
+/// The live context change against the fake server: `POST /engine/v1/context` changes the size (the status then
+/// reports it), and the server's plan is merged into the Settings choices.
 #[test]
 fn live_context_change_or_fallback() {
     use crate::server::daemon::{context_plan, probe, set_context, ContextChange};
     let d = tmp("ctx");
     let Some(fake) = start_fake(&d, &["--max-context", "4096"], &[]) else { return };
     let server = Server { url: fake.url.clone(), api_key: None };
-    match set_context(&server, 8192) {
-        ContextChange::Changed { max_context, previous, .. } => {
-            assert_eq!((max_context, previous), (8192, Some(4096)));
-            assert_eq!(probe(&server).unwrap()["max_context"], 8192);
-            // the server's plan, with a custom size, merged into the Settings choices
-            let sp = context_plan(&server, Some(307_200)).expect("no plan");
-            let f = crate::settings::Files::read(None);
-            let mac = crate::settings::Mac::this();
-            let mut plan = crate::settings::context_plan("int8", 1, &f, mac, Some("300K"));
-            crate::settings::merge_server_plan(&mut plan, &sp);
-            assert_eq!(plan["source"], "server");
-            assert_eq!(plan["options"].as_array().unwrap().len(), 5);
-            assert_eq!(plan["custom"]["context"], 307_200);
-            assert_eq!(plan["options"][0]["extra_bytes"], 0);
-        }
-        ContextChange::Unsupported => {
-            assert_eq!(probe(&server).unwrap()["max_context"], 4096);
-            assert!(context_plan(&server, None).is_none());
-        }
-        other => panic!("{other:?}"),
-    }
+    let ContextChange::Changed { max_context, previous, .. } = set_context(&server, 8192) else {
+        panic!("the server of this build changes the context live")
+    };
+    assert_eq!((max_context, previous), (8192, Some(4096)));
+    assert_eq!(probe(&server).unwrap()["max_context"], 8192);
+    // the server's plan, with a custom size, merged into the Settings choices
+    let sp = context_plan(&server, Some(307_200)).expect("no plan");
+    let f = crate::settings::Files::read(None);
+    let mac = crate::settings::Mac::this();
+    let mut plan = crate::settings::context_plan("int8", 1, &f, mac, Some("300K"));
+    crate::settings::merge_server_plan(&mut plan, &sp);
+    assert_eq!(plan["source"], "server");
+    assert_eq!(plan["options"].as_array().unwrap().len(), 5);
+    assert_eq!(plan["custom"]["context"], 307_200);
+    assert_eq!(plan["options"][0]["extra_bytes"], 0);
     // out of range: the server's 400
-    if !matches!(set_context(&server, 0), ContextChange::Unsupported) {
-        assert!(matches!(set_context(&server, 0), ContextChange::Invalid(_)));
-    }
+    assert!(matches!(set_context(&server, 0), ContextChange::Invalid(_)));
 }
 
 /// A small context (4096) filled by one long reply: finish_reason=length at the full context, a refused
@@ -408,7 +421,6 @@ fn full_context_and_compact_against_the_fake_server() {
     // the page shows the 80 % notice; with auto-compact on (the default) the app summarizes before the next
     // message instead of sending it
     assert!(context_notice(used as usize, 4096));
-    assert!(Settings::default().auto_compact);
     let mut next = history.clone();
     next.push(json!({"role": "user", "content": "and then?"}));
     assert!(compact_due(&next, used as usize, 4096));

@@ -27,7 +27,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kBlockTopkR
+// ===== head_block_topk
   // Block top-k by radix select (instead of a full bitonic sort): for row m = threadgroup y and vocabulary
   // block b, the TOPK largest (value, index) keys of approx[m V + b BLOCK ...] (the same unique keys as the sort: fp16
   // order bits << 16 | (0xFFFF - i), entries past V are 0) found by 4 passes of an 8-bit histogram from the top byte;
@@ -90,11 +90,11 @@
       if (pos < TOPK) cand[(size_t(m) * NB + b) * TOPK + pos] = int(min(b * BLOCK + li, uint(V - 1)));
     }
   }
-// ===== kC8Rows
+// ===== head_rescore
   // lm_head stage 2: the exact logits of the M candidate rows idx[] from the rows1 tensor (row r: segs K / 128 of NW
-  // words), x' = xr [K] (kC8Rot), scattered into logits[row]. One simdgroup per candidate: lane = segment group as
-  // c8_row_dot (L = min(K / 128, 32) lanes per row, 32 / L rows per simdgroup). Grid (ceil(M / (8 32 / L)) * 256, 1,
-  // 1), threadgroup (256, 1, 1).
+  // words), x' = xr [K] (dense_trellis_rotate), scattered into logits[row]. One simdgroup per candidate: lane = segment
+  // group as c8_row_dot (L = min(K / 128, 32) lanes per row, 32 / L rows per simdgroup). Grid (ceil(M / (8 32 / L)) *
+  // 256, 1, 1), threadgroup (256, 1, 1).
   constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L, RPS = 32 / L;
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   const uint m = (threadgroup_position_in_grid.x * 8 + sg) * RPS + lane / L;
@@ -112,9 +112,9 @@
   _Pragma("clang loop unroll(full)")
   for (uint o = L / 2; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, ushort(o));
   if (live && gl == 0) logits[row] = half(acc * sc[row]);
-// ===== kC8RowsM
+// ===== head_rescore_rows
   // lm_head stage 2 of R rows: exact[m] = the logit of candidate row idx[m] of row m / MPR (x' at xr + (m / MPR) XS),
-  // kC8Rows' arithmetic. Grid (ceil(M / (8 32 / L)) * 256, 1, 1), threadgroup (256, 1, 1).
+  // head_rescore' arithmetic. Grid (ceil(M / (8 32 / L)) * 256, 1, 1), threadgroup (256, 1, 1).
   constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L, RPS = 32 / L;
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   const uint m = (threadgroup_position_in_grid.x * 8 + sg) * RPS + lane / L;
@@ -133,14 +133,14 @@
   _Pragma("clang loop unroll(full)")
   for (uint o = L / 2; o > 0; o >>= 1) acc += simd_shuffle_xor(acc, ushort(o));
   if (live && gl == 0) exact[m] = half(acc * sc[row]);
-// ===== kPenTopk
-  // Presence penalty, stage 1: kBlockTopkR over penalized keys. Word layout (engine/penalty.rs, PH = 16 header
+// ===== head_penalty_topk
+  // Presence penalty, stage 1: head_block_topk over penalized keys. Word layout (engine/penalty.rs, PH = 16 header
   // words, FL = 16 flagged rows, W = ceil(V / 32)): P = as_type<float>(pen[0]); entry i of row m is penalized when
   // bit i of the bitmap pen[PH ...] is set (vocabulary-A indices generated so far in this response) or i == pen[1 + e]
   // for a bit e of row m's path mask AM (the verify inputs of the rows on row m's path: rows 1..m of a chain, the
   // ancestors of a tree row; decode: none). A penalized entry is ranked by fp16(float(approx) - P), the value
-  // kPenArgmax writes for it, so the candidates are the per-block top TOPK of the penalized approximate logits.
-  // P == 0: exactly kBlockTopkR. approx is not written.
+  // head_penalty_argmax writes for it, so the candidates are the per-block top TOPK of the penalized approximate
+  // logits. P == 0: exactly head_block_topk. approx is not written.
   // Allowed-token mask (constrained decoding): when pen[PH + W] != 0, entry i is allowed iff bit i of
   // pen[PH + 1 + W ...] is set; a disallowed entry gets the key 0xFFFF - i (below every allowed key, still unique), so
   // a block's candidates are its top TOPK allowed entries (then disallowed fillers). Mask off: unchanged.
@@ -241,16 +241,16 @@
       if (pos < TOPK) cand[(size_t(m) * NB + b) * TOPK + pos] = int(min(b * BLOCK + li, uint(V - 1)));
     }
   }
-// ===== kPenArgmax
-  // Presence penalty, final values + greedy pick (kMtpArgmax with the penalty): for row m = threadgroup y, every
-  // penalized entry i (as in kPenTopk) of logits[m VP ...] is replaced in place by fp16(float(logit) - P) (the exact
-  // INT8 value for the stage-2 candidates, the 4-bit approximation elsewhere: the same shift as stage 1), then the first
-  // index of the maximum is taken (MLX argmax): out[2 m] = index (vocabulary A), out[2 m + 1] = vmap[index].
-  // P == 0: exactly kArgmax / kMtpArgmax (nothing written). With the allowed-token mask on (kPenTopk), every
-  // disallowed entry is set to -inf in place (so the host's sampling never picks it either). The script-switch
-  // penalty B (kPenTopk) adds to the shift of the Latin entries of the rows whose flag is set: fp16(float(logit) - s).
-  // Every banned entry (kPenTopk) is set to -inf in place, as a disallowed one. The DRY entries of row m (kPenTopk)
-  // add their amounts to the shift.
+// ===== head_penalty_argmax
+  // Presence penalty, final values + greedy pick (draft_mtp_argmax with the penalty): for row m = threadgroup y, every
+  // penalized entry i (as in head_penalty_topk) of logits[m VP ...] is replaced in place by fp16(float(logit) - P) (the
+  // exact INT8 value for the stage-2 candidates, the 4-bit approximation elsewhere: the same shift as stage 1), then
+  // the first index of the maximum is taken (MLX argmax): out[2 m] = index (vocabulary A), out[2 m + 1] = vmap[index].
+  // P == 0: exactly kArgmax / draft_mtp_argmax (nothing written). With the allowed-token mask on (head_penalty_topk),
+  // every disallowed entry is set to -inf in place (so the host's sampling never picks it either). The script-switch
+  // penalty B (head_penalty_topk) adds to the shift of the Latin entries of the rows whose flag is set:
+  // fp16(float(logit) - s). Every banned entry (head_penalty_topk) is set to -inf in place, as a disallowed one. The
+  // DRY entries of row m (head_penalty_topk) add their amounts to the shift.
   // Grid (1024, R, 1), threadgroup (1024, 1, 1).
   threadgroup half bv[32];
   threadgroup int bix[32];

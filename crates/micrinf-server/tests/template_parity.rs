@@ -4,8 +4,8 @@ mod common;
 
 use std::path::PathBuf;
 
-use micrinf_server::template::ChatTemplate;
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::text::template::ChatTemplate;
+use micrinf_server::text::tokenizer::Tok;
 
 fn first_diff(a: &str, b: &str) -> String {
     let i = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));

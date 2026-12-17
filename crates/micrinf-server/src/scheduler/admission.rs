@@ -354,7 +354,9 @@ impl Sched {
             .filter_map(|j| self.shared_from(j, ids).map(|(name, cp)| (j, name, cp)))
             .max_by_key(|c| c.2.len());
         let Some((j, name, cp)) = best.filter(|c| c.2.len() >= local + MIN_GAIN) else { return };
-        let r = self.select(slot).and_then(|_| self.backend.load_checkpoint(&name, crate::backend::KvSource::Seq(j)));
+        let r = self
+            .select(slot)
+            .and_then(|_| self.backend.load_checkpoint(&name, crate::scheduler::backend::KvSource::Seq(j)));
         match r {
             Ok(()) => {
                 tracing::info!(

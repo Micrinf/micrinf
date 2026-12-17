@@ -37,7 +37,7 @@ fn mtp_is_always_on() {
     // the estimate includes the MTP head
     let f = Files::read(None);
     assert_eq!(f.gpu(131072, "int8") - f.gpu(0, "int8"), (12_608 + 2048 + 1 + 8) * 131072);
-    assert!(f.gpu(0, "int8") > f.experts + f.dense + f.lm4 + f.mtp - 1);
+    assert!(f.gpu(0, "int8") > f.experts + f.dense + f.mtp - 1);
     // a server that runs without MTP (started with --mtp 0 elsewhere) is not a restart difference
     assert!(!RESTART_FIELDS.contains(&"mtp"));
 }
@@ -55,7 +55,6 @@ fn port_setting() {
     let explicit = |text: &str| explicit_port_in(&serde_json::from_str(text).unwrap());
     assert_eq!(explicit(r#"{"effort": "off"}"#), None);
     assert_eq!(explicit(r#"{"port": 8080}"#), Some(8080));
-    assert_eq!(explicit(r#"{"port": 9000}"#), Some(9000));
 }
 
 /// The chat starts with the effort chosen last (the default only before any choice); max is an effort; the thinking
@@ -262,14 +261,7 @@ fn ssd_tier_options() {
 
 /// the 0.2.x 3.8-bit model's files (the context limits of these tests were measured with them)
 fn v02() -> Files {
-    Files {
-        experts: 16_545_430_016,
-        dense: 3_277_197_792,
-        lm4: 161_141_248,
-        mtp: 887_341_795,
-        draft: 0,
-        ngram: 412_500_128,
-    }
+    Files { experts: 16_545_430_016, dense: 3_438_339_040, mtp: 887_341_795, draft: 0, ngram: 412_500_128 }
 }
 
 #[test]
@@ -443,14 +435,8 @@ fn estimate_matches_server_calibration() {
     // micrinf-server memory.rs: the larger build (experts 18.3 GB, n-gram tiers 2.5 GB) at 131072 tokens, f16
     // KV, MTP on -> about 29.2 GB measured with capacity-sized raw indexer keys; the per-sequence rings take
     // 0.25 GB off (335 MB of keys, 84 MB of rings)
-    let larger = Files {
-        experts: 18_274_793_984,
-        dense: 3_277_197_792,
-        lm4: 161_141_248,
-        mtp: 887_341_795,
-        draft: 0,
-        ngram: 2_475_000_128,
-    };
+    let larger =
+        Files { experts: 18_274_793_984, dense: 3_438_339_040, mtp: 887_341_795, draft: 0, ngram: 2_475_000_128 };
     let e = estimate_with(
         &Settings { kv_cache: "f16".into(), max_context: 131072, ..Settings::default() },
         &larger,

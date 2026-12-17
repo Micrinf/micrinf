@@ -100,11 +100,12 @@ impl Engine {
         let mut u = Vec::new();
         for s in &self.state {
             if s.kc.is_some() && s.vc.is_some() && s.kg.is_some() {
-                u.extend([(row, 1), (row, 1), (row, 1), (row, 1), (256, 4)]);
+                u.extend([(row, 1); 2 * NKV]);
+                u.push((ID_BYTES, RATIO));
             }
         }
         if self.mtp_kv.is_some() {
-            u.extend([(row, 1); 4]);
+            u.extend([(row, 1); 2 * NKV]);
         }
         u
     }

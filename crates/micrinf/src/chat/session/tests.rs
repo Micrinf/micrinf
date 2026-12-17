@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::chat::command::{self, Outcome};
-use micrinf_server::backend::{From, GenEvent};
+use micrinf_server::scheduler::backend::{From, GenEvent};
 
 use super::test_model as common;
 

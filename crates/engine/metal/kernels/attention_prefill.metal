@@ -3,9 +3,9 @@
 // Attention of a prefill chunk (norm + RoPE prep, SDPA on the matrix units, indexer, KV copy) and the long-context
 // prefill kernels (score, select, gather attention).
 //
-// Prefill full attention (reference Model::attention for S > 1 rows): kPfAttnPrep (q/k norm + RoPE + KV / indexer-key
-// append) and kPfAttn (causal or masked SDPA on the NAX tiles, MLX steel attention_nax_dsplit, + output gate).
-// MLX-style bodies wrapped by src/prefill/kernels.rs.
+// Prefill full attention (reference Model::attention for S > 1 rows): attention_prep_prefill (q/k norm + RoPE + KV /
+// indexer-key append) and attention_split_dim_prefill_nax (causal or masked SDPA on the NAX tiles, MLX steel
+// attention_nax_dsplit, + output gate). MLX-style bodies wrapped by src/prefill/kernels.rs.
 //
 // Long-context prefill kernels (src/longctx/mod.rs): S query rows at positions off .. off + S - 1, each with its own
 // top-512 indexer groups, attended with exactly the tokens of its selection.
@@ -13,9 +13,12 @@
 // lp[8] S, lp[9] off, lp[10] wstride, lp[11] ustride, lp[12] sstride.
 //
 // Pipeline per chunk and layer (one pass per kernel, every stage separated by a barrier):
-//   kLcPfScoreNax   sc[S][ng] = sum_h relu(q_h . kg) / sqrt(128)       (NAX tiles, half in / float accumulate)
-//   kLcPfSelect     (LIST) per row: its top-512 groups as an ascending list            (one threadgroup per row)
-//   kLcPfGatherAttn per (query row, kv head): attention over the 4 tokens of every selected group + the tail window,
+//   attention_indexer_scores_per_query_prefill_nax   sc[S][ng] = sum_h relu(q_h . kg) / sqrt(128)       (NAX tiles,
+//     half in / float accumulate)
+//   attention_select_per_query_prefill     (LIST) per row: its top-512 groups as an ascending list            (one
+//     threadgroup per row)
+//   attention_per_query_gather_prefill per (query row, kv head): attention over the 4 tokens of every selected group +
+//     the tail window,
 //                   output gate in the epilogue.
 //
 // Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: steel/attn/kernels/steel_attention_nax.h (attention_nax_dsplit), rms_norm.metal, rope.metal)
@@ -43,17 +46,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kPfAttnPrep
+// ===== attention_prep_prefill
   // S rows at positions off + t (off = prm[1]), one threadgroup of HD / 4 threads per (head, token):
   //   heads 0..NH-1:   q = rms(qg[t, h, :HD], q_norm) (Qwen4 (1 + w)), RoPE (first RD dims, non-traditional, base
   //                    2^rb[0]) -> q [S, NH, HD]
   //   heads NH..:      k = rms(kv[t, j HD ...], k_norm), RoPE -> kc[j][off + t]; v -> vc[j][off + t]; the first also
   //                    copies the indexer key qk[t, IH ID ...] -> ik[off + t]
-  // Same arithmetic as the decode kAttnPrep (kernels/attn.metal: MLX rms_single_row, MLX rope at offset off).
+  // Same arithmetic as the decode attention_prep (kernels/attn.metal: MLX rms_single_row, MLX rope at offset off).
   // qg half [S, NH, 2 HD] (q | gate), kv half [S, 2 NKV HD], qk half [S, (IH + 1) ID], prm int [2] = {S, off}.
   // Grid (HD / 4 * (NH + NKV), S, 1), threadgroup (HD / 4, 1, 1). Caches [NKV][CAP][HD] (KQ > 0: INT8 rows,
-  // quantized as the decode kAttnPrep), ik [8192][ID]: a ring indexed by position mod 8192 (only the newest groups'
-  // raw keys are ever read back: kPfIdxGroupKeys / kIdxGroupKey).
+  // quantized as the decode attention_prep), ik [8192][ID]: a ring indexed by position mod 8192 (only the newest
+  // groups' raw keys are ever read back: attention_indexer_group_keys_prefill / attention_indexer_group_key).
   constexpr int NR = 4;
   constexpr int TG = HD / NR;
   threadgroup float local_inv_mean[1];
@@ -130,7 +133,7 @@
     }
   }
 
-// ===== kPfAttn
+// ===== attention_split_dim_prefill_nax
   // Prefill SDPA + output gate. MLX attention_nax_dsplit (steel_attention_nax.h, 0.32.5: the NAX kernel MLX uses for
   // head dim 256; WN simdgroups split the head dim and exchange partial Q K^T scores through threadgroup memory)
   // with the strides of this engine's buffers, no window / sinks / LSE, then o = fp16(attn) * sigmoid(gate) (fp16
@@ -427,14 +430,14 @@
     }
   }
 
-// ===== kPfAttnTile
-  // Causal prefill attention + output gate, the result of kPfAttn up to rounding (other order of the sums; fp16
-  // weights). A threadgroup takes 64 tokens of one head; per step of 128 keys its 8 simdgroups compute 32 tokens x 32
-  // keys of scores each, take the running maximum and write the weights to threadgroup memory, then accumulate 32
-  // channels of all 64 rows each. Keys and values: kPfKvCopy, read by the matrix units straight from device memory
-  // (kPfAttn builds each tile in registers for 16 rows; 2,048 x 2,048 on the M5: 1.7 against 5.4 T products/s). q half
-  // [S, NH, D] and qg with rows up to the next multiple of 64. prm = [S, T, off], sc = [scale]. Grid (ceil(S / 64) *
-  // 256, NH, 1), threadgroup (256, 1, 1).
+// ===== attention_tile_prefill_nax
+  // Causal prefill attention + output gate, the result of attention_split_dim_prefill_nax up to rounding (other order
+  // of the sums; fp16 weights). A threadgroup takes 64 tokens of one head; per step of 128 keys its 8 simdgroups
+  // compute 32 tokens x 32 keys of scores each, take the running maximum and write the weights to threadgroup memory,
+  // then accumulate 32 channels of all 64 rows each. Keys and values: attention_kv_copy_prefill, read by the matrix
+  // units straight from device memory (attention_split_dim_prefill_nax builds each tile in registers for 16 rows; 2,048
+  // x 2,048 on the M5: 1.7 against 5.4 T products/s). q half [S, NH, D] and qg with rows up to the next multiple of 64.
+  // prm = [S, T, off], sc = [scale]. Grid (ceil(S / 64) * 256, NH, 1), threadgroup (256, 1, 1).
   using E2 = metal::dextents<int32_t, 2>;
   using S2 = metal::array<int32_t, 2>;
   using TH = metal::tensor<device half, E2, metal::tensor_inline>;
@@ -550,14 +553,15 @@
     for (int j = 0; j < 4; j++) y[j] = half(o[i + j] * w) * pf_sigmoid(g[j]);
   }
 
-// ===== kPfAttnGroups
+// ===== attention_blocked_sparse_prefill_nax
   // The sparse prefill attention of 4 tokens x 8 heads (the heads of one KV head) at once, the result of
-  // kLcPfGatherAttn up to rounding (other order of the sums; fp16 weights): the keys are the union of the 4 tokens'
-  // groups (kPfBlockGroups), each token sees exactly its own. Per step of 8 groups = 32 keys: their fp16 rows into
-  // threadgroup memory, the scores (one simdgroup), running maximum and weights, the values' rows into the same memory,
-  // then every simdgroup accumulates 32 channels. A key row is read once for the tokens that share it, and both
-  // products run on the matrix units (18K tokens back on the M5: about 16 against 30 ms a layer). qr = kPfQueryRows.
-  // prm = [S, T, off]. Grid (ceil(S / 4) * 256, NKV, 1), threadgroup (256, 1, 1).
+  // attention_per_query_gather_prefill up to rounding (other order of the sums; fp16 weights): the keys are the union
+  // of the 4 tokens' groups (attention_block_groups_prefill), each token sees exactly its own. Per step of 8 groups =
+  // 32 keys: their fp16 rows into threadgroup memory, the scores (one simdgroup), running maximum and weights, the
+  // values' rows into the same memory, then every simdgroup accumulates 32 channels. A key row is read once for the
+  // tokens that share it, and both products run on the matrix units (18K tokens back on the M5: about 16 against 30 ms
+  // a layer). qr = attention_query_rows_prefill. prm = [S, T, off]. Grid (ceil(S / 4) * 256, NKV, 1), threadgroup (256,
+  // 1, 1).
   using E2 = metal::dextents<int32_t, 2>;
   using S2 = metal::array<int32_t, 2>;
   using TH = metal::tensor<device half, E2, metal::tensor_inline>;
@@ -676,10 +680,10 @@
     STEEL_PRAGMA_UNROLL
     for (int j = 0; j < 4; j++) y[j] = half(o[i + j] * fac[r]) * pf_sigmoid(g[j]);
   }
-// ===== kPfIdxQ
+// ===== attention_indexer_query_prefill
   // Indexer queries of S rows (reference Model::indexer): head h of row t = rms(qk[t, h ID ...], q_layernorm) (Qwen4
-  // (1 + w)), MLX rope at pos = off + t (off = prm[1]; rope_single as kPfAttnPrep, rb[0] = log2(theta)) -> iq
-  // [S, IH, ID]. qk half [S, (IH + 1) ID]. Grid (32, IH, S), threadgroup (32, 1, 1) (ID = 128: 4 values per lane).
+  // (1 + w)), MLX rope at pos = off + t (off = prm[1]; rope_single as attention_prep_prefill, rb[0] = log2(theta)) ->
+  // iq [S, IH, ID]. qk half [S, (IH + 1) ID]. Grid (32, IH, S), threadgroup (32, 1, 1) (ID = 128: 4 values per lane).
   constexpr int NR = 4;
   static_assert(ID == 128, "4 values per lane");
   threadgroup half normed[ID];
@@ -719,12 +723,12 @@
     iq[(size_t(t) * IH + h) * ID + d] = o;
   }
 
-// ===== kPfIdxGroupKeys
+// ===== attention_indexer_group_keys_prefill
   // Indexer group keys of groups g0 = prm[0] .. g1 = prm[1] (reference Model::indexer, every group independent): mean of
   // the 4 fp16 raw keys ik[4g .. 4g + 3] in float32, fp16, rms(k_layernorm), MLX-op rope_at (float32 inv = 1 /
   // pow(theta, 2i / RD), f = 4 g inv, precise cos / sin) at 4 g, fp16 -> kg[g]. th[0] = theta. Same arithmetic as the
-  // decode engine's kIdxGroupKey. Grid (ceil((g1 - g0) / 8) * 256, 1, 1), threadgroup (256, 1, 1).
-  constexpr int ID = 128, NR = 4, HALF = RD / 2;
+  // decode engine's attention_indexer_group_key. Grid (ceil((g1 - g0) / 8) * 256, 1, 1), threadgroup (256, 1, 1).
+  constexpr int ID = M_ID, NR = 4, HALF = RD / 2;
   threadgroup half normed[8][ID];
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   const int g = prm[0] + int(threadgroup_position_in_grid.x) * 8 + int(sg);
@@ -773,10 +777,11 @@
     kg[size_t(kv_grp<LP>(pt, g)) * ID + d] = o;
   }
 
-// ===== kPfKvCopy
-  // The cache's first prm[1] keys and values as contiguous fp16 rows for kPfAttnTile: o [2 (K, V)][NKV][R][D], R =
-  // ROWS; rows from prm[1] up to the next multiple of 128 are 0. The values are those the attention kernels read (INT8
-  // rows dequantized, pages resolved). Grid (D / 8, rows rounded up to 128, 2 NKV), threadgroup (D / 8, 1, 1).
+// ===== attention_kv_copy_prefill
+  // The cache's first prm[1] keys and values as contiguous fp16 rows for attention_tile_prefill_nax: o [2 (K,
+  // V)][NKV][R][D], R = ROWS; rows from prm[1] up to the next multiple of 128 are 0. The values are those the attention
+  // kernels read (INT8 rows dequantized, pages resolved). Grid (D / 8, rows rounded up to 128, 2 NKV), threadgroup (D /
+  // 8, 1, 1).
   const uint3 g = thread_position_in_grid;
   const int kv = g.z % NKV, which = g.z / NKV, d = g.x * 8;
   device half4* out = (device half4*)(o + ((size_t(which) * NKV + kv) * ROWS + g.y) * D + d);
@@ -793,20 +798,20 @@
   out[0] = half4(v[0], v[1], v[2], v[3]);
   out[1] = half4(v[4], v[5], v[6], v[7]);
 
-// ===== kPfKeyCopy
+// ===== attention_key_copy_prefill
   // The ng = lp[1] pooled group keys [128] in logical order (the KV pages hold them in pieces). Grid (32, ng, 1),
   // threadgroup (32, 1, 1).
   const uint g = thread_position_in_grid.y, i = thread_position_in_grid.x;
   ((device half4*)(out + size_t(g) * 128))[i] = ((const device half4*)(kg + size_t(kv_grp<LP>(pt, int(g))) * 128))[i];
-// ===== kPfScores
+// ===== attention_indexer_scores_prefill_nax
   // Indexer scores of S query rows: sc[s][g] = sum over the heads of relu(iq[s][h] . kg[g]) / sqrt(128), both operands
-  // read in place (kg: the group keys in logical order, kPfKeyCopy). One tile of 64 rows (16 queries x 4 heads) x 32 groups a
+  // read in place (kg: the group keys in logical order, attention_key_copy_prefill). One tile of 64 rows (16 queries x 4 heads) x 32 groups a
   // simdgroup. Rows are rounded up to 16 queries. lp: src/longctx Params. Grid (ceil(ng / 128) * 128, ceil(S / 16), 1),
   // threadgroup (128, 1, 1).
   using E = metal::dextents<int32_t, 2>;
   using Sd = metal::array<int32_t, 2>;
   using Tn = metal::tensor<device half, E, metal::tensor_inline>;
-  constexpr int ID = 128;
+  constexpr int ID = M_ID;
   const int S = lp[8], ng = lp[1], l = thread_index_in_simdgroup;
   const int m0 = threadgroup_position_in_grid.y * 64;
   const int n0 = (threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup) * 32;
@@ -837,7 +842,7 @@
     // (the row stride is a multiple of 4 groups, so the last group's neighbours have their places)
     if ((l & 6) == 0 && s < S && g < ng) *(device float4*)(sc + size_t(s) * lp[12] + g) = v / 11.313708498984761f;
   }
-// ===== kPfLimits
+// ===== attention_select_limits_prefill
   // Per query row s the last of its KG best groups (score descending, ties: the lower group first): lim[s] = [key, g];
   // group g' is selected if its key is above, or equal and g' <= g. A row with nv = floor((off + s + 1) / 4) <= KG groups has
   // all of them: [0, 2^31 - 1]. Grid (S * 1024, 1, 1), threadgroup (1024, 1, 1).
@@ -908,11 +913,12 @@
   uint before = lc_tg_exclusive_sum<NT>(eq, scratch, sg, lane, total);
   for (int i = i0; i < i1; i++)
     if (lc_key(row[i]) == prefix && ++before == need) { out[0] = int(prefix); out[1] = i; }
-// ===== kPfBlockGroups
-  // The groups that the 4 tokens of a block attend to, together: token s = 4 b + j has its selected groups (kPfLimits)
-  // and, when position p = off + s is not the last of its group, its own unfinished group nv = (p + 1) / 4. un[b][..] = group |
-  // (bit j per token that has it) << 28, ascending, padded with 0 to a multiple of 8 groups; cnt[b] = their number with
-  // the padding. Grid (ceil(S / 4) * 1024, 1, 1), threadgroup (1024, 1, 1).
+// ===== attention_block_groups_prefill
+  // The groups that the 4 tokens of a block attend to, together: token s = 4 b + j has its selected groups
+  // (attention_select_limits_prefill) and, when position p = off + s is not the last of its group, its own unfinished
+  // group nv = (p + 1) / 4. un[b][..] = group | (bit j per token that has it) << 28, ascending, padded with 0 to a
+  // multiple of 8 groups; cnt[b] = their number with the padding. Grid (ceil(S / 4) * 1024, 1, 1), threadgroup (1024,
+  // 1, 1).
   constexpr int NT = 1024;
   threadgroup uint scratch[32];
   const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -961,21 +967,21 @@
     for (; e % 8 != 0; e++) out[e] = 0;
     cnt[b] = e;
   }
-// ===== kPfQueryRows
+// ===== attention_query_rows_prefill
   // The query rows ordered by KV head: o [NKV][S][NH / NKV][D] = q [S][NH][D]. Grid (D / 4, NH, S), threadgroup (D / 4,
   // NH, 1).
   const uint3 g = thread_position_in_grid;
   constexpr uint HK = NH / NKV;
   ((device half4*)o)[(((g.y / HK) * size_t(prm[0]) + g.z) * HK + g.y % HK) * (D / 4) + g.x] = ((const device half4*)q)[(size_t(g.z) * NH + g.y) * (D / 4) + g.x];
 
-// ===== kLcPfScoreNax
+// ===== attention_indexer_scores_per_query_prefill_nax
   // As kLcPfScore on the M5 neural accelerators (MLX steel NAX tiles, the kGroupedNax structure of kernels/trellis.metal):
   // C [S * 4 rows (query s, head h) x ng] = IQ [S * 4 x 128] KG^T, threadgroup tile 64 rows (16 queries) x 128 groups,
   // 8 simdgroups of 32 x 32 (NAXTile<float, 2, 2>), K in 2 blocks of 64 staged in threadgroup memory (fp16, row pitch
   // 72). Epilogue fused: relu, sum of the 4 head rows of each query (lanes xor 2 / 4 / 6, MLX order ((h0 + h1) + h2) + h3), / sqrt(128),
-  // float32 store sc[s][g]. Library header: kNaxHeader. S a multiple of 16.
+  // float32 store sc[s][g]. Library header: nax_header. S a multiple of 16.
   // Grid (ceil(ng / 128) * 256, S / 16, 1), threadgroup (256, 1, 1).
-  constexpr uint ID = 128, BM = 64, BN = 128, BK = 64, LD = BK + 8, SGN = 4;
+  constexpr uint ID = M_ID, BM = 64, BN = 128, BK = 64, LD = BK + 8, SGN = 4;
   threadgroup half xs[BM * LD];
   threadgroup half ws[BN * LD];
   const int S = lp[8], ng = lp[1];
@@ -1020,14 +1026,14 @@
         if (writer && g < ng && r < S * 4) sc[size_t(r >> 2) * lp[12] + g] = v / 11.313708498984761f;
       }
     }
-// ===== kLcPfSelect
+// ===== attention_select_per_query_prefill
   // Per query row s (one threadgroup each): its nv = floor((off + s + 1) / 4) complete groups are the candidates; nv
   // <= KG: all of them, else the top KG by score (ties: lower group index), as the decode top-k. Scores sc[s][g], row
   // stride lp[12]. Output: LIST = false: every selected group g sets bit s % BQ of words[s / BQ][g] (row stride
   // wstride = lp[10]; words zero on entry, kLcPfUnion clears them), for kLcPfAttn; LIST = true: the row's groups in
-  // ascending order rsel[s][0 .. min(nv, KG)) (for kLcPfGatherAttn; replaces the S x T byte mask of kPfIdxMask):
-  // the KG selected groups are collected in threadgroup memory and sorted (bitonic), so any ng works (MAXG is
-  // unused: kept as a template parameter for the host's instance names).
+  // ascending order rsel[s][0 .. min(nv, KG)) (for attention_per_query_gather_prefill; replaces the S x T byte mask of
+  // kPfIdxMask): the KG selected groups are collected in threadgroup memory and sorted (bitonic), so any ng works (MAXG
+  // is unused: kept as a template parameter for the host's instance names).
   // Grid (S * 1024, 1, 1), threadgroup (1024, 1, 1).
   constexpr int NT = 1024, CAPC = 1024;  // 16 KB histogram + 8 KB candidates + 2 KB selection (KG = 512)
   static_assert((KG & (KG - 1)) == 0 && KG <= 2 * NT, "KG: a power of two <= 2 NT");
@@ -1091,12 +1097,12 @@
     }
   }
   for (uint i = tid; i < uint(KG); i += NT) lrow[i] = lsel[i];
-// ===== kLcPfGatherAttn
+// ===== attention_per_query_gather_prefill
   // Sparse prefill attention, per-query gather (the prefill module's proposal, src/prefill/mod.rs): threadgroup (s, kvh)
   // computes query row s (position p = off + s) for the 8 q heads of kv head kvh over exactly its own tokens: the
-  // 4 tokens of each of its n = min(nv, KG) groups rsel[s][0 .. n) (kLcPfSelect LIST), then the tail
-  // [4 floor((p + 1) / 4), p]. Tiles of 8 tokens (no masked work except the last tile), simdgroup j of NSG takes tiles
-  // j, j + NSG, ..; per tile (K/V staged in its own padded threadgroup tile, S = Q K^T with fp16 MMA
+  // 4 tokens of each of its n = min(nv, KG) groups rsel[s][0 .. n) (attention_select_per_query_prefill LIST), then the
+  // tail [4 floor((p + 1) / 4), p]. Tiles of 8 tokens (no masked work except the last tile), simdgroup j of NSG takes
+  // tiles j, j + NSG, ..; per tile (K/V staged in its own padded threadgroup tile, S = Q K^T with fp16 MMA
   // into float, online softmax, O += P V float MMA); the NSG partial (m, l, O) are merged through threadgroup memory,
   // then og = fp16(o) * sigmoid(gate). No sharing of K/V loads between queries other than through the caches.
   // KQ > 0: INT8 cache rows, dequantized to their fp16 values when staged (engine_header.metal q4_kv8_get8).
@@ -1104,7 +1110,7 @@
   // threadgroups per core; same arithmetic). QR: the query fragments are loaded into registers once and the staging
   // buffers reuse the query's threadgroup memory (less memory again; same arithmetic).
   // Grid (S * NSG * 32, 2, 1), threadgroup (NSG * 32, 1, 1).
-  constexpr int D = 256, LT = D + 8;
+  constexpr int D = M_HD, LT = D + 8;
   constexpr int STG = (KVS ? 1 : 2) * 8 * LT;          // staging halves per simdgroup
   constexpr int PARK = 8 * D + 16;                     // floats parked per simdgroup > 0 for the merge
   constexpr int QB = QR ? 0 : 8 * LT;                  // halves kept for the query during the loop

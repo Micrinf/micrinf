@@ -36,7 +36,8 @@ mod tests {
         assert!(IK_RING.is_power_of_two());
         let mask = format!("& {})", IK_RING - 1);
         let n = |src: &str| src.matches(&mask).count();
-        // decode and verify (kAttnPrep, kIdxGroupKey), their tree forms (kTAttnPrep, kTIdxGroupKey)
+        // decode and verify (attention_prep, attention_indexer_group_key), their tree forms (attention_prep_tree,
+        // attention_indexer_group_key_tree)
         assert_eq!(n(include_str!("../../kernels/attention.metal")), 4);
         assert_eq!(n(include_str!("../../kernels/attention_prefill.metal")), 2);
     }

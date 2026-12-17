@@ -17,7 +17,7 @@ pub const VMAX: usize = crate::draft::dflash2::MAX_BLOCK;
 pub const MMAX: usize = 8;
 /// Max rows of a tree verify pass (run/tree.rs); the per-row buffers of the verify pass have TMAX rows. At most the
 /// rows the lm_head penalty kernels keep per-row guards for (ops/head.rs FLAGS: script switch, the once token,
-/// DRY, the drafts' presence penalty); the tree kernels also take up to 64 (kTDeltaStep: device tape past 16).
+/// DRY, the drafts' presence penalty); the tree kernels also take up to 64 (deltanet_step_tree: device tape past 16).
 pub const TMAX: usize = 16;
 
 /// DeltaNet state / conv scratch slots (a verify pass of S rows uses S - 1; a merged pass sum(n - 1) over its groups);
@@ -25,9 +25,9 @@ pub const TMAX: usize = 16;
 pub const SCR: usize = 4;
 /// per-row int parameter stride (bytes)
 pub(crate) const PRM_STRIDE: usize = 256;
-/// kXGroup tiles of a pass (uint4 each, staged and column lists): an expert with n of the 8 TMAX picks has
+/// experts_tiles_verify tiles of a pass (uint4 each, staged and column lists): an expert with n of the 8 TMAX picks has
 /// ceil(n / c) <= 1 + (n - 1) / 8 tiles (c = CAP or 8, both >= 8), so all 256 experts have at most 256 + 8 TMAX / 8
-const XTILES: usize = 256 + 8 * TMAX / 8;
+const XTILES: usize = EXPERTS + PER_TOKEN * TMAX / 8;
 
 /// What differs between recorded verify command lists.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -42,19 +42,20 @@ pub(crate) struct VKey {
     pub(crate) sparse_from: usize,
     /// run on the merged multi-row kernels
     pub(crate) block: bool,
-    /// routed experts grouped by expert (kVExpAG / kVExpBG)
+    /// routed experts grouped by expert (experts_up_grouped_verify / experts_down_grouped_verify)
     pub(crate) grouped: bool,
 }
 
 /// Per layer the weight-heavy parts run multi-row (weights read once for the S rows): the trellis linears through
-/// the kC8* kernels (kC8Rot, kC8MvN, kC8Can, kC8MvNInject), the hyper-connections through kC8HyperX / kC8MvN +
-/// kGemvHn per row + kC8HyperMix, the fp16 linears through `kVGemvM` / `kMtpGemv` (MLX gemv per row; the router per row with the decode kGemvF16), the
-/// DeltaNet steps of the S rows through `kVDeltaStep`, routed experts through `kVExpA` / `kVExpB` for S = 2 (one
-/// trellis decode per distinct expert for both rows) or the decode kernels kExpA / kExpB over the 8 S (row, expert)
-/// pairs, the two-stage lm_head through the trellis kernels + `kPenTopk` + `kPenArgmax` (with the presence
-/// penalty, ops/head.rs).
-/// Everything else per token (attention, indexer, PLE conv, MoE combine, FP16 expert) uses the decode kernels row by
-/// row with per-row parameters.
+/// the kC8* kernels (dense_trellis_rotate, dense_trellis_matvec_rows, dense_trellis_matvec_rows_nax,
+/// dense_trellis_matvec_rows_inject), the hyper-connections through hyper_down_rotate / dense_trellis_matvec_rows +
+/// hyper_inject_matvec per row + hyper_mix_rows, the fp16 linears through `dense_fp16_matvec_rows` / `draft_mtp_matvec`
+/// (MLX gemv per row; the router per row with the decode dense_fp16_matvec), the DeltaNet steps of the S rows through
+/// `deltanet_step_verify`, routed experts through `experts_up_verify` / `experts_down_verify` for S = 2 (one trellis
+/// decode per distinct expert for both rows) or the decode kernels experts_up / experts_down over the 8 S (row, expert)
+/// pairs, the two-stage lm_head through the trellis kernels + `head_penalty_topk` + `head_penalty_argmax` (with the
+/// presence penalty, ops/head.rs). Everything else per token (attention, indexer, PLE conv, MoE combine, FP16 expert)
+/// uses the decode kernels row by row with per-row parameters.
 ///
 /// State slots: the DeltaNet recurrent state of the last row S - 1 is written in place (the committed state when every
 /// row is kept, the common case: no copy), row t < S - 1 writes scratch slot t; conv and PLE states: row 0 like a
@@ -103,7 +104,7 @@ pub(crate) struct Verify {
     pub(crate) qk: Buffer,
     pub(crate) q: Buffer,
     pub(crate) og: Buffer,
-    /// the parts of the attention sums (kAttnKeys) per row
+    /// the parts of the attention sums (attention_keys_nax) per row
     pub(crate) part: Buffer,
     pub(crate) iq: Buffer,
     pub(crate) sc: Buffer,
@@ -114,7 +115,7 @@ pub(crate) struct Verify {
     pub(crate) w: Buffer,
     pub(crate) xh: Buffer,
     pub(crate) h: Buffer,
-    /// down-projection inputs of the grouped expert kernels (kVHad)
+    /// down-projection inputs of the grouped expert kernels (experts_down_input_verify)
     pub(crate) hs: Buffer,
     pub(crate) y: Buffer,
     pub(crate) sgu: Buffer,
@@ -140,11 +141,11 @@ pub(crate) struct Verify {
     pub(crate) mlast: Vec<Option<(usize, usize)>>,
     /// embedding rows read for merged passes and their MTP head pass (token -> fp16 row)
     pub(crate) memb: weights::EmbCache,
-    /// a merged pass is being recorded (run/merged.rs): the multi-row kernels for up to MMAX rows (kMGemvM, routed
-    /// experts per sequence)
+    /// a merged pass is being recorded (run/merged.rs): the multi-row kernels for up to MMAX rows
+    /// (dense_fp16_matvec_rows_merged, routed experts per sequence)
     pub(crate) merged: std::cell::Cell<bool>,
-    /// expert tiles (kXGroup): grouped picks, staged / column tiles, their counts, grouped input rows (gate/up,
-    /// down; 32 rows of padding)
+    /// expert tiles (experts_tiles_verify): grouped picks, staged / column tiles, their counts, grouped input rows
+    /// (gate/up, down; 32 rows of padding)
     pub(crate) xgp: Buffer,
     pub(crate) xst: Buffer,
     pub(crate) xct: Buffer,
@@ -197,16 +198,16 @@ impl Engine {
         let gemv = |l: &HLin, insts: &mut Vec<ms::Instance>| {
             if a1f16_fits(l.k, l.n) {
                 for mb in A1_MBS {
-                    insts.push(sp("kA1Q8").instance(&t_a1q8_kn(l.k, l.n, 0, 0, mb, true)));
+                    insts.push(sp("dense_int8_matvec_rows_nax").instance(&t_a1q8_kn(l.k, l.n, 0, 0, mb)));
                 }
                 if a1f16_alu(1) {
-                    insts.push(sp("kA1Q8A").instance(&t_a1q8a_kn(l.k, l.n, 0, 0, 1, true)));
+                    insts.push(sp("dense_int8_matvec_rows").instance(&t_a1q8a_kn(l.k, l.n, 0, 0, 1)));
                 }
             }
-            insts.push(sp("kMtpGemv").instance(&ms::t_gemv(l.n, l.k)));
+            insts.push(sp("draft_mtp_matvec").instance(&ms::t_gemv(l.n, l.k)));
             for m in 1..=SMAX {
                 if let Some(t) = t_vgemv(l.n, l.k, m) {
-                    insts.push(sp("kVGemvM").instance(&t));
+                    insts.push(sp("dense_fp16_matvec_rows").instance(&t));
                 }
             }
         };
@@ -224,43 +225,43 @@ impl Engine {
             }
             gemv(&l.moe.router, &mut insts);
         }
-        insts.push(sp("kMtpRouter").instance(&[("E", i(256)), ("K", i(8))]));
+        insts.push(sp("draft_mtp_router_topk").instance(&[("E", i(EXPERTS as i64)), ("K", i(PER_TOKEN as i64))]));
         let rows = self.verify_rows.clamp(SMAX, VMAX);
         let scr = SCR.max(rows - 1);
-        insts.push(sp("kBlockTopkR").instance(&[
+        insts.push(sp("head_block_topk").instance(&[
             ("V", i(v as i64)),
             ("BLOCK", i(BLOCK as i64)),
             ("TOPK", i(TOPK as i64)),
         ]));
-        insts.push(sp("kMtpScatter").instance(&[("MPR", i(mpr as i64)), ("VP", i(v as i64))]));
-        insts.push(sp("kMtpArgmax").instance(&[("V", i(v as i64)), ("VP", i(v as i64))]));
-        insts.push(sp("kPenTopk").instance(&[
+        insts.push(sp("draft_mtp_scatter").instance(&[("MPR", i(mpr as i64)), ("VP", i(v as i64))]));
+        insts.push(sp("draft_mtp_argmax").instance(&[("V", i(v as i64)), ("VP", i(v as i64))]));
+        insts.push(sp("head_penalty_topk").instance(&[
             ("V", i(v as i64)),
             ("BLOCK", i(BLOCK as i64)),
             ("TOPK", i(TOPK as i64)),
         ]));
-        insts.push(sp("kPenArgmax").instance(&[("V", i(v as i64)), ("VP", i(v as i64))]));
+        insts.push(sp("head_penalty_argmax").instance(&[("V", i(v as i64)), ("VP", i(v as i64))]));
         for nt in 1..=rows {
-            insts.push(sp("kVDeltaStep").instance(&t_vdelta(nt)));
+            insts.push(sp("deltanet_step_verify").instance(&t_vdelta(nt)));
         }
         if self.capture.is_some() {
-            insts.push(sp("kDfCapture").instance(&t_capture()));
+            insts.push(sp("draft_dflash2_capture").instance(&t_capture()));
         }
         // MTP prefill rows through GEMMs (mtp_kv_rows)
-        insts.push(sp("kMtpRms").instance(&[
+        insts.push(sp("draft_mtp_rms").instance(&[
             ("AXIS", i(H as i64)),
             ("XS", i(H as i64)),
             ("YS", i(H as i64)),
             ("WR", i(1)),
         ]));
-        insts.push(sp("kMtpRms").instance(&[
+        insts.push(sp("draft_mtp_rms").instance(&[
             ("AXIS", i(HC as i64)),
             ("XS", i(HC as i64)),
             ("YS", i(HC as i64)),
             ("WR", i(1)),
         ]));
         insts.push(self.mtp_kv_prep(self.capacity));
-        insts.push(sp("kVAddTile").instance(&[("H", i(H as i64)), ("NS", i(4))]));
+        insts.push(sp("dense_add_streams").instance(&[("H", i(H as i64)), ("NS", i(NS as i64))]));
         let k = Kernels::build(&self.gpu, &insts)?;
         let g = &self.gpu;
         let f16b = |n: usize| g.buffer(n * 2);
@@ -286,7 +287,7 @@ impl Engine {
             c8x: f16b(TMAX * 2 * HC)?,
             c8y: f16b(TMAX * HC)?,
             hx: f16b(TMAX * HC)?,
-            hact: f16b(TMAX * 256)?,
+            hact: f16b(TMAX * HL)?,
             hinv: g.buffer(TMAX * 4 * 4)?,
             bi: f16b(TMAX * 8)?,
             mixed: f16b(TMAX * H)?,
@@ -297,33 +298,33 @@ impl Engine {
             val: f16b(TMAX * H)?,
             gv: f16b(TMAX * HC)?,
             gvn: f16b(TMAX * HC)?,
-            ple_scr: f16b(TMAX * 9 * HC)?,
-            qkvz: f16b(TMAX * 12288)?,
-            ba: f16b(TMAX * 64)?,
-            hout: f16b(TMAX * 4096)?,
+            ple_scr: f16b(TMAX * PLE_STATE_ROWS * HC)?,
+            qkvz: f16b(TMAX * QZ)?,
+            ba: f16b(TMAX * 2 * NV)?,
+            hout: f16b(TMAX * NV * DV)?,
             st_scr,
-            qg: f16b(TMAX * 8192)?,
-            kv: f16b(TMAX * 1024)?,
-            qk: f16b(TMAX * 640)?,
-            q: f16b(TMAX * 4096)?,
-            og: f16b(TMAX * 4096)?,
+            qg: f16b(TMAX * QG_ROW)?,
+            kv: f16b(TMAX * KV_ROW)?,
+            qk: f16b(TMAX * QK_ROW)?,
+            q: f16b(TMAX * Q_ROW)?,
+            og: f16b(TMAX * Q_ROW)?,
             part: g.buffer(TMAX * ATTN_PART_BYTES)?,
             // (a score dispatch reads whole groups of rows)
-            iq: f16b((TMAX + SCORE_ROWS) * 512)?,
-            sc: g.buffer(TMAX * (cap / 4) * 4)?,
-            toks: g.buffer(TMAX * (KG * 4 + 4) * 4)?,
-            rl: f16b(TMAX * 256)?,
-            idx: g.buffer(TMAX * 8 * 4 * if self.idx_stride > 0 { self.cfg.layers } else { 1 })?,
-            w: f16b(TMAX * 8)?,
+            iq: f16b((TMAX + SCORE_ROWS) * IQ_ROW)?,
+            sc: g.buffer(TMAX * (cap / RATIO) * 4)?,
+            toks: g.buffer(TMAX * RATIO * (KG + 1) * 4)?,
+            rl: f16b(TMAX * EXPERTS)?,
+            idx: g.buffer(TMAX * PER_TOKEN * 4 * if self.idx_stride > 0 { self.cfg.layers } else { 1 })?,
+            w: f16b(TMAX * PER_TOKEN)?,
             xh: f16b(TMAX * H)?,
-            h: f16b(TMAX * 8 * 512)?,
-            hs: f16b(TMAX * 8 * 512)?,
-            y: f16b(TMAX * 8 * H)?,
-            sgu: f16b(TMAX * 1024)?,
+            h: f16b(TMAX * PER_TOKEN * INTER)?,
+            hs: f16b(TMAX * PER_TOKEN * INTER)?,
+            y: f16b(TMAX * PER_TOKEN * H)?,
+            sgu: f16b(TMAX * 2 * INTER)?,
             sh: f16b(TMAX * H)?,
             sg: f16b(TMAX * 8)?,
-            spgu: f16b(TMAX * 1024)?,
-            spa: f16b(TMAX * 512)?,
+            spgu: f16b(TMAX * 2 * INTER)?,
+            spa: f16b(TMAX * INTER)?,
             spy: f16b(TMAX * H)?,
             logits: f16b(TMAX * v)?,
             cand: g.buffer(TMAX * mpr * 4)?,
@@ -338,7 +339,7 @@ impl Engine {
             mlast: Vec::new(),
             memb: Default::default(),
             merged: std::cell::Cell::new(false),
-            xgp: g.buffer(8 * TMAX * 4)?,
+            xgp: g.buffer(PER_TOKEN * TMAX * 4)?,
             xst: g.buffer(XTILES * 16)?,
             xct: g.buffer(XTILES * 16)?,
             xcnt: g.buffer(16)?,
@@ -407,8 +408,8 @@ impl Engine {
         for r in 0..s {
             self.d(
                 enc,
-                "kEmbed",
-                &[("H", i(H as i64)), ("NS", i(4))],
+                "hyper_embed",
+                &[("H", i(H as i64)), ("NS", i(NS as i64))],
                 &[at(&v.emb, r * H * 2), at(&v.hx, r * HC * 2)],
                 [H, 1, 1],
                 [256, 1, 1],
@@ -425,16 +426,23 @@ impl Engine {
             if let Some(j) = self.capture_slot(li) {
                 // the layer's attention input rows (DFlash2 target features), read beside the mixer's reads
                 let dst = Arg { buf: v.feat.as_ref().unwrap(), offset: j * H * 2 };
-                self.vd(enc, "kDfCapture", &t_capture(), &[Arg::from(&v.mixed), dst], [H, s, 1], [256, 1, 1])?;
+                self.vd(
+                    enc,
+                    "draft_dflash2_capture",
+                    &t_capture(),
+                    &[Arg::from(&v.mixed), dst],
+                    [H, s, 1],
+                    [256, 1, 1],
+                )?;
             }
             mixer(li, &l.mixer)?;
             self.vhyper(enc, &l.mlp_hc, s)?;
-            // routed experts of GROUPED_MIN+ rows grouped by expert (kVExpAG / kVHad / kVExpBG: one decode per chunk
-            // of up to 8 rows that picked an expert, inputs read from device memory, so the occupancy of the pairs
-            // kernels); consecutive tokens share many experts (17.8 distinct of 32 pairs at 4 rows, 28.6 of 64 at 8
-            // on an English answer). M5 Air, 3.8bit, interleaved medians vs pairs: 3 rows
-            // 35.8 -> 34.1, 4 rows 42.7 -> 39.5, 6 rows 68.7 -> 58.6, 8 rows 87.8 -> 74.1 ms; 2 rows unchanged
-            // (kVExpA stays).
+            // routed experts of GROUPED_MIN+ rows grouped by expert (experts_up_grouped_verify /
+            // experts_down_input_verify / experts_down_grouped_verify: one decode per chunk of up to 8 rows that picked
+            // an expert, inputs read from device memory, so the occupancy of the pairs kernels); consecutive tokens
+            // share many experts (17.8 distinct of 32 pairs at 4 rows, 28.6 of 64 at 8 on an English answer). M5 Air,
+            // 3.8bit, interleaved medians vs pairs: 3 rows 35.8 -> 34.1, 4 rows 42.7 -> 39.5, 6 rows 68.7 -> 58.6, 8
+            // rows 87.8 -> 74.1 ms; 2 rows unchanged (experts_up_verify stays).
             let dedupe = (3..=SMAX).contains(&k.s);
             self.vmoe(enc, li, &l.moe, k, if dedupe { Some(true) } else { None })?;
         }
@@ -481,9 +489,9 @@ impl Engine {
             for r in 0..s {
                 let pos = pos0 + r;
                 let t_ = pos + 1;
-                let ng = t_ / 4;
-                let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-                let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+                let ng = t_ / RATIO;
+                let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+                let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
                 let o = r * PRM_STRIDE / 4;
                 prm[o..o + 8].copy_from_slice(&[pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0]);
                 if ng > KG && sparse_from == s {
@@ -493,7 +501,7 @@ impl Engine {
         }
         let block = s > SMAX || s >= self.block_min;
         let grouped = s >= GROUPED_MIN;
-        let key = VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % 4, sparse_from, block, grouped };
+        let key = VKey { slot: self.selected(), s, par: self.par, pmod: pos0 % RATIO, sparse_from, block, grouped };
         if !self.vf.as_ref().unwrap().icbs.contains_key(&key) {
             // a block verify pass (3+ rows, `Engine::set_block_min`) runs the merged passes' multi-row kernels
             // (run/merged.rs: the INT8 linears over up to MMAX rows per weight pass, per row bit-identical to a
@@ -552,7 +560,7 @@ impl Engine {
             let mut copies: Vec<(Arg, Arg, usize)> = Vec::new();
             for (li, ls) in self.state.iter().enumerate() {
                 if let (Some(st), Some(conv), Some((sscr, cscr))) = (&ls.st, &ls.conv, &v.st_scr[li]) {
-                    // kVDeltaStep wrote the last token's state in place and token t's to scratch slot t
+                    // deltanet_step_verify wrote the last token's state in place and token t's to scratch slot t
                     if keep < s {
                         copies.push((at(sscr, (keep - 1) * st.len()), Arg::from(st), st.len()));
                     }
@@ -563,7 +571,7 @@ impl Engine {
             }
             let j = keep.max(2) - 2;
             if keep >= 2 && self.layers.iter().any(|l| l.ple.is_some()) {
-                let n = 9 * HC * 2;
+                let n = PLE_STATE_ROWS * HC * 2;
                 copies.push((at(&v.ple_scr, j * n), Arg::from(&self.act.ple[par]), n));
             }
             // not waited for: the queue orders it before the next pass; CPU readers call settle()
@@ -654,7 +662,7 @@ impl Engine {
             buf: c.prefill.as_ref().ok_or_else(|| Error("capture: no prefill buffer".into()))?,
             offset: j * H * 2,
         };
-        enc.dispatch(v.k.get("kDfCapture", &t_capture())?, &[src, dst], [H, rows, 1], [256, 1, 1])
+        enc.dispatch(v.k.get("draft_dflash2_capture", &t_capture())?, &[src, dst], [H, rows, 1], [256, 1, 1])
     }
 
     /// The feature slot (0..5) of layer `li` when its attention input is captured.
@@ -689,12 +697,12 @@ impl Verify {
 }
 
 impl Engine {
-    /// `kMtpKvPrep` for KV capacity `cap`
+    /// `draft_mtp_kv_prep_prefill` for KV capacity `cap`
     fn mtp_kv_prep(&self, cap: usize) -> ms::Instance {
-        ms::spec("kMtpKvPrep").instance(&[
-            ("NKV", i(2)),
-            ("HD", i(256)),
-            ("RD", i(64)),
+        ms::spec("draft_mtp_kv_prep_prefill").instance(&[
+            ("NKV", i(NKV as i64)),
+            ("HD", i(HD as i64)),
+            ("RD", i(RD as i64)),
             ("CAP", i(cap as i64)),
             self.kq(),
             super::t_lp(),
@@ -715,20 +723,20 @@ impl Engine {
     pub(crate) fn verify_set_capacity(&mut self, cap: usize) -> Result<()> {
         let mut insts = vec![self.mtp_kv_prep(cap)];
         if self.vf.as_ref().is_some_and(|v| v.tree.is_some()) {
-            insts.push(ms::spec("kTAttnPrep").instance(&self.t_tprep(cap)));
+            insts.push(ms::spec("attention_prep_tree").instance(&self.t_tprep(cap)));
         }
         let Some(v) = self.vf.as_mut() else { return Ok(()) };
         v.k.extend(&self.gpu, &insts)?;
         self.forget_lists();
         let v = self.vf.as_mut().unwrap();
-        if let Some(n) = self.gpu.regrow(&v.sc, TMAX, cap / 4, 4, 0, crate::device::mlock::Prio::Hot)? {
+        if let Some(n) = self.gpu.regrow(&v.sc, TMAX, cap / RATIO, 4, 0, crate::device::mlock::Prio::Hot)? {
             v.sc = n;
         }
         Ok(())
     }
 }
 
-/// kDfCapture template arguments (rows of H into a [rows][5][H] feature buffer)
+/// draft_dflash2_capture template arguments (rows of H into a [rows][5][H] feature buffer)
 pub(crate) fn t_capture() -> TA {
     vec![("H", i(H as i64)), ("STRIDE", i(crate::draft::dflash2::FEAT as i64))]
 }
@@ -803,7 +811,7 @@ impl Engine {
             emb.embed_rows(ids, &mut c.emb.as_mut_slice::<u16>()[..s * H])?;
             let p = c.prm.as_mut_slice::<i32>();
             p[0] = s as i32;
-            p[32] = (4 * s) as i32;
+            p[32] = (NS * s) as i32;
             p[36] = cache.offset as i32;
         }
         let w = &head.w;
@@ -819,27 +827,32 @@ impl Engine {
         let rms = |enc: &crate::device::gpu::Encoder, axis: usize, x: &Buffer, wo: usize, y: &Buffer| -> Result<()> {
             let tg = ms::rms_tg(axis);
             let t: TA = vec![("AXIS", i(axis as i64)), ("XS", i(axis as i64)), ("YS", i(axis as i64)), ("WR", i(1))];
-            enc.dispatch(vf.k.get("kMtpRms", &t)?, &[Arg::from(x), w.arg(wo), Arg::from(y)], [tg * s, 1, 1], [tg, 1, 1])
+            enc.dispatch(
+                vf.k.get("draft_mtp_rms", &t)?,
+                &[Arg::from(x), w.arg(wo), Arg::from(y)],
+                [tg * s, 1, 1],
+                [tg, 1, 1],
+            )
         };
         let ah = &w.attn_hc;
         let hyper = HyperArgs {
             norm: w.arg(ah.norm),
             down: q(&ah.down),
             up: q(&ah.up),
-            inject: ah.inject.map(|o| PFW { w: w.arg(o), k: HC, n: 4 }),
+            inject: ah.inject.map(|o| PFW { w: w.arg(o), k: HC, n: NS }),
         };
         self.gpu.run_concurrent(|enc| {
             rms(enc, H, &c.emb, w.pre_fc_norm_embedding, &c.y)?;
             rms(enc, HC, &c.hx, w.pre_fc_norm_hidden, &c.hn)?;
             enc.barrier();
             pre.linear_q8_rows(enc, s, pa(0), Arg::from(&c.y), q(&w.fc_embedding), Arg::from(&c.m))?;
-            pre.linear_q8_rows(enc, 4 * s, pa(32), Arg::from(&c.hn), q(&w.fc_hidden), Arg::from(&c.hx))?;
+            pre.linear_q8_rows(enc, NS * s, pa(32), Arg::from(&c.hn), q(&w.fc_hidden), Arg::from(&c.hx))?;
             enc.barrier();
-            let ta: TA = vec![("H", i(H as i64)), ("NS", i(4))];
+            let ta: TA = vec![("H", i(H as i64)), ("NS", i(NS as i64))];
             enc.dispatch(
-                vf.k.get("kVAddTile", &ta)?,
+                vf.k.get("dense_add_streams", &ta)?,
                 &[Arg::from(&c.m), Arg::from(&c.hx)],
-                [H, 4 * s, 1],
+                [H, NS * s, 1],
                 [256, 1, 1],
             )?;
             enc.barrier();
@@ -847,16 +860,16 @@ impl Engine {
             pre.linear_q8_rows(enc, s, pa(0), Arg::from(&c.m), q(&w.kv_proj), Arg::from(&c.kv))?;
             enc.barrier();
             let tk: TA = vec![
-                ("NKV", i(2)),
-                ("HD", i(256)),
-                ("RD", i(64)),
+                ("NKV", i(NKV as i64)),
+                ("HD", i(HD as i64)),
+                ("RD", i(RD as i64)),
                 ("CAP", i(self.capacity as i64)),
                 self.kq(),
                 super::t_lp(),
             ];
             let args =
                 [Arg::from(&c.kv), w.arg(w.k_norm), pa(36), self.fc(0), cache.pt_arg(), cache.k_arg(), cache.v_arg()];
-            enc.dispatch(vf.k.get("kMtpKvPrep", &tk)?, &args, [2 * 64, s, 1], [64, 1, 1])
+            enc.dispatch(vf.k.get("draft_mtp_kv_prep_prefill", &tk)?, &args, [NKV * 64, s, 1], [64, 1, 1])
         })?;
         cache.offset += s;
         Ok(true)

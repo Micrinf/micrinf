@@ -21,7 +21,7 @@
 /// bodies do, so buffer index = position in inputs ++ outputs for all of them). Differences: element types are spelled
 /// `half` / `bfloat` instead of MLX's `float16_t` / `bfloat16_t` typedefs, bool template values `true` / `false`
 /// instead of `1` / `0`, attributes are matched on whole identifiers instead of substrings, and instead of MLX's whole
-/// `utils.h` the library starts with [`PRELUDE`] (the only utils.h helper the bodies use is `log1p`, in kDeltaStep).
+/// `utils.h` the library starts with [`PRELUDE`] (the only utils.h helper the bodies use is `log1p`, in deltanet_step).
 ///
 /// Element type of a buffer or a `typename` template argument (MSL spelling).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,7 +190,7 @@ fn targ_value(a: TArg) -> String {
 }
 
 /// The part of MLX's `utils.h` (prepended by MLX to every custom kernel library) that the kernel bodies rely on:
-/// `log1p` (kDeltaStep's softplus) verbatim, with `Limits<float>::max` spelled out, plus the dtype typedefs.
+/// `log1p` (deltanet_step's softplus) verbatim, with `Limits<float>::max` spelled out, plus the dtype typedefs.
 pub const PRELUDE: &str = r"#include <metal_stdlib>
 using namespace metal;
 typedef half float16_t;
@@ -208,9 +208,19 @@ inline float log1p(float x) {
 }
 ";
 
-/// Complete library source: [`PRELUDE`], the shared header (once), then any number of kernel functions.
+/// The sizes of the model under the names the kernels use.
+fn model_sizes() -> String {
+    use micrinf_engine_common::model::{H, HC, HD, ID, INTER, NS};
+    [("H", H), ("HC", HC), ("NS", NS), ("HD", HD), ("ID", ID), ("INTER", INTER)]
+        .map(|(name, size)| format!("#define M_{name} {size}\n"))
+        .concat()
+}
+
+/// Complete library source: [`PRELUDE`], the model's sizes, the shared header (once), then any number of kernel
+/// functions.
 pub fn library_source(header: &str, functions: &[String]) -> String {
     let mut s = String::from(PRELUDE);
+    s += &model_sizes();
     s += header;
     s.push('\n');
     for f in functions {

@@ -109,7 +109,7 @@ impl Engine {
         [
             Arg { buf: s.kc.as_ref().unwrap(), offset: 0 },
             Arg { buf: s.vc.as_ref().unwrap(), offset: 0 },
-            Arg { buf: s.ik.as_ref().unwrap(), offset: slot * crate::context::IK_RING * 256 },
+            Arg { buf: s.ik.as_ref().unwrap(), offset: slot * crate::context::IK_RING * ID_BYTES },
             Arg { buf: s.kg.as_ref().unwrap(), offset: 0 },
             Arg::from(self.page_table(slot)),
         ]
@@ -122,8 +122,8 @@ impl Engine {
         for r in 0..s {
             self.d(
                 enc,
-                "kEmbed",
-                &[("H", i(H as i64)), ("NS", i(4))],
+                "hyper_embed",
+                &[("H", i(H as i64)), ("NS", i(NS as i64))],
                 &[at(&v.emb, r * H * 2), at(&v.hx, r * HC * 2)],
                 [H, 1, 1],
                 [256, 1, 1],
@@ -131,8 +131,8 @@ impl Engine {
         }
         enc.barrier();
         // the MoE stage only depends on the number of rows; routed experts per sequence (vmoe with the groups set):
-        // kVExpA / kVExpB for a sequence of 2 rows (consecutive tokens share ~45 % of their experts), the (row, expert)
-        // pairs otherwise (different sequences share ~2 %, v0.2 A1b)
+        // experts_up_verify / experts_down_verify for a sequence of 2 rows (consecutive tokens share ~45 % of their
+        // experts), the (row, expert) pairs otherwise (different sequences share ~2 %, v0.2 A1b)
         let vk = VKey { slot: 0, s, par: 0, pmod: 0, sparse_from: s, block: false, grouped: false };
         *v.mgrp.borrow_mut() = gs.iter().map(|g| (g.r0, g.n)).collect();
         for (li, l) in self.layers.iter().enumerate() {
@@ -160,13 +160,13 @@ impl Engine {
     ///   connections, router, shared expert, routed experts over the 8 x rows (row, expert) pairs, lm_head stage 1 / 2);
     /// - per-row stages bind the row's sequence: the attention kernels (KV append + RoPE at the row's position, indexer
     ///   query / group key / scores / top-k, SDPA) get the sequence's K / V / indexer buffers and the row's parameters;
-    /// - DeltaNet: one `kVDeltaStep` per sequence over its rows (NT = n, the rows of one sequence stay sequential inside
+    /// - DeltaNet: one `deltanet_step_verify` per sequence over its rows (NT = n, the rows of one sequence stay sequential inside
     ///   the kernel, as in the verify pass; different sequences run concurrently), on the sequence's recurrent and conv
     ///   state; the scratch slots for the states after rows < n - 1 are the verify pass's, from the group's first slot
     ///   (sb + t, sb = sum of n - 1 over the groups before: at most [`SCR`] in all, so groups never overlap);
     /// - PLE conv: a chain per sequence (row t reads the state after row t - 1), rounds over t across sequences;
-    /// - lm_head penalties: `kPenTopk` / `kPenArgmax` per sequence with its penalty buffer (row m of the group = draft
-    ///   row m of that sequence).
+    /// - lm_head penalties: `head_penalty_topk` / `head_penalty_argmax` per sequence with its penalty buffer (row m of
+    ///   the group = draft row m of that sequence).
     ///
     /// Host per row: embedding row, n-gram row from the sequence's n-gram context, parameters (position etc.).
     /// A pass with one sequence of n rows computes, row for row, exactly the verify pass's arithmetic (same kernels, same
@@ -281,9 +281,9 @@ impl Engine {
                 for j in 0..n {
                     let pos = pos0 + j;
                     let t_ = pos + 1;
-                    let ng = t_ / 4;
-                    let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-                    let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+                    let ng = t_ / RATIO;
+                    let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+                    let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
                     let o = (r0 + j) * PRM_STRIDE / 4;
                     prm[o..o + 8].copy_from_slice(&[pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0]);
                     if ng > KG && sparse_from == n {
@@ -436,7 +436,7 @@ impl Engine {
                 }
             }
             if has_ple {
-                let n = 9 * HC * 2;
+                let n = PLE_STATE_ROWS * HC * 2;
                 if keep >= 2 {
                     copies.push((at(&v.ple_scr, (p.r0 + keep - 2) * n), Arg::from(&sv.ple[tpar]), n));
                 } else if par != tpar {
@@ -487,12 +487,12 @@ impl Engine {
             if seen_h.insert((l.n, l.k)) {
                 if a1f16_fits(l.k, l.n) {
                     for mb in A1_MBS {
-                        insts.push(ms::spec("kA1Q8").instance(&t_a1q8_kn(l.k, l.n, 0, 0, mb, true)));
+                        insts.push(ms::spec("dense_int8_matvec_rows_nax").instance(&t_a1q8_kn(l.k, l.n, 0, 0, mb)));
                     }
                 }
                 for m in 1..=MMAX {
                     if let Some(t) = t_vgemv(l.n, l.k, m) {
-                        insts.push(ms::spec("kMGemvM").instance(&t));
+                        insts.push(ms::spec("dense_fp16_matvec_rows_merged").instance(&t));
                     }
                 }
             }

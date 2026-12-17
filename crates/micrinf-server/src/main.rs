@@ -3,7 +3,7 @@
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 use clap::Parser;
-use micrinf_server::serve::{self, ServeArgs};
+use micrinf_server::run::serve::{self, ServeArgs};
 
 #[derive(Parser, Debug)]
 #[command(version, about = "API server for the local Qwen4-35B-A3B (Anthropic Messages + OpenAI chat completions)")]

@@ -15,7 +15,8 @@ cp -R target/Micrinf.app /Applications/   # install your build
 The workspace: `crates/engine/metal` (the Metal engine; all kernels in `crates/engine/metal/kernels/`),
 `crates/engine/cuda` (the CUDA engine, Linux only: the crate is empty on a Mac), `crates/micrinf-server` (HTTP APIs and
 the daemon), `crates/micrinf` (the `micrinf` CLI), `crates/micrinf-app` (the Mac app), `crates/micrinf-models` (the
-published models). See [docs/server.md](docs/server.md) and [docs/api.md](docs/api.md).
+published models). [AGENTS.md](AGENTS.md) says what is where and what to
+run; see also [docs/server.md](docs/server.md) and [docs/api.md](docs/api.md).
 
 ## Test
 
@@ -30,15 +31,13 @@ replies, no weights; the tokenizer and chat template come from `crates/micrinf-s
 The engine's kernel tests need an Apple M5 or later GPU. They skip themselves on other Macs; `MICRINF_GPU_TESTS=1`
 forces them, `MICRINF_GPU_TESTS=0` skips them everywhere (CI does this).
 
-With the model downloaded, check that a change keeps the greedy output identical (with and without MTP):
+With the model downloaded, check that a change keeps the greedy answers (it loads the model):
 
 ```sh
-cargo run --release -p micrinf-server --example micrinf-gen -- --model ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
-  --prompt "Explain a B-tree in two sentences." --max-tokens 64 --mtp 0,1
+tools/test/answers.py ~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac
 ```
 
-Compare the printed token ids before and after the change. Kernel changes should keep the output bit-identical unless
-the change is meant to alter numerics. Multi-row kernels (verify, tree and merged passes) must give every row the same
+Kernel changes should keep the output bit-identical unless the change is meant to alter numerics. Multi-row kernels (verify, tree and merged passes) must give every row the same
 bits as a decode step of that row, at every row count (`tests/model/verify.rs` checks this).
 
 The engine's tests are three programs and one more, in `crates/engine/metal/tests/`:
@@ -47,7 +46,7 @@ The engine's tests are three programs and one more, in `crates/engine/metal/test
 - `kernels`: the kernels on random or synthetic data; no model.
 - `model`: the engine on the real model (sequences, paged KV, merged passes, swap, resize, beyond-RAM sequences,
   the draft); each check loads the model, one at a time.
-- `kernel_sources`: writes the kernel texts for `tools/check.sh --kernels-equal`.
+- `kernel_sources`: writes the kernel texts for `tools/test/check.sh --kernels-equal`.
 
 The tests read three variables, all in `tests/common/mod.rs` (a test that cannot run prints one line saying what is
 missing and passes):
@@ -73,22 +72,23 @@ MICRINF_TEST_MODEL=~/.micrinf/models/Qwen4-35B-A3B-Trellis-3.8bit-Mac \
 ## Before a pull request
 
 ```sh
-tools/check.sh                        # on a Mac
-MICRINF_TEST_MODEL=<model folder> tools/check.sh   # and the model tests (about 15 minutes)
-tools/check.sh --kernels-equal main   # is the Metal source of every kernel the same as on main?
-tools/check-cuda.sh                   # on Linux with an NVIDIA GPU
+tools/test/check.sh                          # every pull request; no model
+tools/test/check.sh --engine <model folder>  # the engine or a kernel changed: the main model tests and the answers too
+tools/test/check.sh --release <model folder> # before a release: every model test, the answers of each speculation
+tools/test/check.sh --kernels-equal main     # is the Metal source of every kernel the same as on main?
+tools/test/check-cuda.sh                     # on Linux with an NVIDIA GPU
 ```
 
-`tools/check.sh` runs what CI runs (format, clippy, tests) and lints what CI builds on Linux (the CUDA crate, the
+`tools/test/check.sh` runs what CI runs (format, clippy, tests) and lints what CI builds on Linux (the CUDA crate, the
 server, the CLI) for that target: `rustup target add x86_64-unknown-linux-gnu`, and `brew install openssl@3` for the
 server and the CLI. Stand-ins replace the C++ compiler there, so nothing is linked or run. It ends with one line per
 step and fails if any step failed. `--kernels-equal` compares the Metal source handed to the compiler, kernel by
 kernel, with a git revision: a change that only moves code must keep every kernel equal. It compares kernel texts
 instantiated with stand-in template values, so it does not prove that the engine asks for the same template values,
 grids and arguments: the model tests cover that.
-`tools/check-cuda-syntax.sh` (also part of `tools/check.sh` and CI) checks the CUDA kernels with clang and stand-in
-headers, without a CUDA toolkit: names, types, the order of declarations.
-`tools/check-cuda.sh` builds with nvcc, runs the kernel tests (and the model tests with `MICRINF_TEST_MODEL`, the
+`tools/test/check-cuda-syntax.sh` (also part of `tools/test/check.sh` and CI) checks the CUDA kernels with clang
+and stand-in headers, without a CUDA toolkit: names, types, the order of declarations.
+`tools/test/check-cuda.sh` builds with nvcc, runs the kernel tests (and the model tests with `MICRINF_TEST_MODEL`, the
 reference-vector tests with `MICRINF_TEST_DATA`) and prints a short block (GPU, driver, commit, passed / failed /
 skipped) to paste into the pull request.
 
@@ -104,6 +104,6 @@ CI runs two jobs:
 ## Style
 
 - `cargo fmt --all` (settings in `rustfmt.toml`) and `cargo clippy --workspace --exclude micrinf-engine-cuda
-  --all-targets` without warnings (`tools/check.sh` also lints the CUDA crate).
+  --all-targets` without warnings (`tools/test/check.sh` also lints the CUDA crate).
 - Keep comments short and factual; explain why, not what.
 - Only what users need: no debug switches or experimental flags in shipped code.

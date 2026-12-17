@@ -1,0 +1,50 @@
+{
+ "ko_explain": {
+  "finish": "length",
+  "text": "# 해시 테이블(Hash Table)\n\n## 기본 동작 원리\n\n해시 테이블은 **키(Key)와 값(Value)을 쌍으로 저장하는 자료구조**입니다.\n\n동작 과정은 다음과 같습니다:\n\n1. **키를 입력받으면**, 해시 함수(Hash Function)를 통해 숫자로 변환합니다.\n2. 변환된 숫자를 **버킷(Bucket) 번호**로 사용합니다. (예: 버킷 개수로 나눈 나머지)\n3. 해당 버킷에 **키-값 쌍을 저장**합니다.\n4. 조회할 때도 같은 해시 함수로 버킷 번호를 계산하면, **빠른 속도로** 값을 찾을 수 있습니다.\n\n### 예시\n\n```\n버킷 개수: 10\n해시 함수: 키의 글자 합계 % 10\n\n\"사과\" → 저장\n\"바나나\" → 저장\n\"체리\" → 저장\n```\n\n이"
+ },
+ "ko_write": {
+  "finish": "length",
+  "text": "가을 아침, 서울의 거리는 천천히 잠에서 깨어난다.\n\n하늘은 높고 맑으며, 아침 햇살이 남산의 나무잎마다 노랗고 붉은 물감을 얹어 둔다. 청계천 가로수의 은행잎이 바람에 흔들릴 때마다 빛이 반사되어 아스팔트 위로 금빛 물결이 흐른다.\n\n인도 위를 걷는 사람들의 발소리가 고요하다. 누군가는 따뜻한 아메리카노 잔을 손에 쥐고 천천히 걸어가며, 누군가는 낙엽 위를 밟는 바스락거리는 소리에 발걸음을 멈춘다. 경복궁 담장 너머로 한강이 실루엣처럼 놓여 있고, 북촌의 기와지붕 위로는 얇은 안개가 막 걷히고 있다.\n\n공기에는 조금 차갑고 마른 향이 밴다. 오래된 서적과 볏"
+ },
+ "ko_en_mix": {
+  "finish": "length",
+  "text": "# 번역\n\n**\"When it rains, I crave pajeon and makgeolli.\"**\n\n또는 다른 표현:\n\n- \"Whenever it rains, I think of pajeon and makgeolli.\"\n- \"Rain always makes me think of pajeon and makgeolli.\"\n\n---\n\n# 문법 포인트 설명\n\n## 1. '-면' → 조건절 (Conditional Clause)\n\n| 한국어 | 영어 |\n|--------|------|\n| 비가 **오면** | **When** it rains |\n\n- 한국어의 선어말 어미 '-면'은 **조건이나 가정**을 나타냅니다.\n- 영어에서는 **when** 또는 **if**로 번역할 수 있습니다.\n  - **when**: 반복적으로 일어나는 경우 (비처럼 자연현상)\n  - **if**: 가정적인 경우\n- 여기서는 비가 오는 것이 반복적으로 일어나는 조건이므로 **when**이 적"
+ },
+ "en_explain": {
+  "finish": "length",
+  "text": "# Mutex vs. Semaphore\n\n## Core Difference\n\n| Feature | Mutex | Semaphore |\n|---|---|---|\n| **Ownership** | Only the *locking* thread can unlock it | Any thread can release it |\n| **States** | Binary (locked/unlocked) | Can have multiple permits (counting) |\n| **Purpose** | Mutual exclusion (one thread at a time) | Resource pool control (N threads at a time) |\n| **Analogy** | A key to a single-room bathroom | A parking lot with N spots |\n\n---\n\n## Conceptual Example\n\n```\n┌─────────────────────────────────────────────────┐\n│  MUTEX (1 key, must return it yourself)         │\n│                                                 │\n│  Thread A locks ──► [🔒] ──► Thread A unlocks   │\n│  Thread B waits...                              │\n├────────────────────────────────────────"
+ },
+ "en_reason": {
+  "finish": "stop",
+  "text": "## Answer: **9 sheep are left.**\n\nThe key phrase is **\"all but 9 run away.\"** This means that 9 sheep did **not** run away — they stayed. So 9 sheep remain.\n\nIt's a classic trick question: it's easy to misread it as \"all 9 run away\" and answer 8, but the wording says the opposite — *all except 9* left."
+ },
+ "code_py": {
+  "finish": "length",
+  "text": "# ISO-8601 Date Parser Without External Libraries\n\n## Implementation\n\n```python\nimport unittest\n\n\ndef parse_iso8601(date_string):\n    \"\"\"\n    Parses an ISO-8601 date string and returns a dictionary with\n    year, month, day, hour, minute, second, and optional timezone info.\n\n    Supported formats:\n        - YYYY-MM-DD\n        - YYYY-MM-DDTHH:MM\n        - YYYY-MM-DDTHH:MM:SS\n        - YYYY-MM-DDTHH:MM:SSZ\n        - YYYY-MM-DDTHH:MM:SS±HH:MM  (e.g., +05:30, -07:00)\n\n    Raises:\n        ValueError: If the string is not a valid ISO-8601 date.\n    \"\"\"\n    if not isinstance(date_string, str):\n        raise ValueError(\"Input must be a string.\")"
+ },
+ "code_rust": {
+  "finish": "length",
+  "text": "## Code Review: `avg` Function\n\nThere are **three bugs** in this function:\n\n---\n\n### Bug 1: Off-by-one error — `0..=v.len()` (Index Out of Bounds)\n\nThe range `0..=v.len()` is **inclusive** of `v.len()`, but valid indices are `0` to `v.len() - 1`. This will **panic** at runtime.\n\n```rust\n// BUG: panics when i == v.len()\nfor i in 0..=v.len() { ... }\n\n// FIX: use exclusive range\nfor i in 0..v.len() { ... }\n```\n\n---\n\n### Bug 2: Integer division truncates the result\n\n`s / v.len() as i32` performs **integer division**, which truncates toward zero. For example, `avg(&vec![1, 2])` returns `1` instead of `1.5"
+ },
+ "math_1": {
+  "finish": "stop",
+  "text": "## Step 1: Compute 37 × 43\n\n37 × 43 = 37 × 40 + 37 × 3\n= 1,480 + 111\n= **1,591**\n\n## Step 2: Compute 1,591 − 289\n\n1,591 − 289 = **1,302**\n\n## Step 3: Add both results\n\n1,591 + 1,302 = **2,893**"
+ },
+ "math_2": {
+  "finish": "length",
+  "text": "# Solving 3x² − 12x + 9 = 0\n\n## Step 1: Simplify by dividing by the common factor\n\nAll coefficients are divisible by 3:\n\n$$\\frac{3x^2 - 12x + 9}{3} = \\frac{0}{3}$$\n\n$$x^2 - 4x + 3 = 0$$\n\n## Step 2: Factor the quadratic\n\nI need two numbers that **multiply to 3** and **add to −4**.\n\nThose numbers are **−1** and **−3**:\n\n$$(-1) \\times (-3) = 3 \\checkmark$$\n$$(-1) + (-3) = -4 \\checkmark$$\n\nSo the equation factors as:\n\n$$(x - 1)(x - 3) = 0$$\n\n## Step 3: Apply the Zero Product Property\n\nIf the product of"
+ },
+ "json_out": {
+  "finish": "stop",
+  "text": "```json\n[\n  { \"language\": \"C\", \"year\": 1972 },\n  { \"language\": \"Python\", \"year\": 1991 },\n  { \"language\": \"Rust\", \"year\": 2010 }\n]\n```"
+ },
+ "long2k": {
+  "finish": "length",
+  "text": "Here are five bullet points summarizing the document:\n\n- **Unified CLI tool:** The `micrinf` command serves as the central interface for running an interactive terminal chat, starting/stopping a background inference server, downloading models, and managing server settings like context size and language mode.\n\n- **Model management:** Four quantized versions of the Qwen4-35B-A3B model are available (1.9-bit through 5.2-bit), with the 3.8-bit variant as the default; models are downloaded on first use, stored in `~/.micrinf/models`, and require varying amounts of RAM (13–27.5 GB at 64K context) and disk space (23.7–50.5 GB).\n\n- **Language modes:** Models support two output heads — a \"korean\" mode optimized for Korean, English, and code with a smaller vocabulary (148K tokens, slightly faster"
+ },
+ "long5k": {
+  "finish": "length",
+  "text": "Based on the provided documents, the following server options and settings change memory use:\n\n**Serve Options (CLI flags)**\n*   `--max-context`: Sets the context size in tokens (e.g., 64K, 128K), which directly correlates to memory usage.\n*   `--max-concurrency`: Limits the number of requests answered at once (1-4). Lowering this (e.g., to 1) reduces memory usage.\n*   `--kv-tier ssd`: Enables storing contexts larger than memory on the SSD, allowing the server to run contexts that would otherwise exceed available RAM.\n*   `--idle-unlock-minutes`: Controls when memory locks are released after the server is idle.\n*   `--no-mlock`: Prevents the model from being pinned in memory.\n*   `--model <dir>`: Selecting different model quantizations (e.g., 1.9-bit vs 5"
+ }
+}

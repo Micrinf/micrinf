@@ -47,7 +47,7 @@ pub const MAX_DRY_ALLOWED_LENGTH: u32 = 64;
 pub const MAX_LOOP_STOP: u32 = 100;
 
 /// Thinking budget per effort (`--think-budget`): reasoning tokens after which the server ends the reasoning with
-/// Qwen's early-stop text and lets the model answer (`crate::engine::ThinkBudget`); 0 = unlimited. Against reasoning
+/// Qwen's early-stop text and lets the model answer (`crate::scheduler::ThinkBudget`); 0 = unlimited. Against reasoning
 /// that loops for paragraphs (the repetition guard only catches short patterns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkBudgets {
@@ -90,7 +90,7 @@ impl ThinkBudgets {
                 continue;
             };
             let n = num(n)?;
-            match crate::server::parse_effort(effort) {
+            match crate::api::server::parse_effort(effort) {
                 Some("low") => self.low = n,
                 Some("high") => self.high = n,
                 Some("xhigh") => self.xhigh = n,

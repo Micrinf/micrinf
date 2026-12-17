@@ -12,7 +12,8 @@ pub const RATE_LISTS: [usize; 3] = [FMT2_CODES, 10, RATE_BITS.len()];
 pub const FMT2_CODES: usize = 8;
 
 /// Highest tail-biting rate code whose parts use 3INST in the 3INST record ids 192..255 when the store does not say
-/// (store.json `inst3.max_rate_code`): 1.5 .. 3.5 bits; parts of 4 bits and above stay mul1.
+/// (store.json `inst3.max_rate_code`): 1.5 .. 3.5 bits. A part above it would be in mul1, the codebook of the earlier
+/// editions, which this version no longer reads.
 pub const INST3_MAX_CODE: usize = 4;
 
 pub use micrinf_engine_common::format::trellis::Inst3Consts;
@@ -48,11 +49,9 @@ pub fn half_add(a: u16, b: u16) -> u16 {
     f32_to_f16(if neg { -v } else { v })
 }
 
-/// The state -> value rule of a part.
+/// The state -> value rule of a part (one rule: the earlier editions' mul1 codebook is no longer read).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codebook {
-    /// fp16((1024 + bytesum(s * 0x83DCD12D)) * h(0x1EEE) + h(0xC931)), one rounding
-    Mul1,
     /// 3INST with constants k: m = ((s * mult + add) & mask) ^ xor (mod 2^32) as two fp16 (lo, hi): fp16(lo + hi),
     /// one rounding
     Inst3(Inst3Consts),
@@ -61,19 +60,15 @@ pub enum Codebook {
 impl Codebook {
     /// 3INST with QTIP's constants
     pub const QTIP: Codebook = Codebook::Inst3(Inst3Consts::QTIP);
-
-    pub const fn is_inst3(self) -> bool {
-        matches!(self, Codebook::Inst3(_))
-    }
 }
 
 /// The codebook family of a range of trellis record ids (store::FORMATS): how a part's codebook follows from its rate
 /// code and the store's [`Inst3Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
-    /// ids 192..255: 3INST up to the table's max rate code (default [`INST3_MAX_CODE`]), mul1 above
+    /// ids 192..255: 3INST up to the table's max rate code (default [`INST3_MAX_CODE`]), above it not readable
     Inst3,
-    /// extended ids 256..443 (rate codes 0..11): 3INST up to the table's max rate code (default 11), mul1 above
+    /// extended ids 256..443 (rate codes 0..11): 3INST up to the table's max rate code (default 11)
     Ext,
 }
 
@@ -105,17 +100,18 @@ impl Inst3Table {
         }
     }
 
-    /// The codebook of a part of rate code `c` in a record of family `f`.
-    pub const fn codebook(&self, f: Family, c: usize) -> Codebook {
+    /// The codebook of a part of rate code `c` in a record of family `f` (None: above the max rate code, a mul1 part of
+    /// an earlier edition).
+    pub const fn codebook(&self, f: Family, c: usize) -> Option<Codebook> {
         let max = match (f, self.max_rate_code) {
             (_, Some(m)) => m,
             (Family::Inst3, None) => INST3_MAX_CODE,
             (Family::Ext, None) => RATE_BITS.len() - 1,
         };
         if c <= max {
-            Codebook::Inst3(self.consts_of(c))
+            Some(Codebook::Inst3(self.consts_of(c)))
         } else {
-            Codebook::Mul1
+            None
         }
     }
 }
@@ -136,12 +132,12 @@ impl Inst3Table {
 ///   alternate floor and ceil of n / 128 (1.25 bits: 1, 1, 1, 2). The rate codes are not ordered by their bits: 10 and
 ///   11 (1 and 1.25 bits) are the lowest rates.
 ///
-/// Codebooks ([`Codebook`], [`Codec::value`]): mul1 (the original trellis codebook, an fp16 hash of the state) and
-/// 3INST (an affine hash of the state with four constants, read as two fp16 values, summed). A record format's family
+/// Codebook ([`Codebook`], [`Codec::value`]): 3INST (an affine hash of the state with four constants, read as two fp16
+/// values, summed). A record format's family
 /// and the store's 3INST table (store.json `inst3`: the highest 3INST rate code and the constants per rate code,
 /// [`Inst3Table`]) decide the codebook of each of its parts by the part's rate ([`Inst3Table::codebook`]).
 ///
-/// The kernels get a codec as compile-time constants (store::metal_header, `TrellisCodec<NB, NW, CB, MULT, ADD, MASK,
+/// The kernels get a codec as compile-time constants (store::metal_header, `TrellisCodec<NB, NW, MULT, ADD, MASK,
 /// XOR>`) and walk a
 /// segment in groups of whole words: `nb` is a multiple of 32 for every codec, so a group of [`Codec::group_blocks`]
 /// blocks of 8 values (the whole segment at 1.25 bits) starts on a word boundary and the window offsets inside a group
@@ -166,8 +162,8 @@ impl Codec {
     /// The codec's kind: stream layout and codebook rule without the 3INST constants. Within one store a kind has one
     /// set of constants (they follow from the rate code), so the kind indexes the kernels' codec switch
     /// (store::codec_index).
-    pub const fn kind(self) -> (usize, usize, bool) {
-        (self.nb, self.nw, self.cb.is_inst3())
+    pub const fn kind(self) -> (usize, usize) {
+        (self.nb, self.nw)
     }
 
     /// Bit offset p_t of state `t` in the segment's stream.
@@ -202,31 +198,15 @@ impl Codec {
 
     /// Codebook value of `state` (fp16 bits, [`Codebook`]).
     pub fn value(self, state: u32) -> u16 {
-        match self.cb {
-            Codebook::Mul1 => {
-                let x = state.wrapping_mul(0x83DC_D12D);
-                let bsum = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24);
-                // the sum is exact in f32 (a multiple of 2^-18 below 2^4): one fp16 rounding, as the kernels' half fma
-                f32_to_f16((1024.0 + bsum as f32) * f16_to_f32(0x1EEE) + f16_to_f32(0xC931))
-            }
-            Codebook::Inst3(k) => {
-                let m = k.m(state);
-                half_add(m as u16, (m >> 16) as u16)
-            }
-        }
+        let Codebook::Inst3(k) = self.cb;
+        let m = k.m(state);
+        half_add(m as u16, (m >> 16) as u16)
     }
 
-    /// The Metal type of the codec (store::metal_header): TrellisCodec<NB, NW, CB, MULT, ADD, MASK, XOR> (CB 0:
-    /// mul1, 1: 3INST with the constants; mul1 codecs carry zeros).
+    /// The Metal type of the codec (store::metal_header): TrellisCodec<NB, NW, MULT, ADD, MASK, XOR>.
     pub fn metal_type(self) -> String {
-        let (cb, k) = match self.cb {
-            Codebook::Mul1 => (0, Inst3Consts { mult: 0, add: 0, mask: 0, xor: 0 }),
-            Codebook::Inst3(k) => (1, k),
-        };
-        format!(
-            "TrellisCodec<{}, {}, {cb}, {:#x}u, {:#x}u, {:#x}u, {:#x}u>",
-            self.nb, self.nw, k.mult, k.add, k.mask, k.xor
-        )
+        let Codebook::Inst3(k) = self.cb;
+        format!("TrellisCodec<{}, {}, {:#x}u, {:#x}u, {:#x}u, {:#x}u>", self.nb, self.nw, k.mult, k.add, k.mask, k.xor)
     }
 }
 
@@ -237,27 +217,27 @@ mod tests {
     #[test]
     fn offsets_and_groups() {
         // integer rates: p_t = k t; fractional: alternating floor / ceil steps (1.5: 2, 1, 2, ...; wrap step 1)
-        let c = Codec::tail(0, Codebook::Mul1);
+        let c = Codec::tail(0, Codebook::QTIP);
         assert_eq!((0..6).map(|t| c.offset(t)).collect::<Vec<_>>(), [0, 2, 3, 5, 6, 8]);
         assert_eq!(c.nb - c.offset(127), 1);
-        assert_eq!((0..4).map(|t| Codec::tail(2, Codebook::Mul1).offset(t)).collect::<Vec<_>>(), [0, 3, 5, 8]);
-        let gb: Vec<usize> = (0..RATE_BITS.len()).map(|c| Codec::tail(c, Codebook::Mul1).group_blocks()).collect();
+        assert_eq!((0..4).map(|t| Codec::tail(2, Codebook::QTIP).offset(t)).collect::<Vec<_>>(), [0, 3, 5, 8]);
+        let gb: Vec<usize> = (0..RATE_BITS.len()).map(|c| Codec::tail(c, Codebook::QTIP).group_blocks()).collect();
         assert_eq!(gb, [8, 2, 8, 4, 8, 1, 4, 2, 4, 1, 4, 16]);
     }
 
     #[test]
     fn inst3_values() {
-        // the rule by rate: 3INST ids up to 3.5 bits by default, mul1 from 4 bits on; a table's max rate code and
+        // the rule by rate: 3INST ids up to 3.5 bits by default, none (an earlier edition's mul1) from 4 bits on; a table's max rate code and
         // constants (QTIP's where it has none); the extended ids up to 8 bits by default
         let t = Inst3Table::DEFAULT;
-        let cbs: Vec<Codebook> = (0..8).map(|c| t.codebook(Family::Inst3, c)).collect();
-        assert_eq!(cbs, [[Codebook::QTIP; 5].as_slice(), &[Codebook::Mul1; 3]].concat());
-        assert!((0..12).all(|c| t.codebook(Family::Ext, c) == Codebook::QTIP));
+        let cbs: Vec<Option<Codebook>> = (0..8).map(|c| t.codebook(Family::Inst3, c)).collect();
+        assert_eq!(cbs, [[Some(Codebook::QTIP); 5].as_slice(), &[None; 3]].concat());
+        assert!((0..12).all(|c| t.codebook(Family::Ext, c) == Some(Codebook::QTIP)));
         let mut t5 = Inst3Table { max_rate_code: Some(7), ..Inst3Table::DEFAULT };
         t5.consts[..6].fill(Some(Inst3Consts::C5));
-        let cbs: Vec<Codebook> = (0..12).map(|c| t5.codebook(Family::Ext, c)).collect();
-        let c5 = Codebook::Inst3(Inst3Consts::C5);
-        assert_eq!(cbs, [[c5; 6].as_slice(), &[Codebook::QTIP; 2], &[Codebook::Mul1; 4]].concat());
+        let cbs: Vec<Option<Codebook>> = (0..12).map(|c| t5.codebook(Family::Ext, c)).collect();
+        let c5 = Some(Codebook::Inst3(Inst3Consts::C5));
+        assert_eq!(cbs, [[c5; 6].as_slice(), &[Some(Codebook::QTIP); 2], &[None; 4]].concat());
         // the 65,536 values (fp16 bits, little endian) as the reference encoder's numpy code gives them: FNV-1a 64
         for (k, want) in [
             (Inst3Consts::QTIP, 0xfad4_31e7_e926_6898u64),

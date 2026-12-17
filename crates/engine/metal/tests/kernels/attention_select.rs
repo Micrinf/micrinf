@@ -1,17 +1,20 @@
 //! Selecting the groups of the sparse attention.
 //!
-//! The decode selection of the sparse attention (kIdxSel) against a sort on the CPU: the top 512 groups in ascending
-//! order and the tail, for smooth scores, many equal scores and scores of groups that may not be taken (-inf), through
-//! a page table and along a path of a tree pass. The scores themselves (kIdxScores): against the CPU, a row alone and among
-//! others, and the groups of a tree row's own path.
+//! The decode selection of the sparse attention (attention_indexer_select) against a sort on the CPU: the top 512
+//! groups in ascending order and the tail, for smooth scores, many equal scores and scores of groups that may not be
+//! taken (-inf), through a page table and along a path of a tree pass. The scores themselves
+//! (attention_indexer_scores_nax): against the CPU, a row alone and among others, and the groups of a tree row's own
+//! path.
 //!
-//! `kLcPfSelect` (LIST: per-row top-512 groups of the long-context prefill, ascending) against a CPU top-k on random
-//! non-negative scores, from short contexts up to 1M tokens (262,144 groups; the old threadgroup bitmask stopped at
-//! 32,768), with ties. Needs neither the model nor reference files.
+//! `attention_select_per_query_prefill` (LIST: per-row top-512 groups of the long-context prefill, ascending) against a
+//! CPU top-k on random non-negative scores, from short contexts up to 1M tokens (262,144 groups; the old threadgroup
+//! bitmask stopped at 32,768), with ties. Needs neither the model nor reference files.
 use crate::common;
 use crate::common::XorShift;
 use micrinf_engine_metal::device::gpu::{Arg, Buffer};
-use micrinf_engine_metal::specs::prefill::{self as pk, PF_BLOCK_GROUPS, PF_LC_SELECT_LIST, PF_LIMITS};
+use micrinf_engine_metal::specs::prefill::{
+    self as pk, ATTENTION_BLOCK_GROUPS_PREFILL, ATTENTION_SELECT_LIMITS_PREFILL, ATTENTION_SELECT_PER_QUERY_PREFILL,
+};
 use micrinf_engine_metal::specs::{self, b, i, spec};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
@@ -20,15 +23,11 @@ const KG: usize = 512;
 #[test]
 fn selection_matches_sort() {
     let Some(gpu) = common::gpu() else { return };
-    let insts = [false, true].map(|t| spec("kIdxSel").instance(&[("KG", i(512)), ("LP", i(4)), ("TREE", b(t))], &[]));
+    let insts = [false, true]
+        .map(|t| spec("attention_indexer_select").instance(&[("KG", i(512)), ("LP", i(4)), ("TREE", b(t))], &[]));
     let p = specs::build(&gpu, &insts).unwrap();
-    let mut s = 0x9e37_79b9_7f4a_7c15u64;
-    let mut u = move |n: usize| {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        (s >> 8) as usize % n
-    };
+    let mut x = XorShift(0x9e37_79b9_7f4a_7c15);
+    let mut u = move |n: usize| (x.u() >> 8) as usize % n;
     for (ng, kind) in [(513usize, 0), (620, 1), (5000, 0), (5000, 1), (5000, 2), (5000, 3), (16384, 1)] {
         let score: Vec<f32> = (0..ng)
             .map(|_| match kind {
@@ -75,17 +74,9 @@ fn selection_matches_sort() {
 #[test]
 fn scores_do_not_depend_on_the_other_rows() {
     let Some(gpu) = common::gpu() else { return };
-    let mut s = 0x1234_5678_9abc_def1u64;
-    let mut half = |n: usize| -> Vec<u16> {
-        (0..n)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                f32_to_f16(((s >> 20) % 2001) as f32 * 1e-3 - 1.0)
-            })
-            .collect()
-    };
+    let mut x = XorShift(0x1234_5678_9abc_def1);
+    let mut half =
+        |n: usize| -> Vec<u16> { (0..n).map(|_| f32_to_f16(((x.u() >> 20) % 2001) as f32 * 1e-3 - 1.0)).collect() };
     // 8 rows over 1000 groups of which the last 3 lie on the rows' paths: row r's own keys at slots 3 r ..
     let (groups, gc, ps) = (1000usize, 997usize, 64usize);
     let (iq, mut kg, kgt) = (half(8 * 512), half(1024 * 128), half(24 * 128));
@@ -148,7 +139,7 @@ fn cpu_select(row: &[f32], nv: usize) -> Vec<i32> {
 fn select_list_matches_cpu_up_to_1m() {
     let Some(gpu) = common::gpu() else { return };
     let targs = [KG as i64, 16, 32768, 1];
-    let p = pk::build(&gpu, &[PF_LC_SELECT_LIST.instance(&targs)]).unwrap().remove(0);
+    let p = pk::build(&gpu, &[ATTENTION_SELECT_PER_QUERY_PREFILL.instance(&targs)]).unwrap().remove(0);
     let mut r = XorShift(0x1234_5678_9abc_def1);
     // (groups, query offset, rows, distinct score levels: few levels = many ties)
     for (ng, rows, levels) in [
@@ -200,13 +191,20 @@ fn select_list_matches_cpu_up_to_1m() {
     }
 }
 
-/// The large chunks' form (kPfLimits, kPfBlockGroups): blocks of 4 tokens with the groups of each, its unfinished group
-/// included.
+/// The large chunks' form (attention_select_limits_prefill, attention_block_groups_prefill): blocks of 4 tokens with
+/// the groups of each, its unfinished group included.
 #[test]
 fn block_groups_match_cpu() {
     let Some(gpu) = common::gpu() else { return };
     let stride = 4 * KG + 8;
-    let p = pk::build(&gpu, &[PF_LIMITS.instance(&[KG as i64]), PF_BLOCK_GROUPS.instance(&[stride as i64])]).unwrap();
+    let p = pk::build(
+        &gpu,
+        &[
+            ATTENTION_SELECT_LIMITS_PREFILL.instance(&[KG as i64]),
+            ATTENTION_BLOCK_GROUPS_PREFILL.instance(&[stride as i64]),
+        ],
+    )
+    .unwrap();
     let mut r = XorShift(0x0dd0_5678_9abc_def1);
     for (off, rows, levels) in
         [(2030usize, 41usize, 0u64), (9000, 30, 0), (20001, 9, 5), (150000, 6, 0), (262140, 5, 3)]

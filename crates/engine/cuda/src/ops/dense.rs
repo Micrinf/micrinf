@@ -294,7 +294,7 @@ impl Engine {
             // the prefill's arithmetic: down GEMM, silu(x / 4), up GEMM, mix
             let (pf, b) = (self.pf.as_ref().unwrap(), self.batch.as_ref().unwrap());
             self.g(pf, a.hn.ptr, &h.down, a.dn.ptr, n)?;
-            let m = (n * 256) as i64;
+            let m = (n * HL) as i64;
             self.k(
                 "pf_elt",
                 [(m as usize).div_ceil(256) as u32, 1, 1],
@@ -315,7 +315,7 @@ impl Engine {
         self.qmv(
             "plain",
             &h.down,
-            QmvP { x: a.hn.ptr, y: a.dn.ptr, xrs: HC as i32, yrs: 256, ..Default::default() },
+            QmvP { x: a.hn.ptr, y: a.dn.ptr, xrs: HC as i32, yrs: HL as i32, ..Default::default() },
             n,
         )?;
         let p = QmvP {
@@ -324,7 +324,7 @@ impl Engine {
             bi: if bw != 0 { a.bip.ptr } else { 0 },
             y: a.mixed.ptr,
             y2: a.inj.ptr,
-            xrs: 256,
+            xrs: HL as i32,
             yrs: H as i32,
             ..Default::default()
         };

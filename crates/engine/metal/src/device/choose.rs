@@ -1,17 +1,61 @@
 //! Which kernel route runs where: the choices that depend on what the GPU can do (neural accelerators, the machine's
 //! setting of the sums, [`sums`]) and on the shapes: trellis accumulation, the A1 linears, the expert tiles of verify
 //! passes and the prefill routes.
+//!
+//! What the GPU can do is asked in one place, [`matrix_units`]: whether it has the matrix units (the neural accelerators of
+//! Apple GPU family 10, the M5: Metal's matmul2d, the NAX tiles of the kernels, INT8 x INT8 products). The choices
+//! below that have a route for the plain cores ask it: [`c8_nax_min`] (the trellis projections' canonical order,
+//! dense_trellis_matvec_rows_nax), [`a1f16_fits`] (the fp16 linears' canonical order, dense_int8_matvec_rows_nax), the
+//! setting of the sums ([`sums::sums`], which the two before follow), the DFlash2 draft's `nax` bits
+//! (draft/dflash2/draft.rs) and its cost table of verify passes (draft/dflash2/tree.rs). MICRINF_MATRIX_UNITS=0 answers
+//! no on any Mac (for trying those routes on an M5).
+//!
+//! Needs the matrix units, no other route yet (the kernels are built on them; an engine on a GPU without them cannot run
+//! these):
+//! - the decode, verify and tree attention and the indexer scores: attention_keys_nax, attention_indexer_scores_nax
+//!   (ops/attention.rs `attn_rows`, `idx_scores`; context/tiered.rs, specs/decode.rs `cap_kernels`)
+//! - every prefill kernel (specs/prefill.rs `source_for` puts the NAX header in the one library): the dense products
+//!   dense_matmul_prefill_nax, dense_matmul_thin_prefill_nax, the trellis projections dense_trellis_matmul_prefill_nax
+//!   (ops/dense.rs `linear_q8`), the attention attention_split_dim_prefill_nax, attention_tile_prefill_nax,
+//!   attention_blocked_sparse_prefill_nax, attention_indexer_scores_per_query_prefill_nax (ops/attention.rs `prefill`),
+//!   the routed experts experts_grouped_prefill_nax with its INT8 form (ops/experts.rs `prefill`: `TILE_ROWS`,
+//!   `tile_cfg`, `max_tiles` in run/chunk.rs), the delta rule deltanet_chunk_prefill_nax (large chunks:
+//!   deltanet_scan_prep_prefill_nax and deltanet_scan_prefill_nax; ops/deltanet.rs `prefill`); [`prefill::C8Route`] and
+//!   `Prefill::is_large` / `LARGE` (run/chunk.rs) choose between routes that use them
+//! - the DFlash2 draft's block attention draft_dflash2_context_attention_nax (draft/dflash2/draft.rs)
+//!
+//! The plain cores' kernels do not depend on it: the MLX gemv tile choice `gemv_cfg` (specs/decode.rs), the expert
+//! tiles of verify passes ([`xcfg`], experts_tiles_verify / experts_up_tiles_verify / experts_down_tiles_verify) and
+//! the column tiles of prefill (experts_up_tiles_prefill / experts_down_tiles_prefill).
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use crate::device::gpu::Gpu;
+
+static MATRIX_UNITS: OnceLock<bool> = OnceLock::new();
+
+/// Whether the GPU has the matrix units: Apple GPU family 10 or later (M5, A19), where the neural accelerators sit in
+/// every GPU core ([`MTLGPUFamily::Apple10`](objc2_metal::MTLGPUFamily); M4 and earlier answer no). Asked once: the
+/// first answer holds for the process (one GPU), and every route decision that needs it follows (those without a
+/// [`Gpu`] at hand through [`units`]). MICRINF_MATRIX_UNITS=0 answers no on an M5, to try the routes for the plain cores.
+pub fn matrix_units(gpu: &Gpu) -> bool {
+    *MATRIX_UNITS.get_or_init(|| std::env::var("MICRINF_MATRIX_UNITS").as_deref() != Ok("0") && gpu.supports_apple10())
+}
+
+/// What [`matrix_units`] found when the [`Gpu`] was created (the same answer for the choices that have none at hand).
+pub(crate) fn units() -> bool {
+    MATRIX_UNITS.get().copied().unwrap_or(true)
+}
 
 use crate::run::verify::TMAX;
 use micrinf_engine_common::model::H;
 use sums::Sums;
 
 /// Accumulation of the trellis GEMVs (kernels/trellis.metal `FA`): 0 fp16 blocks of 8 (as the routed experts), 1 f32 in
-/// value order, 2 the A1 canonical order (seg_canon: the multi-row passes may run on the neural accelerators, kC8Can),
-/// 3 f32 in two chains (even / odd values), 4 f32 blocks of 8. Default: 1 or 2 by tensor ([`c8_fa_of`]) and by the
-/// machine's setting (the `sums` module below); `MICRINF_C8_FA` overrides it for all tensors (read once), [`set_c8_fa`] for tests
-/// (before an engine is built: its pipelines carry the value).
+/// value order, 2 the A1 canonical order (seg_canon: the multi-row passes may run on the neural accelerators,
+/// dense_trellis_matvec_rows_nax), 3 f32 in two chains (even / odd values), 4 f32 blocks of 8. Default: 1 or 2 by
+/// tensor ([`c8_fa_of`]) and by the machine's setting (the `sums` module below); `MICRINF_C8_FA` overrides it for all
+/// tensors (read once), [`set_c8_fa`] for tests (before an engine is built: its pipelines carry the value).
 static C8_FA: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 const C8_FA_DEFAULT: usize = BY_TENSOR;
@@ -38,14 +82,18 @@ pub fn set_c8_fa(v: usize) {
 }
 
 /// Passes of at least this many rows compute the trellis projections that sum in the canonical order (FA 2) on the
-/// matrix units of the GPU (kC8Can), with the same result as on its plain cores; MICRINF_C8_NAX (rows; 0: never),
-/// default 3.
+/// matrix units of the GPU (dense_trellis_matvec_rows_nax), with the same result as on its plain cores; MICRINF_C8_NAX
+/// (rows; 0: never), default 3.
 pub(crate) fn c8_nax_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if !units() {
+        return 0;
+    }
     *V.get_or_init(|| std::env::var("MICRINF_C8_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
-/// Whether `s` rows of a K x N trellis projection run on kC8Can (`prefill::c8_nax_fits`: the prefill tile of kC8Nax).
+/// Whether `s` rows of a K x N trellis projection run on dense_trellis_matvec_rows_nax (`prefill::c8_nax_fits`: the
+/// prefill tile of dense_trellis_matmul_prefill_nax).
 pub(crate) fn c8_can_fits(k: usize, n: usize, s: usize) -> bool {
     c8_fa_of(k, n) == 2 && c8_nax_min() > 0 && s >= c8_nax_min()
 }
@@ -64,7 +112,7 @@ pub(crate) fn c8_fa_of(k: usize, n: usize) -> usize {
     }
 }
 
-/// The accumulation of the lm_head's rescored rows (kC8Rows, kC8RowsM)
+/// The accumulation of the lm_head's rescored rows (head_rescore, head_rescore_rows)
 pub(crate) fn c8_fa_rows() -> usize {
     match c8_fa() {
         BY_TENSOR => 1,
@@ -72,10 +120,11 @@ pub(crate) fn c8_fa_rows() -> usize {
     }
 }
 
-/// Most rows of one kC8MvN / kC8MvNInject dispatch of the verify / merged passes and the DFlash2 draft's lm_head
-/// stage (one weight decode for all its rows; any row count gives the same arithmetic per row):
-/// MICRINF_C8_ROWS (1..=16), default 8. M5 Air, GPU ms of a verify pass with 8 / 16 rows per dispatch: 3.8-bit model
-/// 12 rows 57.8 / 57.6, 16 rows 71.2 / 75.9; 1.9-bit model 12 rows 55.1 / 58.9, 16 rows 65.1 / 68.1; 1 to 8 rows the same.
+/// Most rows of one dense_trellis_matvec_rows / dense_trellis_matvec_rows_inject dispatch of the verify / merged passes
+/// and the DFlash2 draft's lm_head stage (one weight decode for all its rows; any row count gives the same arithmetic
+/// per row): MICRINF_C8_ROWS (1..=16), default 8. M5 Air, GPU ms of a verify pass with 8 / 16 rows per dispatch:
+/// 3.8-bit model 12 rows 57.8 / 57.6, 16 rows 71.2 / 75.9; 1.9-bit model 12 rows 55.1 / 58.9, 16 rows 65.1 / 68.1; 1 to
+/// 8 rows the same.
 pub(crate) fn c8_chunk() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("MICRINF_C8_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 16))
@@ -93,8 +142,8 @@ pub(crate) fn c8_chunks(s: usize) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
-/// A1 linears in the group-partials order (kA1Q8 ORD 1) with the ALU twin kA1Q8A for passes of at most the given
-/// rows: (on, max ALU rows); MICRINF_A1Q8_ALU (0: off, 1 / 2: rows; default 1)
+/// A1 linears in the group-partials order (dense_int8_matvec_rows_nax ORD 1) with the ALU twin dense_int8_matvec_rows
+/// for passes of at most the given rows: (on, max ALU rows); MICRINF_A1Q8_ALU (0: off, 1 / 2: rows; default 1)
 pub(crate) fn a1q8_alu() -> (bool, usize) {
     static X: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
     *X.get_or_init(|| {
@@ -103,10 +152,14 @@ pub(crate) fn a1q8_alu() -> (bool, usize) {
     })
 }
 /// A1: the fp16 linears (HLin: PLE key / value, ba, kv, indexer q, router; K % 128 == 0, N % 16 == 0) of decode steps
-/// and verify / merged / tree passes on kA1Q8 W16 (the neural accelerators in the canonical order; 1 row: its ALU twin
-/// kA1Q8A W16, see [`a1f16_alu`]). Default: those of 640 outputs or more; the router (256) and ba (64) are faster on
-/// their old kernels up to 8 rows. With the plain cores' setting (the `sums` module below): none. MICRINF_A1F16: 0 none, 1 all.
+/// and verify / merged / tree passes on dense_int8_matvec_rows_nax (the neural accelerators in the canonical order; 1
+/// row: its ALU twin dense_int8_matvec_rows, see [`a1f16_alu`]). Default: those of 640 outputs or more; the router
+/// (256) and ba (64) are faster on their old kernels up to 8 rows. With the plain cores' setting (the `sums` module
+/// below): none. MICRINF_A1F16: 0 none, 1 all.
 pub(crate) fn a1f16_fits(k: usize, n: usize) -> bool {
+    if !units() {
+        return false;
+    }
     static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let g = k / 128;
     let forced = *MIN.get_or_init(|| match std::env::var("MICRINF_A1F16").as_deref() {
@@ -120,15 +173,15 @@ pub(crate) fn a1f16_fits(k: usize, n: usize) -> bool {
     });
     n >= min && k.is_multiple_of(128) && n.is_multiple_of(16) && (g <= 32 || g.is_multiple_of(32))
 }
-/// kA1Q8A W16 for a 1-row pass of an fp16 linear (MICRINF_A1F16_ALU: 0 / 1, default 1: 2-bit step 23.4-23.6 ms with
-/// the neural accelerators at 1 row, 23.0-23.4 with the ALU twin)
+/// dense_int8_matvec_rows for a 1-row pass of an fp16 linear (MICRINF_A1F16_ALU: 0 / 1, default 1: 2-bit step 23.4-23.6
+/// ms with the neural accelerators at 1 row, 23.0-23.4 with the ALU twin)
 pub(crate) fn a1f16_alu(s: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     s == 1 && a1q8_alu().0 && *ON.get_or_init(|| std::env::var("MICRINF_A1F16_ALU").map(|v| v != "0").unwrap_or(true))
 }
-/// K chunks of kA1Q8 for a K x N matrix (part of the canonical order: a function of the shape only): the smallest power
-/// of two (<= 8, whole 128-groups per chunk) that gives at least MICRINF_A1Q8_SG simdgroups (default 0: no split; 512
-/// measured slower at 1 row)
+/// K chunks of dense_int8_matvec_rows_nax for a K x N matrix (part of the canonical order: a function of the shape
+/// only): the smallest power of two (<= 8, whole 128-groups per chunk) that gives at least MICRINF_A1Q8_SG simdgroups
+/// (default 0: no split; 512 measured slower at 1 row)
 pub(crate) fn a1q8_split(k: usize, n: usize) -> usize {
     static SG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let sg = *SG.get_or_init(|| std::env::var("MICRINF_A1Q8_SG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -156,13 +209,15 @@ pub(crate) fn a1_mb(s: usize) -> usize {
 /// The MB values of [`a1_mb`]
 pub(crate) const A1_MBS: [usize; 3] = [1, 2, 4];
 
-/// Smallest verify pass whose routed experts run grouped by expert (kVExpAG / kVHad / kVExpBG)
+/// Smallest verify pass whose routed experts run grouped by expert (experts_up_grouped_verify /
+/// experts_down_input_verify / experts_down_grouped_verify)
 pub(crate) const GROUPED_MIN: usize = 3;
 
-/// Grouped verify passes of at least this many rows run their routed experts as expert tiles (kXGroup) instead of
-/// kVExpAG / kVExpBG: the picks grouped by expert on the GPU, column tiles of at most 8 rows (one decode per tile, per
-/// row bit-identical with kExpA / kExpB: only real tiles do work). M5 Air, synthetic 3.8bit routing, gate/up ms per
-/// layer kVExpAG -> column tiles: 8 rows 0.358 -> 0.339, 16 rows 0.674 -> 0.577.
+/// Grouped verify passes of at least this many rows run their routed experts as expert tiles (experts_tiles_verify)
+/// instead of experts_up_grouped_verify / experts_down_grouped_verify: the picks grouped by expert on the GPU, column
+/// tiles of at most 8 rows (one decode per tile, per row bit-identical with experts_up / experts_down: only real tiles
+/// do work). M5 Air, synthetic 3.8bit routing, gate/up ms per layer experts_up_grouped_verify -> column tiles: 8 rows
+/// 0.358 -> 0.339, 16 rows 0.674 -> 0.577.
 pub(crate) const XTILE_MIN: usize = 6;
 
 /// Expert tile configuration of a pass: column tiles of at most `cap` rows (no expert reaches `smin`).
@@ -172,23 +227,24 @@ pub(crate) struct XCfg {
     pub cap: usize,
 }
 
-/// The expert tiles of a grouped pass of `s` rows (None: kVExpAG / kVExpBG): column tiles from XTILE_MIN rows.
+/// The expert tiles of a grouped pass of `s` rows (None: experts_up_grouped_verify / experts_down_grouped_verify):
+/// column tiles from XTILE_MIN rows.
 pub(crate) fn xcfg(s: usize) -> Option<XCfg> {
     (s >= XTILE_MIN).then_some(XCfg { smin: TMAX + 1, cap: 16 })
 }
 
 /// Routes of the prefill chunks.
 pub(crate) mod prefill {
-    /// Routed experts with fewer rows than this in a chunk run as column tiles on the ALU (kPfColA / kPfColB: one weight
-    /// decode per 8 rows) instead of kGroupedNax2's 16-row fragments; MICRINF_PF_COLMIN (default 5, 0: off; 2-bit prefill
+    /// Routed experts with fewer rows than this in a chunk run as column tiles on the ALU (experts_up_tiles_prefill / experts_down_tiles_prefill: one weight
+    /// decode per 8 rows) instead of experts_grouped_prefill_nax's 16-row fragments; MICRINF_PF_COLMIN (default 5, 0: off; 2-bit prefill
     /// of 38 / 119 / 410 tokens 98 / 172 / 404 -> 81 / 154 / 385 ms, 2048 the same; 3: 83 / 156, 8: 86 / 163)
     pub(crate) fn col_min() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("MICRINF_PF_COLMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
     }
 
-    /// kPfColA / kPfColB arithmetic: fp16 pair products per 8 values (1) or the A1 canonical order (0);
-    /// MICRINF_PF_COLFAST (default 1)
+    /// experts_up_tiles_prefill / experts_down_tiles_prefill arithmetic: fp16 pair products per 8 values (1) or the A1
+    /// canonical order (0); MICRINF_PF_COLFAST (default 1)
     pub(crate) fn col_fast() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| std::env::var("MICRINF_PF_COLFAST").map(|v| v != "0").unwrap_or(true))
@@ -201,10 +257,11 @@ pub(crate) mod prefill {
         k.is_multiple_of(64) && n.is_multiple_of(128)
     }
 
-    /// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as kC8Deq + an fp16 GEMM,
-    /// `nax` every one that fits kC8Nax natively, `auto` (default) natively when it fits, rotating the chunk's rows costs
-    /// less than dequantizing the weights (rows x rotations < N) and the chunk has fewer than DEQ_ROWS rows (from there on
-    /// kPfMm's product of the dequantized weights is faster).
+    /// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as
+    /// dense_trellis_decode_prefill + an fp16 GEMM, `nax` every one that fits dense_trellis_matmul_prefill_nax
+    /// natively, `auto` (default) natively when it fits, rotating the chunk's rows costs less than dequantizing the
+    /// weights (rows x rotations < N) and the chunk has fewer than DEQ_ROWS rows (from there on
+    /// dense_matmul_prefill_nax's product of the dequantized weights is faster).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum C8Route {
         Deq,
@@ -231,14 +288,15 @@ pub(crate) mod prefill {
         }
     }
 
-    /// Whether a trellis projection (K, N, first tensor's rows N0) fits kC8Nax: K a multiple of 512 (whole 64-column
-    /// blocks of 16 segments x 4 states down to 4 segments x 16 states), every tensor's rows a multiple of the 64-row tile.
+    /// Whether a trellis projection (K, N, first tensor's rows N0) fits dense_trellis_matmul_prefill_nax: K a multiple
+    /// of 512 (whole 64-column blocks of 16 segments x 4 states down to 4 segments x 16 states), every tensor's rows a
+    /// multiple of the 64-row tile.
     pub(crate) fn c8_nax_fits(k: usize, n: usize, n0: usize) -> bool {
         k.is_multiple_of(512) && n0.is_multiple_of(C8_NAX[1]) && (n - n0).is_multiple_of(C8_NAX[1])
     }
 
-    /// kC8Nax tile: BM tokens, BN rows, NSG simdgroups (MLX's staged qmm tile; larger token tiles and 8 simdgroups were
-    /// slower on the M5)
+    /// dense_trellis_matmul_prefill_nax tile: BM tokens, BN rows, NSG simdgroups (MLX's staged qmm tile; larger token
+    /// tiles and 8 simdgroups were slower on the M5)
     pub(crate) const C8_NAX: [usize; 3] = [64, 64, 4];
 }
 
@@ -275,8 +333,9 @@ pub mod sums {
         CORES.store(s == Sums::Cores, Ordering::Relaxed);
     }
 
+    /// The setting of the engines built from now on; always [`Sums::Cores`] on a GPU without the matrix units.
     pub fn sums() -> Sums {
-        match CORES.load(Ordering::Relaxed) {
+        match CORES.load(Ordering::Relaxed) || !super::units() {
             true => Sums::Cores,
             false => Sums::Mixed,
         }
@@ -405,13 +464,13 @@ pub mod sums {
         fn add_rows_kernels(&mut self, wide: &[QLin]) -> Result<()> {
             let mut new: Vec<TArgs> = Vec::new();
             for t in wide.iter().flat_map(|l| ROWS.map(|r| t_c8mvn(l, r).0)) {
-                if !self.pidx.contains_key(&pkey("kC8MvN", &t)) && !new.contains(&t) {
+                if !self.pidx.contains_key(&pkey("dense_trellis_matvec_rows", &t)) && !new.contains(&t) {
                     new.push(t);
                 }
             }
-            let insts: Vec<Instance> = new.iter().map(|t| spec("kC8MvN").instance(t, &[])).collect();
+            let insts: Vec<Instance> = new.iter().map(|t| spec("dense_trellis_matvec_rows").instance(t, &[])).collect();
             for (t, p) in new.iter().zip(specs::build(&self.gpu, &insts)?) {
-                self.pidx.insert(pkey("kC8MvN", t), self.pipes.len());
+                self.pidx.insert(pkey("dense_trellis_matvec_rows", t), self.pipes.len());
                 self.pipes.push(p);
             }
             Ok(())
@@ -482,5 +541,25 @@ pub mod sums {
             assert!(!save(Path::new("/dev/null/x"), "a 1", Sums::Cores));
             assert_eq!(load(Path::new("/dev/null/x"), "a 1"), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer of [`matrix_units`] is that of the chip's name: "Apple M5" and later have the matrix units. (Needs a Metal
+    /// device; not with MICRINF_MATRIX_UNITS set, which decides it.)
+    #[test]
+    fn matrix_units_follow_the_chip() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let name = gpu.name();
+        let generation: Option<u32> =
+            name.strip_prefix("Apple M").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        eprintln!("{name}: Apple10 family {}, matrix units {}", gpu.supports_apple10(), matrix_units(&gpu));
+        if std::env::var_os("MICRINF_MATRIX_UNITS").is_some() || generation.is_none() {
+            return;
+        }
+        assert_eq!(matrix_units(&gpu), generation >= Some(5), "{name}");
     }
 }

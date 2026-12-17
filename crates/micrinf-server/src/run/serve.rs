@@ -7,17 +7,17 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
-use crate::backend::Backend;
-use crate::brand;
+use crate::api::server::EFFORTS;
+use crate::api::server::{router, AppState, Bound, Config, ServerInfo};
 use crate::cache::{CheckpointConfig, Decoder, StateCache, TextMatch};
-use crate::daemon::{self, ServerFile};
-use crate::engine::Engine;
-use crate::fake::{FakeBackend, FakeConfig};
-use crate::model;
-use crate::server::EFFORTS;
-use crate::server::{router, AppState, Bound, Config, ServerInfo};
-use crate::template::ChatTemplate;
-use crate::tokenizer::Tok;
+use crate::run::brand;
+use crate::run::daemon::{self, ServerFile};
+use crate::run::model;
+use crate::scheduler::backend::Backend;
+use crate::scheduler::fake::{FakeBackend, FakeConfig};
+use crate::scheduler::Engine;
+use crate::text::template::ChatTemplate;
+use crate::text::tokenizer::Tok;
 
 /// Default of `--interleave-rows`.
 const INTERLEAVE_ROWS: usize = if cfg!(target_os = "macos") { 0 } else { 512 };
@@ -99,7 +99,7 @@ pub struct ServeArgs {
     pub presence_penalty: Option<f32>,
     /// Script-switch penalty, 0..10 (0 = off): subtracted from the logit of tokens that start an English (Latin)
     /// word right after Korean text, outside code and not after "(" (chat requests; not /v1/completions)
-    #[arg(long, default_value_t = crate::sampling::SCRIPT_PENALTY, value_parser = parse_script)]
+    #[arg(long, default_value_t = crate::text::sampling::SCRIPT_PENALTY, value_parser = parse_script)]
     pub script_penalty: f32,
     #[command(flatten)]
     pub repeat: RepeatArgs,
@@ -115,7 +115,7 @@ pub struct ServeArgs {
         not(target_os = "macos"),
         doc = " (Linux: 0 = by the GPU's memory, smaller on small GPUs, 262144 when there is room)"
     )]
-    #[arg(long, default_value_t = crate::model::MAX_CONTEXT_ARG)]
+    #[arg(long, default_value_t = crate::run::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
     /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
     #[arg(long, default_value = "int8")]
@@ -235,14 +235,14 @@ fn init_tracing() {
         .try_init();
 }
 
-/// The built-in system hint: [`crate::template::SYSTEM_HINTS`] for the head `a` (korean mode), whose vocabulary has
+/// The built-in system hint: [`crate::text::template::SYSTEM_HINTS`] for the head `a` (korean mode), whose vocabulary has
 /// no Hanja/Kanji or kana; the global head outputs them, so its hint keeps only the sentence on English words in
-/// Korean answers ([`crate::template::GLOBAL_HINTS`]).
+/// Korean answers ([`crate::text::template::GLOBAL_HINTS`]).
 fn system_hints(a: &ServeArgs) -> &'static [&'static str] {
     if a.mode == micrinf_models::LangMode::Global {
-        return &crate::template::GLOBAL_HINTS;
+        return &crate::text::template::GLOBAL_HINTS;
     }
-    &crate::template::SYSTEM_HINTS
+    &crate::text::template::SYSTEM_HINTS
 }
 
 /// `--max-concurrency` default.
@@ -304,16 +304,16 @@ fn metal_pool(
     max_context: usize,
 ) -> Result<(ServeArgs, Option<usize>, usize)> {
     let tier = a.kv_tier == "ssd" && kind == "metal";
-    // (--max-concurrency stays: the scheduler runs a request beyond memory alone, crate::engine)
+    // (--max-concurrency stays: the scheduler runs a request beyond memory alone, crate::scheduler)
     // with the SSD tier: the RAM pool that leaves room for the tier's buffers at --max-context
     let long_pool = if tier {
-        let files = crate::memory::Files::read(&paths.model_dir);
+        let files = crate::run::memory::Files::read(&paths.model_dir);
         let lim = model::memory_limits();
         let budget =
-            if lim.working_set > 0 { lim.working_set.saturating_sub(crate::memory::GPU_MARGIN) } else { u64::MAX };
+            if lim.working_set > 0 { lim.working_set.saturating_sub(crate::run::memory::GPU_MARGIN) } else { u64::MAX };
         // MICRINF_KV_TIER_POOL=<tokens>: a smaller RAM pool (tests and measurements)
         let forced = std::env::var("MICRINF_KV_TIER_POOL").ok().and_then(|v| v.parse::<usize>().ok());
-        let planned = crate::memory::long_pool(&files, max_context, a.kv_cache, a.mtp > 0, budget);
+        let planned = crate::run::memory::long_pool(&files, max_context, a.kv_cache, a.mtp > 0, budget);
         match forced.filter(|&f| f < max_context).map(|f| Some(f.div_ceil(8192) * 8192)).unwrap_or(planned) {
             Some(p) if p >= max_context => None, // fits in memory: no tier
             Some(p) => Some(p),
@@ -328,9 +328,9 @@ fn metal_pool(
     let pool = if let Some(p) = long_pool {
         p
     } else if kind == "metal" {
-        let files = crate::memory::Files::read(&paths.model_dir);
+        let files = crate::run::memory::Files::read(&paths.model_dir);
         let lim = model::memory_limits();
-        crate::memory::pool_for(&files, max_context, a.max_concurrency as usize, a.kv_cache, a.mtp > 0, &lim)
+        crate::run::memory::pool_for(&files, max_context, a.max_concurrency as usize, a.kv_cache, a.mtp > 0, &lim)
     } else {
         max_context
     };
@@ -413,11 +413,11 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         micrinf_engine::mlock::configure(micrinf_engine::mlock::Mode::Off);
     }
     let state_dir = daemon::state_dir(a.state_dir.as_deref());
-    let stats_dir = crate::stats::dir(&state_dir);
-    if a.stats || crate::stats::enabled_by_env() {
+    let stats_dir = crate::run::stats::dir(&state_dir);
+    if a.stats || crate::run::stats::enabled_by_env() {
         // before the engine is created (its router index buffers get one slot per layer)
         micrinf_engine::stats::enable();
-        crate::stats::spawn_saver(stats_dir.clone());
+        crate::run::stats::spawn_saver(stats_dir.clone());
         tracing::info!("usage statistics on: {}", stats_dir.display());
     }
     if a.mtp > 3 {
@@ -437,7 +437,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         model::check_mode(a.mode, &paths.model_dir)?;
         // the memory estimates count the lm head of this mode and the draft
         #[cfg(target_os = "macos")]
-        crate::memory::configure(a.mode, a.draft.as_deref().filter(|_| dflash));
+        crate::run::memory::configure(a.mode, a.draft.as_deref().filter(|_| dflash));
     }
     let max_context = model::resolve_context(
         a.max_context,
@@ -445,8 +445,8 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         a.kv_cache,
         a.mtp,
     );
-    if max_context == 0 || max_context > crate::memory::MAX_CONTEXT_LIMIT {
-        bail!("--max-context must be between 1 and {}, got {}", crate::memory::MAX_CONTEXT_LIMIT, max_context);
+    if max_context == 0 || max_context > crate::run::memory::MAX_CONTEXT_LIMIT {
+        bail!("--max-context must be between 1 and {}, got {}", crate::run::memory::MAX_CONTEXT_LIMIT, max_context);
     }
     // macOS (Metal engine): the SSD tier and the KV pool shared by --max-concurrency requests; Linux (CUDA engine):
     // each of the --max-concurrency requests has --max-context tokens
@@ -464,8 +464,8 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             eprintln!("note: contexts above 131072 tokens are experimental (not validated on the real model)");
         }
         if let Some(p) = long_pool {
-            let files = crate::memory::Files::read(&paths.model_dir);
-            let peak = crate::memory::long_peak(&files, p, max_context, a.kv_cache, a.mtp > 0) as f64 / 1e9;
+            let files = crate::run::memory::Files::read(&paths.model_dir);
+            let peak = crate::run::memory::long_peak(&files, p, max_context, a.kv_cache, a.mtp > 0) as f64 / 1e9;
             eprintln!(
                 "SSD KV tier on: contexts up to {max_context} tokens; RAM pool {p} tokens ({:.0} % of the largest \
                  context), GPU peak {peak:.1} GB; up to {:.1} GB on the disk; a conversation beyond the pool runs \
@@ -490,7 +490,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     }
     let tok = Arc::new(Tok::load(&paths.tokenizer_json())?);
     let tpl = Arc::new(ChatTemplate::load(&paths.chat_template())?);
-    let label = crate::brand::engine_label(kind);
+    let label = crate::run::brand::engine_label(kind);
     tracing::info!(
         "model {} (engine {label}, context {max_context} per request, KV pool {pool} tokens, {} at once)",
         paths.model_dir.display(),
@@ -524,7 +524,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
                 opts.capacity_auto = a.max_context == 0;
                 // the stepwise engine with --max-concurrency sequences (0: by the strategy)
                 opts.seqs = a.max_concurrency as usize;
-                move || crate::backend::NativeEngine::spawn(opts)
+                move || crate::scheduler::backend::NativeEngine::spawn(opts)
             };
             #[cfg(target_os = "macos")]
             let spawn = {
@@ -538,7 +538,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
                     let dir = if a.no_state_file { std::env::temp_dir() } else { state_dir.join("longctx") };
                     opts.long = Some(micrinf_engine::engine::LongCfg { dir, max_tokens: max_context });
                 }
-                move || crate::backend::NativeEngine::spawn(opts)
+                move || crate::scheduler::backend::NativeEngine::spawn(opts)
             };
             Box::new(move || Ok(Box::new(spawn()?) as Box<dyn Backend>))
         }
@@ -562,7 +562,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         )
         .with_text(TextMatch::new(tok.clone()))
         .with_capacity(if long_pool.is_some() { max_context } else { pool });
-    let sched = crate::engine::SchedConfig {
+    let sched = crate::scheduler::SchedConfig {
         // (Linux 0: the CUDA engine's sequences decide)
         max_concurrency: if a.max_concurrency == 0 { usize::MAX } else { a.max_concurrency as usize },
         interleave_rows: a.interleave_rows,
@@ -571,7 +571,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         persist: if a.no_state_file {
             None
         } else {
-            crate::engine::PersistConfig::from_env(&state_dir).map(|p| p.for_model(&paths.model_dir))
+            crate::scheduler::PersistConfig::from_env(&state_dir).map(|p| p.for_model(&paths.model_dir))
         },
     };
     let (engine, _worker) = Engine::start_sched(make, cache, sched, move |r| match r {
@@ -595,7 +595,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         default_effort: a.default_effort.clone(),
         force_effort: a.force_effort.clone(),
         anthropic_effort: (a.anthropic_effort != "client").then(|| a.anthropic_effort.clone()),
-        sampling: crate::sampling::Overrides {
+        sampling: crate::text::sampling::Overrides {
             temperature: a.temperature,
             top_p: a.top_p,
             top_k: a.top_k,
@@ -644,7 +644,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
                     url: format!("http://{addr}"),
                     model_id: a.model_id.clone(),
                     model_dir: Some(paths.model_dir.clone()),
-                    engine: crate::brand::engine_label(kind).to_string(),
+                    engine: crate::run::brand::engine_label(kind).to_string(),
                     max_context,
                     started_unix: daemon::now_unix(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -685,7 +685,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     if !a.no_state_file {
         daemon::remove_server_file(&state_dir, pid);
     }
-    rt.block_on(save_stats(crate::stats::dir(&state_dir)));
+    rt.block_on(save_stats(crate::run::stats::dir(&state_dir)));
     result?;
     // the process exit unloads the model
     std::process::exit(0)
@@ -694,7 +694,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
 /// Saves the usage statistics (when on).
 async fn save_stats(dir: PathBuf) {
     if micrinf_engine::stats::on() {
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::stats::flush(&dir)).await {
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::run::stats::flush(&dir)).await {
             tracing::warn!("usage statistics: {e:#}");
         }
     }
@@ -702,7 +702,7 @@ async fn save_stats(dir: PathBuf) {
 
 /// `--force-effort`: max|xhigh|high|low|off (API aliases medium, none accepted)
 pub fn parse_effort_arg(s: &str) -> std::result::Result<String, String> {
-    crate::server::parse_effort(s)
+    crate::api::server::parse_effort(s)
         .map(str::to_string)
         .ok_or_else(|| format!("expected max, xhigh, high, low or off, got {s:?}"))
 }
@@ -718,7 +718,7 @@ pub fn parse_client_effort(s: &str) -> std::result::Result<String, String> {
 /// `--script-penalty`: a number in 0..=10
 pub fn parse_script(s: &str) -> std::result::Result<f32, String> {
     let b: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
-    crate::sampling::check_script_penalty(b)
+    crate::text::sampling::check_script_penalty(b)
 }
 
 /// The repetition guard's options and the thinking budget (`serve`, `chat`).
@@ -727,29 +727,29 @@ pub struct RepeatArgs {
     /// DRY repetition penalty multiplier, 0..5 (0 = off): a token that would extend a repeat of more than
     /// --dry-allowed-length tokens of the response gets multiplier * base^(length - allowed) subtracted from its logit
     /// (not across newlines or table cells, not in code; chat answers)
-    #[arg(long, default_value_t = crate::sampling::REPEAT.multiplier, value_parser = parse_dry_multiplier)]
+    #[arg(long, default_value_t = crate::text::sampling::REPEAT.multiplier, value_parser = parse_dry_multiplier)]
     pub dry_multiplier: f32,
     /// DRY base, 1..4
-    #[arg(long, default_value_t = crate::sampling::REPEAT.base, value_parser = parse_dry_base)]
+    #[arg(long, default_value_t = crate::text::sampling::REPEAT.base, value_parser = parse_dry_base)]
     pub dry_base: f32,
     /// DRY: repeats of up to this many tokens are free, 1..64
-    #[arg(long, default_value_t = crate::sampling::REPEAT.allowed_len, value_parser = parse_dry_allowed_length)]
+    #[arg(long, default_value_t = crate::text::sampling::REPEAT.allowed_len, value_parser = parse_dry_allowed_length)]
     pub dry_allowed_length: u32,
     /// End a chat response that ends in the same pattern (1..16 tokens, >= 4 characters) repeated this many times
     /// in a row, 2..100 (0 = off)
-    #[arg(long, default_value_t = crate::sampling::REPEAT.loop_stop, value_parser = parse_loop_stop)]
+    #[arg(long, default_value_t = crate::text::sampling::REPEAT.loop_stop, value_parser = parse_loop_stop)]
     pub loop_stop: u32,
     /// Reasoning tokens per effort before the reasoning is ended with Qwen's early-stop text ("Considering the limited
     /// time, I have to give the solution based on the thinking directly now.") and the model answers; 0 = unlimited,
     /// e.g. low=4096 or 0 (every effort). A request's thinking.budget_tokens (Anthropic) or thinking_budget (OpenAI)
     /// takes precedence unless the server pins the effort; the budget leaves 256 tokens of max_tokens for the answer
-    #[arg(long, default_value_t = crate::sampling::THINK_BUDGETS, value_parser = parse_think_budget)]
-    pub think_budget: crate::sampling::ThinkBudgets,
+    #[arg(long, default_value_t = crate::text::sampling::THINK_BUDGETS, value_parser = parse_think_budget)]
+    pub think_budget: crate::text::sampling::ThinkBudgets,
 }
 
 impl RepeatArgs {
-    pub fn get(&self) -> crate::backend::Repeat {
-        crate::backend::Repeat {
+    pub fn get(&self) -> crate::scheduler::backend::Repeat {
+        crate::scheduler::backend::Repeat {
             multiplier: self.dry_multiplier,
             base: self.dry_base,
             allowed_len: self.dry_allowed_length,
@@ -759,33 +759,36 @@ impl RepeatArgs {
 }
 
 /// `--think-budget`: `low=N,high=N,xhigh=N` (any of them; the others keep their defaults) or one N for every effort
-pub fn parse_think_budget(s: &str) -> std::result::Result<crate::sampling::ThinkBudgets, String> {
-    crate::sampling::THINK_BUDGETS.parse_over(s)
+pub fn parse_think_budget(s: &str) -> std::result::Result<crate::text::sampling::ThinkBudgets, String> {
+    crate::text::sampling::THINK_BUDGETS.parse_over(s)
 }
 
 /// `--dry-multiplier`: a number in 0..=5
 pub fn parse_dry_multiplier(s: &str) -> std::result::Result<f32, String> {
     let m: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
-    crate::sampling::check_repeat(crate::backend::Repeat { multiplier: m, ..Default::default() }).map(|r| r.multiplier)
+    crate::text::sampling::check_repeat(crate::scheduler::backend::Repeat { multiplier: m, ..Default::default() })
+        .map(|r| r.multiplier)
 }
 
 /// `--dry-base`: a number in 1..=4
 pub fn parse_dry_base(s: &str) -> std::result::Result<f32, String> {
     let b: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
-    crate::sampling::check_repeat(crate::backend::Repeat { base: b, ..Default::default() }).map(|r| r.base)
+    crate::text::sampling::check_repeat(crate::scheduler::backend::Repeat { base: b, ..Default::default() })
+        .map(|r| r.base)
 }
 
 /// `--dry-allowed-length`: an integer in 1..=64
 pub fn parse_dry_allowed_length(s: &str) -> std::result::Result<u32, String> {
     let n: u32 = s.parse().map_err(|_| format!("expected an integer, got {s:?}"))?;
-    crate::sampling::check_repeat(crate::backend::Repeat { allowed_len: n, ..Default::default() })
+    crate::text::sampling::check_repeat(crate::scheduler::backend::Repeat { allowed_len: n, ..Default::default() })
         .map(|r| r.allowed_len)
 }
 
 /// `--loop-stop`: 0 (off) or an integer in 2..=100
 pub fn parse_loop_stop(s: &str) -> std::result::Result<u32, String> {
     let n: u32 = s.parse().map_err(|_| format!("expected an integer, got {s:?}"))?;
-    crate::sampling::check_repeat(crate::backend::Repeat { loop_stop: n, ..Default::default() }).map(|r| r.loop_stop)
+    crate::text::sampling::check_repeat(crate::scheduler::backend::Repeat { loop_stop: n, ..Default::default() })
+        .map(|r| r.loop_stop)
 }
 
 /// `--max-batch` (deprecated alias of --max-concurrency): 1..=32, or "auto" (32: the engine's rows per pass; fewer
@@ -804,7 +807,7 @@ pub fn parse_max_batch(s: &str) -> std::result::Result<usize, String> {
 /// `--presence-penalty`: a number in 0..=2
 pub fn parse_presence(s: &str) -> std::result::Result<f32, String> {
     let p: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
-    crate::sampling::check_presence_penalty(p)
+    crate::text::sampling::check_presence_penalty(p)
 }
 
 #[cfg(test)]
@@ -831,7 +834,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn system_hint_by_mode() {
-        use crate::template::{GLOBAL_HINTS, SYSTEM_HINTS};
+        use crate::text::template::{GLOBAL_HINTS, SYSTEM_HINTS};
         let a = |m: &[&str]| Cli::parse_from(std::iter::once("micrinf-server").chain(m.iter().copied())).serve;
         assert_eq!(system_hints(&a(&[])), &SYSTEM_HINTS);
         assert_eq!(system_hints(&a(&["--mode", "korean"])), &SYSTEM_HINTS);

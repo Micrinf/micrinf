@@ -66,7 +66,7 @@ pub fn resolve(model: Option<&Path>) -> Result<ModelPaths> {
 
 /// No model downloaded: the commands that download one.
 pub fn no_model() -> String {
-    let cli = crate::brand::CLI;
+    let cli = crate::run::brand::CLI;
     let mut s = format!(
         "no model is downloaded yet ({}). Download one, then run this again:",
         micrinf_models::models_dir().display()
@@ -444,7 +444,7 @@ pub fn check_system_cuda(model_dir: Option<&Path>) -> Report {
 /// `--max-context` default of `micrinf serve` / `micrinf`: the brand default (65536) on macOS; on Linux 0 = by the
 /// GPU's memory ([`resolve_context`]).
 #[cfg(target_os = "macos")]
-pub const MAX_CONTEXT_ARG: usize = crate::brand::DEFAULT_MAX_CONTEXT;
+pub const MAX_CONTEXT_ARG: usize = crate::run::brand::DEFAULT_MAX_CONTEXT;
 #[cfg(not(target_os = "macos"))]
 pub const MAX_CONTEXT_ARG: usize = 0;
 
@@ -454,7 +454,7 @@ pub const MAX_CONTEXT_ARG: usize = 0;
 pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine::kv::KvCache, mtp: usize) -> usize {
     #[cfg(not(target_os = "macos"))]
     if arg == 0 {
-        let Some(dir) = model_dir else { return crate::brand::DEFAULT_MAX_CONTEXT };
+        let Some(dir) = model_dir else { return crate::run::brand::DEFAULT_MAX_CONTEXT };
         let (c, why) = micrinf_engine::policy::default_context(dir, kv, mtp);
         tracing::info!("default context {c}: {why}");
         return c;
@@ -536,9 +536,9 @@ fn sysctl_int(name: &str) -> Option<u64> {
 
 /// The machine's limits for the memory check: the Metal device's recommended working set (`$MICRINF_WORKING_SET`, in
 /// bytes, overrides it: tests), the physical memory, the memory available now and the `iogpu.wired_limit_mb` override.
-pub fn memory_limits() -> crate::memory::Limits {
+pub fn memory_limits() -> crate::run::memory::Limits {
     let ws = std::env::var("MICRINF_WORKING_SET").ok().and_then(|v| v.trim().parse::<u64>().ok());
-    crate::memory::Limits {
+    crate::run::memory::Limits {
         working_set: ws.or_else(micrinf_engine::gpu::recommended_working_set).unwrap_or(0),
         physical: sysctl_u64("hw.memsize").unwrap_or(0),
         free_percent: sysctl_int("kern.memorystatus_level").unwrap_or(0) as u32,
@@ -546,7 +546,7 @@ pub fn memory_limits() -> crate::memory::Limits {
     }
 }
 
-/// The memory check of a Metal engine with KV capacity `capacity` (see `crate::memory`): prints the limits, the
+/// The memory check of a Metal engine with KV capacity `capacity` (see `crate::run::memory`): prints the limits, the
 /// estimate and any warning on stderr with `print` (always to the log); an error when the GPU part does not fit
 /// (with `skip`: a warning).
 pub fn check_memory(
@@ -556,7 +556,7 @@ pub fn check_memory(
     mtp: bool,
     skip: bool,
     print: bool,
-) -> Result<crate::memory::Estimate> {
+) -> Result<crate::run::memory::Estimate> {
     let lim = memory_limits();
     let say = |m: &str| {
         if print {
@@ -571,7 +571,7 @@ pub fn check_memory(
         Err(msg) if !skip => return Err(anyhow::anyhow!(msg)),
         Err(msg) => say(&format!("warning: {msg}")),
     }
-    match crate::memory::check(model_dir, capacity, kv, mtp, &lim) {
+    match crate::run::memory::check(model_dir, capacity, kv, mtp, &lim) {
         Ok(c) => {
             say(&c.estimate.describe());
             for w in &c.warnings {
@@ -579,9 +579,9 @@ pub fn check_memory(
             }
             Ok(c.estimate)
         }
-        Err(msg) if skip && capacity <= crate::memory::MAX_CONTEXT_LIMIT => {
+        Err(msg) if skip && capacity <= crate::run::memory::MAX_CONTEXT_LIMIT => {
             say(&format!("warning: {msg}"));
-            Ok(crate::memory::estimate(&crate::memory::Files::read(model_dir), capacity, kv, mtp))
+            Ok(crate::run::memory::estimate(&crate::run::memory::Files::read(model_dir), capacity, kv, mtp))
         }
         Err(msg) => Err(anyhow::anyhow!(msg)),
     }

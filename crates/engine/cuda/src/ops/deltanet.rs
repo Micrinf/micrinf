@@ -11,21 +11,21 @@ impl Engine {
                 self.qmv(
                     "plain",
                     &w.qkvz,
-                    QmvP { x: a.mixed.ptr, y: a.qkvz.ptr, xrs: H as i32, yrs: 12288, ..Default::default() },
+                    QmvP { x: a.mixed.ptr, y: a.qkvz.ptr, xrs: H as i32, yrs: DN_QKVZ as i32, ..Default::default() },
                     n,
                 )
             },
-            &|| self.gemv(&w.ba, a.mixed.ptr, a.ba.ptr, None, n, H, 64),
+            &|| self.gemv(&w.ba, a.mixed.ptr, a.ba.ptr, None, n, H, DN_BA),
         ])?;
         let dp = |r: usize| DeltaP {
-            qkvz: a.qkvz.at(r * 12288 * 2),
-            ba: a.ba.at(r * 64 * 2),
+            qkvz: a.qkvz.at(r * DN_QKVZ * 2),
+            ba: a.ba.at(r * DN_BA * 2),
             cst: 0,
             cw: w.conv_w,
             alog: w.alog,
             dtb: w.dtb,
             st: 0,
-            o: a.o.at(r * 4096 * 4),
+            o: a.o.at(r * DN_V * 4),
             ncst: 0,
             eps: self.cfg.eps,
             tab: self.tab_at(r, li),
@@ -53,19 +53,19 @@ impl Engine {
             nw: w.nw,
             x: a.gx.ptr,
             xsum: a.gxs.ptr,
-            k: 4096,
-            xrs: 4096,
-            zrs: 12288,
-            zoff: 8192,
+            k: DN_V as i32,
+            xrs: DN_V as i32,
+            zrs: DN_QKVZ as i32,
+            zoff: DN_CONV as i32,
             eps: self.cfg.eps,
         };
-        self.k("gated_norm", [32, n as u32, 1], [32, 1, 1], 0, &g)?;
+        self.k("gated_norm", [NV as u32, n as u32, 1], [32, 1, 1], 0, &g)?;
         let p = QmvP {
             x: a.gx.ptr,
             xf: a.gxs.ptr,
             inj: a.inj.ptr,
             y: a.hx.ptr,
-            xrs: 4096,
+            xrs: DN_V as i32,
             yrs: HC as i32,
             ..Default::default()
         };

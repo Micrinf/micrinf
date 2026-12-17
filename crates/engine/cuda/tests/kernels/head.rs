@@ -95,16 +95,15 @@ fn lm_head_two_stage() {
 }
 
 // ------------------------------------------------------------------------------------------------- script-switch penalty
-// pen_topk / pen_argmax with the script-switch penalty (micrinf-engine engine/script.rs): B on the Latin-bitmap entries
-// of the flagged rows, alone and with the presence penalty (bitmap + verify drafts), against a CPU reference of the
-// whole two-stage head: candidate sets per block, final logits bit for bit, the pick, and the top-k of the full exact
-// penalized vector (the two-stage head stays exact). B = 0 is bit-identical to the presence-only path.
+// pen_topk / pen_argmax with the script-switch penalty: B on the Latin-bitmap entries of the flagged rows, alone and
+// with the presence penalty (bitmap + verify drafts). The cases are checked in `guard_two_stage` against a CPU reference
+// of the whole two-stage head; B = 0 is bit-identical to the presence-only path (`script_penalty_zero_is_bit_identical`).
 const SV: usize = 2048 * 5 + 100;
 
 const SR: usize = 3;
 
 struct ScriptCase {
-    /// exact (INT8 stage) and approximate (4-bit stage) logits per row, fp16 bits
+    /// exact (second stage) and approximate (first stage) logits per row, fp16 bits
     exact: Vec<u16>,
     approx: Vec<u16>,
     /// presence penalty P, the generated-token bitmap and the verify drafts (row m penalizes drafts[..m])
@@ -251,6 +250,17 @@ fn guard_gpu(
     (cv, fin[..SR * SV].to_vec(), out.to_vec::<i32>().unwrap()[..2 * SR].to_vec())
 }
 
+/// The candidate sets (one per row and block) of a head run, and the check that two runs give the same head: candidate
+/// sets, final logits and picks.
+fn assert_same_head(a: &(Vec<i32>, Vec<u16>, Vec<i32>), b: &(Vec<i32>, Vec<u16>, Vec<i32>), what: &str) {
+    let sets = |cv: &[i32]| {
+        cv.chunks(64).map(|x| x.iter().copied().collect::<std::collections::BTreeSet<_>>()).collect::<Vec<_>>()
+    };
+    assert_eq!(sets(&a.0), sets(&b.0), "{what}: candidates");
+    assert!(a.1 == b.1, "{what}: final logits differ");
+    assert_eq!(a.2, b.2, "{what}: pick");
+}
+
 /// fp16 order of the stage-1 keys
 fn ord16(h: u16) -> u32 {
     (if h & 0x8000 != 0 { !h } else { h | 0x8000 }) as u32
@@ -264,64 +274,6 @@ fn topk16(v: &[u16], k: usize) -> Vec<usize> {
 }
 
 #[test]
-fn script_penalty_two_stage() {
-    let Some(c) = cuda() else { return };
-    let nb = SV.div_ceil(2048);
-    for (seed, p, b) in [(31u64, 0.0f32, 2.0f32), (32, 1.5, 2.0), (33, 0.0, 3.0078125)] {
-        let k = script_case(seed, p, b);
-        let (pen, scr) = script_words(&k);
-        let (cv, fin, out) = script_gpu(&c, &k, &pen, &scr);
-        let mut moved = 0;
-        for m in 0..SR {
-            // stage 1: per block, the 64 largest shifted approximate keys
-            let mut cands = std::collections::HashSet::new();
-            for blk in 0..nb {
-                let mut keys: Vec<(u32, usize)> = (blk * 2048..((blk + 1) * 2048).min(SV))
-                    .map(|t| {
-                        (
-                            (ord16(script_shift(&k, m, t, k.approx[m * SV + t])) << 16)
-                                | (0xFFFF - (t - blk * 2048) as u32),
-                            t,
-                        )
-                    })
-                    .collect();
-                keys.sort_by_key(|a| std::cmp::Reverse(a.0));
-                let want: std::collections::HashSet<usize> = keys[..64].iter().map(|x| x.1).collect();
-                let got: std::collections::HashSet<usize> =
-                    cv[(m * nb + blk) * 64..(m * nb + blk + 1) * 64].iter().map(|&i| i as usize).collect();
-                assert_eq!(got, want, "seed {seed} row {m} block {blk}: candidates");
-                cands.extend(want);
-            }
-            // final logits, bit for bit: exact rows for the candidates, approximate elsewhere, shifted in place
-            let want: Vec<u16> = (0..SV)
-                .map(|t| {
-                    script_shift(&k, m, t, if cands.contains(&t) { k.exact[m * SV + t] } else { k.approx[m * SV + t] })
-                })
-                .collect();
-            let bad = (0..SV).filter(|&t| fin[m * SV + t] != want[t]).count();
-            assert_eq!(bad, 0, "seed {seed} row {m}: {bad} final logits differ");
-            // the pick: the first index of the maximum
-            let pick = (0..SV).fold(0usize, |bi, t| if f16_to_f32(want[t]) > f16_to_f32(want[bi]) { t } else { bi });
-            assert_eq!((out[2 * m] as usize, out[2 * m + 1]), (pick, pick as i32 + 7), "seed {seed} row {m}: pick");
-            // the top-k of the full exact penalized vector, with exact values
-            let full: Vec<u16> = (0..SV).map(|t| script_shift(&k, m, t, k.exact[m * SV + t])).collect();
-            let row = &fin[m * SV..(m + 1) * SV];
-            for kk in [1usize, 20, 40] {
-                let w = topk16(&full, kk);
-                assert_eq!(topk16(row, kk), w, "seed {seed} row {m}: top-{kk}");
-                assert!(w.iter().all(|&t| row[t] == full[t]), "seed {seed} row {m}: top-{kk} not exact");
-            }
-            // flagged rows: the penalty changes the top 40 (unflagged rows were checked above with no Latin shift)
-            if k.flags[m] && topk16(&k.exact[m * SV..(m + 1) * SV], 40) != topk16(&full, 40) {
-                moved += 1;
-            }
-        }
-        assert!(moved > 0, "seed {seed}: the script penalty never changed a top-40");
-        eprintln!("script B {b} (P {p}): candidates, final logits, pick and top-1/20/40 match the CPU reference");
-    }
-}
-
-#[test]
 fn script_penalty_zero_is_bit_identical() {
     let Some(c) = cuda() else { return };
     for p in [0.0f32, 1.5] {
@@ -332,11 +284,7 @@ fn script_penalty_zero_is_bit_identical() {
         let (pen, scr) = script_words(&k);
         let a = script_gpu(&c, &k, &pen, &scr);
         let b = script_gpu(&c, &k, &pen, &vec![0u32; scr.len()]);
-        let sets = |cv: &[i32]| {
-            cv.chunks(64).map(|x| x.iter().copied().collect::<std::collections::BTreeSet<_>>()).collect::<Vec<_>>()
-        };
-        assert_eq!(sets(&a.0), sets(&b.0), "P {p}: candidates");
-        assert_eq!((a.1 == b.1, &a.2), (true, &b.2), "P {p}: final logits / pick");
+        assert_same_head(&a, &b, &format!("P {p}"));
         if p == 0.0 {
             // nothing penalized: the final logits are the unshifted two-stage values
             assert!(a.1.iter().enumerate().all(|(i, &x)| x == k.exact[i] || x == k.approx[i]));
@@ -348,8 +296,8 @@ fn script_penalty_zero_is_bit_identical() {
 // pen_topk / pen_argmax with the guard words (engine_guard.rs): banned tokens (bitmap, the once token in flagged rows)
 // and per-row DRY lists (vocabulary-A index, amount), alone and with the presence and script-switch penalties, against
 // a CPU reference of the whole two-stage head: candidate sets per block (banned entries ranked last), final logits bit
-// for bit (banned: -inf), the pick and the top-k of the full exact penalized vector. Guard words off are bit-identical
-// to the path without them.
+// for bit (banned: -inf), the pick and the top-k of the full exact penalized vector. The first three cases have the
+// guard off and only the script-switch / presence penalties. Guard words off are bit-identical to the path without them.
 const GD_HEAD: usize = 275;
 
 const GD_ONCE_ROWS: usize = 2;
@@ -473,7 +421,10 @@ fn guard_two_stage() {
     let Some(c) = cuda() else { return };
     let nb = SV.div_ceil(2048);
     for (seed, p, b, ban_on, dry_on) in [
-        (51u64, 0.0f32, 0.0f32, false, true),
+        (31u64, 0.0f32, 2.0f32, false, false),
+        (32, 1.5, 2.0, false, false),
+        (33, 0.0, 3.0078125, false, false),
+        (51, 0.0, 0.0, false, true),
         (52, 1.5, 2.0, true, true),
         (53, 0.0, 0.0, true, false),
         (54, 1.5, 0.0, false, true),
@@ -530,13 +481,23 @@ fn guard_two_stage() {
                 assert_eq!(topk16(row, kk), w, "seed {seed} row {m}: top-{kk}");
                 assert!(w.iter().all(|&t| row[t] == full[t]), "seed {seed} row {m}: top-{kk} not exact");
             }
-            let plain: Vec<u16> = (0..SV).map(|t| script_shift(&g.k, m, t, g.k.exact[m * SV + t])).collect();
-            if topk16(&plain, 40) != topk16(&full, 40) {
+            // what the guard changes (with the guard off: what the penalties change) in the top 40
+            let base: Vec<u16> = (0..SV)
+                .map(|t| {
+                    let h = g.k.exact[m * SV + t];
+                    if ban_on || dry_on {
+                        script_shift(&g.k, m, t, h)
+                    } else {
+                        h
+                    }
+                })
+                .collect();
+            if topk16(&base, 40) != topk16(&full, 40) {
                 changed += 1;
             }
         }
-        assert!(changed > 0, "seed {seed}: the guard never changed a top-40");
-        eprintln!("guard (P {p}, B {b}, ban {ban_on}, DRY {dry_on}): candidates, final logits, pick and top-1/20/40 match the CPU reference");
+        assert!(changed > 0, "seed {seed}: the penalties never changed a top-40");
+        eprintln!("P {p}, B {b}, ban {ban_on}, DRY {dry_on}: candidates, final logits, pick and top-1/20/40 match the CPU reference");
     }
 }
 
@@ -553,11 +514,7 @@ fn guard_off_is_bit_identical() {
         }
         let a = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &gd);
         let z = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &vec![0u32; gd.len()]);
-        let sets = |cv: &[i32]| {
-            cv.chunks(64).map(|x| x.iter().copied().collect::<std::collections::BTreeSet<_>>()).collect::<Vec<_>>()
-        };
-        assert_eq!(sets(&a.0), sets(&z.0), "P {p} B {b}: candidates");
-        assert_eq!((a.1 == z.1, &a.2), (true, &z.2), "P {p} B {b}: final logits / pick");
+        assert_same_head(&a, &z, &format!("P {p} B {b}"));
         // DRY on with empty lists, ban on with an empty bitmap and no once token: also unchanged
         let mut e = vec![0u32; gd.len()];
         e[0] = 1;
@@ -565,6 +522,6 @@ fn guard_off_is_bit_identical() {
         e[GD_ONCE_ROWS..GD_ONCE_ROWS + SR].fill(1);
         e[GD_DRY] = 1;
         let o = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &e);
-        assert_eq!((sets(&o.0) == sets(&z.0), o.1 == z.1, &o.2), (true, true, &z.2), "P {p} B {b}: on but empty");
+        assert_same_head(&o, &z, &format!("P {p} B {b}: on but empty"));
     }
 }

@@ -32,7 +32,7 @@ use Dtype::{F16, F32, I32, I8, U32, U8};
 
 /// Same scheme as [`crate::specs`] (MLX-style bodies wrapped by [`crate::specs::mlx_kernel`]), kept separate so the decode
 /// engine's spec table is not touched. Every prefill library starts with the MLX steel NAX header
-/// (`kNaxHeader`, kernels/nax.metal) and the prefill helpers (`kPfHeader`).
+/// (`nax_header`, kernels/nax.metal) and the prefill helpers (`prefill_mlx_header`).
 ///
 /// One prefill kernel body and its signature.
 #[derive(Debug)]
@@ -48,54 +48,54 @@ pub struct PfSpec {
     pub launch: &'static str,
 }
 
-/// A trellis dense tensor (weights/trellis.rs, rows4) dequantized to fp16 in the original domain (kernels/dense_prefill.metal kC8Deq):
+/// A trellis dense tensor (weights/trellis.rs, rows4) dequantized to fp16 in the original domain (kernels/dense_prefill.metal dense_trellis_decode_prefill):
 /// the trellis projections of a prefill chunk run as fp16 GEMMs on this copy.
-pub static PF_C8_DEQ: PfSpec = PfSpec {
-    name: "pf_c8_deq",
+pub static DENSE_TRELLIS_DECODE_PREFILL: PfSpec = PfSpec {
+    name: "dense_trellis_decode_prefill",
     inputs: &[("w", U32), ("sc", F32), ("sg_", I8)],
     outputs: &[("out", F16)],
     tparams: &["K", "N", "N0", "CK"],
-    body: kernels::kC8Deq,
+    body: kernels::dense_trellis_decode_prefill,
     constant: &[],
     launch: "grid (N * 256, 1, 1) tg (256, 1, 1)",
 };
 
-/// x' = H (signs * x) of the chunk's rows for one tensor or a fused pair, in kC8Nax's column order (kernels/dense_prefill.metal
-/// kPfC8Rot).
-pub static PF_C8_ROT: PfSpec = PfSpec {
-    name: "pf_c8_rot",
+/// x' = H (signs * x) of the chunk's rows for one tensor or a fused pair, in dense_trellis_matmul_prefill_nax's column order (kernels/dense_prefill.metal
+/// dense_trellis_rotate_prefill).
+pub static DENSE_TRELLIS_ROTATE_PREFILL: PfSpec = PfSpec {
+    name: "dense_trellis_rotate_prefill",
     inputs: &[("x", F16), ("sg_", I8), ("prm", I32)],
     outputs: &[("xr", F16)],
     tparams: &["K", "NT"],
-    body: kernels::kPfC8Rot,
+    body: kernels::dense_trellis_rotate_prefill,
     constant: &[],
     launch: "grid (NT * 256, rows, 1) tg (256, 1, 1)",
 };
 
-/// A trellis dense tensor's prefill GEMM on x' (kernels/dense_prefill.metal kC8Nax: MLX's staged NAX GEMM with the W tile
+/// A trellis dense tensor's prefill GEMM on x' (kernels/dense_prefill.metal dense_trellis_matmul_prefill_nax: MLX's staged NAX GEMM with the W tile
 /// decoded into threadgroup memory).
-pub static PF_C8_NAX: PfSpec = PfSpec {
-    name: "pf_c8_nax",
+pub static DENSE_TRELLIS_MATMUL_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_trellis_matmul_prefill_nax",
     inputs: &[("x", F16), ("w", U32), ("sc", F32), ("prm", I32)],
     outputs: &[("y", F16)],
     tparams: &["C", "N", "YS", "XS", "BM", "BN", "NSG"],
-    body: kernels::kC8Nax,
+    body: kernels::dense_trellis_matmul_prefill_nax,
     constant: &[],
     launch: "grid ((N / BN) * 32 NSG, ceil(rows / BM), 1) tg (32 NSG, 1, 1), BM 64 BN 64 NSG 4",
 };
 
-pub static PF_F16_GEMM: PfSpec = PfSpec {
-    name: "pf_f16_gemm",
+pub static DENSE_MATMUL_STAGED_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_staged_prefill_nax",
     inputs: &[("x", F16), ("w", F16), ("prm", I32)],
     outputs: &[("y", F16)],
     tparams: &["K", "N", "BM", "WM"],
-    body: kernels::kPfF16Gemm,
+    body: kernels::dense_matmul_staged_prefill_nax,
     constant: &["prm"],
     launch: "grid (N/64*WM*32, ceil(M/BM), 1) tg (WM*32, 1, 1); prm = [M]",
 };
 
-pub static PF_GDN_PREP: PfSpec = PfSpec {
-    name: "pf_gdn_prep",
+pub static DELTANET_PREP_PREFILL: PfSpec = PfSpec {
+    name: "deltanet_prep_prefill",
     inputs: &[
         ("qkvz", F16),
         ("ba", F16),
@@ -108,142 +108,143 @@ pub static PF_GDN_PREP: PfSpec = PfSpec {
     ],
     outputs: &[("q", F16), ("k", F16), ("v", F16), ("g", F32), ("beta", F32), ("ncst", F16)],
     tparams: &["NK", "NV", "DK", "DV"],
-    body: kernels::kPfGdnPrep,
+    body: kernels::deltanet_prep_prefill,
     constant: &["prm", "prmf"],
     launch: "grid (S*1024, 1, 1) tg (1024, 1, 1); prm = [S], prmf = [reps, inv]",
 };
 
-pub static PF_GDN_CHUNK: PfSpec = PfSpec {
-    name: "pf_gdn_chunk",
+pub static DELTANET_CHUNK_PREFILL_NAX: PfSpec = PfSpec {
+    name: "deltanet_chunk_prefill_nax",
     inputs: &[("q", F16), ("k", F16), ("v", F16), ("g", F32), ("beta", F32), ("st", F32), ("prm", I32)],
     outputs: &[("y", F16), ("nst", F32)],
     tparams: &["Dk", "Dv", "Hk", "Hv", "C"],
-    body: kernels::kPfGdnChunk,
+    body: kernels::deltanet_chunk_prefill_nax,
     constant: &["prm"],
     launch: "grid (32, Dv/16, Hv) tg (32, 4, 1); prm = [T]",
 };
 
 /// The delta rule in two parts on the simple tiles, 32 tokens a step: without the state, then with it.
-pub static PF_GDN_PRE: PfSpec = PfSpec {
-    name: "pf_gdn_pre",
+pub static DELTANET_SCAN_PREP_PREFILL_NAX: PfSpec = PfSpec {
+    name: "deltanet_scan_prep_prefill_nax",
     inputs: &[("q", F16), ("k", F16), ("g", F32), ("beta", F32), ("prm", I32)],
     outputs: &[("pre", F32)],
     tparams: &["Dk", "Hk", "Hv"],
-    body: kernels::kPfGdnPre,
+    body: kernels::deltanet_scan_prep_prefill_nax,
     constant: &["prm"],
     launch: "grid (32, ceil(T / 32), Hv) tg (32, 1, 1)",
 };
-pub static PF_GDN_SCAN: PfSpec = PfSpec {
-    name: "pf_gdn_scan",
+pub static DELTANET_SCAN_PREFILL_NAX: PfSpec = PfSpec {
+    name: "deltanet_scan_prefill_nax",
     inputs: &[("q", F16), ("k", F16), ("v", F16), ("pre", F32), ("st", F32), ("prm", I32)],
     outputs: &[("y", F16), ("nst", F32)],
     tparams: &["Dk", "Dv", "Hk", "Hv"],
-    body: kernels::kPfGdnScan,
+    body: kernels::deltanet_scan_prefill_nax,
     constant: &["prm"],
     launch: "grid (128 Dv / 32, Hv, 1) tg (128, 1, 1)",
 };
 
-pub static PF_GDN_OUT: PfSpec = PfSpec {
-    name: "pf_gdn_out",
+pub static DELTANET_OUT_PREFILL: PfSpec = PfSpec {
+    name: "deltanet_out_prefill",
     inputs: &[("y", F16), ("qkvz", F16), ("nw", F16), ("prm", I32), ("prmf", F32)],
     outputs: &[("hout", F16)],
     tparams: &["NK", "NV", "DK", "DV"],
-    body: kernels::kPfGdnOut,
+    body: kernels::deltanet_out_prefill,
     constant: &["prm", "prmf"],
     launch: "grid (32, NV, S) tg (32, 1, 1); prmf = [eps]",
 };
 
-pub static PF_ATTN_PREP: PfSpec = PfSpec {
-    name: "pf_attn_prep",
+pub static ATTENTION_PREP_PREFILL: PfSpec = PfSpec {
+    name: "attention_prep_prefill",
     inputs: &[("qg", F16), ("kv", F16), ("qk", F16), ("qn", F16), ("kn", F16), ("prm", I32), ("rb", F32), ("pt", I32)],
     outputs: &[("q", F16), ("kc", F16), ("vc", F16), ("ik", F16)],
     tparams: &["NH", "NKV", "HD", "RD", "CAP", "ID", "IH", "KQ", "LP"],
-    body: kernels::kPfAttnPrep,
+    body: kernels::attention_prep_prefill,
     constant: &["prm", "rb"],
     launch: "grid (HD/4*(NH+NKV), S, 1) tg (HD/4, 1, 1); prm = [S, off], rb = [log2(theta)]",
 };
 
-pub static PF_ATTN: PfSpec = PfSpec {
-    name: "pf_attn",
+pub static ATTENTION_SPLIT_DIM_PREFILL_NAX: PfSpec = PfSpec {
+    name: "attention_split_dim_prefill_nax",
     inputs: &[("q", F16), ("kc", F16), ("vc", F16), ("qg", F16), ("mask", U8), ("prm", I32), ("sc", F32), ("pt", I32)],
     outputs: &[("og", F16)],
     tparams: &["NH", "NKV", "D", "CAP", "BQ", "BK", "WM", "WN", "CAUSAL", "MASK", "KQ", "LP"],
-    body: kernels::kPfAttn,
+    body: kernels::attention_split_dim_prefill_nax,
     constant: &["prm", "sc"],
     launch: "grid (ceil(S/BQ)*WM*WN*32, NH, 1) tg (WM*WN*32, 1, 1); prm = [S, off + S, off, mask row stride]",
 };
 
 /// The cache's keys and values of a short prefix as contiguous fp16 rows, and the causal attention that reads them
-/// (kPfAttnTile).
-pub static PF_KV_COPY: PfSpec = PfSpec {
-    name: "pf_kv_copy",
+/// (attention_tile_prefill_nax).
+pub static ATTENTION_KV_COPY_PREFILL: PfSpec = PfSpec {
+    name: "attention_kv_copy_prefill",
     inputs: &[("kc", F16), ("vc", F16), ("prm", I32), ("pt", I32)],
     outputs: &[("o", F16)],
     tparams: &["NKV", "D", "CAP", "ROWS", "KQ", "LP"],
-    body: kernels::kPfKvCopy,
+    body: kernels::attention_kv_copy_prefill,
     constant: &["prm"],
     launch: "grid (D / 8, rows rounded up to 128, 2 NKV) tg (D / 8, 1, 1); prm = [S, off + S]",
 };
-pub static PF_ATTN_TILE: PfSpec = PfSpec {
-    name: "pf_attn_tile",
+pub static ATTENTION_TILE_PREFILL_NAX: PfSpec = PfSpec {
+    name: "attention_tile_prefill_nax",
     inputs: &[("q", F16), ("kv", F16), ("qg", F16), ("prm", I32), ("sc", F32)],
     outputs: &[("og", F16)],
     tparams: &["NH", "NKV", "D", "ROWS"],
-    body: kernels::kPfAttnTile,
+    body: kernels::attention_tile_prefill_nax,
     constant: &["prm", "sc"],
     launch: "grid (ceil(S / 64) * 256, NH, 1) tg (256, 1, 1); prm = [S, off + S, off]",
 };
 
 /// The groups of large chunks' sparse attention: the group keys in order, the scores, per token the last of its best
 /// groups, per block of 4 tokens the union of their groups.
-pub static PF_KEY_COPY: PfSpec = PfSpec {
-    name: "pf_key_copy",
+pub static ATTENTION_KEY_COPY_PREFILL: PfSpec = PfSpec {
+    name: "attention_key_copy_prefill",
     inputs: &[("kg", F16), ("pt", I32)],
     outputs: &[("out", F16)],
     tparams: &["LP"],
-    body: kernels::kPfKeyCopy,
+    body: kernels::attention_key_copy_prefill,
     constant: &[],
     launch: "grid (32, ng, 1) tg (32, 1, 1)",
 };
-pub static PF_SCORES: PfSpec = PfSpec {
-    name: "pf_scores",
+pub static ATTENTION_INDEXER_SCORES_PREFILL_NAX: PfSpec = PfSpec {
+    name: "attention_indexer_scores_prefill_nax",
     inputs: &[("iq", F16), ("kg", F16), ("lp", I32)],
     outputs: &[("sc", F32)],
     tparams: &[],
-    body: kernels::kPfScores,
+    body: kernels::attention_indexer_scores_prefill_nax,
     constant: &["lp"],
     launch: "grid (ceil(ng / 128) * 128, ceil(S / 16), 1) tg (128, 1, 1)",
 };
-pub static PF_LIMITS: PfSpec = PfSpec {
-    name: "pf_limits",
+pub static ATTENTION_SELECT_LIMITS_PREFILL: PfSpec = PfSpec {
+    name: "attention_select_limits_prefill",
     inputs: &[("sc", F32), ("lp", I32)],
     outputs: &[("lim", I32)],
     tparams: &["KG"],
-    body: kernels::kPfLimits,
+    body: kernels::attention_select_limits_prefill,
     constant: &["lp"],
     launch: "grid (S * 1024, 1, 1) tg (1024, 1, 1)",
 };
-pub static PF_BLOCK_GROUPS: PfSpec = PfSpec {
-    name: "pf_block_groups",
+pub static ATTENTION_BLOCK_GROUPS_PREFILL: PfSpec = PfSpec {
+    name: "attention_block_groups_prefill",
     inputs: &[("sc", F32), ("lim", I32), ("lp", I32)],
     outputs: &[("un", U32), ("cnt", I32)],
     tparams: &["STRIDE"],
-    body: kernels::kPfBlockGroups,
+    body: kernels::attention_block_groups_prefill,
     constant: &["lp"],
     launch: "grid (ceil(S / 4) * 1024, 1, 1) tg (1024, 1, 1)",
 };
-/// The sparse attention of 4 tokens at a time over the union of their groups (kPfAttnGroups), and what it reads.
-pub static PF_QUERY_ROWS: PfSpec = PfSpec {
-    name: "pf_query_rows",
+/// The sparse attention of 4 tokens at a time over the union of their groups (attention_blocked_sparse_prefill_nax),
+/// and what it reads.
+pub static ATTENTION_QUERY_ROWS_PREFILL: PfSpec = PfSpec {
+    name: "attention_query_rows_prefill",
     inputs: &[("q", F16), ("prm", I32)],
     outputs: &[("o", F16)],
     tparams: &["NH", "NKV", "D"],
-    body: kernels::kPfQueryRows,
+    body: kernels::attention_query_rows_prefill,
     constant: &["prm"],
     launch: "grid (D / 4, NH, S) tg (D / 4, NH, 1); prm = [S]",
 };
-pub static PF_ATTN_GROUPS: PfSpec = PfSpec {
-    name: "pf_attn_groups",
+pub static ATTENTION_BLOCKED_SPARSE_PREFILL_NAX: PfSpec = PfSpec {
+    name: "attention_blocked_sparse_prefill_nax",
     inputs: &[
         ("qr", F16),
         ("kc", F16),
@@ -257,124 +258,124 @@ pub static PF_ATTN_GROUPS: PfSpec = PfSpec {
     ],
     outputs: &[("og", F16)],
     tparams: &["NH", "NKV", "D", "CAP", "STRIDE", "KQ", "LP"],
-    body: kernels::kPfAttnGroups,
+    body: kernels::attention_blocked_sparse_prefill_nax,
     constant: &["prm", "sc"],
     launch: "grid (ceil(S / 4) * 256, NKV, 1) tg (256, 1, 1); prm = [S, off + S, off]",
 };
 
-pub static PF_IDX_Q: PfSpec = PfSpec {
-    name: "pf_idx_q",
+pub static ATTENTION_INDEXER_QUERY_PREFILL: PfSpec = PfSpec {
+    name: "attention_indexer_query_prefill",
     inputs: &[("qk", F16), ("qw", F16), ("prm", I32), ("rb", F32)],
     outputs: &[("iq", F16)],
     tparams: &["ID", "RD", "IH"],
-    body: kernels::kPfIdxQ,
+    body: kernels::attention_indexer_query_prefill,
     constant: &["prm", "rb"],
     launch: "grid (32, IH, S) tg (32, 1, 1); prm = [S, off]",
 };
 
-pub static PF_IDX_GROUP_KEYS: PfSpec = PfSpec {
-    name: "pf_idx_group_keys",
+pub static ATTENTION_INDEXER_GROUP_KEYS_PREFILL: PfSpec = PfSpec {
+    name: "attention_indexer_group_keys_prefill",
     inputs: &[("ik", F16), ("kw", F16), ("prm", I32), ("th", F32), ("pt", I32)],
     outputs: &[("kg", F16)],
     tparams: &["RD", "LP"],
-    body: kernels::kPfIdxGroupKeys,
+    body: kernels::attention_indexer_group_keys_prefill,
     constant: &["prm", "th"],
     launch: "grid (ceil((g1-g0)/8)*256, 1, 1) tg (256, 1, 1); prm = [g0, g1]",
 };
 
 // ---------------------------------------------------------------- glue (kernels/experts_prefill.metal, hyper.metal)
-pub static PF_HYPER_ACT: PfSpec = PfSpec {
-    name: "pf_hyper_act",
+pub static HYPER_ACT_PREFILL: PfSpec = PfSpec {
+    name: "hyper_act_prefill",
     inputs: &[("dn", F16)],
     outputs: &[("a", F16)],
     tparams: &["D", "NS"],
-    body: kernels::kPfHyperAct,
+    body: kernels::hyper_act_prefill,
     constant: &[],
     launch: "grid (D, S, 1) tg (D, 1, 1)",
 };
 
-pub static PF_HYPER_MIX: PfSpec = PfSpec {
-    name: "pf_hyper_mix",
+pub static HYPER_MIX_PREFILL: PfSpec = PfSpec {
+    name: "hyper_mix_prefill",
     inputs: &[("up", F16), ("hn", F16), ("bi", F16)],
     outputs: &[("mixed", F16), ("inj", F16)],
     tparams: &["H", "NS", "COMB"],
-    body: kernels::kPfHyperMix,
+    body: kernels::hyper_mix_prefill,
     constant: &[],
     launch: "grid (H, S, 1) tg (256, 1, 1)",
 };
 
-pub static PF_PLE_GATE: PfSpec = PfSpec {
-    name: "pf_ple_gate",
+pub static HYPER_PLE_GATE_PREFILL: PfSpec = PfSpec {
+    name: "hyper_ple_gate_prefill",
     inputs: &[("kn", F16), ("qn", F16), ("val", F16), ("sq", F32)],
     outputs: &[("gv", F16)],
     tparams: &["H", "NS"],
-    body: kernels::kPfPleGate,
+    body: kernels::hyper_ple_gate_prefill,
     constant: &[],
     launch: "grid (NS * 512, S, 1) tg (512, 1, 1)",
 };
 
-pub static PF_PLE_CONV: PfSpec = PfSpec {
-    name: "pf_ple_conv",
+pub static HYPER_PLE_CONV_PREFILL: PfSpec = PfSpec {
+    name: "hyper_ple_conv_prefill",
     inputs: &[("st", F16), ("gvn", F16), ("gv", F16), ("cw", F16), ("prm", I32)],
     outputs: &[("hx", F16), ("nst", F16)],
     tparams: &["HC"],
-    body: kernels::kPfPleConv,
+    body: kernels::hyper_ple_conv_prefill,
     constant: &["prm"],
     launch: "grid (HC, S, 1) tg (256, 1, 1)",
 };
 
-pub static PF_ROUTER: PfSpec = PfSpec {
-    name: "pf_router",
+pub static EXPERTS_ROUTER_PREFILL: PfSpec = PfSpec {
+    name: "experts_router_prefill",
     inputs: &[("logits", F16)],
     outputs: &[("idx", I32), ("w", F16)],
     tparams: &["E", "TOPK"],
-    body: kernels::kPfRouter,
+    body: kernels::experts_router_prefill,
     constant: &[],
     launch: "grid (64, S, 1) tg (64, 1, 1)",
 };
 
-pub static PF_MOE_TILES: PfSpec = PfSpec {
-    name: "pf_moe_tiles",
+pub static EXPERTS_TILES_PREFILL: PfSpec = PfSpec {
+    name: "experts_tiles_prefill",
     inputs: &[("idx", I32), ("emap", I32), ("prm", I32)],
     outputs: &[("tiles", I32), ("tok", I32), ("pw", I32), ("src", I32), ("cnt", I32)],
     tparams: &["TOPK", "NT", "TS"],
-    body: kernels::kPfMoeTiles,
+    body: kernels::experts_tiles_prefill,
     constant: &["prm"],
     launch: "grid (1024, 1, 1) tg (1024, 1, 1)",
 };
 
-pub static PF_MOE_HAD: PfSpec = PfSpec {
-    name: "pf_moe_had",
+pub static EXPERTS_HADAMARD_PREFILL: PfSpec = PfSpec {
+    name: "experts_hadamard_prefill",
     inputs: &[("x", F16), ("sgn", F16), ("prm", I32)],
     outputs: &[("xs", F16)],
     tparams: &[],
-    body: kernels::kPfMoeHad,
+    body: kernels::experts_hadamard_prefill,
     constant: &["prm"],
     launch: "grid (128, ceil(S / 4), 1) tg (128, 1, 1)",
 };
 
-pub static PF_MOE_ACT: PfSpec = PfSpec {
-    name: "pf_moe_act",
+pub static EXPERTS_SWIGLU_HADAMARD_PREFILL: PfSpec = PfSpec {
+    name: "experts_swiglu_hadamard_prefill",
     inputs: &[("gu", F16), ("sdn", F16), ("cnt", I32)],
     outputs: &[("hh", F16)],
     tparams: &["I"],
-    body: kernels::kPfMoeAct,
+    body: kernels::experts_swiglu_hadamard_prefill,
     constant: &[],
     launch: "grid (128, ceil(NR / 4), 1) tg (128, 1, 1)",
 };
 
-pub static PF_SWIGLU: PfSpec = PfSpec {
-    name: "pf_swiglu",
+pub static EXPERTS_SWIGLU_PREFILL: PfSpec = PfSpec {
+    name: "experts_swiglu_prefill",
     inputs: &[("gu", F16)],
     outputs: &[("a", F16)],
     tparams: &["I"],
-    body: kernels::kPfSwiglu,
+    body: kernels::experts_swiglu_prefill,
     constant: &[],
     launch: "grid (I, S, 1) tg (256, 1, 1)",
 };
 
-pub static PF_MOE_COMBINE: PfSpec = PfSpec {
-    name: "pf_moe_combine",
+pub static EXPERTS_COMBINE_PREFILL: PfSpec = PfSpec {
+    name: "experts_combine_prefill",
     inputs: &[
         ("ye", F16),
         ("src", I32),
@@ -388,23 +389,23 @@ pub static PF_MOE_COMBINE: PfSpec = PfSpec {
     ],
     outputs: &[("hx", F16)],
     tparams: &["H", "NS", "KE", "SP"],
-    body: kernels::kPfMoeCombine,
+    body: kernels::experts_combine_prefill,
     constant: &[],
     launch: "grid (H, S, 1) tg (256, 1, 1)",
 };
 
-pub static PF_INJECT_RMS: PfSpec = PfSpec {
-    name: "pf_inject_rms",
+pub static HYPER_INJECT_RMS_PREFILL: PfSpec = PfSpec {
+    name: "hyper_inject_rms_prefill",
     inputs: &[("y", F16), ("inj", F16), ("w", F16)],
     outputs: &[("hx", F16), ("hn", F16)],
     tparams: &["H", "NS"],
-    body: kernels::kPfInjectRms,
+    body: kernels::hyper_inject_rms_prefill,
     constant: &[],
     launch: "grid (512 * S * NS, 1, 1) tg (512, 1, 1)",
 };
 
-pub static PF_MOE_COMBINE_RMS: PfSpec = PfSpec {
-    name: "pf_moe_combine_rms",
+pub static EXPERTS_COMBINE_RMS_PREFILL: PfSpec = PfSpec {
+    name: "experts_combine_rms_prefill",
     inputs: &[
         ("ye", F16),
         ("src", I32),
@@ -419,94 +420,98 @@ pub static PF_MOE_COMBINE_RMS: PfSpec = PfSpec {
     ],
     outputs: &[("hx", F16), ("hn", F16)],
     tparams: &["H", "NS", "KE", "SP"],
-    body: kernels::kPfMoeCombineRms,
+    body: kernels::experts_combine_rms_prefill,
     constant: &[],
     launch: "grid (512, S, 1) tg (512, 1, 1)",
 };
 
-pub static PF_ROW_COPY: PfSpec = PfSpec {
-    name: "pf_row_copy",
+pub static HYPER_ROW_COPY_PREFILL: PfSpec = PfSpec {
+    name: "hyper_row_copy_prefill",
     inputs: &[("srcm", F16), ("prm", I32)],
     outputs: &[("dst", F16)],
     tparams: &["N"],
-    body: kernels::kPfRowCopy,
+    body: kernels::hyper_row_copy_prefill,
     constant: &["prm"],
     launch: "grid (N, 1, 1) tg (256, 1, 1)",
 };
 
-/// The dense products of large chunks (kPfMm).
-pub static PF_MM: PfSpec = PfSpec {
-    name: "pf_mm",
+/// The dense products of large chunks (dense_matmul_prefill_nax).
+pub static DENSE_MATMUL_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_prefill_nax",
     inputs: &[("x", F16), ("w", F16)],
     outputs: &[("y", F16)],
     tparams: &["K", "N"],
-    body: kernels::kPfMm,
+    body: kernels::dense_matmul_prefill_nax,
     constant: &[],
     launch: "grid (N, ceil(M / 64), 1) tg (128, 1, 1)",
 };
-/// The two products of a hyper-connection with what follows them, on kPfMm's tiles.
-pub static PF_MM_DOWN: PfSpec = PfSpec { name: "pf_mm_down", body: kernels::kPfMmDown, ..PF_MM };
-pub static PF_MM_MIX: PfSpec = PfSpec {
-    name: "pf_mm_mix",
+/// The two products of a hyper-connection with what follows them, on dense_matmul_prefill_nax's tiles.
+pub static DENSE_MATMUL_DOWN_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_down_prefill_nax",
+    body: kernels::dense_matmul_down_prefill_nax,
+    ..DENSE_MATMUL_PREFILL_NAX
+};
+pub static DENSE_MATMUL_MIX_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_mix_prefill_nax",
     inputs: &[("x", F16), ("w", F16), ("hn", F16), ("bi", F16)],
     outputs: &[("y", F16), ("inj", F16)],
     tparams: &["K", "INJ"],
-    body: kernels::kPfMmMix,
+    body: kernels::dense_matmul_mix_prefill_nax,
     constant: &[],
     launch: "grid (2048, ceil(M / 32), 1) tg (128, 1, 1)",
 };
 
-pub static PF_THIN_GEMM: PfSpec = PfSpec {
-    name: "pf_thin_gemm",
+pub static DENSE_MATMUL_THIN_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_thin_prefill_nax",
     inputs: &[("x", F16), ("w", F16), ("prm", I32)],
     outputs: &[("y", F16)],
     tparams: &["K", "N", "SN", "KS"],
-    body: kernels::kPfThinGemm,
+    body: kernels::dense_matmul_thin_prefill_nax,
     constant: &["prm"],
     launch: "grid (ceil(M/32) ceil(N/(32 SN)) * 32 SN KS, 1, 1) tg (32 SN KS, 1, 1)",
 };
 
-/// The engine's kRms (MLX rms_single_row, Qwen4 (1 + w)) for any number of rows.
-pub static PF_RMS: PfSpec = PfSpec {
-    name: "pf_rms",
+/// The engine's hyper_rms (MLX rms_single_row, Qwen4 (1 + w)) for any number of rows.
+pub static HYPER_RMS_PREFILL: PfSpec = PfSpec {
+    name: "hyper_rms_prefill",
     inputs: &[("x", F16), ("w", F16)],
     outputs: &[("y", F16)],
     tparams: &["AXIS", "XS", "YS", "WR"],
-    body: kernels::kRms,
+    body: kernels::hyper_rms,
     constant: &[],
     launch: "grid (TG * R, 1, 1) tg (TG, 1, 1), TG = ceil(AXIS / 128) * 32",
 };
 
-/// The engine's kGemvF16 (MLX gemv, non-transposed): here the matrix is the chunk's activations [S, K] and the vector
-/// a weight row (shared_expert_gate: mx::matmul with N = 1 runs MLX gemv with the activations as the matrix).
-pub static PF_GEMV: PfSpec = PfSpec {
-    name: "pf_gemv",
+/// The engine's dense_fp16_matvec (MLX gemv, non-transposed): here the matrix is the chunk's activations [S, K] and the
+/// vector a weight row (shared_expert_gate: mx::matmul with N = 1 runs MLX gemv with the activations as the matrix).
+pub static DENSE_FP16_MATVEC_PREFILL: PfSpec = PfSpec {
+    name: "dense_fp16_matvec_prefill",
     inputs: &[("w", F16), ("x", F16), ("idx", I32), ("prm", I32)],
     outputs: &[("y", F16)],
     tparams: &["K", "N", "BM", "BN", "SM", "SN", "TM", "TN", "GATE", "RZ"],
-    body: kernels::kGemvF16,
+    body: kernels::dense_fp16_matvec,
     constant: &[],
     launch: "grid (ceil(N/(BM SM TM))*32, BN, BM) tg (32, BN, BM)",
 };
 
-/// kernels/experts_prefill.metal kGroupedNax2 (routed experts, one expert per tile of <= 64 rows; W rows decoded straight into
+/// kernels/experts_prefill.metal experts_grouped_prefill_nax (routed experts, one expert per tile of <= 64 rows; W rows decoded straight into
 /// the NAX left operand; tg 32 NSW NSTK threads) with an early exit for tiles of 0 rows (the GPU-built worst-case tile
 /// list) and for tiles of another part codec than `FMT`, the one this instance decodes.
-pub static PF_GROUPED_NAX2: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
+pub static EXPERTS_GROUPED_PREFILL_NAX: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
     PfSpec {
-    name: "pf_grouped_nax2",
+    name: "experts_grouped_prefill_nax",
     inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
     tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND", "MINR", "FMT"],
-    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0 || tiles[threadgroup_position_in_grid.y * 4 + 3] < MINR) return;\n  if (trellis_expert(emap, tiles[threadgroup_position_in_grid.y * 4]).f != FMT) return;\n{}", kernels::kGroupedNax2).into_boxed_str()),
+    body: Box::leak(format!("  if (tiles[threadgroup_position_in_grid.y * 4 + 2] <= 0 || tiles[threadgroup_position_in_grid.y * 4 + 3] < MINR) return;\n  if (trellis_expert(emap, tiles[threadgroup_position_in_grid.y * 4]).f != FMT) return;\n{}", kernels::experts_grouped_prefill_nax).into_boxed_str()),
     constant: &[],
     launch: "grid ((R / BN) * 32 NSW NSTK, NT, 1) tg (32 NSW NSTK, 1, 1), BM 64 BN 128 XK 64 NSW 8 NSTK 1; XIND: X row of tile row t = xi[t]",
 }
 });
 
-/// kGroupedNax2 in INT8: `ts` the scales of the INT8 rows `x` (kPfRowsInt8); PEAK the bits of the codebook's largest value.
-pub static PF_GROUPED_INT8: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
-    let mut b = PF_GROUPED_NAX2.body.to_string();
+/// experts_grouped_prefill_nax in INT8: `ts` the scales of the INT8 rows `x` (experts_rows_int8_prefill); PEAK the bits of the codebook's largest value.
+pub static EXPERTS_GROUPED_INT8_PREFILL_NAX: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::new(|| {
+    let mut b = EXPERTS_GROUPED_PREFILL_NAX.body.to_string();
     for (from, to) in [
         // the largest value of the codebook -> 126
         ("  const uint tile = threadgroup_position_in_grid.y, n0", "  const float peak = as_type<float>(uint(PEAK));\n  const half QS = half(126.0f / peak);\n  threadgroup char* xc = (threadgroup char*)xs;\n  const uint tile = threadgroup_position_in_grid.y, n0"),
@@ -524,73 +529,74 @@ pub static PF_GROUPED_INT8: std::sync::LazyLock<PfSpec> = std::sync::LazyLock::n
         ("float scl = SB[n0 + rl];", "float scl = SB[n0 + rl] * (peak / 126.0f);"),
         ("for (uint j = 0; j < 4; ++j) ot[(tb + nn * 16 + fn + j) * LDO + rl] = half(fr[i * 4 + j] * scl);", "for (uint j = 0; j < 4; ++j) {\n          const int r = row0 + metal::min(int(tb + nn * 16 + fn + j), nr - 1);\n          ot[(tb + nn * 16 + fn + j) * LDO + rl] = half(float(fr[i * 4 + j]) * (scl * ts[XIND ? xi[r] : r]));\n        }"),
     ] {
-        assert_eq!(b.matches(from).count(), 1, "kGroupedNax2: {from}");
+        assert_eq!(b.matches(from).count(), 1, "experts_grouped_prefill_nax: {from}");
         b = b.replace(from, to);
     }
     PfSpec {
-        name: "pf_grouped_int8",
+        name: "experts_grouped_int8_prefill_nax",
         inputs: &[("x", I8), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32), ("ts", F32)],
         tparams: &["C", "R", "BM", "BN", "XK", "NSW", "NSTK", "XIND", "MINR", "FMT", "PEAK"],
         body: Box::leak(b.into_boxed_str()),
-        ..*PF_GROUPED_NAX2
+        ..*EXPERTS_GROUPED_PREFILL_NAX
     }
 });
-pub static PF_ROWS_INT8: PfSpec = PfSpec {
-    name: "pf_rows_int8",
+pub static EXPERTS_ROWS_INT8_PREFILL: PfSpec = PfSpec {
+    name: "experts_rows_int8_prefill",
     inputs: &[("x", F16)],
     outputs: &[("q", I8), ("ts", F32)],
     tparams: &["K"],
-    body: crate::kernels::kPfRowsInt8,
+    body: crate::kernels::experts_rows_int8_prefill,
     constant: &[],
     launch: "grid (K / 8, rows, 1) tg (K / 8, 1, 1)",
 };
-/// routed experts with fewer than MINR rows in a chunk: column tiles on the ALU (kPfColA gate_up, kPfColB down)
-pub static PF_COL_A: PfSpec = PfSpec {
-    name: "pf_col_a",
+/// routed experts with fewer than MINR rows in a chunk: column tiles on the ALU (experts_up_tiles_prefill gate_up,
+/// experts_down_tiles_prefill down)
+pub static EXPERTS_UP_TILES_PREFILL: PfSpec = PfSpec {
+    name: "experts_up_tiles_prefill",
     inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
     tparams: &["MINR", "FAST"],
-    body: kernels::kPfColA,
+    body: kernels::experts_up_tiles_prefill,
     constant: &[],
     launch: "grid ((512 / 8) * 256, NT, 1) tg (256, 1, 1)",
 };
-pub static PF_COL_B: PfSpec = PfSpec {
-    name: "pf_col_b",
+pub static EXPERTS_DOWN_TILES_PREFILL: PfSpec = PfSpec {
+    name: "experts_down_tiles_prefill",
     inputs: &[("x", F16), ("emap", I32), ("bv", U32), ("bs", F32), ("tiles", I32), ("xi", I32)],
     outputs: &[("y", F16)],
     tparams: &["MINR", "FAST"],
-    body: kernels::kPfColB,
+    body: kernels::experts_down_tiles_prefill,
     constant: &[],
     launch: "grid ((2048 * 4 / 256) * 256, NT, 1) tg (256, 1, 1)",
 };
 
 // ---------------------------------------------------------------- long context (kernels/attention_prefill.metal)
-pub static PF_LC_SCORE_NAX: PfSpec = PfSpec {
-    name: "lc_pf_score_nax",
+pub static ATTENTION_INDEXER_SCORES_PER_QUERY_PREFILL_NAX: PfSpec = PfSpec {
+    name: "attention_indexer_scores_per_query_prefill_nax",
     inputs: &[("iq", F16), ("kg", F16), ("lp", I32), ("pt", I32)],
     outputs: &[("sc", F32)],
     tparams: &["LP"],
-    body: kernels::kLcPfScoreNax,
+    body: kernels::attention_indexer_scores_per_query_prefill_nax,
     constant: &[],
     launch: "grid (ceil(ng / 128) * 256, ceil(S / 16), 1) tg (256, 1, 1)",
 };
 
-pub static PF_LC_SELECT_LIST: PfSpec = PfSpec {
-    name: "lc_pf_select_list",
+pub static ATTENTION_SELECT_PER_QUERY_PREFILL: PfSpec = PfSpec {
+    name: "attention_select_per_query_prefill",
     inputs: &[("sc", F32), ("lp", I32)],
     outputs: &[("words", U32), ("rsel", I32)],
     tparams: &["KG", "BQ", "MAXG", "LIST"],
-    body: kernels::kLcPfSelect,
+    body: kernels::attention_select_per_query_prefill,
     constant: &[],
     launch: "grid (S * 1024, 1, 1) tg (1024, 1, 1)",
 };
 
-pub static PF_LC_GATHER_ATTN: PfSpec = PfSpec {
-    name: "lc_pf_gather_attn",
+pub static ATTENTION_PER_QUERY_GATHER_PREFILL: PfSpec = PfSpec {
+    name: "attention_per_query_gather_prefill",
     inputs: &[("q", F16), ("kc", F16), ("vc", F16), ("qg", F16), ("rsel", I32), ("lp", I32), ("pt", I32)],
     outputs: &[("og", F16)],
     tparams: &["KG", "NSG", "KQ", "KVS", "QR", "LP"],
-    body: kernels::kLcPfGatherAttn,
+    body: kernels::attention_per_query_gather_prefill,
     constant: &[],
     launch: "grid (S * NSG * 32, 2, 1) tg (NSG * 32, 1, 1)",
 };
@@ -631,7 +637,8 @@ impl PfSpec {
 }
 
 /// Full library source: MLX prelude, NAX header, trellis formats, codecs and bank layout (`store::metal_header` for
-/// every part codec of the format table), prefill helpers (kPfHeader, kPfGdnOps), the functions.
+/// every part codec of the format table), prefill helpers (prefill_mlx_header, prefill_deltanet_ops_lib), the
+/// functions.
 pub fn source(instances: &[PfInstance]) -> String {
     source_for(instances, crate::weights::store::trellis_codecs())
 }
@@ -640,16 +647,16 @@ pub fn source(instances: &[PfInstance]) -> String {
 pub fn source_for(instances: &[PfInstance], codecs: &[crate::weights::codec::Codec]) -> String {
     let header = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-        kernels::kNaxHeader,
+        kernels::nax_header,
         crate::weights::store::metal_header(codecs),
-        kernels::kHeader,
-        kernels::kLib,
+        kernels::trellis_header,
+        kernels::trellis_lib,
         kernels::kEngineHeader,
         crate::weights::trellis::header_prefill(),
-        crate::kernels::kLcHeader,
-        kernels::kPfHeader,
-        kernels::kPfGdnOps,
-        kernels::kPfGlueHeader
+        crate::kernels::attention_header,
+        kernels::prefill_mlx_header,
+        kernels::prefill_deltanet_ops_lib,
+        kernels::prefill_hadamard_header
     );
     let funcs: Vec<String> = instances.iter().map(|i| i.function.clone()).collect();
     library_source(&header, &funcs)
@@ -688,7 +695,7 @@ impl GemmCfg {
     }
     pub fn instance_f16(&self, k: usize, n: usize) -> PfInstance {
         assert!(k.is_multiple_of(64) && n.is_multiple_of(64), "fp16 GEMM needs K % 64 == 0 and N % 64 == 0");
-        PF_F16_GEMM.instance(&[k as i64, n as i64, self.bm as i64, self.wm as i64])
+        DENSE_MATMUL_STAGED_PREFILL_NAX.instance(&[k as i64, n as i64, self.bm as i64, self.wm as i64])
     }
     pub fn launch(&self, m: usize, n: usize) -> ([usize; 3], [usize; 3]) {
         let t = self.wm * 32;
@@ -716,30 +723,23 @@ pub mod longctx {
     //! Long-context (128K tokens and beyond) prefill attention for the 10 full-attention layers: the QSA indexer (top-512 of
     //! the T / 4 pooled group keys per query row) and the sparse attention over each row's selected groups. Used by
     //! run/chunk.rs for chunks whose context exceeds 2051 tokens; the kernels are in kernels/attention_prefill.metal
-    //! (helpers: kLcHeader in kernels/attention.metal) and are instantiated by specs/prefill.rs:
+    //! (helpers: attention_header in kernels/attention.metal) and are instantiated by specs/prefill.rs:
     //!
     //! | kernel | what | grid |
     //! |---|---|---|
-    //! | `kLcPfScoreNax` | S x ng scores on the NAX tiles, relu + head sum fused | (ng / 128, S / 16) x 256 |
-    //! | `kLcPfSelect` (LIST) | per-row top-512 (or all nv <= 512 valid groups) -> per-row sorted group ids | S x 1024 |
-    //! | `kLcPfGatherAttn` | per-(query, kv head) gather of exactly its tokens (2048 + tail), output gate | (S, 2) x 64 |
+    //! | `attention_indexer_scores_per_query_prefill_nax` | S x ng scores on the NAX tiles, relu + head sum fused | (ng / 128, S / 16) x 256 |
+    //! | `attention_select_per_query_prefill` (LIST) | per-row top-512 (or all nv <= 512 valid groups) -> per-row sorted group ids | S x 1024 |
+    //! | `attention_per_query_gather_prefill` | per-(query, kv head) gather of exactly its tokens (2048 + tail), output gate | (S, 2) x 64 |
     //!
-    //! Decode uses the engine's own sparse kernels (kIdxScores, kIdxSel, kAttnKeys with SPARSE, kernels/attention.metal).
+    //! Decode uses the engine's own sparse kernels (attention_indexer_scores_nax, attention_indexer_select, attention_keys_nax with SPARSE, kernels/attention.metal).
     //!
     //! Selection order: descending score, exact ties by lower group index (what MLX argpartition does: a stable sort of
     //! -score). Scores are float32 dots in a different order than MLX's matmul, so groups whose scores differ by a few ulps
     //! at the top-512 boundary can swap.
     //!
     //! All kernels take the int32 parameter block [`Params`] (`lp`), so one encoded command sequence serves any T.
-    pub use micrinf_engine_common::model::{HD, ID, KG, NKV};
-    /// Tokens per group.
-    pub const RATIO: usize = 4;
-    /// Indexer query heads (head dim: `ID`).
-    pub const IH: usize = 4;
-    /// Attention: query heads, rotary dims (kv heads, head dim: `NKV`, `HD`).
-    pub const NH: usize = 16;
-    pub const RD: usize = 64;
-    /// Simdgroups per (query, kv head) threadgroup of `kLcPfGatherAttn`.
+    pub use micrinf_engine_common::model::{HD, ID, IH, KG, NH, NKV, RATIO, RD};
+    /// Simdgroups per (query, kv head) threadgroup of `attention_per_query_gather_prefill`.
     pub const GATHER_NSG: usize = 2;
 
     use crate::device::gpu::Buffer;

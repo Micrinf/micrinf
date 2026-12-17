@@ -7,8 +7,8 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 use micrinf_models::{self as models, Model};
-use micrinf_server::brand::CLI;
-use micrinf_server::model::{self, ModelPaths};
+use micrinf_server::run::brand::CLI;
+use micrinf_server::run::model::{self, ModelPaths};
 
 /// The model to start: found, or chosen and downloaded now (a terminal only).
 pub fn model(explicit: Option<&Path>) -> Result<ModelPaths> {

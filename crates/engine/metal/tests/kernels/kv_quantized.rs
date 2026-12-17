@@ -1,17 +1,21 @@
 //! INT8 KV cache (crate::kv, `KQ` template parameter): every kernel that writes or reads the K / V caches, on random
 //! data, needs neither the model nor reference files.
 //!
-//! * writers (kAttnPrep, kPfAttnPrep, kMtpAttnPrep, kMtpKvPrep): the INT8 rows equal the CPU quantization of the rows
-//!   the fp16 kernel writes (exact), every other output is unchanged;
-//! * readers (kAttnKeys dense / sparse, kPfAttn, kLcPfGatherAttn, kMtpSdpa): the INT8 kernel on a quantized cache equals
-//!   the fp16 kernel on the dequantized cache bit for bit; kAttnKeys also against a float CPU attention (tolerance).
+//! * writers (attention_prep, attention_prep_prefill, draft_mtp_attention_prep, draft_mtp_kv_prep_prefill): the INT8
+//!   rows equal the CPU quantization of the rows the fp16 kernel writes (exact), every other output is unchanged;
+//! * readers (attention_keys_nax dense / sparse, attention_split_dim_prefill_nax, attention_per_query_gather_prefill, draft_mtp_attention): the INT8 kernel on a quantized cache equals
+//!   the fp16 kernel on the dequantized cache bit for bit; attention_keys_nax also against a float CPU attention
+//!   (tolerance).
 //!
+use crate::a;
 use crate::common;
 use crate::common::XorShift;
-use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::device::gpu::{Buffer, Gpu, Pipeline};
 use micrinf_engine_metal::specs::mtp::{self as ms, b, i};
 use micrinf_engine_metal::specs::prefill::longctx::GATHER_NSG;
-use micrinf_engine_metal::specs::prefill::{self as pk, PF_ATTN, PF_ATTN_PREP, PF_LC_GATHER_ATTN};
+use micrinf_engine_metal::specs::prefill::{
+    self as pk, ATTENTION_PER_QUERY_GATHER_PREFILL, ATTENTION_PREP_PREFILL, ATTENTION_SPLIT_DIM_PREFILL_NAX,
+};
 use micrinf_engine_metal::specs::{self, spec};
 use micrinf_engine_metal::weights::npy::{f16_to_f32 as f, f32_to_f16 as h};
 
@@ -79,10 +83,6 @@ fn random_cache(rng: &mut XorShift, cap: usize, kq: usize) -> (Vec<u8>, Vec<u16>
 fn buf<T: micrinf_engine_metal::device::gpu::Pod>(gpu: &Gpu, v: &[T]) -> Buffer {
     gpu.buffer_from(v).unwrap()
 }
-fn a(b: &Buffer) -> Arg<'_> {
-    Arg::from(b)
-}
-
 /// Compares the INT8 cache rows `c8` at `positions` with the quantized fp16 rows `c16`; mismatching rows.
 fn check_rows(label: &str, c16: &[u16], c8: &[u8], cap: usize, positions: &[usize], kq: usize) -> usize {
     let rb = row_bytes(kq);
@@ -124,7 +124,7 @@ fn writers_quantize_exactly() {
     let cap = 64;
     let mut bad = 0;
     for kq in GROUPS {
-        // ---- decode kAttnPrep (the verify pass runs the same kernel per row)
+        // ---- decode attention_prep (the verify pass runs the same kernel per row)
         let ta = |kq: usize| {
             vec![
                 ("NH", i(NH)),
@@ -139,7 +139,7 @@ fn writers_quantize_exactly() {
                 ("WR", b(false)),
             ]
         };
-        let insts = [spec("kAttnPrep").instance(&ta(0), &[]), spec("kAttnPrep").instance(&ta(kq), &[])];
+        let insts = [spec("attention_prep").instance(&ta(0), &[]), spec("attention_prep").instance(&ta(kq), &[])];
         let p = specs::build(&gpu, &insts).unwrap();
         let caches = |kq: usize| {
             (gpu.buffer(NKV * cap * row_bytes(kq)).unwrap(), gpu.buffer(NKV * cap * row_bytes(kq)).unwrap())
@@ -208,21 +208,22 @@ fn writers_quantize_exactly() {
                 )
             })
             .unwrap();
-            bad += same(&format!("kAttnPrep q (pos {pos})"), &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
+            bad += same(&format!("attention_prep q (pos {pos})"), &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
         }
-        bad += same("kAttnPrep indexer keys", &ik0.to_vec::<u16>(), &ik1.to_vec::<u16>());
-        bad += check_rows("kAttnPrep K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &positions, kq);
-        bad += check_rows("kAttnPrep V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &positions, kq);
+        bad += same("attention_prep indexer keys", &ik0.to_vec::<u16>(), &ik1.to_vec::<u16>());
+        bad += check_rows("attention_prep K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &positions, kq);
+        bad += check_rows("attention_prep V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &positions, kq);
         let v1b = v1.to_vec::<u8>();
         let r = &v1b[(cap + 33) * row_bytes(kq)..];
         assert_eq!([r[0] as i8, r[1] as i8, r[2] as i8, r[3] as i8], [127, 2, -4, 0], "round half to even");
         assert_eq!(u16::from_le_bytes([r[HD], r[HD + 1]]), h(1.0), "scale absmax / 127");
 
-        // ---- prefill kPfAttnPrep (S rows at off..)
+        // ---- prefill attention_prep_prefill (S rows at off..)
         let (s, off) = (5usize, 3usize);
         let tp =
             |kq: usize| [NH as i64, NKV as i64, HD as i64, RD as i64, cap as i64, ID as i64, IH as i64, kq as i64, 0];
-        let p = pk::build(&gpu, &[PF_ATTN_PREP.instance(&tp(0)), PF_ATTN_PREP.instance(&tp(kq))]).unwrap();
+        let p = pk::build(&gpu, &[ATTENTION_PREP_PREFILL.instance(&tp(0)), ATTENTION_PREP_PREFILL.instance(&tp(kq))])
+            .unwrap();
         let ((k0, v0), (k1, v1)) = (caches(0), caches(kq));
         let (ik0, ik1) = (gpu.buffer(cap * ID * 2).unwrap(), gpu.buffer(cap * ID * 2).unwrap());
         let qg = buf(&gpu, &rng.f16s(s * NH * 2 * HD, 2.0));
@@ -247,12 +248,12 @@ fn writers_quantize_exactly() {
         })
         .unwrap();
         let rows: Vec<usize> = (off..off + s).collect();
-        bad += same("kPfAttnPrep q", &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
-        bad += same("kPfAttnPrep indexer keys", &ik0.to_vec::<u16>(), &ik1.to_vec::<u16>());
-        bad += check_rows("kPfAttnPrep K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &rows, kq);
-        bad += check_rows("kPfAttnPrep V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &rows, kq);
+        bad += same("attention_prep_prefill q", &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
+        bad += same("attention_prep_prefill indexer keys", &ik0.to_vec::<u16>(), &ik1.to_vec::<u16>());
+        bad += check_rows("attention_prep_prefill K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &rows, kq);
+        bad += check_rows("attention_prep_prefill V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &rows, kq);
 
-        // ---- MTP layer: kMtpAttnPrep (R rows), kMtpKvPrep (prefill rows)
+        // ---- MTP layer: draft_mtp_attention_prep (R rows), draft_mtp_kv_prep_prefill (prefill rows)
         let r = 3usize;
         let tm = |kq: usize| {
             vec![
@@ -269,10 +270,10 @@ fn writers_quantize_exactly() {
             vec![("NKV", i(NKV)), ("HD", i(HD)), ("RD", i(RD)), ("CAP", i(cap)), ("KQ", i(kq)), ("LP", i(0))]
         };
         let insts = [
-            ms::spec("kMtpAttnPrep").instance(&tm(0)),
-            ms::spec("kMtpAttnPrep").instance(&tm(kq)),
-            ms::spec("kMtpKvPrep").instance(&tk(0)),
-            ms::spec("kMtpKvPrep").instance(&tk(kq)),
+            ms::spec("draft_mtp_attention_prep").instance(&tm(0)),
+            ms::spec("draft_mtp_attention_prep").instance(&tm(kq)),
+            ms::spec("draft_mtp_kv_prep_prefill").instance(&tk(0)),
+            ms::spec("draft_mtp_kv_prep_prefill").instance(&tk(kq)),
         ];
         let k = ms::Kernels::build(&gpu, &insts).unwrap();
         let pp = |n: usize| -> &Pipeline { k.pipeline_by_host(&insts[n].host_name).unwrap() };
@@ -302,12 +303,13 @@ fn writers_quantize_exactly() {
         })
         .unwrap();
         let rows: Vec<usize> = (10..10 + r).collect();
-        bad += same("kMtpAttnPrep q", &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
-        bad += check_rows("kMtpAttnPrep K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &rows, kq);
-        bad += check_rows("kMtpAttnPrep V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &rows, kq);
-        bad += check_rows("kMtpKvPrep K", &k2.to_vec::<u16>(), &k3.to_vec::<u8>(), cap, &rows, kq);
-        bad += check_rows("kMtpKvPrep V", &v2.to_vec::<u16>(), &v3.to_vec::<u8>(), cap, &rows, kq);
-        bad += same("kMtpKvPrep K = kMtpAttnPrep K", &k2.to_vec::<u16>(), &k0.to_vec::<u16>());
+        bad += same("draft_mtp_attention_prep q", &q0.to_vec::<u16>(), &q1.to_vec::<u16>());
+        bad += check_rows("draft_mtp_attention_prep K", &k0.to_vec::<u16>(), &k1.to_vec::<u8>(), cap, &rows, kq);
+        bad += check_rows("draft_mtp_attention_prep V", &v0.to_vec::<u16>(), &v1.to_vec::<u8>(), cap, &rows, kq);
+        bad += check_rows("draft_mtp_kv_prep_prefill K", &k2.to_vec::<u16>(), &k3.to_vec::<u8>(), cap, &rows, kq);
+        bad += check_rows("draft_mtp_kv_prep_prefill V", &v2.to_vec::<u16>(), &v3.to_vec::<u8>(), cap, &rows, kq);
+        bad +=
+            same("draft_mtp_kv_prep_prefill K = draft_mtp_attention_prep K", &k2.to_vec::<u16>(), &k0.to_vec::<u16>());
     }
     assert_eq!(bad, 0, "INT8 writers");
 }
@@ -350,7 +352,7 @@ fn readers_match_fp16_on_dequantized_cache() {
     let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
     let mut bad = 0;
     for kq in GROUPS {
-        // ---- decode kAttnKeys, dense and sparse (also the verify pass)
+        // ---- decode attention_keys_nax, dense and sparse (also the verify pass)
         let cap = 512;
         let (k8, k16) = random_cache(&mut rng, cap, kq);
         let (v8, v16) = random_cache(&mut rng, cap, kq);
@@ -377,7 +379,7 @@ fn readers_match_fp16_on_dequantized_cache() {
             .unwrap();
             let got = o1.to_vec::<u16>();
             bad += same(
-                &format!("kAttnKeys {} N {n} KQ {kq}", if sparse { "sparse" } else { "dense" }),
+                &format!("attention_keys_nax {} N {n} KQ {kq}", if sparse { "sparse" } else { "dense" }),
                 &o0.to_vec::<u16>(),
                 &got,
             );
@@ -400,13 +402,17 @@ fn readers_match_fp16_on_dequantized_cache() {
                 }
             }
             println!("    vs float CPU attention: max rel err {err:.2e}");
-            assert!(err < 2e-2, "kAttnKeys vs CPU");
+            assert!(err < 2e-2, "attention_keys_nax vs CPU");
         }
 
-        // ---- prefill kPfAttn (causal NAX, partial blocks at both ends)
+        // ---- prefill attention_split_dim_prefill_nax (causal NAX, partial blocks at both ends)
         let (s, off) = (100usize, 37usize);
         let tp = |kq: usize| [NH as i64, NKV as i64, HD as i64, cap as i64, 64, 32, 4, 2, 1, 0, kq as i64, 0];
-        let p = pk::build(&gpu, &[PF_ATTN.instance(&tp(0)), PF_ATTN.instance(&tp(kq))]).unwrap();
+        let p = pk::build(
+            &gpu,
+            &[ATTENTION_SPLIT_DIM_PREFILL_NAX.instance(&tp(0)), ATTENTION_SPLIT_DIM_PREFILL_NAX.instance(&tp(kq))],
+        )
+        .unwrap();
         let q = buf(&gpu, &rng.f16s(s * NH * HD, 1.5));
         let qg = buf(&gpu, &rng.f16s(s * NH * 2 * HD, 2.0));
         let dummy = gpu.buffer(16).unwrap();
@@ -428,14 +434,18 @@ fn readers_match_fp16_on_dequantized_cache() {
             )
         })
         .unwrap();
-        bad += same(&format!("kPfAttn S {s} off {off} KQ {kq}"), &o0.to_vec::<u16>(), &o1.to_vec::<u16>());
+        bad += same(
+            &format!("attention_split_dim_prefill_nax S {s} off {off} KQ {kq}"),
+            &o0.to_vec::<u16>(),
+            &o1.to_vec::<u16>(),
+        );
 
         // ---- long-context gather attention (KG = 16 groups per row here)
         let (s, off, kg) = (8usize, 200usize, 16usize);
         // KVS = QR = 1 (the prefill's configuration; KVS = QR = 0, K and V staged side by side and the query read from
         // threadgroup memory every tile, must give the same bits)
         let tg = |kq: usize, kvs_qr: i64| [kg as i64, GATHER_NSG as i64, kq as i64, kvs_qr, kvs_qr, 0];
-        let insts = [tg(0, 1), tg(kq, 1), tg(kq, 0)].map(|t| PF_LC_GATHER_ATTN.instance(&t));
+        let insts = [tg(0, 1), tg(kq, 1), tg(kq, 0)].map(|t| ATTENTION_PER_QUERY_GATHER_PREFILL.instance(&t));
         let p = pk::build(&gpu, &insts).unwrap();
         let q = buf(&gpu, &rng.f16s(s * NH * HD, 1.5));
         let qg = buf(&gpu, &rng.f16s(s * NH * 2 * HD, 2.0));
@@ -482,19 +492,20 @@ fn readers_match_fp16_on_dequantized_cache() {
             )
         })
         .unwrap();
-        bad += same(&format!("kLcPfGatherAttn KQ {kq}"), &o0.to_vec::<u16>(), &o1.to_vec::<u16>());
+        bad += same(&format!("attention_per_query_gather_prefill KQ {kq}"), &o0.to_vec::<u16>(), &o1.to_vec::<u16>());
         let (v1, v2) = (o1.to_vec::<u16>(), o2.to_vec::<u16>());
         if v1 != v2 {
-            eprintln!("kLcPfGatherAttn KQ {kq}: KVS = QR = 1 differs from KVS = QR = 0");
+            eprintln!("attention_per_query_gather_prefill KQ {kq}: KVS = QR = 1 differs from KVS = QR = 0");
             bad += 1;
         }
 
-        // ---- MTP layer kMtpSdpa (R causal rows)
+        // ---- MTP layer draft_mtp_attention (R causal rows)
         let (r, n0) = (3usize, 50i32);
         let tm = |kq: usize| {
             vec![("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("CAP", i(cap)), ("KQ", i(kq)), ("LP", i(0))]
         };
-        let insts = [ms::spec("kMtpSdpa").instance(&tm(0)), ms::spec("kMtpSdpa").instance(&tm(kq))];
+        let insts =
+            [ms::spec("draft_mtp_attention").instance(&tm(0)), ms::spec("draft_mtp_attention").instance(&tm(kq))];
         let k = ms::Kernels::build(&gpu, &insts).unwrap();
         let q = buf(&gpu, &rng.f16s(r * NH * HD, 1.5));
         let qg = buf(&gpu, &rng.f16s(r * NH * 2 * HD, 2.0));
@@ -516,7 +527,7 @@ fn readers_match_fp16_on_dequantized_cache() {
             )
         })
         .unwrap();
-        bad += same(&format!("kMtpSdpa R {r} KQ {kq}"), &o0.to_vec::<u16>(), &o1.to_vec::<u16>());
+        bad += same(&format!("draft_mtp_attention R {r} KQ {kq}"), &o0.to_vec::<u16>(), &o1.to_vec::<u16>());
     }
     assert_eq!(bad, 0, "INT8 readers");
 }

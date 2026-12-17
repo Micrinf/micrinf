@@ -3,12 +3,13 @@
 //!
 //! * always: tests/data/fmt2_vectors_small.npz, the vectors' small arrays copied unchanged (in C order) from
 //!   fmt2_testvectors.npz and its extended draft: `seg_*` (random segments of the ten tail-biting rates 0..9 with their
-//!   states; mul1, QTIP and C5 values at the rates 0..7, C8 values at 8 and 9), `inst_*` / `c5_*` (3INST edge states:
+//!   states; QTIP and C5 values at the rates 0..7, C8 values at 8 and 9), `inst_*` / `c5_*` (3INST edge states:
 //!   inexact sums, round-half-even ties, extremes), the constant tables, `embed_*` (INT8 embedding rows), `t8_*` (a
-//!   small C8 tensor, tests/kernels/dense.rs);
+//!   small C8 tensor, tests/kernels/dense.rs), `ng_*` (n-gram C8 records), `t5_*` / `t7_*` (mixed-rate dense tensors),
+//!   `es_*` (an external C8 embedding);
 //! * with `fmt2_testvectors.npz` (or the extended draft) in `MICRINF_TEST_DATA` (not in the repository) also the
-//!   whole codebooks (`cb_raw`, `cb_3inst`, `cb_c5`, `cb_c8`) and the whole records (`rec_<id>`, read as the mul1 id
-//!   and as the 3INST id + 128 with the default rule, all-3INST and all-C5 where the vectors list its rows; the
+//!   whole codebooks (`cb_3inst`, `cb_c5`, `cb_c8`) and the whole records (`rec_<id>`, read as the 3INST id + 128 with
+//!   the default rule (where no part is above rate code 4), all-3INST and all-C5 where the vectors list its rows; the
 //!   extended records `rec_ext_<id>` with the extended table; `rec7` read as format 6 in older vectors): every listed
 //!   row bit for bit.
 //!
@@ -52,10 +53,11 @@ fn segments_all_rates() {
         let (shape, words) = z.get::<u32>(&format!("seg_words_c{c}"), "'<u4'").unwrap();
         assert_eq!(shape, [4, n / 32]);
         let (_, states) = z.get::<u16>(&format!("seg_states_c{c}"), "'<u2'").unwrap();
-        // values per codebook: mul1, QTIP and C5 at the rates 0..7, C8 at the rates 8 and 9
+        // values per codebook: QTIP and C5 at the rates 0..7, C8 at the rates 8 and 9 (the vectors' mul1 values,
+        // `seg_values`, belong to the earlier editions and are not read)
         let mut cbs: Vec<(&str, Codebook)> = vec![];
         if c < FMT2_CODES {
-            cbs.extend([("seg_values", Codebook::Mul1), ("seg_3inst_values", Codebook::QTIP), ("seg_c5_values", c5)]);
+            cbs.extend([("seg_3inst_values", Codebook::QTIP), ("seg_c5_values", c5)]);
         } else {
             cbs.push(("seg_c8_values", c8));
         }
@@ -199,7 +201,6 @@ fn full_vectors() {
     let names: Vec<String> = z.names().map(String::from).collect();
     let has = |n: &str| names.iter().any(|m| m == n);
     for (name, cb) in [
-        ("cb_raw", Codebook::Mul1),
         ("cb_3inst", Codebook::QTIP),
         ("cb_c5", Codebook::Inst3(Inst3Consts::C5)),
         ("cb_c8", Codebook::Inst3(Inst3Consts::C8)),
@@ -224,7 +225,11 @@ fn full_vectors() {
         let readings = [("", Some(default)), ("_all3i", Some(all3i)), ("_c5", c5)];
         for (suffix, t) in readings {
             let name = format!("rec_{f}{suffix}");
+            // a reading with a part above the table's max rate code would be mul1: refused, not checked
             if let (Some(t), true) = (t, has(&format!("{name}_gate_up_rows"))) {
+                if Format::of_table(f, &t).is_none() {
+                    continue;
+                }
                 check_record(&z, &rec, f, &t, &name);
                 ids.push(f);
             }
@@ -488,17 +493,12 @@ fn dense_table_384() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; `fmt2_testvectors.npz` = the extended draft
-/// with `ng_records`): engine decode (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
+/// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; `ng_*` of the small vectors): engine decode
+/// (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
 #[test]
 fn ngram_c8_vectors() {
     use micrinf_engine_metal::weights::ngram::RowFmt;
-    let Some(path) = common::data("fmt2_testvectors.npz") else { return };
-    let z = Npz::open(&path).unwrap();
-    if !z.names().any(|n| n == "ng_records") {
-        eprintln!("skipped: no ng_records in {}", path.display());
-        return;
-    }
+    let z = small();
     let (sh, rec) = z.get::<u8>("ng_records", "'|u1'").unwrap();
     let (_, sg) = z.get::<u8>("ng_signs", "'|i1'").unwrap();
     let (_, rows) = z.get::<u32>("ng_rows", "'<f4'").unwrap();
@@ -526,12 +526,7 @@ fn ngram_c8_vectors() {
 #[test]
 fn mixed_dense_vectors() {
     use micrinf_engine_metal::weights::trellis::C8Table;
-    let Some(path) = common::data("fmt2_testvectors.npz") else { return };
-    let z = Npz::open(&path).unwrap();
-    if !z.names().any(|n| n == "es_file") {
-        eprintln!("skipped: no es_file in {}", path.display());
-        return;
-    }
+    let z = small();
     let dir = std::env::temp_dir().join(format!("micrinf-mixed-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("embed-c8b")).unwrap();
     let path = dir.join("dense.safetensors");

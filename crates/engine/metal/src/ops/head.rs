@@ -46,22 +46,22 @@ const _: () = assert!(crate::run::TREE_MAX_ROWS <= FLAGS && crate::run::VERIFY_B
 /// pass (run/tree.rs) the drafts on its path. The bitmap holds the emitted tokens only, so rejected drafts are never
 /// recorded.
 ///
-/// Where it applies (the two-stage lm_head, see `Engine::enc_lm` / `vlm`): `kPenTopk` ranks the 4-bit stage-1 scores
-/// after the penalty (approx - P for penalized entries), the exact INT8 rows are scattered over the candidates
-/// unchanged, and `kPenArgmax` subtracts P from every penalized entry of the final logits (exact or approximate) in
-/// place before the argmax. Since the same constant shift is applied to the coarse and the exact score of a token,
-/// the candidate set is the per-block top 64 of the penalized coarse scores, i.e. the two-stage head run on the
-/// penalized logit vector: the final top-k is what a full-vocabulary penalized top-k gives under the same condition
+/// Where it applies (the two-stage lm_head, see `Engine::enc_lm` / `vlm`): `head_penalty_topk` ranks the 4-bit stage-1
+/// scores after the penalty (approx - P for penalized entries), the exact INT8 rows are scattered over the candidates
+/// unchanged, and `head_penalty_argmax` subtracts P from every penalized entry of the final logits (exact or
+/// approximate) in place before the argmax. Since the same constant shift is applied to the coarse and the exact score
+/// of a token, the candidate set is the per-block top 64 of the penalized coarse scores, i.e. the two-stage head run on
+/// the penalized logit vector: the final top-k is what a full-vocabulary penalized top-k gives under the same condition
 /// as without a penalty (4-bit error below the gap between a block's k-th and 65th score), and every token of it
 /// carries its exact INT8 logit. Penalizing only the final logits would not: tokens that enter the top-k because
 /// penalized ones drop out (a block whose unpenalized top 64 is mostly penalized tokens) would not be candidates, and
 /// would be ranked and sampled with their 4-bit approximations (tests/penalty_kernels.rs builds such a case).
 ///
-/// The allowed-token mask works the same way: `kPenTopk` ranks a disallowed entry below every allowed one, so the
-/// stage-1 candidates are the per-block top 64 of the allowed entries (each with its exact INT8 logit after stage 2),
-/// and `kPenArgmax` sets every disallowed entry of the final logits to -inf before the argmax: neither the greedy
-/// pick nor the host's sampling (which reads these logits) can choose a disallowed token. The mask is written by the
-/// host before each step (decode steps only: constrained generations do not use MTP, see backend.rs).
+/// The allowed-token mask works the same way: `head_penalty_topk` ranks a disallowed entry below every allowed one, so
+/// the stage-1 candidates are the per-block top 64 of the allowed entries (each with its exact INT8 logit after stage
+/// 2), and `head_penalty_argmax` sets every disallowed entry of the final logits to -inf before the argmax: neither the
+/// greedy pick nor the host's sampling (which reads these logits) can choose a disallowed token. The mask is written by
+/// the host before each step (decode steps only: constrained generations do not use MTP, see backend.rs).
 ///
 /// The script-switch penalty (engine/script.rs) is one more constant shift of the same kind: `B` is added to the
 /// shift of every Latin-initial entry of a row whose flag is set (both kernels: s = P if presence-penalized, + B if
@@ -494,7 +494,7 @@ impl Engine {
         let tb: TArgs = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
         let select = |enc: &Recorder| -> Result<()> {
             let args = [Arg::from(&a.logits), Arg::from(&self.pen.buf), Arg::from(&a.cand)];
-            self.d(enc, "kPenTopk", &tb, &args, [nb * 256, 1, 1], [256, 1, 1])?;
+            self.d(enc, "head_penalty_topk", &tb, &args, [nb * 256, 1, 1], [256, 1, 1])?;
             enc.barrier();
             Ok(())
         };
@@ -502,7 +502,7 @@ impl Engine {
         self.c8_lm(enc, x, lg, cd, nb * TOPK, select)?;
         let ta: TArgs = vec![("V", i(v as i64)), ("VP", i(v as i64))];
         let args = [Arg::from(&a.vmap), Arg::from(&self.pen.buf), Arg::from(&a.logits), Arg::from(&a.out)];
-        self.d(enc, "kPenArgmax", &ta, &args, [1024, 1, 1], [1024, 1, 1])
+        self.d(enc, "head_penalty_argmax", &ta, &args, [1024, 1, 1], [1024, 1, 1])
     }
 
     /// lm_head stage 1 of the `s` rows of vf.mixed -> vf.logits: the trellis `s1` (x' rows at vf.c8x; stage 2's own x'
@@ -515,7 +515,7 @@ impl Engine {
         if !self.lm_share {
             let x2 = Arg { buf: &vf.c8x, offset: TMAX * H * 2 };
             let sg = self.wa(self.lm8.c8.sg);
-            self.d(enc, "kC8Rot", &t_c8rot(H, 1, 0), &[x, sg, x, x2, dm], [256, s, 1], [256, 1, 1])?;
+            self.d(enc, "dense_trellis_rotate", &t_c8rot(H, 1, 0), &[x, sg, x, x2, dm], [256, s, 1], [256, 1, 1])?;
         }
         self.c8_rot_rows(enc, s1, 0, x, xr, s)?;
         self.c8_mv_rows(enc, s1, xr, Arg::from(&vf.logits), s)
@@ -528,7 +528,7 @@ impl Engine {
         let x2 = Arg { buf: &vf.c8x, offset: if self.lm_share { 0 } else { TMAX * H * 2 } };
         let (t, g) = t_c8rows_m(m, vf.mpr, H, l8.bits);
         let args = [self.wa(l8.w), self.wa(l8.s), x2, Arg::from(&vf.cand), Arg::from(&vf.exact)];
-        self.d(enc, "kC8RowsM", &t, &args, g, [256, 1, 1])
+        self.d(enc, "head_rescore_rows", &t, &args, g, [256, 1, 1])
     }
 
     /// The lm_head over the pass's `s` rows; `pens`: (first row, rows, guards) of each sequence.
@@ -541,7 +541,7 @@ impl Engine {
         let tb: TA = vec![("V", i(v as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))];
         for &(r0, n, pen) in pens {
             let args = [at(&vf.logits, r0 * v * 2), Arg::from(&pen.buf), at(&vf.cand, r0 * vf.mpr * 4)];
-            self.vd(enc, "kPenTopk", &tb, &args, [nb * 256, n, 1], [256, 1, 1])?;
+            self.vd(enc, "head_penalty_topk", &tb, &args, [nb * 256, n, 1], [256, 1, 1])?;
         }
         enc.barrier();
         let m = s * vf.mpr;
@@ -550,7 +550,7 @@ impl Engine {
         let tsc: TA = vec![("MPR", i(vf.mpr as i64)), ("VP", i(v as i64))];
         self.vd(
             enc,
-            "kMtpScatter",
+            "draft_mtp_scatter",
             &tsc,
             &[Arg::from(&vf.exact), Arg::from(&vf.cand), Arg::from(&vf.logits)],
             [m, 1, 1],
@@ -561,7 +561,7 @@ impl Engine {
         for &(r0, n, pen) in pens {
             let args =
                 [Arg::from(&self.act.vmap), Arg::from(&pen.buf), at(&vf.logits, r0 * v * 2), at(&vf.out, r0 * 8)];
-            self.vd(enc, "kPenArgmax", &ta, &args, [1024, n, 1], [1024, 1, 1])?;
+            self.vd(enc, "head_penalty_argmax", &ta, &args, [1024, n, 1], [1024, 1, 1])?;
         }
         Ok(())
     }
@@ -588,20 +588,27 @@ impl Engine {
         let rot = t_c8rot(H, 1, 0);
         let xr = |j: usize| Arg { buf: &a.xlm, offset: j * H * 2 };
         let inv = Arg::from(&a.inv);
-        self.d(enc, "kC8Rot", &rot, &[x, self.wa(s1.c8.sg), x, xr(0), inv], [256, 1, 1], [256, 1, 1])?;
+        self.d(enc, "dense_trellis_rotate", &rot, &[x, self.wa(s1.c8.sg), x, xr(0), inv], [256, 1, 1], [256, 1, 1])?;
         let second = !self.lm_share;
         if second {
-            self.d(enc, "kC8Rot", &rot, &[x, self.wa(self.lm8.c8.sg), x, xr(1), inv], [256, 1, 1], [256, 1, 1])?;
+            self.d(
+                enc,
+                "dense_trellis_rotate",
+                &rot,
+                &[x, self.wa(self.lm8.c8.sg), x, xr(1), inv],
+                [256, 1, 1],
+                [256, 1, 1],
+            )?;
         }
         enc.barrier();
         let (t, g) = t_c8mvn(s1, 1);
-        self.d(enc, "kC8MvN", &t, &[self.wa(s1.w), self.wa(s1.s), xr(0), logits], g, [256, 1, 1])?;
+        self.d(enc, "dense_trellis_matvec_rows", &t, &[self.wa(s1.w), self.wa(s1.s), xr(0), logits], g, [256, 1, 1])?;
         enc.barrier();
         select(enc)?;
         let l8 = &self.lm8;
         let (t, g) = t_c8rows(m, l8.bits);
         let x2 = xr(second as usize);
-        self.d(enc, "kC8Rows", &t, &[self.wa(l8.w), self.wa(l8.s), x2, cand, logits], g, [256, 1, 1])?;
+        self.d(enc, "head_rescore", &t, &[self.wa(l8.w), self.wa(l8.s), x2, cand, logits], g, [256, 1, 1])?;
         enc.barrier();
         Ok(())
     }

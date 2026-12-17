@@ -56,3 +56,32 @@ pub fn tokenizer_json() -> PathBuf {
 pub fn chat_template() -> PathBuf {
     model_dir().join("tokenizer/chat_template.jinja")
 }
+
+/// The value after `--api-key` in a server's arguments.
+pub fn api_key<'a>(args: &[&'a str]) -> Option<&'a str> {
+    args.iter().position(|a| *a == "--api-key").and_then(|i| args.get(i + 1)).copied()
+}
+
+/// Waits until a started server's status says the model is ready (`base` is `http://host:port`; `key`: the server's
+/// `--api-key`). The server listens before its engine thread has set up the model, so a status read right after
+/// "listening on" may still say `loading` and `can_cancel: false`; every test server starts through this.
+pub fn wait_ready(base: &str, key: Option<&str>) {
+    use std::io::{Read, Write};
+    let addr = base.trim_start_matches("http://");
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Ok(mut c) = std::net::TcpStream::connect(addr) {
+            let auth = key.map(|k| format!("x-api-key: {k}\r\n")).unwrap_or_default();
+            let req = format!("GET /engine/v1/status HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
+            let mut body = String::new();
+            if c.write_all(req.as_bytes()).is_ok() && c.read_to_string(&mut body).is_ok() {
+                assert!(!body.contains("\"state\":\"failed\""), "the fake model did not start: {body}");
+                if body.contains("\"state\":\"ready\"") {
+                    return;
+                }
+            }
+        }
+        assert!(t0.elapsed().as_secs() < 30, "the server was not ready after 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

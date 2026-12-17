@@ -6,8 +6,8 @@
 // Prefill glue for S > 1 rows (the reference Model::hidden with S > 1): the element-wise and small
 // stages between the prefill GEMMs, each reproducing the MLX op sequence of the MLX reference with every fp16 rounding
 // kept (the decode kernels of misc.metal / qmv.metal applied per row), plus the GPU-side routed-expert tiles and MLX's
-// gemm_thin_nax. MLX-style bodies wrapped by src/prefill/kernels.rs (library header: kNaxHeader, the engine header
-// (q4_* helpers), kPfHeader). prm int [1] = S (rows) unless noted.
+// gemm_thin_nax. MLX-style bodies wrapped by src/prefill/kernels.rs (library header: nax_header, the engine header
+// (q4_* helpers), prefill_mlx_header). prm int [1] = S (rows) unless noted.
 //
 // Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: hadamard.h (hadamard_n), steel/gemm/kernels/steel_gemm_thin_nax.h, softmax.h)
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
@@ -34,7 +34,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kGroupedNax2
+// ===== experts_grouped_prefill_nax
 
   constexpr uint S = C / 128, G = S / 4, NBLK = C / 64, NSUB = 64 / XK, NFS = XK / 16, NSTEP = NBLK * NSUB;
   static_assert(S % 4 == 0 && XK % 16 == 0 && 64 % XK == 0, "K block");
@@ -44,7 +44,7 @@
   static_assert(XPT * 4 * NTH == BM * XK, "X tile");
   threadgroup half xs[BM * LDO > 2 * BM * LD ? BM * LDO : 2 * BM * LD];
   const uint tile = threadgroup_position_in_grid.y, n0 = threadgroup_position_in_grid.x * BN;
-  const TrellisExpert te = trellis_expert(emap, tiles[tile * 4]);   // tile: expert, first row, rows (kPfMoeTiles)
+  const TrellisExpert te = trellis_expert(emap, tiles[tile * 4]);   // tile: expert, first row, rows (experts_tiles_prefill)
   const int row0 = tiles[tile * 4 + 1], nr = tiles[tile * 4 + 2];
   const uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
   const short2 cc = BaseNAXFrag::get_coord();          // lane: fragment row fm (and fm + 8), columns fn .. fn + 3
@@ -187,13 +187,13 @@
       *((device half4*)(dst + 4)) = *((const threadgroup half4*)(src + 4));
     }
   }
-// ===== kPfColA
-  // Column tiles of a prefill chunk: the kPfMoeTiles tiles of the experts with fewer than MINR rows in the chunk (one tile
-  // each; kGroupedNax2 skips them; a row's sum does not depend on its position in the tile), gate_up
-  // of tile t = threadgroup y, one weight decode per 8 rows (seg_dotgn; FAST: seg_fastgn), lanes as kExpA (16 segments of the gate row,
-  // 16 of the up row), y[row 2I + n] = fp16(sum * scale) as kGroupedNax2 writes it; input row of tile row r = xi[r].
-  // Grid ((512 / 8) * 256, NT, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512;
+// ===== experts_up_tiles_prefill
+  // Column tiles of a prefill chunk: the experts_tiles_prefill tiles of the experts with fewer than MINR rows in the chunk (one tile
+  // each; experts_grouped_prefill_nax skips them; a row's sum does not depend on its position in the tile), gate_up
+  // of tile t = threadgroup y, one weight decode per 8 rows (seg_dotgn; FAST: seg_fastgn), lanes as experts_up (16 segments of the gate row,
+  // 16 of the up row), y[row 2I + n] = fp16(sum * scale) as experts_grouped_prefill_nax writes it; input row of tile
+  // row r = xi[r]. Grid ((512 / 8) * 256, NT, 1), threadgroup (256, 1, 1).
+  constexpr uint I = M_INTER;
   const uint t = threadgroup_position_in_grid.y;
   const int nr = tiles[t * 4 + 2];
   if (nr <= 0 || tiles[t * 4 + 3] >= MINR) return;
@@ -220,11 +220,11 @@
       if (s == 0) y[size_t(row0 + c0 + int(m)) * 2 * I + row_w] = half(a * scl);
     }
   }
-// ===== kPfColB
-  // Column tiles of a prefill chunk (see kPfColA): the down projection of tile t, thread = segment of an output row
-  // (kExpB's 4 segments a row), input row r of the tile = x[r] (kPfMoeAct's rows), y[row H + n] = fp16(sum * scale).
-  // Grid ((2048 * 4 / 256) * 256, NT, 1), threadgroup (256, 1, 1).
-  constexpr uint H = 2048;
+// ===== experts_down_tiles_prefill
+  // Column tiles of a prefill chunk (see experts_up_tiles_prefill): the down projection of tile t, thread = segment of
+  // an output row (experts_down's 4 segments a row), input row r of the tile = x[r] (experts_swiglu_hadamard_prefill's
+  // rows), y[row H + n] = fp16(sum * scale). Grid ((2048 * 4 / 256) * 256, NT, 1), threadgroup (256, 1, 1).
+  constexpr uint H = M_H;
   const uint t = threadgroup_position_in_grid.y;
   const int nr = tiles[t * 4 + 2];
   if (nr <= 0 || tiles[t * 4 + 3] >= MINR) return;
@@ -251,7 +251,7 @@
       if (s == 0) y[size_t(row0 + c0 + int(m)) * H + r] = half(a * scl);
     }
   }
-// ===== kPfRouter
+// ===== experts_router_prefill
   // Router of S > 1 rows (reference Model::moe): probs = softmax(float(logits)) (MLX softmax_single_row: 64 threads x 4
   // values, fast::exp), idx = the TOPK largest probs, descending, ties to the lower index (MLX argpartition = stable
   // merge sort of -probs), w = fp16(p[idx] / sum) with the sum sequential from 0 (MLX row_reduce_small).
@@ -344,7 +344,7 @@
     }
   }
 
-// ===== kPfMoeTiles
+// ===== experts_tiles_prefill
   // GPU-side grouping of the S x TOPK (token, expert) pairs of the trellis experts (reference routed_prefill_banks without
   // the host sync): pairs counted per expert, rows assigned expert by expert (ascending id; inside an expert in any
   // order: rows are independent in the GEMM), tiles of <= TS rows (expert, first row, rows, the expert's rows), the rest of the NT
@@ -413,12 +413,12 @@
     }
   }
 
-// ===== kPfMoeHad
+// ===== experts_hadamard_prefill
   // Routed-expert input rows (reference routed_prefill_banks: xh = hadamard_transform(x * sgn), then take): xh[s] =
   // H(x[s] * sgn) (fp16 product, MLX hadamard_n<half, 2048, 16, 4>, scale 1) once per token row s < prm[0];
-  // kGroupedNax2 (XIND) reads the rows of each tile through tok. One simdgroup per row (pf_hadamard_sg). x, xh half
-  // [S, H]. Grid (128, ceil(S / 4), 1), threadgroup (128, 1, 1).
-  constexpr short N = 2048, V = N / 32;
+  // experts_grouped_prefill_nax (XIND) reads the rows of each tile through tok. One simdgroup per row (pf_hadamard_sg).
+  // x, xh half [S, H]. Grid (128, ceil(S / 4), 1), threadgroup (128, 1, 1).
+  constexpr short N = M_H, V = N / 32;
   const int r = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
   if (r >= prm[0]) return;
   const ushort lane = thread_index_in_simdgroup;
@@ -433,7 +433,7 @@
   device half4* o = (device half4*)(xs + size_t(r) * N + lane * V);
   for (short q = 0; q < V / 4; q++) o[q] = half4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
 
-// ===== kPfMoeAct
+// ===== experts_swiglu_hadamard_prefill
   // hh[r] = hadamard_transform((silu(g) * u) * sdn) for rows r < cnt[0] (g = gu[r, :I], u = gu[r, I:], fp16 ops as the
   // reference, MLX hadamard_n<half, 512, 16, 4>), one simdgroup per row (pf_hadamard_sg). gu half [NR, 2 I]; hh half
   // [NR, I]. Grid (128, ceil(NR / 4), 1), threadgroup (128, 1, 1).
@@ -456,14 +456,14 @@
   device half4* o = (device half4*)(hh + size_t(r) * N + lane * V);
   for (short q = 0; q < V / 4; q++) o[q] = half4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
 
-// ===== kPfSwiglu
+// ===== experts_swiglu_prefill
   // a[s, i] = silu(gu[s, i]) * gu[s, I + i] (fp16 ops; shared / FP16 expert). gu half [S, 2 I], a half [S, I].
   // Grid (I, S, 1).
   uint i = thread_position_in_grid.x, s = thread_position_in_grid.y;
   const device half* g = gu + size_t(s) * 2 * I;
   a[size_t(s) * I + i] = q4_silu(g[i]) * g[I + i];
 
-// ===== kPfMoeCombine
+// ===== experts_combine_prefill
   // End of the MoE block for S rows (reference routed_prefill_banks + Model::moe + the inject of Model::hidden), fp16 ops:
   //   acc = sum_k (src[s, k] >= 0 ? fp16(ye[src[s, k]] * w[s, k]) : 0)   (MLX column sum from 0, k order)
   //   SP:  acc = acc + fp16(spy[s] * w[s, k]) for the k with idx[s, k] == spe[0] (skipped otherwise; the reference adds * 0)
@@ -494,12 +494,12 @@
     hx[o] = hx[o] + p;
   }
 
-// ===== kPfMoeCombineRms
-  // kPfMoeCombine followed by kRms of the next hyper-connection (the next layer's attn hyper or the final mixer) for
-  // the NS streams of token s in one threadgroup: per column (thread lid: columns 4 lid .. 4 lid + 3) z as
-  // kPfMoeCombine, hx[s, r H + c] += fp16(z * inj[s, r]) for the NS streams, then hn of every stream with kRms's
-  // arithmetic and reduction order (see kPfInjectRms). Inputs as kPfMoeCombine + w half [NS H]; outputs hx (in place),
-  // hn half [S, NS H]. Grid (512, S, 1), threadgroup (512, 1, 1).
+// ===== experts_combine_rms_prefill
+  // experts_combine_prefill followed by hyper_rms of the next hyper-connection (the next layer's attn hyper or the
+  // final mixer) for the NS streams of token s in one threadgroup: per column (thread lid: columns 4 lid .. 4 lid + 3)
+  // z as experts_combine_prefill, hx[s, r H + c] += fp16(z * inj[s, r]) for the NS streams, then hn of every stream
+  // with hyper_rms's arithmetic and reduction order (see hyper_inject_rms_prefill). Inputs as experts_combine_prefill +
+  // w half [NS H]; outputs hx (in place), hn half [S, NS H]. Grid (512, S, 1), threadgroup (512, 1, 1).
   constexpr int NR = 4;
   static_assert(H == 512 * NR, "512 threads x 4 values");
   threadgroup float local_inv_mean[NS];
@@ -563,7 +563,7 @@
     }
   }
 
-// ===== kPfRowsInt8
+// ===== experts_rows_int8_prefill
   // The rows of x [.., K] as INT8 with one scale per row: ts = the row's largest value / 127, q = rint(x / ts)
   // (experts' INT8 tiles). Grid (K / 8, rows, 1), threadgroup (K / 8, 1, 1).
   threadgroup float part[K / 256];

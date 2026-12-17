@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crate::params::{OffJob, OFF_MAX_PAIRS};
+use micrinf_engine_common::model::{H, INTER};
 
-const H: usize = 2048;
-const I: usize = 512;
+const I: usize = INTER;
 const SLOT_WORDS: usize = 128 * 8;
 const GU_UNIT: usize = 32; // gate_up rows per work unit (a routed pair: 32 units, balanced over 5 threads)
 const DN_UNIT: usize = 64; // down rows per work unit
@@ -381,7 +381,7 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
             if tbits(f) != 0 {
                 let (_, gus, _, _) = layout(f);
                 let mut v = w.x[tok * H..(tok + 1) * H].to_vec();
-                micrinf_trellis_rotate(v.as_mut_ptr(), (rec as usize + gus + 4096) as *const i8, H as i32);
+                micrinf_trellis_rotate(v.as_mut_ptr(), (rec as usize + gus + 2 * I * 4) as *const i8, H as i32);
                 let mut sl = [Slot { xd: std::ptr::null(), q: 0.0, sum: 0, row: 0 }; 2];
                 let k = micrinf_trellis_prepare_row(
                     v.as_ptr(),
@@ -481,7 +481,7 @@ mod tests {
         )) as f64
     }
 
-    /// The AVX2 GEMV on fmt2 matrices of every rate (gate_up shape 1024 x 2048 and down 2048 x 512, rows4 words) against
+    /// The AVX2 GEMV on fmt2 matrices of every rate (gate_up shape 2 I x H and down H x I, rows4 words) against
     /// the dense reference decode: random activations (the int8 activation rounding: relative error < 1 %) and
     /// one-hot ones at the wrapping columns (each output is one weight: < 0.2 %).
     #[test]
@@ -513,7 +513,7 @@ mod tests {
             .chain(crate::weights::store::TB_BITS.iter().enumerate().take(8).map(|(c, &n)| (c, n, true)))
             .collect();
         for (c, n, inst) in cases {
-            for (rows, cols) in [(1024usize, 2048usize), (2048, 512)] {
+            for (rows, cols) in [(2 * I, H), (H, I)] {
                 let (segs, nw) = (cols / 128, n / 32);
                 let words: Vec<u32> = (0..rows * segs * nw).map(|_| rnd() as u32).collect();
                 let scales: Vec<f32> = (0..rows).map(|r| 1e-3 * (1.0 + (r % 7) as f32)).collect();

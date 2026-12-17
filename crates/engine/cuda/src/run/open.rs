@@ -269,8 +269,8 @@ impl Engine {
             let ex = match offload {
                 true => LayerExperts {
                     buf: DevBuf::new(256)?,
-                    table: DevBuf::zeroed(256 * 12)?,
-                    sign: DevBuf::zeroed(2048)?,
+                    table: DevBuf::zeroed(EXPERTS * 12)?,
+                    sign: DevBuf::zeroed(H)?,
                     counts: [0; store::NCODES],
                 },
                 false => store::plan_layer(&index, efile.as_ref().unwrap(), &mut plan, eidx, li as i32, cfg.n_experts)?,
@@ -278,9 +278,9 @@ impl Engine {
             for (a, b) in fmt_counts.iter_mut().zip(ex.counts) {
                 *a += b;
             }
-            let rb = DevBuf::zeroed(260 * H * 2)?;
+            let rb = DevBuf::zeroed(ROUTER_ROWS * H * 2)?;
             let moe = MoeW {
-                router: HLin { w: rb.ptr, n: 257, k: H },
+                router: HLin { w: rb.ptr, n: EXPERTS + 1, k: H },
                 _router_buf: rb,
                 sgu: q2(&format!("{m}shared_expert.gate_proj"), &format!("{m}shared_expert.up_proj"))?,
                 sdown: q(&format!("{m}shared_expert.down_proj"))?,
@@ -393,7 +393,7 @@ impl Engine {
                 if crate::weights::c8::direct_ok(&c, rows, cols)
                     && c.rows4
                     && c.n == 512
-                    && cols == 2048
+                    && cols == H
                     && !std::env::var("MICRINF_DENSE_DIRECT").is_ok_and(|v| v == "0")
                 {
                     let (sc, sg) = crate::weights::c8::scales_signs(&st, lmb, "s1")?;
@@ -584,9 +584,9 @@ impl Engine {
                     kc: Some(kvbuf(&mut kv_arenas, 2 * cap * o.kv_cache.row_bytes())?),
                     vc: Some(kvbuf(&mut kv_arenas, 2 * cap * o.kv_cache.row_bytes())?),
                     // raw indexer keys: a ring of IK_RING rows (context/pages.rs), whatever the capacity
-                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * 128 * 2)?),
+                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * ID * 2)?),
                     // (elastic: backed with the K / V rows, 84 MB per sequence at 128K stay with the slots)
-                    kg: Some(kvbuf(&mut kv_groups, cap / 4 * 128 * 2)?),
+                    kg: Some(kvbuf(&mut kv_groups, cap / RATIO * ID * 2)?),
                 });
             }
         }
@@ -605,31 +605,31 @@ impl Engine {
             hx: f16b(BM * HC)?,
             hn: f16b(BM * HC)?,
             bip: DevBuf::zeroed(BM * 16 * 4)?,
-            act: DevBuf::zeroed(BM * 8 * 512 * 4)?,
-            dn: f16b(BM * 256)?,
+            act: DevBuf::zeroed(BM * PER_TOKEN * INTER * 4)?,
+            dn: f16b(BM * HL)?,
             mixed: f16b(BM * H)?,
             inj: f16b(BM * 8)?,
-            qkvz: f16b(BM * 12288)?,
-            gx: f16b(BM * 4096)?,
-            gxs: DevBuf::zeroed(BM * 256 * 4)?,
-            ba: f16b(BM * 64)?,
-            o: DevBuf::zeroed(BM * 4096 * 4)?,
-            qg: f16b(BM * 8192)?,
-            kv: f16b(BM * 1024)?,
-            qk: f16b(BM * 640)?,
-            q: f16b(BM * 4096)?,
-            og: f16b(BM * 4096)?,
-            iq: f16b(512)?,
-            sc: DevBuf::zeroed(cap / 4 * 4)?,
-            toks: DevBuf::zeroed((KG * 4 + 4) * 4)?,
-            part: DevBuf::zeroed(16 * SDPA_SPLITS * (2 + 256) * 4)?,
-            rl: f16b(BM * 260)?,
-            idx: DevBuf::zeroed(BM * 8 * 4)?,
-            w: f16b(BM * 8)?,
+            qkvz: f16b(BM * DN_QKVZ)?,
+            gx: f16b(BM * DN_V)?,
+            gxs: DevBuf::zeroed(BM * (DN_V / 16) * 4)?,
+            ba: f16b(BM * DN_BA)?,
+            o: DevBuf::zeroed(BM * DN_V * 4)?,
+            qg: f16b(BM * QG_DIM)?,
+            kv: f16b(BM * KV_DIM)?,
+            qk: f16b(BM * IQK_DIM)?,
+            q: f16b(BM * Q_DIM)?,
+            og: f16b(BM * Q_DIM)?,
+            iq: f16b(IQ_DIM)?,
+            sc: DevBuf::zeroed(cap / RATIO * 4)?,
+            toks: DevBuf::zeroed((KG * RATIO + 4) * 4)?,
+            part: DevBuf::zeroed(NH * SDPA_SPLITS * (2 + HD) * 4)?,
+            rl: f16b(BM * ROUTER_ROWS)?,
+            idx: DevBuf::zeroed(BM * PER_TOKEN * 4)?,
+            w: f16b(BM * PER_TOKEN)?,
             xr: f16b(BM * H)?,
-            gu: DevBuf::zeroed(BM * 8 * 1024 * 4)?,
-            y: f16b(BM * 8 * H)?,
-            sgu: f16b(BM * 1024)?,
+            gu: DevBuf::zeroed(BM * PER_TOKEN * 2 * INTER * 4)?,
+            y: f16b(BM * PER_TOKEN * H)?,
+            sgu: f16b(BM * 2 * INTER)?,
             sh: f16b(BM * H)?,
             knr: f16b(BM * HC)?,
             kn: f16b(BM * HC)?,
@@ -733,7 +733,7 @@ impl Engine {
             lm8,
             lm1h,
             lm1t,
-            lm_xr: DevBuf::new(2 * 64 * 2048 * 4)?,
+            lm_xr: DevBuf::new(2 * 64 * H * 4)?,
             tr_xr: DevBuf::new(4 * TR_XR_STREAM * 2)?,
             pf_top: std::env::var("MICRINF_OFFLOAD_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             pf_max: std::env::var("MICRINF_OFFLOAD_PF_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -742,7 +742,7 @@ impl Engine {
             ng_row: crate::device::cuda::HostBuf::mapped(H * 2, true)?,
             ng_seq: 0,
             ng_defer: std::env::var("MICRINF_NG_DEFER").map(|v| v != "0").unwrap_or(true),
-            pf_x: DevBuf::zeroed(2048 * 2)?,
+            pf_x: DevBuf::zeroed(H * 2)?,
             pf_fork: Event::new()?,
             pf_done: Event::new()?,
             pf_pending: std::cell::Cell::new(false),

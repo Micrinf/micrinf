@@ -22,7 +22,6 @@ use crate::run::*;
 use crate::util::{Error, Result};
 use crate::weights::store::{self, IndexEntry, LayerExperts, NCODES, NFMT};
 
-const EXPERTS: usize = 256;
 const CHUNK: usize = 1 << 30;
 
 /// Options (environment): MICRINF_OFFLOAD_VRAM_GB (slot budget; default: free VRAM minus MICRINF_OFFLOAD_RESERVE_MB,
@@ -292,8 +291,8 @@ impl OffShared {
     pub fn new() -> Result<OffShared> {
         Ok(OffShared {
             job: HostBuf::mapped(std::mem::size_of::<OffJob>(), true)?,
-            hidden: HostBuf::mapped(4 * 2048 * 2, true)?,
-            cpu_out: HostBuf::mapped(OFF_MAX_PAIRS * 2048 * 2, true)?,
+            hidden: HostBuf::mapped(4 * H * 2, true)?,
+            cpu_out: HostBuf::mapped(OFF_MAX_PAIRS * H * 2, true)?,
             done: HostBuf::mapped(64, true)?,
             dev: DevBuf::zeroed(OFF_MAX_PAIRS * 20 + 64 + 6 * 8)?,
         })
@@ -344,7 +343,7 @@ pub fn layer_experts(host: &HostStore, layer: usize) -> Result<(LayerExperts, Ve
         }
         if let Some(so) = store::trellis_sign_offset(f) {
             // SAFETY: inside the host record
-            let s = unsafe { std::slice::from_raw_parts((host.rec[i].0 + so) as *const u8, 2048) }.to_vec();
+            let s = unsafe { std::slice::from_raw_parts((host.rec[i].0 + so) as *const u8, H) }.to_vec();
             match &sign {
                 None => sign = Some(s),
                 Some(x) if *x != s => return Err(Error(format!("L{layer} E{e}: gate_up input signs differ"))),
@@ -363,7 +362,7 @@ pub fn layer_experts(host: &HostStore, layer: usize) -> Result<(LayerExperts, Ve
         LayerExperts {
             buf: DevBuf::new(256)?,
             table: DevBuf::from_slice(&tb)?,
-            sign: DevBuf::from_slice(&sign.unwrap_or_else(|| vec![0u8; 2048]))?,
+            sign: DevBuf::from_slice(&sign.unwrap_or_else(|| vec![0u8; H]))?,
             counts,
         },
         resident,
@@ -413,7 +412,7 @@ pub fn layer_state(
     let mut cap = [0i32; NFMT];
     let mut chunks_planned = 0usize;
     let mut pools = Vec::new();
-    let mut param = OffLayer { base: ex.table.ptr, fmt: ex.table.ptr + 2048, ..Default::default() };
+    let mut param = OffLayer { base: ex.table.ptr, fmt: ex.table.ptr + (EXPERTS * 8) as u64, ..Default::default() };
     for f in 1..NFMT {
         let sb = host.class_bytes[f].div_ceil(256) * 256;
         if sb == 0 {
@@ -641,7 +640,7 @@ impl Engine {
             off.staging_rec = rec;
             off.staging = DevBuf::new(off.staging_slots * rec)?;
             // one routing table per round, written before the rounds are queued
-            off.round_table = DevBuf::zeroed((2 + 256usize.div_ceil((off.staging_slots / 2).max(1))) * 256 * 8)?;
+            off.round_table = DevBuf::zeroed((2 + EXPERTS.div_ceil((off.staging_slots / 2).max(1))) * EXPERTS * 8)?;
             off.pf_cpu = Some(crate::device::cuda::HostBuf::mapped(PF_CPU_MAX * (H * 2 + 4), true)?);
             if std::env::var("MICRINF_OFFLOAD_PF_OVERLAP").map(|v| v != "0").unwrap_or(true) {
                 let (ev, fr) = (
@@ -790,16 +789,16 @@ impl Engine {
         let mut pf = off.pf_freq.borrow_mut();
         for li in 0..off.layers.len() {
             let st = &mut off.layers[li];
-            let dev: Vec<u32> = DevBuf::read_at(st.param.freq, 256 * 4)?
+            let dev: Vec<u32> = DevBuf::read_at(st.param.freq, EXPERTS * 4)?
                 .chunks(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            let pl = &mut pf[li * 256..(li + 1) * 256];
+            let pl = &mut pf[li * EXPERTS..(li + 1) * EXPERTS];
             let count: Vec<u64> = dev.iter().zip(pl.iter()).map(|(&d, &p)| d as u64 + p as u64).collect();
             let half: Vec<u32> = dev.iter().map(|&d| d / 2).collect();
             crate::device::cuda::copy_h2d(st.param.freq, crate::util::as_bytes(&half))?;
             pl.iter_mut().for_each(|p| *p /= 2);
-            let fmt = &off._host.cls[li * 256..(li + 1) * 256];
+            let fmt = &off._host.cls[li * EXPERTS..(li + 1) * EXPERTS];
             let sb = st.param.slot_bytes;
             let act = crate::offload::offload::fill_slots(fmt, &count, &sb, &st.cap, st.chunks_active(gran), gran);
             let moved: usize =

@@ -23,8 +23,8 @@
 //! tokenized on its own, so the model sees exactly the tokens it generated. As above the whole state must match.
 use std::sync::Arc;
 
-use crate::backend::{From, KvSource};
-use crate::tokenizer::Tok;
+use crate::scheduler::backend::{From, KvSource};
+use crate::text::tokenizer::Tok;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -751,7 +751,7 @@ impl StateCache {
         self.after_gen_resumed(ids, generated, context, 0)
     }
 
-    /// As `after_gen`, for a response the backend generated in two parts (the thinking budget, `crate::engine`): the
+    /// As `after_gen`, for a response the backend generated in two parts (the thinking budget, `crate::scheduler`): the
     /// second continued live with `generated[..resumed]`, so snap is the state after that prefill.
     pub fn after_gen_resumed(&mut self, ids: &[u32], generated: &[u32], context: Option<usize>, resumed: usize) {
         let mut live = ids.to_vec();

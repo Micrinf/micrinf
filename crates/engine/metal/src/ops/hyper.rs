@@ -19,7 +19,7 @@ impl Engine {
                 let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
                 let args = [self.wa(inj.w), Arg::from(&a.hx), self.wa(h.norm), Arg::from(&a.bi)];
                 let (g, t) = ([ntg * 32, c[1], c[0]], [32, c[1], c[0]]);
-                self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k, false), &args, g, t)?;
+                self.d(enc, "hyper_inject_matvec", &t_gemv_hn(inj.n, inj.k, false), &args, g, t)?;
             }
             Ok(())
         };
@@ -35,7 +35,14 @@ impl Engine {
     }
 
     pub(crate) fn rms4(&self, enc: &Recorder, x: &Buffer, w: usize, y: &Buffer) -> Result<()> {
-        self.d(enc, "kRms", &t_rms(H, H, H, 4), &[Arg::from(x), self.wa(w), Arg::from(y)], [512 * 4, 1, 1], [512, 1, 1])
+        self.d(
+            enc,
+            "hyper_rms",
+            &t_rms(H, H, H, NS),
+            &[Arg::from(x), self.wa(w), Arg::from(y)],
+            [512 * NS, 1, 1],
+            [512, 1, 1],
+        )
     }
 
     pub(crate) fn enc_ple(&self, enc: &Recorder, p: &PleW, v: Variant) -> Result<()> {
@@ -47,7 +54,14 @@ impl Engine {
         self.rms4(enc, &a.knr, p.norm_key, &a.kn)?;
         enc.barrier();
         let args = [Arg::from(&a.kn), Arg::from(&a.qn), Arg::from(&a.val), self.fc(2), Arg::from(&a.gv)];
-        self.d(enc, "kPleGate", &[("H", i(H as i64)), ("NS", i(4))], &args, [4 * 512, 1, 1], [512, 1, 1])?;
+        self.d(
+            enc,
+            "hyper_ple_gate",
+            &[("H", i(H as i64)), ("NS", i(NS as i64))],
+            &args,
+            [NS * 512, 1, 1],
+            [512, 1, 1],
+        )?;
         enc.barrier();
         self.rms4(enc, &a.gv, p.norm_conv, &a.gvn)?;
         enc.barrier();
@@ -61,7 +75,7 @@ impl Engine {
             Arg::from(&a.hx),
             Arg::from(nxt),
         ];
-        self.d(enc, "kPleConv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
+        self.d(enc, "hyper_ple_conv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
         enc.barrier();
         Ok(())
     }
@@ -77,7 +91,7 @@ impl Engine {
             let ntg = inj.n.div_ceil(c[0] * c[2] * c[4]);
             let args = [self.wa(inj.w), Arg::from(&v.hx), self.wa(h.norm), Arg::from(&v.bi)];
             let (g, t) = ([ntg * 32, c[1], c[0] * s], [32, c[1], c[0]]);
-            self.d(enc, "kGemvHn", &t_gemv_hn(inj.n, inj.k, true), &args, g, t)?;
+            self.d(enc, "hyper_inject_matvec", &t_gemv_hn(inj.n, inj.k, true), &args, g, t)?;
         }
         // (x' and 1/rms of every row, beside the inject GEMVs; the x' scratch is free since the caller's barrier)
         let xr = Arg::from(&v.c8x);
@@ -96,7 +110,7 @@ impl Engine {
         let o = [Arg::from(&v.mixed), Arg::from(if comb { &v.inj } else { &v.dummy })];
         self.d(
             enc,
-            "kC8HyperMix",
+            "hyper_mix_rows",
             &t_c8mix(comb),
             &[a[0], a[1], a[2], a[3], a[4], o[0], o[1]],
             [H, s, 1],
@@ -106,9 +120,9 @@ impl Engine {
         Ok(())
     }
 
-    /// engine kRms over `rows` rows of H (weight rows cycle over the 4 streams)
+    /// engine hyper_rms over `rows` rows of H (weight rows cycle over the 4 streams)
     pub(crate) fn vrms(&self, enc: &Recorder, x: Arg, w: usize, y: Arg, rows: usize) -> Result<()> {
-        self.d(enc, "kRms", &t_rms(H, H, H, 4), &[x, self.wa(w), y], [512 * rows, 1, 1], [512, 1, 1])
+        self.d(enc, "hyper_rms", &t_rms(H, H, H, NS), &[x, self.wa(w), y], [512 * rows, 1, 1], [512, 1, 1])
     }
 
     pub(crate) fn vple(&self, enc: &Recorder, p: &PleW, k: VKey) -> Result<()> {
@@ -117,19 +131,26 @@ impl Engine {
         let s = k.s;
         self.vgemv(enc, &p.key, Arg::from(&v.ng), Arg::from(&v.knr), s)?;
         self.vgemv(enc, &p.val, Arg::from(&v.ng), Arg::from(&v.val), s)?;
-        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), NS * s)?;
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), NS * s)?;
         enc.barrier();
         for r in 0..s {
             let o = r * HC * 2;
             let args = [at(&v.kn, o), at(&v.qn, o), at(&v.val, r * H * 2), self.fc(2), at(&v.gv, o)];
-            self.d(enc, "kPleGate", &[("H", i(H as i64)), ("NS", i(4))], &args, [4 * 512, 1, 1], [512, 1, 1])?;
+            self.d(
+                enc,
+                "hyper_ple_gate",
+                &[("H", i(H as i64)), ("NS", i(NS as i64))],
+                &args,
+                [NS * 512, 1, 1],
+                [512, 1, 1],
+            )?;
         }
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), NS * s)?;
         enc.barrier();
-        let st = 9 * HC * 2;
+        let st = PLE_STATE_ROWS * HC * 2;
         for r in 0..s {
             let cur = match r {
                 0 => Arg::from(&a.ple[k.par]),
@@ -139,7 +160,7 @@ impl Engine {
             let nxt = if r == 0 { Arg::from(&a.ple[1 - k.par]) } else { at(&v.ple_scr, (r - 1) * st) };
             let o = r * HC * 2;
             let args = [cur, at(&v.gvn, o), at(&v.gv, o), self.wa(p.conv_w), at(&v.hx, o), at(&v.hx, o), nxt];
-            self.d(enc, "kPleConv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
+            self.d(enc, "hyper_ple_conv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
             enc.barrier();
         }
         Ok(())
@@ -149,19 +170,26 @@ impl Engine {
         let v = self.vf.as_ref().unwrap();
         self.vgemv(enc, &p.key, Arg::from(&v.ng), Arg::from(&v.knr), s)?;
         self.vgemv(enc, &p.val, Arg::from(&v.ng), Arg::from(&v.val), s)?;
-        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), NS * s)?;
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), NS * s)?;
         enc.barrier();
         for r in 0..s {
             let o = r * HC * 2;
             let args = [at(&v.kn, o), at(&v.qn, o), at(&v.val, r * H * 2), self.fc(2), at(&v.gv, o)];
-            self.d(enc, "kPleGate", &[("H", i(H as i64)), ("NS", i(4))], &args, [4 * 512, 1, 1], [512, 1, 1])?;
+            self.d(
+                enc,
+                "hyper_ple_gate",
+                &[("H", i(H as i64)), ("NS", i(NS as i64))],
+                &args,
+                [NS * 512, 1, 1],
+                [512, 1, 1],
+            )?;
         }
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), NS * s)?;
         enc.barrier();
-        let st = 9 * HC * 2;
+        let st = PLE_STATE_ROWS * HC * 2;
         let nmax = gs.iter().map(|g| g.n).max().unwrap_or(0);
         for t in 0..nmax {
             for g in gs.iter().filter(|g| t < g.n) {
@@ -175,32 +203,39 @@ impl Engine {
                 let r = g.r0 + t;
                 let o = r * HC * 2;
                 let args = [cur, at(&v.gvn, o), at(&v.gv, o), self.wa(p.conv_w), at(&v.hx, o), at(&v.hx, o), nxt];
-                self.d(enc, "kPleConv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
+                self.d(enc, "hyper_ple_conv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
             }
             enc.barrier();
         }
         Ok(())
     }
 
-    /// PLE of the tree rows: as `vple` with kTPleConv (input state = the parent's output state)
+    /// PLE of the tree rows: as `vple` with hyper_ple_conv_tree (input state = the parent's output state)
     pub(crate) fn tple(&self, enc: &Recorder, p: &PleW, gs: &[TreeG], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
         self.vgemv(enc, &p.key, Arg::from(&v.ng), Arg::from(&v.knr), s)?;
         self.vgemv(enc, &p.val, Arg::from(&v.ng), Arg::from(&v.val), s)?;
-        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.hx), p.norm_query, Arg::from(&v.qn), NS * s)?;
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.knr), p.norm_key, Arg::from(&v.kn), NS * s)?;
         enc.barrier();
         for r in 0..s {
             let o = r * HC * 2;
             let args = [at(&v.kn, o), at(&v.qn, o), at(&v.val, r * H * 2), self.fc(2), at(&v.gv, o)];
-            self.d(enc, "kPleGate", &[("H", i(H as i64)), ("NS", i(4))], &args, [4 * 512, 1, 1], [512, 1, 1])?;
+            self.d(
+                enc,
+                "hyper_ple_gate",
+                &[("H", i(H as i64)), ("NS", i(NS as i64))],
+                &args,
+                [NS * 512, 1, 1],
+                [512, 1, 1],
+            )?;
         }
         enc.barrier();
-        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), 4 * s)?;
+        self.vrms(enc, Arg::from(&v.gv), p.norm_conv, Arg::from(&v.gvn), NS * s)?;
         enc.barrier();
-        let st = 9 * HC * 2;
+        let st = PLE_STATE_ROWS * HC * 2;
         for t in 0..gs.iter().map(|g| g.n).max().unwrap_or(0) {
             for g in gs.iter().filter(|g| t < g.n) {
                 let (r, scr) = (g.r0 + t, g.r0 * st);
@@ -216,7 +251,7 @@ impl Engine {
                     at(&v.hx, o),
                     at(&tr.ple, r * st),
                 ];
-                self.vd(enc, "kTPleConv", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
+                self.vd(enc, "hyper_ple_conv_tree", &[("HC", i(HC as i64))], &args, [HC, 1, 1], [256, 1, 1])?;
             }
             enc.barrier();
         }
@@ -224,7 +259,7 @@ impl Engine {
     }
 
     /// x' of the hyper-connection down `l` for `s` rows hx [s][4 H] (rms with `norm`) into `xr` [s][K], 1/rms into `inv` [s][4]
-    /// (kC8HyperX). A barrier before their readers is the caller's.
+    /// (hyper_down_rotate). A barrier before their readers is the caller's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn c8_hyper_x(
         &self,
@@ -237,7 +272,7 @@ impl Engine {
         s: usize,
     ) -> Result<()> {
         let sg = self.wa(l.c8.sg);
-        self.d(enc, "kC8HyperX", &[], &[sg, hx, norm, xr, inv], [4 * 256, s, 1], [256, 1, 1])
+        self.d(enc, "hyper_down_rotate", &[], &[sg, hx, norm, xr, inv], [NS * 256, s, 1], [256, 1, 1])
     }
 
     /// hyper-connection down (rms of hx with `norm`): dn, 1/rms -> inv; `between`: encoded beside the first of the two
@@ -258,7 +293,7 @@ impl Engine {
         between(enc)?;
         enc.barrier();
         let (t, g) = t_c8mvn(l, 1);
-        self.d(enc, "kC8MvN", &t, &[self.wa(l.w), self.wa(l.s), xr, dn], g, [256, 1, 1])
+        self.d(enc, "dense_trellis_matvec_rows", &t, &[self.wa(l.w), self.wa(l.s), xr, dn], g, [256, 1, 1])
     }
 
     /// hyper-connection up + mix (+ inj)
@@ -275,7 +310,7 @@ impl Engine {
         let (t, g) = t_c8hup(l, comb);
         let [w, s, sg] = self.c8w(l);
         let [dn, hx, norm, inv, bi] = io;
-        self.d(enc, "kC8HyperUp", &t, &[w, s, sg, dn, hx, norm, inv, bi, mixed, inj], g, [256, 1, 1])
+        self.d(enc, "hyper_up_mix", &t, &[w, s, sg, dn, hx, norm, inv, bi, mixed, inj], g, [256, 1, 1])
     }
 }
 
@@ -288,13 +323,13 @@ pub(crate) mod prefill {
     use crate::specs::prefill::*;
 
     impl Prefill {
-        /// The hyper-connection's up-projection input of rows 0..m: a = silu(dn / NS) (kPfHyperAct).
+        /// The hyper-connection's up-projection input of rows 0..m: a = silu(dn / NS) (hyper_act_prefill).
         pub fn hyper_act_rows(&self, enc: &dyn Enc, m: usize, dn: Arg, a: Arg) -> Result<()> {
-            enc.dispatch(self.pipe(&PF_HYPER_ACT, &[HL as i64, NS as i64]), &[dn, a], [HL, m, 1], [HL, 1, 1])
+            enc.dispatch(self.pipe(&HYPER_ACT_PREFILL, &[HL as i64, NS as i64]), &[dn, a], [HL, m, 1], [HL, 1, 1])
         }
 
-        /// The hyper-connection's mix of rows 0..m (kPfHyperMix): mixed from up and hn; `bi_inj`: (bi, inj) with an
-        /// inject weight.
+        /// The hyper-connection's mix of rows 0..m (hyper_mix_prefill): mixed from up and hn; `bi_inj`: (bi, inj) with
+        /// an inject weight.
         pub fn hyper_mix_rows(
             &self,
             enc: &dyn Enc,
@@ -304,14 +339,14 @@ pub(crate) mod prefill {
             mixed: Arg,
             bi_inj: Option<(Arg, Arg)>,
         ) -> Result<()> {
-            let p = self.pipe(&PF_HYPER_MIX, &[H as i64, NS as i64, bi_inj.is_some() as i64]);
+            let p = self.pipe(&HYPER_MIX_PREFILL, &[H as i64, NS as i64, bi_inj.is_some() as i64]);
             let (bi, inj) = bi_inj.unwrap_or((up, up));
             enc.dispatch(p, &[up, hn, bi, mixed, inj], [H, m, 1], [256, 1, 1])
         }
 
         /// Model::rms over `rows` rows of H values (weights indexed by row % NS: a [rows / NS, NS H] tensor with group H).
         pub(crate) fn rms(&self, enc: &dyn Enc, rows: usize, x: Arg, w: Arg, y: Arg) -> Result<()> {
-            let p = self.pipe(&PF_RMS, &[H as i64, H as i64, H as i64, NS as i64]);
+            let p = self.pipe(&HYPER_RMS_PREFILL, &[H as i64, H as i64, H as i64, NS as i64]);
             enc.dispatch(p, &[x, w, y], [512 * rows, 1, 1], [512, 1, 1])
         }
 
@@ -322,7 +357,7 @@ pub(crate) mod prefill {
         }
 
         /// [`Self::hyper`]; `normed`: c.hn already holds rms(c.hx) with this hyper's norm (fused into the kernel that last
-        /// wrote c.hx: kPfInjectRms / kPfMoeCombineRms).
+        /// wrote c.hx: hyper_inject_rms_prefill / experts_combine_rms_prefill).
         pub(crate) fn hyper_from(
             &self,
             enc: &dyn Enc,
@@ -340,7 +375,8 @@ pub(crate) mod prefill {
                 let (dn, un) = (h.down.c8, h.up.c8);
                 // both projections with the steps after them in one pass each
                 let deq = |w: QW, n0: usize| {
-                    let p = self.pipe(&PF_C8_DEQ, &[w.k as i64, w.n as i64, n0 as i64, w.bits as i64]);
+                    let p =
+                        self.pipe(&DENSE_TRELLIS_DECODE_PREFILL, &[w.k as i64, w.n as i64, n0 as i64, w.bits as i64]);
                     enc.dispatch(p, &[w.w[0], w.w[1], w.w[2], a(scratch)], [w.n * 256, 1, 1], [256, 1, 1])
                 };
                 enc.barrier();
@@ -349,12 +385,12 @@ pub(crate) mod prefill {
                     self.linear_f16(enc, c, s, a(&c.hn), inj, a(&c.bi))?;
                 }
                 enc.barrier();
-                let p = self.pipe(&PF_MM_DOWN, &[HC as i64, HL as i64]);
+                let p = self.pipe(&DENSE_MATMUL_DOWN_PREFILL_NAX, &[HC as i64, HL as i64]);
                 enc.dispatch(p, &[a(&c.hn), a(scratch), a(&c.wa)], [HL, s.div_ceil(64), 1], [128, 1, 1])?;
                 enc.barrier();
                 deq(h.up, un)?;
                 enc.barrier();
-                let p = self.pipe(&PF_MM_MIX, &[HL as i64, h.inject.is_some() as i64]);
+                let p = self.pipe(&DENSE_MATMUL_MIX_PREFILL_NAX, &[HL as i64, h.inject.is_some() as i64]);
                 let args = [a(&c.wa), a(scratch), a(&c.hn), a(&c.bi), out, a(&c.inj)];
                 enc.dispatch(p, &args, [H, s.div_ceil(32), 1], [128, 1, 1])?;
                 enc.barrier();
@@ -378,7 +414,7 @@ pub(crate) mod prefill {
         /// hx += y * inj (rows 0..s). Ends with a barrier.
         /// hx += y * inj and c.hn = rms(hx) with `norm` (the next hyper-connection's weight) in one pass. Ends with a barrier.
         pub(crate) fn inject_rms(&self, enc: &dyn Enc, c: &ChunkBuffers, s: usize, norm: Arg) -> Result<()> {
-            let p = self.pipe(&PF_INJECT_RMS, &[H as i64, NS as i64]);
+            let p = self.pipe(&HYPER_INJECT_RMS_PREFILL, &[H as i64, NS as i64]);
             enc.dispatch(p, &[a(&c.y), a(&c.inj), norm, a(&c.hx), a(&c.hn)], [512 * s * NS, 1, 1], [512, 1, 1])?;
             enc.barrier();
             Ok(())
@@ -393,12 +429,12 @@ pub(crate) mod prefill {
             self.rms(enc, s * NS, a(&c.knr), p.norm_key, a(&c.kn))?;
             enc.barrier();
             let fp7 = Arg { buf: &c.fprm, offset: 7 * 4 };
-            let pg = self.pipe(&PF_PLE_GATE, &[H as i64, NS as i64]);
+            let pg = self.pipe(&HYPER_PLE_GATE_PREFILL, &[H as i64, NS as i64]);
             enc.dispatch(pg, &[a(&c.kn), a(&c.qn), a(&c.val), fp7, a(&c.gv)], [NS * 512, s, 1], [512, 1, 1])?;
             enc.barrier();
             self.rms(enc, s * NS, a(&c.gv), p.norm_conv, a(&c.gvn))?;
             enc.barrier();
-            let pc = self.pipe(&PF_PLE_CONV, &[HC as i64]);
+            let pc = self.pipe(&HYPER_PLE_CONV_PREFILL, &[HC as i64]);
             let args = [a(p.st_in), a(&c.gvn), a(&c.gv), p.conv_w, prm(c, slot::S), a(&c.hx), a(p.st_out)];
             enc.dispatch(pc, &args, [HC, s, 1], [256, 1, 1])?;
             enc.barrier();

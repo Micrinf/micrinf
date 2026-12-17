@@ -138,7 +138,7 @@ async fn reasoning_reinjection_keeps_prefix_reuse() {
 /// reply, over a cancelled partial answer, and with the reasoning re-inserted by the server.
 #[tokio::test]
 async fn text_match_reuses_non_canonical_replies() {
-    let tok = micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
+    let tok = micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
     let enc = |s: &str| tok.encode(s).unwrap();
     assert_ne!(enc("The answer is wonderful"), [enc("The answer is wonder"), enc("ful")].concat());
     let s = Server::start("textmatch", &[], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")]);
@@ -206,7 +206,7 @@ async fn text_match_reuses_non_canonical_replies() {
         json!({"role": "user", "content": "go on"}),
     ];
     let m = chat(&json!(msgs), "none").await;
-    assert_eq!(s.ends()[3], "cancelled");
+    assert_eq!(s.wait_ends(4)[3], "cancelled");
     let g = s.last_gen();
     let first = &s.runner_log().into_iter().filter(|c| c["cmd"] == "gen").collect::<Vec<_>>()[3];
     assert!(g["live_before"].as_u64().unwrap() > first["n_ids"].as_u64().unwrap(), "{g}");
@@ -310,7 +310,7 @@ async fn stopped_answer_reuse() {
 
     // stopped on the server: the next turn continues from live (only the new messages are prefilled)
     let (answer, u) = stopped("A.").await;
-    assert_eq!(s.ends(), ["cancelled"]);
+    assert_eq!(s.wait_ends(1), ["cancelled"]);
     let live = tokens(&u, "/prompt_tokens") + tokens(&u, "/completion_tokens") - 1;
     let u2 = next("A.", &answer).await;
     let g = s.last_gen();
@@ -383,7 +383,7 @@ async fn text_match_near_the_context_limit() {
 #[test]
 fn text_match_byte_boundaries_and_added_tokens() {
     use micrinf_server::cache::{Base, StateCache, TextMatch};
-    let tok = std::sync::Arc::new(micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap());
+    let tok = std::sync::Arc::new(micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap());
     let enc = |s: &str| tok.encode(s).unwrap();
     let tb = tok.token_bytes().0;
     let byte = |b: u8| tb.iter().position(|x| x.as_slice() == [b]).unwrap() as u32;

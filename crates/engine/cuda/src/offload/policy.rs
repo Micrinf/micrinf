@@ -514,14 +514,15 @@ pub fn pinned_budget(store: u64, avail: u64, kv_full: u64) -> (u64, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{EXPERTS, LAYERS};
 
     fn d4p() -> Sizes {
         Sizes {
-            layers: 40,
+            layers: LAYERS,
             store: 18_274_793_984,
             store_dev: 18_280_000_000,
             max_record: 6_300_000,
-            records: 10240,
+            records: (LAYERS * EXPERTS) as u64,
             dense_dev: 2_260_000_000,
             embed: 1_017_000_000,
             lm4: 160_000_000,

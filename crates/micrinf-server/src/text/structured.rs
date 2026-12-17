@@ -15,8 +15,8 @@ use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
 use llguidance::{Matcher, ParserFactory};
 use serde_json::{json, Value};
 
-use crate::backend::TokenMask;
-use crate::tokenizer::Tok;
+use crate::scheduler::backend::TokenMask;
+use crate::text::tokenizer::Tok;
 
 /// Whitespace between JSON tokens: bounded, so a model cannot loop on whitespace forever.
 const WHITESPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";

@@ -1,4 +1,4 @@
-//! Client of a running server's engine endpoints (`crate::engine_api`): the chat session submits jobs here
+//! Client of a running server's engine endpoints (`crate::api::engine_api`): the chat session submits jobs here
 //! instead of to an in-process engine and receives the same `WorkerEvent`s, so the UI and its live stats are
 //! identical in both modes.
 use std::path::PathBuf;
@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
-use crate::engine::{CancelHandle, Job, WorkerEvent};
-use crate::engine_api::{GenerateRequest, WireEvent, WireSampling};
+use crate::api::engine_api::{GenerateRequest, WireEvent, WireSampling};
+use crate::scheduler::{CancelHandle, Job, WorkerEvent};
 
 /// Runtime for client I/O (HTTP streams), shared by every client in the process. Blocking helpers use
 /// `block_on`, so they must not be called from inside another tokio runtime.
@@ -45,7 +45,7 @@ pub async fn probe_async(base: &str, key: Option<&str>, timeout: Duration) -> Op
         return None;
     }
     let v: Value = r.json().await.ok()?;
-    (v.get("server").and_then(|s| s.as_str()) == Some(crate::brand::SERVER_ID)).then_some(v)
+    (v.get("server").and_then(|s| s.as_str()) == Some(crate::run::brand::SERVER_ID)).then_some(v)
 }
 
 pub fn probe(base: &str, key: Option<&str>, timeout: Duration) -> Option<Value> {
@@ -162,7 +162,7 @@ impl RemoteEngine {
             max_new: job.max_new,
             sampling: WireSampling::from(&job.sampling),
             label: Some(job.label),
-            think: job.think.map(|t| crate::engine_api::WireThink { budget: t.budget, effort: t.effort }),
+            think: job.think.map(|t| crate::api::engine_api::WireThink { budget: t.budget, effort: t.effort }),
             thinking: job.reasoning_end.is_some(),
         };
         let events = job.events;

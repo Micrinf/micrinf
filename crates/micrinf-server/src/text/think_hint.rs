@@ -1,5 +1,5 @@
 //! Single intervention in budgeted chat reasoning. Never inspect prompt history.
-use crate::tokenizer::{IncrementalDecoder, Tok};
+use crate::text::tokenizer::{IncrementalDecoder, Tok};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,

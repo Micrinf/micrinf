@@ -19,8 +19,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::brand;
-use crate::client;
+use crate::api::client;
+use crate::run::brand;
 
 fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|p| !p.is_empty()).map(PathBuf::from)
@@ -567,7 +567,7 @@ pub fn status_text(dir: &Path) -> (String, bool) {
 fn status_lines(dir: &Path) -> (String, bool) {
     let Some(r) = find_running(dir) else {
         let mut text = format!("not running (state dir {})", dir.display());
-        if let Err(e) = crate::model::resolve(None) {
+        if let Err(e) = crate::run::model::resolve(None) {
             text += &format!("\n{e}");
         }
         return (text, false);
@@ -647,13 +647,14 @@ fn status_lines(dir: &Path) -> (String, bool) {
         }
     }
     let last = get("last");
-    let timing = last.get("timing").and_then(|t| serde_json::from_value::<crate::timing::Timing>(t.clone()).ok());
+    let timing =
+        last.get("timing").and_then(|t| serde_json::from_value::<crate::scheduler::timing::Timing>(t.clone()).ok());
     if let Some(mut t) = timing {
         let reused = last.get("reused_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         if t.cached_tokens == 0 && reused > 0 {
             t.cached_tokens = reused as usize;
         }
-        lines.push(format!("last reply {} | reused {reused}", crate::timing::done_line(&t)));
+        lines.push(format!("last reply {} | reused {reused}", crate::scheduler::timing::done_line(&t)));
     } else if let Some(g) = last.get("gen_tokens").and_then(|g| g.as_u64()) {
         let f = |k: &str| last.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         lines.push(format!(

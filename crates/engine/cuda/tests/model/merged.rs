@@ -6,7 +6,7 @@
 //! equal each sequence's single-stream decode steps. Loads the model, so it runs only when
 //! `MICRINF_TEST_MODEL=<model dir>` is set (one model at a time):
 //!   MICRINF_TEST_MODEL=<model dir> cargo test --release -p micrinf-engine-cuda --test model merged:: -- --nocapture
-use crate::common;
+use crate::common::{self, prompt, Rng};
 use micrinf_engine_cuda::backend::dist;
 use micrinf_engine_cuda::backend::Sampling;
 use micrinf_engine_cuda::engine::batch::multi::MStream;
@@ -16,36 +16,16 @@ use micrinf_engine_cuda::spec::{self, SpecStats};
 
 const CAP: usize = 8192;
 
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
-
 fn engine(mtp: usize) -> Option<Engine> {
-    common::model_dir()?;
-    // the exact arithmetic in every pass (the default runs passes of 5+ rows as GEMMs: merged_gemm_drift_report)
-    std::env::set_var("MICRINF_MERGED_GEMM_MIN", "0");
-    engine_keep_env(mtp)
-}
-
-fn engine_keep_env(mtp: usize) -> Option<Engine> {
     let model = common::model_dir()?;
+    // the exact arithmetic in every pass (the default runs passes of 5+ rows as GEMMs)
+    std::env::set_var("MICRINF_MERGED_GEMM_MIN", "0");
     let mut o = EngineOpts::new(model);
     o.capacity = CAP;
     o.mtp = mtp;
     let mut e = Engine::new(&o).unwrap();
     assert_eq!(e.seq_init(DEFAULT_SEQS, 0).unwrap(), DEFAULT_SEQS);
     Some(e)
-}
-
-struct Rng(u64);
-impl Rng {
-    fn f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    }
 }
 
 fn sampling(t: f32) -> Sampling {
@@ -259,37 +239,4 @@ fn multi_row_passes_match_decode_steps() {
         assert_eq!(got[q][..], want[q][..l], "sequence {q}: merged multi-row tokens differ from its decode steps");
         eprintln!("sequence {q}: {l} tokens equal ({pass} passes, {rejected} rejections in all)");
     }
-}
-
-/// D5 measurement (not a check): with the default GEMM threshold (merged passes of 5 rows or more as cuBLAS GEMMs;
-/// 2 streams x 2 rows stay exact) the first token where each stream's greedy output leaves its own MTP decode. Runs only with
-/// `MICRINF_TEST_GEMM_DRIFT=1`.
-#[test]
-fn merged_gemm_drift_report() {
-    let _one = common::lock();
-    if std::env::var("MICRINF_TEST_GEMM_DRIFT").map(|v| v != "1").unwrap_or(true) {
-        eprintln!("skipped: MICRINF_TEST_GEMM_DRIFT not set");
-        return;
-    }
-    let Some(mut e) = engine(1) else {
-        eprintln!("skipped: MICRINF_TEST_MODEL not set");
-        return;
-    };
-    let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
-    let n = 128;
-    let want: Vec<_> = prompts.iter().map(|p| alone(&mut e, p, n, 0.0, 7)).collect();
-    // (read when the merged-pass scratch is made: a fresh engine)
-    drop(e);
-    std::env::remove_var("MICRINF_MERGED_GEMM_MIN");
-    let mut e = engine_keep_env(1).unwrap();
-    for k in [2usize, 4] {
-        let got = together(&mut e, &prompts[..k], n, 0.0, 7);
-        for j in 0..k {
-            let first = got[j].0.iter().zip(&want[j].0).position(|(a, b)| a != b);
-            eprintln!(
-                "default (GEMM from 5 rows), {k} streams: stream {j}: first difference at token {first:?} of {n}"
-            );
-        }
-    }
-    std::env::set_var("MICRINF_MERGED_GEMM_MIN", "0");
 }

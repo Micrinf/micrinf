@@ -29,8 +29,9 @@ pub const NKV: usize = 2;
 pub const HD: usize = 256;
 /// Values of a head that RoPE turns.
 pub const RD: usize = 64;
-/// Indexer: key dimension, and the tokens of a group.
+/// Indexer: key dimension, query heads, and the tokens of a group.
 pub const ID: usize = 128;
+pub const IH: usize = 4;
 pub const RATIO: usize = 4;
 /// DeltaNet layers: key heads and their dimension, value heads and their dimension, the convolution's width.
 pub const NK: usize = 16;

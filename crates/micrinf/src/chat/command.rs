@@ -146,7 +146,7 @@ pub fn parse(input: &str) -> Option<Result<Command, String>> {
             _ => match arg
                 .parse::<f32>()
                 .map_err(|e| e.to_string())
-                .and_then(micrinf_server::sampling::check_presence_penalty)
+                .and_then(micrinf_server::text::sampling::check_presence_penalty)
             {
                 Ok(p) => Ok(Command::Penalty(Some(Some(p)))),
                 Err(_) => Err(format!("/penalty: expected a number in 0..2 or auto, got {arg:?}")),

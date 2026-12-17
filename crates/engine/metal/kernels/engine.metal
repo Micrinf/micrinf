@@ -218,7 +218,7 @@ inline void q4_gemv(const device half* w, XF xf, device half* y, threadgroup flo
 template <int NSG>
 inline void q4_hyper_inv(const device half* x, threadgroup float* part, threadgroup float* inv, uint sg, uint lane) {
   for (uint p = sg; p < 64; p += NSG) {
-    const device half* xr = x + (p / 16) * 2048 + (32 * (p % 16) + lane) * 4;
+    const device half* xr = x + (p / 16) * M_H + (32 * (p % 16) + lane) * 4;
     float acc = 0;
     float thread_x[4];
     for (int i = 0; i < 4; i++) {
@@ -232,7 +232,7 @@ inline void q4_hyper_inv(const device half* x, threadgroup float* part, threadgr
   if (sg == 0) {
     for (int s = 0; s < 4; s++) {
       float a = simd_sum(lane < 16 ? part[s * 16 + lane] : 0.0f);
-      if (lane == 0) inv[s] = metal::precise::rsqrt(a / 2048 + 1e-6f);
+      if (lane == 0) inv[s] = metal::precise::rsqrt(a / M_H + 1e-6f);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -244,7 +244,7 @@ struct q4_x_hn {
   const device half* nw;
   const threadgroup float* inv;
   half operator()(int i) const {
-    float n = float(x[i]) * inv[i / 2048];
+    float n = float(x[i]) * inv[i / M_H];
     return static_cast<half>(n * (1.0f + float(nw[i])));
   }
 };

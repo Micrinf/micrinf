@@ -5,7 +5,7 @@
 //!
 //! A light checkpoint holds, on the host: per linear-attention layer the DeltaNet state (the current slot) and the
 //! conv state (the current parity); the PLE conv state (current parity); the raw indexer keys of the incomplete
-//! group (rows pos / 4 * 4 .. pos of each attention layer: the group key of a group is pooled from its 4 raw keys when
+//! group (rows pos / RATIO * RATIO .. pos of each attention layer: the group key of a group is pooled from its 4 raw keys when
 //! it completes, so a restore at a position inside a group needs them; complete groups live in the pooled group
 //! keys, which are KV rows); the n-gram context; and the MTP head's cache offset, pending flag and pending bus row
 //! (after a prefill to `pos` the bus of position pos - 1 waits for token pos). ~64 MB for Qwen4 whatever the
@@ -119,7 +119,7 @@ impl Engine {
                     r.push((self.kv_runs(vc.ptr, h, cap, row, KV_PAGE, 0, rows), it.next().unwrap()));
                 }
                 it.next(); // raw indexer keys: the checkpoint's own tail
-                r.push((self.kv_runs(kg.ptr, 0, 0, 256, KV_PAGE / 4, 0, rows / 4), it.next().unwrap()));
+                r.push((self.kv_runs(kg.ptr, 0, 0, ID * 2, KV_PAGE / RATIO, 0, rows / RATIO), it.next().unwrap()));
             }
         }
         it.next(); // PLE
@@ -159,7 +159,7 @@ impl Engine {
                 // placeholder here, read below
                 tails.push((r.len(), li));
                 r.push(Vec::new());
-                r.push(self.kv_runs(kg.ptr, 0, 0, 256, KV_PAGE / 4, 0, pos / 4));
+                r.push(self.kv_runs(kg.ptr, 0, 0, ID * 2, KV_PAGE / RATIO, 0, pos / RATIO));
             }
         }
         r.push(vec![(self.act.ple[self.ccur].ptr, self.act.ple[self.ccur].len)]);
@@ -206,7 +206,7 @@ impl Engine {
                     r.push((self.kv_runs(vc.ptr, h, cap, row, KV_PAGE, 0, pos), it.next().unwrap()));
                 }
                 tails.push((li, it.next().unwrap()));
-                r.push((self.kv_runs(kg.ptr, 0, 0, 256, KV_PAGE / 4, 0, pos / 4), it.next().unwrap()));
+                r.push((self.kv_runs(kg.ptr, 0, 0, ID * 2, KV_PAGE / RATIO, 0, pos / RATIO), it.next().unwrap()));
             }
         }
         r.push((vec![(self.act.ple[0].ptr, self.act.ple[0].len)], it.next().unwrap()));
@@ -231,20 +231,20 @@ impl Engine {
     }
 }
 
-/// The raw indexer keys of the incomplete group at `pos`: rows pos / 4 * 4 .. pos of the ring (kv::IK_RING).
+/// The raw indexer keys of the incomplete group at `pos`: rows pos / RATIO * RATIO .. pos of the ring (kv::IK_RING).
 pub(crate) fn ik_tail(ik: &DevBuf, pos: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(pos % 4 * 256);
-    for t in pos / 4 * 4..pos {
-        out.extend(ik.bytes(t % crate::context::pages::IK_RING * 256, 256)?);
+    let mut out = Vec::with_capacity(pos % RATIO * ID * 2);
+    for t in pos / RATIO * RATIO..pos {
+        out.extend(ik.bytes(t % crate::context::pages::IK_RING * ID * 2, ID * 2)?);
     }
     Ok(out)
 }
 
 /// Writes [`ik_tail`] rows back into the ring.
 pub(crate) fn put_ik_tail(ik: &DevBuf, pos: usize, tail: &[u8]) -> Result<()> {
-    for (k, t) in (pos / 4 * 4..pos).enumerate() {
-        if let Some(r) = tail.get(k * 256..(k + 1) * 256) {
-            ik.write(t % crate::context::pages::IK_RING * 256, r)?;
+    for (k, t) in (pos / RATIO * RATIO..pos).enumerate() {
+        if let Some(r) = tail.get(k * ID * 2..(k + 1) * ID * 2) {
+            ik.write(t % crate::context::pages::IK_RING * ID * 2, r)?;
         }
     }
     Ok(())

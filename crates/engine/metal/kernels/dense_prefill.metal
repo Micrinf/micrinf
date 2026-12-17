@@ -4,8 +4,8 @@
 // INT8 GEMM, the thin GEMM.
 //
 // Prefill dense INT8 GEMM (MLX affine 8-bit g128) on the M5 neural accelerators (NAX tiles of the inlined MLX steel
-// nax.h, kernels/nax.metal). MLX-style body, wrapped by src/prefill/kernels.rs (header: kNaxHeader +
-// kPfHeader, kernels/prefill_header.metal).
+// nax.h, kernels/nax.metal). MLX-style body, wrapped by src/prefill/kernels.rs (header: nax_header +
+// prefill_mlx_header, kernels/prefill_header.metal).
 //
 // Design notes (measured on the M5, interleaved with MLX's quantized matmul):
 // * The pure-MMA ceiling of this tile structure (16x32x16 NAX MMAs from threadgroup B fragments) is ~14 TFLOP/s;
@@ -13,8 +13,8 @@
 //   activation fragments built once per 16-column slice was 7-10 % slower than MLX at the same tile shape; larger
 //   tiles (BM 128: TM 2 doubles the prefetched activation registers) and activation tiles in threadgroup memory
 //   (coalesced loads, needed for WN > 1) were slower still (5-12 TFLOP/s). fma / vector uchar4 dequant: no gain.
-// * So the kernel is MLX's own staged structure (pf_mm_t_nax_staged in kPfHeader, a verbatim port specialised to
-//   8-bit / half / compile-time K, N): bit-identical to mx.quantized_matmul for M > 16 and at MLX's speed. The gain
+// * So the kernel is MLX's own staged structure (pf_mm_t_nax_staged in prefill_mlx_header, a verbatim port specialised
+//   to 8-bit / half / compile-time K, N): bit-identical to mx.quantized_matmul for M > 16 and at MLX's speed. The gain
 //   for prefill comes from what surrounds it (no host syncs, fused epilogues, concurrent dispatch), not the GEMM.
 //
 // Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: quantized_nax.h (affine_qmm_t_nax), steel/gemm/kernels/steel_gemm_thin_nax.h (gemm_thin_nax))
@@ -42,7 +42,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kC8Deq
+// ===== dense_trellis_decode_prefill
   // W[N][K] fp16 = (CB[state] * scale) H diag(signs) of a rows4 C8 tensor (rows N0 .. N - 1: a second tensor with the
   // signs K further on): row r = signs * H (value * scale), f32 then one fp16 rounding (bit-identical with c8.rs
   // `embed_row`). One threadgroup of 256 per row: grid (N * 256, 1, 1), threadgroup (256, 1, 1).
@@ -67,10 +67,11 @@
     const uint i = tid * V + j;
     out[size_t(row) * K + i] = half(v[j] * float(sgn[i]));
   }
-// ===== kPfC8Rot
+// ===== dense_trellis_rotate_prefill
   // x' = H (signs * x) of rows r < prm[0] of x [rows][K] for NT tensors (tensor t: signs sg_ + t K) into xr
-  // [rows][NT][K]: kC8Rot XF 0's arithmetic, columns in kC8Nax's K block order (column blk 64 + q holds x' column
-  // (sb SB + q / (4 QB)) 128 + qq 4 QB + q % (4 QB)). Grid (NT * 256, rows, 1), threadgroup (256, 1, 1).
+  // [rows][NT][K]: dense_trellis_rotate XF 0's arithmetic, columns in dense_trellis_matmul_prefill_nax's K block order
+  // (column blk 64 + q holds x' column (sb SB + q / (4 QB)) 128 + qq 4 QB + q % (4 QB)). Grid (NT * 256, rows, 1),
+  // threadgroup (256, 1, 1).
   threadgroup half2 xs[(K / 128) * 65];
   threadgroup float tmp[K < 2048 ? K : 2048];
   const uint tid = thread_position_in_threadgroup.x, t = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
@@ -85,19 +86,19 @@
     uint p = c / 2;
     o[i] = xh[2 * ((p / 64) * 65 + p % 64) + (c & 1)];
   }
-// ===== kC8Nax
+// ===== dense_trellis_matmul_prefill_nax
   // Prefill GEMM of one trellis dense tensor (C8 codec, rows4) of N rows over the chunk's rows: y[t][n0 + r] =
-  // scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from kPfC8Rot (row t at x + t XS, columns in the K block
-  // order below), f32 accumulation in the NAX MMA, the row scale after it (not bit-identical with kC8Deq + an fp16
-  // GEMM). The structure of MLX's staged qmm (kPfQ8Gemm): the W tile staged in threadgroup memory (double-buffered),
-  // NSG simdgroups of SM = BM / NSG tokens each, x' fragments straight from device memory one block ahead.
-  // C8: state t of a segment is the 16-bit window at bit 8 t, a quad of 4 states = one word + 16 bits of the next.
-  // K block (64 columns) blk = SB segments x QB quads (SB = min(16, S), QB = 16 / SB, NQQ = 32 / QB; sb = blk / NQQ,
-  // qq = blk % NQQ): column sl 4 QB + t of the block = segment sb SB + sl, state qq 4 QB + t. Per block every thread
-  // decodes groups of 4 consecutive segments of a row (one 16-byte load per word; fetched before the MMA of the block
-  // ahead, decoded and stored after it, like MLX's loader) into Ws [BN][64 + 8]. Output row stride YS (a fused pair's
-  // second tensor: y bound at its column offset). Rows of the chunk prm[0]. Grid ((N / BN) * 32 NSG, ceil(rows /
-  // BM), 1), threadgroup (32 NSG, 1, 1).
+  // scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from dense_trellis_rotate_prefill (row t at x + t XS, columns
+  // in the K block order below), f32 accumulation in the NAX MMA, the row scale after it (not bit-identical with
+  // dense_trellis_decode_prefill + an fp16 GEMM). The structure of MLX's staged qmm (kPfQ8Gemm): the W tile staged in
+  // threadgroup memory (double-buffered), NSG simdgroups of SM = BM / NSG tokens each, x' fragments straight from
+  // device memory one block ahead. C8: state t of a segment is the 16-bit window at bit 8 t, a quad of 4 states = one
+  // word + 16 bits of the next. K block (64 columns) blk = SB segments x QB quads (SB = min(16, S), QB = 16 / SB, NQQ =
+  // 32 / QB; sb = blk / NQQ, qq = blk % NQQ): column sl 4 QB + t of the block = segment sb SB + sl, state qq 4 QB + t.
+  // Per block every thread decodes groups of 4 consecutive segments of a row (one 16-byte load per word; fetched before
+  // the MMA of the block ahead, decoded and stored after it, like MLX's loader) into Ws [BN][64 + 8]. Output row stride
+  // YS (a fused pair's second tensor: y bound at its column offset). Rows of the chunk prm[0]. Grid ((N / BN) * 32 NSG,
+  // ceil(rows / BM), 1), threadgroup (32 NSG, 1, 1).
   constexpr uint S = C / 128, NBLK = C / 64, NTH = 32 * NSG, SB = S < 16 ? S : 16, QB = 16 / SB, NQQ = 32 / QB;
   constexpr uint NGR = BN * SB / 4, UG = (NGR + NTH - 1) / NTH, SL = BN / 16, SM = BM / NSG, TM = SM / 16, LDW = 64 + 8, TS = BN * LDW;
   constexpr uint NW = C8C::NW;
@@ -255,7 +256,7 @@
       }
     }
   }
-// ===== kPfF16Gemm
+// ===== dense_matmul_staged_prefill_nax
   // y[M, N] = x[M, K] W^T with fp16 W [N, K] (the unquantized projections: in_proj_ba, kv_proj, indexer qk_proj,
   // router (+ shared_expert_gate row)): kPfQ8Gemm's staged NAX structure with a plain fp16 weight loader. N % 64 == 0
   // (pad the weight rows), K % 64 == 0. prm int [1] = M. Grid / threadgroup as kPfQ8Gemm.
@@ -264,11 +265,11 @@
                                                         threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
                                                         thread_index_in_simdgroup);
 
-// ===== kPfMm
+// ===== dense_matmul_prefill_nax
   // y[M, N] = x[M, K] W^T, fp16, float sums: one matmul2d tile of 64 rows x 32 columns per simdgroup, both operands
-  // straight from device memory, K in blocks of 64 (M5: 17 to 23 % faster than the staged kPfF16Gemm for 2,048 rows). K
-  // and N multiples of 128, rows rounded up to 64 (x and y must have them). Grid (N / 128 * 128, ceil(M / 64), 1),
-  // threadgroup (128, 1, 1).
+  // straight from device memory, K in blocks of 64 (M5: 17 to 23 % faster than the staged
+  // dense_matmul_staged_prefill_nax for 2,048 rows). K and N multiples of 128, rows rounded up to 64 (x and y must have
+  // them). Grid (N / 128 * 128, ceil(M / 64), 1), threadgroup (128, 1, 1).
   using E = metal::dextents<int32_t, 2>;
   using S = metal::array<int32_t, 2>;
   using Tn = metal::tensor<device half, E, metal::tensor_inline>;
@@ -293,8 +294,9 @@
       o[size_t(q[1]) * N + q[0]] = half(c[i]);
     }
 
-// ===== kPfMmDown
-  // A hyper-connection's down projection with kPfHyperAct: a = silu(y / 4) (fp16 steps). Grid and threadgroup as kPfMm.
+// ===== dense_matmul_down_prefill_nax
+  // A hyper-connection's down projection with hyper_act_prefill: a = silu(y / 4) (fp16 steps). Grid and threadgroup as
+  // dense_matmul_prefill_nax.
   using E = metal::dextents<int32_t, 2>;
   using S = metal::array<int32_t, 2>;
   using Tn = metal::tensor<device half, E, metal::tensor_inline>;
@@ -320,8 +322,8 @@
       o[size_t(q[1]) * N + q[0]] = v * q4_sigmoid(v);
     }
 
-// ===== kPfMmMix
-  // A hyper-connection's up projection with kPfHyperMix: a simdgroup computes 32 columns of 32 rows for the four
+// ===== dense_matmul_mix_prefill_nax
+  // A hyper-connection's up projection with hyper_mix_prefill: a simdgroup computes 32 columns of 32 rows for the four
   // streams (rows s 2048 + c of the up weights) and mixes them, so the [M, 8192] product is never written: mixed = mean
   // over s of sigmoid(up) hn, fp16 steps in stream order; INJ: the inject factors from bi. K 256. Grid (2048 / 32 * 32,
   // ceil(M / 32), 1), threadgroup (128, 1, 1).
@@ -337,7 +339,7 @@
   half mix[40];
   STEEL_PRAGMA_UNROLL
   for (int r = 0; r < 4; r++) {
-    Tn b((device half*)w + size_t(r * 2048 + no) * K, E(K, 32), S{1, K});
+    Tn b((device half*)w + size_t(r * M_H + no) * K, E(K, 32), S{1, K});
     using B = decltype(b.template slice<64, 32>(0, 0));
     auto c = op.template get_destination_cooperative_tensor<A, B, float>();
     for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = 0.0f;
@@ -349,14 +351,14 @@
     for (uint16_t i = 0; i < c.get_capacity(); i++)
       if (c.is_valid_element(i)) {
         auto q = c.get_multidimensional_index(i);
-        const half p = q4_sigmoid(half(c[i])) * hn[size_t(mo + q[1]) * 8192 + r * 2048 + no + q[0]];
+        const half p = q4_sigmoid(half(c[i])) * hn[size_t(mo + q[1]) * M_HC + r * M_H + no + q[0]];
         mix[i] = r == 0 ? p + half(0) : p + mix[i];
-        if (r == 3) y[size_t(mo + q[1]) * 2048 + no + q[0]] = mix[i] * half(0.25);
+        if (r == 3) y[size_t(mo + q[1]) * M_H + no + q[0]] = mix[i] * half(0.25);
       }
   }
   if (INJ && no == 0)
     for (uint j = thread_index_in_simdgroup; j < 128; j += 32) inj[size_t(mo) * 4 + j] = half(2) * q4_sigmoid(bi[size_t(mo) * 4 + j] * half(0.25));
-// ===== kPfThinGemm
+// ===== dense_matmul_thin_prefill_nax
   // MLX gemm_thin_nax (steel/gemm/kernels/steel_gemm_thin_nax.h, 0.32.5) for y[M, N] = x[M, K] W^T with fp16 W [N, K]
   // (transpose_b, UM = UN = 2, SM = 1, no out source), the matmul MLX runs for N <= 64 or M <= 64 (in_proj_ba,
   // block_inject, and every fp16 projection of a chunk of <= 64 rows). SN = 1, KS = 4 for M < 2048, else SN = 2, KS = 2.

@@ -5,8 +5,8 @@
 //!   last generation (JSON, see `status`)
 //! * `POST /engine/v1/generate` {ids, max_new, sampling: {temperature, top_p, top_k, presence_penalty, script_penalty,
 //!   ban, ban_once, dry_multiplier, dry_base, dry_allowed_length, loop_stop, seed}, label, think: {budget, effort},
-//!   thinking} (`think`: the thinking budget of a response that starts in the reasoning, `crate::engine::ThinkBudget`;
-//!   `thinking`: it starts there, for the thinking time of `end.timing`, `crate::timing`)
+//!   thinking} (`think`: the thinking budget of a response that starts in the reasoning, `crate::scheduler::ThinkBudget`;
+//!   `thinking`: it starts there, for the thinking time of `end.timing`, `crate::scheduler::timing`)
 //!   -> `application/x-ndjson`, one JSON object per line:
 //!   `{"event":"queued","job":7}` first, then `started` {reused, base}, `progress` {done, total}, `token` {id},
 //!   and finally `end` {reason: eos|length|cancelled|loop, n_prompt, n_gen, prefill_s, decode_s, context, timing} or
@@ -17,7 +17,7 @@
 //! * `POST /engine/v1/shutdown` -> the server stops (the model is unloaded with the process).
 //! * `POST /engine/v1/context` {max_context} -> changes the KV capacity without reloading, keeping the conversation
 //!   (`context`); `GET /engine/v1/context/plan[?n=N]` -> the memory figures of context sizes (`context_plan`).
-//! * `GET  /engine/v1/stats` -> usage statistics (`crate::stats::Report`; the counters are saved first);
+//! * `GET  /engine/v1/stats` -> usage statistics (`crate::run::stats::Report`; the counters are saved first);
 //!   `POST /engine/v1/stats/reset` drops them.
 //!
 //! The prompt is rendered and tokenized by the client (same template and tokenizer files as the server); the
@@ -36,10 +36,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::backend::{End, EndReason, Sampling};
-use crate::engine::{CancelHandle, Job, LoadState, Priority, ResizeError, WorkerEvent};
-use crate::memory::{self, Estimate, Files};
-use crate::server::{api_error, check_auth, AppState, JobGuard};
+use crate::api::server::{api_error, check_auth, AppState, JobGuard};
+use crate::run::memory::{self, Estimate, Files};
+use crate::scheduler::backend::{End, EndReason, Sampling};
+use crate::scheduler::{CancelHandle, Job, LoadState, Priority, ResizeError, WorkerEvent};
 
 const PING_EVERY: Duration = Duration::from_secs(2);
 
@@ -73,11 +73,11 @@ pub struct WireSampling {
 }
 
 fn dry_base() -> f32 {
-    crate::backend::Repeat::default().base
+    crate::scheduler::backend::Repeat::default().base
 }
 
 fn dry_allowed_length() -> u32 {
-    crate::backend::Repeat::default().allowed_len
+    crate::scheduler::backend::Repeat::default().allowed_len
 }
 
 impl From<&Sampling> for WireSampling {
@@ -114,7 +114,7 @@ pub struct GenerateRequest {
     pub thinking: bool,
 }
 
-/// The thinking budget of a generation (`crate::engine::ThinkBudget`; the server tokenizes the early-stop text).
+/// The thinking budget of a generation (`crate::scheduler::ThinkBudget`; the server tokenizes the early-stop text).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireThink {
     /// reasoning tokens (0: unlimited)
@@ -149,9 +149,9 @@ pub enum WireEvent {
         prefill_s: f64,
         decode_s: f64,
         context: usize,
-        /// the server's speed figures (`crate::timing`; absent from older servers)
+        /// the server's speed figures (`crate::scheduler::timing`; absent from older servers)
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        timing: Option<crate::timing::Timing>,
+        timing: Option<crate::scheduler::timing::Timing>,
     },
     Error {
         message: String,
@@ -221,10 +221,10 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         LoadState::Failed(e) => ("failed", Some(e.clone())),
     };
     let pid = std::process::id();
-    let mem = crate::model::process_memory(pid);
+    let mem = crate::run::model::process_memory(pid);
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut v = json!({
-        "server": crate::brand::SERVER_ID,
+        "server": crate::run::brand::SERVER_ID,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": pid,
         "state": state,
@@ -233,7 +233,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         "uptime_s": st.started.elapsed().as_secs_f64(),
         "model_id": st.cfg.model_id,
         "model_dir": st.info.model_dir,
-        "engine": crate::brand::engine_label(&st.info.engine),
+        "engine": crate::run::brand::engine_label(&st.info.engine),
         // korean (lm head a) or global (all tokens); lang_modes: what the model offers
         "lang_mode": st.info.lang_mode.map(|m| m.as_str()),
         "lang_modes": st.info.lang_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
@@ -255,7 +255,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
             context_estimate(&st, pool).total()
         }),
         "memory_locked_bytes": (st.info.engine == "metal").then(|| micrinf_engine::mlock::stats().total()),
-        "thermal_state": crate::model::thermal_state(),
+        "thermal_state": crate::run::model::thermal_state(),
         "last": es.last,
         "sequences": es.sequences,
         "kv_pool": es.kv_pool.map(|(cap, used)| serde_json::json!({"capacity": cap, "reserved": used})),
@@ -304,19 +304,19 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
     let max_new = req.max_new.max(1).min((max_context - n) as u32);
     let req_id = st.counter.fetch_add(1, Ordering::Relaxed) + 1;
     let s = &req.sampling;
-    if let Err(e) = crate::sampling::check_presence_penalty(s.presence_penalty) {
+    if let Err(e) = crate::text::sampling::check_presence_penalty(s.presence_penalty) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("sampling.{e}"));
     }
-    if let Err(e) = crate::sampling::check_script_penalty(s.script_penalty) {
+    if let Err(e) = crate::text::sampling::check_script_penalty(s.script_penalty) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("sampling.{e}"));
     }
-    let repeat = crate::backend::Repeat {
+    let repeat = crate::scheduler::backend::Repeat {
         multiplier: s.dry_multiplier,
         base: s.dry_base,
         allowed_len: s.dry_allowed_length,
         loop_stop: s.loop_stop,
     };
-    if let Err(e) = crate::sampling::check_repeat(repeat) {
+    if let Err(e) = crate::text::sampling::check_repeat(repeat) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("sampling.{e}"));
     }
     let sampling = Sampling {
@@ -325,13 +325,13 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         top_k: s.top_k,
         presence_penalty: s.presence_penalty,
         script_penalty: s.script_penalty,
-        ban: crate::backend::Ban { ids: s.ban.clone(), once: s.ban_once },
+        ban: crate::scheduler::backend::Ban { ids: s.ban.clone(), once: s.ban_once },
         repeat,
         seed: s.seed,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let label = req.label.unwrap_or_else(|| "engine".into());
-    let priority = crate::server::request_priority(&headers, Priority::Interactive);
+    let priority = crate::api::server::request_priority(&headers, Priority::Interactive);
     let job = Job {
         req_id,
         priority,
@@ -341,10 +341,10 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         sampling,
         mask: None,
         think: req.think.and_then(|t| {
-            let b = crate::sampling::think_budget(t.budget, None, max_new)?;
-            crate::engine::ThinkBudget::new(&st.tok, b, &t.effort)
+            let b = crate::text::sampling::think_budget(t.budget, None, max_new)?;
+            crate::scheduler::ThinkBudget::new(&st.tok, b, &t.effort)
         }),
-        reasoning_end: crate::server::reasoning_end(&st.tok, req.thinking),
+        reasoning_end: crate::api::server::reasoning_end(&st.tok, req.thinking),
         events: tx,
         enqueued: Instant::now(),
     };
@@ -422,7 +422,7 @@ pub async fn stats(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     }
     let dir = st.info.stats_dir.clone();
     let r = tokio::task::spawn_blocking(move || {
-        crate::stats::flush(&dir).map(|a| crate::stats::Report::new(micrinf_engine::stats::on(), &dir, &a))
+        crate::run::stats::flush(&dir).map(|a| crate::run::stats::Report::new(micrinf_engine::stats::on(), &dir, &a))
     })
     .await;
     match r {
@@ -437,7 +437,7 @@ pub async fn stats_reset(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
         return r;
     }
     let dir = st.info.stats_dir.clone();
-    match tokio::task::spawn_blocking(move || crate::stats::reset(&dir)).await {
+    match tokio::task::spawn_blocking(move || crate::run::stats::reset(&dir)).await {
         Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
         Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", format!("{e:#}")),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()),
@@ -457,7 +457,7 @@ pub async fn shutdown(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
     Json(json!({"ok": true})).into_response()
 }
 
-/// The memory estimate of the running engine at `tokens` of context (`crate::memory`).
+/// The memory estimate of the running engine at `tokens` of context (`crate::run::memory`).
 fn context_estimate(st: &AppState, tokens: usize) -> Estimate {
     memory::estimate(&context_files(st), tokens, st.info.kv_cache, st.info.mtp)
 }
@@ -468,7 +468,7 @@ fn pool_of(st: &AppState, tokens: usize) -> usize {
         return tokens.div_ceil(memory::CAP_STEP) * memory::CAP_STEP;
     }
     let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
-    memory::pool_for(&context_files(st), tokens, st.info.max_concurrency, kv, mtp, &crate::model::memory_limits())
+    memory::pool_for(&context_files(st), tokens, st.info.max_concurrency, kv, mtp, &crate::run::model::memory_limits())
 }
 
 fn context_files(st: &AppState) -> Files {
@@ -477,7 +477,7 @@ fn context_files(st: &AppState) -> Files {
 
 /// The GPU memory a resize may use: the working set minus [`memory::GPU_MARGIN`] (None: unknown, not checked).
 fn context_budget() -> Option<(u64, u64)> {
-    let ws = crate::model::memory_limits().working_set;
+    let ws = crate::run::model::memory_limits().working_set;
     (ws > 0).then(|| (ws, ws.saturating_sub(memory::GPU_MARGIN)))
 }
 
@@ -538,7 +538,7 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
                 "{cap} tokens need {:.1} GB of GPU memory while resizing, {} has {:.1} GB for the engine (GPU \
                  working set minus {:.1} GB for other apps); the largest context that fits is {fits}",
                 peak as f64 / memory::GB,
-                crate::brand::THIS_MACHINE,
+                crate::run::brand::THIS_MACHINE,
                 budget as f64 / memory::GB,
                 memory::GPU_MARGIN as f64 / memory::GB
             );
@@ -555,10 +555,10 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
             let cap = cap.min(r.capacity);
             st.set_max_context(cap);
             if let Some(dir) = &st.info.state_dir {
-                match crate::daemon::read_server_file(dir) {
+                match crate::run::daemon::read_server_file(dir) {
                     Some(mut f) if f.pid == std::process::id() => {
                         f.max_context = cap;
-                        if let Err(e) = crate::daemon::write_server_file(dir, &f) {
+                        if let Err(e) = crate::run::daemon::write_server_file(dir, &f) {
                             tracing::warn!("server file not updated: {e:#}");
                         }
                     }

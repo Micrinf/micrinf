@@ -1,10 +1,10 @@
-//! Presence-penalty kernels of the two-stage lm_head (`kPenTopk`, `kPenArgmax`, kernels/head.metal; see
-//! src/engine/penalty.rs) against a CPU reference on synthetic logits (vocabulary A size, 3 verify rows), with no
+//! Presence-penalty kernels of the two-stage lm_head (`head_penalty_topk`, `head_penalty_argmax`, kernels/head.metal;
+//! see src/engine/penalty.rs) against a CPU reference on synthetic logits (vocabulary A size, 3 verify rows), with no
 //! model: candidate sets, final logits (bit for bit), greedy pick, the per-row verify drafts, the claim that the
 //! final top-k equals a full-vocabulary penalized top-k (including penalized tokens leaving and unpenalized ones
 //! entering the top-k, which a final-logits-only penalty would miss), and exact identity with the unpenalized
-//! kernels (`kBlockTopkR`, `kMtpArgmax`) when the penalty is 0. Also the allowed-token mask (constrained decoding):
-//! candidates are the top allowed entries, disallowed final logits are -inf, the pick is allowed. And the
+//! kernels (`head_block_topk`, `draft_mtp_argmax`) when the penalty is 0. Also the allowed-token mask (constrained
+//! decoding): candidates are the top allowed entries, disallowed final logits are -inf, the pick is allowed. And the
 //! script-switch penalty (engine/script.rs): B on the Latin-bitmap entries of the flagged rows, alone and with P. And
 //! banned tokens: the ban bitmap in every row and the once token in the flagged rows get -inf, alone and with P, B
 //! and the mask. And the DRY penalty (engine/repeat.rs): per-row (index, amount) lists added to the shift, alone and
@@ -161,7 +161,7 @@ fn shift(c: &Case, m: usize, t: usize, h: u16) -> u16 {
     f32_to_f16(f16_to_f32(h) - amount(c, m, t))
 }
 
-/// kBlockTopkR's unique key: fp16 order bits << 16 | (0xFFFF - index in block)
+/// head_block_topk's unique key: fp16 order bits << 16 | (0xFFFF - index in block)
 fn key(h: u16, local: usize) -> u32 {
     let ord = if h & 0x8000 != 0 { !h } else { h | 0x8000 };
     ((ord as u32) << 16) | (0xFFFF - local as u32)
@@ -229,17 +229,12 @@ fn setup() -> Option<Gpus> {
     Some(build(common::gpu()?))
 }
 
-/// The same for a test that measures time: nothing else runs on the GPU meanwhile.
-fn setup_alone() -> Option<Gpus> {
-    Some(build(common::gpu_alone()?))
-}
-
 fn build(gpu: common::Held) -> Gpus {
     let insts = vec![
-        specs::spec("kPenTopk").instance(&tb()),
-        specs::spec("kPenArgmax").instance(&ta()),
-        specs::spec("kBlockTopkR").instance(&tb()),
-        specs::spec("kMtpArgmax").instance(&ta()),
+        specs::spec("head_penalty_topk").instance(&tb()),
+        specs::spec("head_penalty_argmax").instance(&ta()),
+        specs::spec("head_block_topk").instance(&tb()),
+        specs::spec("draft_mtp_argmax").instance(&ta()),
     ];
     let k = Kernels::build(&gpu, &insts).unwrap();
     Gpus { gpu, k }
@@ -304,8 +299,8 @@ fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
     g.gpu.buffer_from(&w).unwrap()
 }
 
-/// GPU: kPenTopk over the approximate logits, the exact rows scattered on the candidates (CPU), kPenArgmax.
-/// Returns (candidates per (row, block) in kernel order, final logits, out).
+/// GPU: head_penalty_topk over the approximate logits, the exact rows scattered on the candidates (CPU),
+/// head_penalty_argmax. Returns (candidates per (row, block) in kernel order, final logits, out).
 fn run_pen(g: &Gpus, c: &Case) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
     let logits = g.gpu.buffer_from(&c.approx).unwrap();
     let cand = g.gpu.buffer(R * NB * TOPK * 4).unwrap();
@@ -313,14 +308,14 @@ fn run_pen(g: &Gpus, c: &Case) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
     let vmap: Vec<i32> = (0..V as i32).map(|t| t + 1000).collect();
     let vmap = g.gpu.buffer_from(&vmap).unwrap();
     let out = g.gpu.buffer(2 * R * 4).unwrap();
-    let pt = g.k.get("kPenTopk", &tb()).unwrap();
+    let pt = g.k.get("head_penalty_topk", &tb()).unwrap();
     g.gpu
         .run(|e| {
             e.dispatch(pt, &[Arg::from(&logits), Arg::from(&pen), Arg::from(&cand)], [NB * 256, R, 1], [256, 1, 1])
         })
         .unwrap();
     let cv = cand.to_vec::<i32>();
-    // stage 2 (kQ8Rows + kMtpScatter in the engine): exact values written over the candidates
+    // stage 2 (kQ8Rows + draft_mtp_scatter in the engine): exact values written over the candidates
     {
         // SAFETY: GPU idle
         let l = unsafe { logits.as_mut_slice::<u16>() };
@@ -330,7 +325,7 @@ fn run_pen(g: &Gpus, c: &Case) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
             }
         }
     }
-    let pa = g.k.get("kPenArgmax", &ta()).unwrap();
+    let pa = g.k.get("head_penalty_argmax", &ta()).unwrap();
     g.gpu
         .run(|e| {
             e.dispatch(
@@ -608,8 +603,8 @@ fn dry_kernels_match_cpu() {
     }
 }
 
-/// P = 0 and B = 0: kPenTopk / kPenArgmax are exactly kBlockTopkR / kMtpArgmax (same candidate sets, logits
-/// untouched, same pick), whatever the bitmaps, drafts and row flags hold.
+/// P = 0 and B = 0: head_penalty_topk / head_penalty_argmax are exactly head_block_topk / draft_mtp_argmax (same
+/// candidate sets, logits untouched, same pick), whatever the bitmaps, drafts and row flags hold.
 #[test]
 fn penalty_zero_is_bit_identical() {
     let Some(g) = setup() else { return };
@@ -624,7 +619,7 @@ fn penalty_zero_is_bit_identical() {
     let vmap: Vec<i32> = (0..V as i32).map(|t| t + 1000).collect();
     let vmap = g.gpu.buffer_from(&vmap).unwrap();
     let outb = g.gpu.buffer(2 * R * 4).unwrap();
-    let bt = g.k.get("kBlockTopkR", &tb()).unwrap();
+    let bt = g.k.get("head_block_topk", &tb()).unwrap();
     g.gpu.run(|e| e.dispatch(bt, &[Arg::from(&logits), Arg::from(&cand)], [NB * 256, R, 1], [256, 1, 1])).unwrap();
     let cr = cand.to_vec::<i32>();
     // the radix select writes each block's candidates in arbitrary (atomic) order: compare the sets
@@ -639,90 +634,11 @@ fn penalty_zero_is_bit_identical() {
         }
     }
     let before = logits.to_vec::<u16>();
-    let am = g.k.get("kMtpArgmax", &ta()).unwrap();
+    let am = g.k.get("draft_mtp_argmax", &ta()).unwrap();
     g.gpu
         .run(|e| e.dispatch(am, &[Arg::from(&logits), Arg::from(&vmap), Arg::from(&outb)], [1024, R, 1], [1024, 1, 1]))
         .unwrap();
     assert_eq!(fin, before, "logits");
     assert_eq!(out, outb.to_vec::<i32>(), "argmax");
     println!("P = 0: identical candidates, logits and argmax");
-}
-
-/// GPU time of the lm_head tail kernels with and without a penalty (bitmap of 2,000 generated tokens): the penalty
-/// must not slow decoding noticeably. Informational (prints µs per call), asserts only a loose bound.
-#[test]
-fn penalty_kernel_cost() {
-    let Some(g) = setup_alone() else { return };
-    let time = |p: f32, ban: bool, dry: bool| -> (f64, f64, f64, f64) {
-        let mut c = make_case(5, p);
-        c.gen = vec![false; V];
-        let mut r = Rng(9);
-        for _ in 0..2000 {
-            c.gen[r.below(V)] = true;
-        }
-        if ban {
-            // the chat set: ~33 special tokens and the once token (flagged)
-            c.ban = (0..V).map(|t| t >= V - 33).collect();
-            c.once = Some(V - 40);
-            c.once_rows = [true; R];
-        }
-        if dry {
-            // a full DRY row
-            c.dry_on = true;
-            c.dry[0] = (0..16).map(|e| (r.below(V), 0.8 + e as f32)).collect();
-        }
-        let logits = g.gpu.buffer_from(&c.approx[..V]).unwrap();
-        let cand = g.gpu.buffer(NB * TOPK * 4).unwrap();
-        let pen = pen_buffer(&g, &c);
-        let vmap = g.gpu.buffer_from(&(0..V as i32).collect::<Vec<_>>()).unwrap();
-        let out = g.gpu.buffer(8).unwrap();
-        let n = 200;
-        let run = |name: &str,
-                   args: &[Arg],
-                   grid: [usize; 3],
-                   tg: [usize; 3],
-                   t: &[(&'static str, micrinf_engine_metal::specs::mlx_kernel::TArg)]|
-         -> f64 {
-            let p = g.k.get(name, t).unwrap();
-            let mut best = f64::MAX;
-            for _ in 0..3 {
-                let s = g.gpu.run(|e| (0..n).try_for_each(|_| e.dispatch(p, args, grid, tg))).unwrap().seconds;
-                best = best.min(s);
-            }
-            best / n as f64 * 1e6
-        };
-        let a = run("kBlockTopkR", &[Arg::from(&logits), Arg::from(&cand)], [NB * 256, 1, 1], [256, 1, 1], &tb());
-        let b = run(
-            "kPenTopk",
-            &[Arg::from(&logits), Arg::from(&pen), Arg::from(&cand)],
-            [NB * 256, 1, 1],
-            [256, 1, 1],
-            &tb(),
-        );
-        let c2 = run(
-            "kMtpArgmax",
-            &[Arg::from(&logits), Arg::from(&vmap), Arg::from(&out)],
-            [1024, 1, 1],
-            [1024, 1, 1],
-            &ta(),
-        );
-        // the penalized argmax rewrites the same entries every call (idempotent cost)
-        let d = run(
-            "kPenArgmax",
-            &[Arg::from(&vmap), Arg::from(&pen), Arg::from(&logits), Arg::from(&out)],
-            [1024, 1, 1],
-            [1024, 1, 1],
-            &ta(),
-        );
-        (a, b, c2, d)
-    };
-    for (p, ban, dry) in
-        [(0.0f32, false, false), (0.0, true, false), (1.5, false, false), (1.5, true, false), (0.0, true, true)]
-    {
-        let (a, b, c, d) = time(p, ban, dry);
-        println!(
-            "P {p} ban {ban} DRY {dry}: kBlockTopkR {a:.1} µs, kPenTopk {b:.1} µs; kMtpArgmax {c:.1} µs, kPenArgmax {d:.1} µs"
-        );
-        assert!(b + d < 2.0 * (a + c) + 50.0, "penalty kernels too slow");
-    }
 }

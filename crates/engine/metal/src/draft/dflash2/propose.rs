@@ -100,8 +100,8 @@ impl Lookup {
 
 /// Relative cost of a verify pass of r rows (index r - 1; 1 = a decode step), measured on an M5 Air with the
 /// 3.8bit model (median over real continuations: 23.8, 29.3, 38.7, 49.8, 59.0, 66.6, 76.2, 86.0 ms; step 23.9 ms;
-/// 3-8 rows re-measured with the routed experts grouped by expert (kVExpAG / kVExpBG): 34.1, 39.5, 53.9, 58.6, 67.0,
-/// 74.1 ms with a 24.5 ms step).
+/// 3-8 rows re-measured with the routed experts grouped by expert (experts_up_grouped_verify /
+/// experts_down_grouped_verify): 34.1, 39.5, 53.9, 58.6, 67.0, 74.1 ms with a 24.5 ms step).
 const VERIFY_COST: [f64; 8] = [1.0, 1.22, 1.39, 1.61, 2.2, 2.39, 2.73, 3.02];
 /// Relative cost of one draft proposal (draft forward + candidates + selector) and of the context append alone.
 const DRAFT_COST: f64 = 0.4;

@@ -382,7 +382,7 @@ impl Engine {
 
     /// Byte offset of the selected sequence's raw indexer key ring (one ring of `kv::IK_RING` rows per sequence).
     pub(crate) fn ik_offset(&self) -> usize {
-        self.slot * crate::context::IK_RING * 256
+        self.slot * crate::context::IK_RING * ID_BYTES
     }
 
     /// K, V, indexer keys, group keys of attention layer state `s` and the selected sequence's page table.
@@ -423,7 +423,7 @@ impl Engine {
                 state.push(LayerState { st: None, conv: None, kc: None, vc: None, ik: None, kg: None });
             }
         }
-        let ple = [self.gpu.buffer(9 * HC * 2)?, self.gpu.buffer(9 * HC * 2)?];
+        let ple = [self.gpu.buffer(PLE_STATE_ROWS * HC * 2)?, self.gpu.buffer(PLE_STATE_ROWS * HC * 2)?];
         let pen = self.pen.fresh(&self.gpu)?;
         Ok(Parked { state, ple, pos: 0, par: 0, ctx: Vec::new(), pen })
     }
@@ -530,14 +530,14 @@ impl Engine {
         };
         for s in &self.state {
             if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
-                cp(kc, 2, cap, row, p);
-                cp(vc, 2, cap, row, p);
-                cp(kg, 1, cap / 4, 256, p / 4);
+                cp(kc, NKV, cap, row, p);
+                cp(vc, NKV, cap, row, p);
+                cp(kg, 1, cap / RATIO, ID_BYTES, p / RATIO);
             }
         }
         if let Some([kc, vc]) = &self.mtp_kv {
-            cp(kc, 2, cap, row, p);
-            cp(vc, 2, cap, row, p);
+            cp(kc, NKV, cap, row, p);
+            cp(vc, NKV, cap, row, p);
         }
     }
 
@@ -559,14 +559,14 @@ impl Engine {
         };
         for s in &self.state {
             if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
-                sw(kc, 2, cap, row, p);
-                sw(vc, 2, cap, row, p);
-                sw(kg, 1, cap / 4, 256, p / 4);
+                sw(kc, NKV, cap, row, p);
+                sw(vc, NKV, cap, row, p);
+                sw(kg, 1, cap / RATIO, ID_BYTES, p / RATIO);
             }
         }
         if let Some([kc, vc]) = &self.mtp_kv {
-            sw(kc, 2, cap, row, p);
-            sw(vc, 2, cap, row, p);
+            sw(kc, NKV, cap, row, p);
+            sw(vc, NKV, cap, row, p);
         }
     }
 
@@ -651,16 +651,16 @@ impl Engine {
         for s in &self.state {
             if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
                 for b in [kc, vc] {
-                    for h in 0..2 {
+                    for h in 0..NKV {
                         out.push(gather_rows(b, h, cap, row, pt, p, 0, rows));
                     }
                 }
-                out.push(gather_rows(kg, 0, cap / 4, 256, pt, p / 4, 0, rows.div_ceil(4)));
+                out.push(gather_rows(kg, 0, cap / RATIO, ID_BYTES, pt, p / RATIO, 0, rows.div_ceil(RATIO)));
             }
         }
         if let Some([kc, vc]) = &self.mtp_kv {
             for b in [kc, vc] {
-                for h in 0..2 {
+                for h in 0..NKV {
                     out.push(gather_rows(b, h, cap, row, pt, p, 0, rows));
                 }
             }
@@ -681,7 +681,7 @@ impl Engine {
         let pt = &self.kvp.tabs[i];
         let mut it = saved.into_iter();
         let put = |b: &Buffer, blk: usize, stride: usize, rb: usize, ppr: usize, d: Vec<u8>| {
-            let k = if ppr == p { skip } else { skip / 4 };
+            let k = if ppr == p { skip } else { skip / RATIO };
             if d.len() > k * rb {
                 scatter_rows(b, blk, stride, rb, pt, ppr, k, &d[k * rb..]);
             }
@@ -689,16 +689,16 @@ impl Engine {
         for s in &self.state {
             if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
                 for b in [kc, vc] {
-                    for h in 0..2 {
+                    for h in 0..NKV {
                         put(b, h, cap, row, p, it.next().unwrap());
                     }
                 }
-                put(kg, 0, cap / 4, 256, p / 4, it.next().unwrap());
+                put(kg, 0, cap / RATIO, ID_BYTES, p / RATIO, it.next().unwrap());
             }
         }
         if let Some([kc, vc]) = &self.mtp_kv {
             for b in [kc, vc] {
-                for h in 0..2 {
+                for h in 0..NKV {
                     put(b, h, cap, row, p, it.next().unwrap());
                 }
             }
@@ -771,12 +771,12 @@ impl Engine {
         }
         let gpu = &self.gpu;
         let state = crate::device::mlock::Prio::State;
-        if let Some(n) = gpu.regrow(&self.act.sc, 1, cap / 4, 4, 0, crate::device::mlock::Prio::Hot)? {
+        if let Some(n) = gpu.regrow(&self.act.sc, 1, cap / RATIO, 4, 0, crate::device::mlock::Prio::Hot)? {
             self.act.sc = n;
         }
         if let Some(pf) = self.pf.as_mut() {
             // [rows][cap / 4] f32, no state: freed before the new one is allocated
-            let bytes = pf.c.rows * (cap / 4) * 4;
+            let bytes = pf.c.rows * (cap / RATIO) * 4;
             if pf.c.lsc.len() != bytes {
                 let old = std::mem::replace(&mut pf.c.lsc, gpu.buffer(4)?);
                 gpu.unpin(&old);
@@ -787,11 +787,13 @@ impl Engine {
         }
         let (pos, row) = (self.pool_end(), self.kv.row_bytes());
         for s in self.state.iter_mut() {
-            // K, V: [2][cap][row]; pooled group keys [cap / 4][128] fp16 (the raw indexer key rings do not depend on
+            // K, V: [2][cap][row]; pooled group keys [cap / RATIO][ID] fp16 (the raw indexer key rings do not depend on
             // the capacity)
-            for (b, blocks, rows, rb, keep) in
-                [(&mut s.kc, 2, cap, row, pos), (&mut s.vc, 2, cap, row, pos), (&mut s.kg, 1, cap / 4, 256, pos / 4)]
-            {
+            for (b, blocks, rows, rb, keep) in [
+                (&mut s.kc, NKV, cap, row, pos),
+                (&mut s.vc, NKV, cap, row, pos),
+                (&mut s.kg, 1, cap / RATIO, ID_BYTES, pos / RATIO),
+            ] {
                 if let Some(b) = b.as_mut() {
                     if let Some(n) = gpu.regrow(b, blocks, rows, rb, keep, state)? {
                         *b = n;

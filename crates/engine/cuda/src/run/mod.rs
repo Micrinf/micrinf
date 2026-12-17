@@ -33,7 +33,34 @@ pub(crate) use crate::weights::ngram::NGram;
 pub(crate) use crate::weights::store::Plan;
 pub(crate) use crate::weights::store::{self, LayerExperts};
 pub(crate) use micrinf_engine_common::model::Config;
-pub(crate) use micrinf_engine_common::model::{BLOCK, H, HC, KG, TOPK};
+// The sizes of the model (common/src/model.rs). TOPK is the candidates the lm_head top-k pass keeps per block of BLOCK
+// rows, not the experts a token uses (PER_TOKEN).
+pub(crate) use micrinf_engine_common::model::{
+    BLOCK, DK, DV, EXPERTS, H, HC, HD, HL, ID, INTER, KG, NH, NK, NKV, NV, PER_TOKEN, RATIO, TOPK,
+};
+
+// Widths made of those sizes (elements per row of the activation buffers; the kernels' strides).
+/// Query heads together (the attention output, and the width of the o_proj input).
+pub(crate) const Q_DIM: usize = NH * HD;
+/// The q projection with its output gate.
+pub(crate) const QG_DIM: usize = 2 * Q_DIM;
+/// K and V of one token.
+pub(crate) const KV_DIM: usize = 2 * NKV * HD;
+/// Indexer heads (the kernels idx_q, pf_idx_q: one block each; not in the model list).
+pub(crate) const IDX_HEADS: usize = 4;
+/// Indexer queries of a token, and with its key (one projection).
+pub(crate) const IQ_DIM: usize = IDX_HEADS * ID;
+pub(crate) const IQK_DIM: usize = IQ_DIM + ID;
+/// DeltaNet: q (or k) of all key heads, v (or z) of all value heads, the q k v the convolution runs on, and q k v z
+/// as one projection.
+pub(crate) const DN_QK: usize = NK * DK;
+pub(crate) const DN_V: usize = NV * DV;
+pub(crate) const DN_CONV: usize = 2 * DN_QK + DN_V;
+pub(crate) const DN_QKVZ: usize = DN_CONV + DN_V;
+/// DeltaNet b and a (beta and the decay input) of all value heads.
+pub(crate) const DN_BA: usize = 2 * NV;
+/// Rows of the router GEMM: the experts and the shared expert's gate, rounded up to rows of 4.
+pub(crate) const ROUTER_ROWS: usize = (EXPERTS + 1).next_multiple_of(4);
 
 // What the files of the passes and operations name through this module.
 pub use crate::context::ckpt::{KvSrc, Snapshot};

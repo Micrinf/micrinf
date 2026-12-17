@@ -162,12 +162,13 @@ fn merged_drafts_match_own_mtp_decode() {
     o.mtp = 1;
     o.seqs = 4;
     let mut b = MetalBackend::spawn(o).unwrap();
-    // 2600 tokens: sparse attention; the others dense
-    let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
-    backend_case(&mut b, &prompts, 40, 0.0, true);
-    backend_case(&mut b, &prompts, 40, 0.7, true);
-    // three streams (6 rows)
-    backend_case(&mut b, &prompts[..3], 24, 0.7, true);
+    // 2300 tokens: sparse attention; the others dense
+    let prompts = [prompt(500, 11), prompt(2300, 12), prompt(300, 13), prompt(700, 14)];
+    backend_case(&mut b, &prompts, 32, 0.0, true);
+    backend_case(&mut b, &prompts, 32, 0.7, true);
+    // three streams (6 rows), dense attention (the sparse stream is in the cases above)
+    let three = [prompts[0].clone(), prompts[2].clone(), prompts[3].clone()];
+    backend_case(&mut b, &three, 24, 0.7, true);
 }
 
 /// The same with the trees of a DFlash2 draft (the model folder's `dflash2`): greedy streams of a merged pass give the
@@ -186,9 +187,9 @@ fn merged_trees_match_own_decode() {
     o.seqs = 4;
     o.dflash = Some(DraftOpts { dir, drafts: 0, tree: TREE_MAX_ROWS });
     let mut b = MetalBackend::spawn(o).unwrap();
-    let prompts = [prompt(700, 11), prompt(2600, 12), prompt(300, 13), prompt(1200, 14)];
-    backend_case(&mut b, &prompts, 60, 0.0, false);
-    backend_case(&mut b, &prompts[1..3], 90, 0.0, false);
+    let prompts = [prompt(500, 11), prompt(2300, 12), prompt(300, 13), prompt(700, 14)];
+    backend_case(&mut b, &prompts, 40, 0.0, false);
+    backend_case(&mut b, &prompts[1..3], 60, 0.0, false);
 }
 
 #[test]

@@ -488,12 +488,12 @@ impl Engine {
             match &l.mixer {
                 Mixer::Lin(w) => {
                     self.g(pf, b.mixed.ptr, &w.qkvz, b.qkvz.ptr, s)?;
-                    self.gh(pf, b.mixed.ptr, &w.ba, b.ba.ptr, s, 64)?;
+                    self.gh(pf, b.mixed.ptr, &w.ba, b.ba.ptr, s, DN_BA)?;
                     let conv = st.conv.as_ref().unwrap();
                     let p = PfDeltaConvP { qkvz: b.qkvz.ptr, cst: conv[par0].ptr, cw: w.conv_w, cv: b.cv.ptr };
-                    self.k("pf_delta_conv", [32, su, 1], [256, 1, 1], 0, &p)?;
+                    self.k("pf_delta_conv", [(DN_CONV / 256) as u32, su, 1], [256, 1, 1], 0, &p)?;
                     let p = PfConvStateP { qkvz: b.qkvz.ptr, cst: conv[par0].ptr, nst: conv[par1].ptr, s: s as i32 };
-                    self.k("pf_conv_state", [32, 1, 1], [256, 1, 1], 0, &p)?;
+                    self.k("pf_conv_state", [(DN_CONV / 256) as u32, 1, 1], [256, 1, 1], 0, &p)?;
                     let p = PfDeltaQkP {
                         cv: b.cv.ptr,
                         ba: b.ba.ptr,
@@ -526,7 +526,7 @@ impl Engine {
                         32 => "pf_delta_scan32",
                         _ => "pf_delta_scan",
                     };
-                    self.k(name, [(32 * 128 / rb) as u32, 1, 1], [(4 * rb) as u32, 1, 1], 0, &p)?;
+                    self.k(name, [(NV * DV / rb) as u32, 1, 1], [(4 * rb) as u32, 1, 1], 0, &p)?;
                     let p = PfGatedNormP { o: b.o.ptr, qkvz: b.qkvz.ptr, nw: w.nw, xg: b.xg.ptr, eps };
                     self.k("pf_gated_norm", [su, 1, 1], [256, 1, 1], 0, &p)?;
                     self.g(pf, b.xg.ptr, &w.out, b.y.ptr, s)?;
@@ -590,7 +590,7 @@ impl Engine {
         let p = HnP { hx, nw: h.norm, bw, hn: b.hn.ptr, bip: b.bip.ptr, eps: self.cfg.eps };
         self.k("pf_hyper_norm", [4, s as u32, 1], [256, 1, 1], 0, &p)?;
         self.g(pf, b.hn.ptr, &h.down, b.dn.ptr, s)?;
-        let n = (s * 256) as i64;
+        let n = (s * HL) as i64;
         self.k(
             "pf_elt",
             [(n as usize).div_ceil(256) as u32, 1, 1],
@@ -641,8 +641,8 @@ impl Engine {
         self.k(if q8 { "pf_attn_prep_q8" } else { "pf_attn_prep_f16" }, [18, s as u32, 1], [64, 1, 1], 0, &p)?;
         // indexer group keys of the groups completed in this chunk: from the group holding row p0 (a chunk that starts
         // inside a group completes it; its earlier rows are in the indexer key ring), as Metal's prefill (pos / 4)
-        let g0 = p0 / 4;
-        let g1 = (p0 + s) / 4;
+        let g0 = p0 / RATIO;
+        let g1 = (p0 + s) / RATIO;
         if g1 > g0 {
             let a = IdxGroupP {
                 ik: ik.ptr,
@@ -656,28 +656,28 @@ impl Engine {
             self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32, pt })?;
         }
         // QSA selection of the rows past 2051 tokens of context
-        let ng_last = (p0 + s) / 4;
+        let ng_last = (p0 + s) / RATIO;
         if ng_last > KG {
             let a = IdxQP { qk: b.qk.ptr, w: w.iqn, prm: 0, iq: b.iq.ptr, rb, eps: self.cfg.eps };
-            self.k("pf_idx_q", [4, s as u32, 1], [32, 1, 1], 0, &PfIdxQP { a, p0: p0 as i32 })?;
+            self.k("pf_idx_q", [IDX_HEADS as u32, s as u32, 1], [32, 1, 1], 0, &PfIdxQP { a, p0: p0 as i32 })?;
             // the group keys in logical order (paged pool: gathered once per layer and chunk)
             let kgl = self.kv_groups_logical(kg.ptr, ng_last)?;
             let mut r0 = 0;
             while r0 < s {
                 let rn = SC_ROWS.min(s - r0);
-                let ngr = (p0 + r0 + rn) / 4; // groups any row of this block can use
+                let ngr = (p0 + r0 + rn) / RATIO; // groups any row of this block can use
                 if ngr > KG {
                     let ldg = ngr;
                     self.timed("gemm_indexer", &|| {
-                        pf.blas.gemm(b.iq.at(r0 * 512 * 2), kgl, b.sc4.ptr, rn * 4, ngr, 128, ldg, true)
+                        pf.blas.gemm(b.iq.at(r0 * IQ_DIM * 2), kgl, b.sc4.ptr, rn * IDX_HEADS, ngr, ID, ldg, true)
                     })?;
                     let p = PfSelectP {
                         sc4: b.sc4.ptr,
-                        toks: b.toks.at(r0 * (KG * 4 + 4) * 4),
+                        toks: b.toks.at(r0 * (KG * RATIO + 4) * 4),
                         sc: b.sc4.ptr,
                         ldg: ldg as i32,
                         p0: (p0 + r0) as i32,
-                        isq: (128f32).sqrt(),
+                        isq: (ID as f32).sqrt(),
                     };
                     self.k("pf_idx_select", [rn as u32, 1, 1], [1024, 1, 1], 0, &p)?;
                 }
@@ -691,7 +691,7 @@ impl Engine {
             toks: b.toks.ptr,
             qg: b.qg.ptr,
             og: b.og.ptr,
-            scale: 1.0 / 16.0,
+            scale: 1.0 / (HD as f32).sqrt(),
             cap: cap as i32,
             p0: p0 as i32,
             s: s as i32,
@@ -739,9 +739,9 @@ impl Engine {
     pub(crate) fn pf_moe(&self, pf: &Pf, m: &MoeW, s: usize, li: usize) -> Result<()> {
         let b = &pf.b;
         let su = s as u32;
-        let pairs = s * 8;
+        let pairs = s * PER_TOKEN;
         // router (rows 0..256) + shared expert gate (row 256) in one GEMM, row stride 260
-        self.gh(pf, b.mixed.ptr, &HLin { n: 260, ..m.router }, b.rl.ptr, s, 260)?;
+        self.gh(pf, b.mixed.ptr, &HLin { n: ROUTER_ROWS, ..m.router }, b.rl.ptr, s, ROUTER_ROWS)?;
         self.k(
             "pf_router_topk",
             [su, 1, 1],
@@ -750,7 +750,7 @@ impl Engine {
             &PfRouterP { logits: b.rl.ptr, idx: b.idx.ptr, w: b.w.ptr },
         )?;
         self.k("pf_had", [su, 1, 1], [256, 1, 1], 0, &HadP { x: b.mixed.ptr, sign: m.ex.sign.ptr, xr: b.xr.ptr })?;
-        let per = pairs / 256;
+        let per = pairs / EXPERTS;
         let tile = match std::env::var("MICRINF_PF_TILE").ok().and_then(|v| v.parse::<i32>().ok()) {
             // 128-pair tiles (MICRINF_PF_TILE=128) halve the weight decoding of long prompts, but the down projection
             // loses more to occupancy than it gains (16K prompt: gate/up -5 %, down +45 %)
@@ -773,7 +773,7 @@ impl Engine {
         self.k("pf_plan_count", [pb, 1, 1], [256, 1, 1], 0, &plan)?;
         self.k("pf_plan_scan", [1, 1, 1], [32, 1, 1], 0, &plan)?;
         self.k("pf_plan_scatter", [pb, 1, 1], [256, 1, 1], 0, &plan)?;
-        let max_tiles = (pairs / tile as usize + pairs.min(256)) as u32;
+        let max_tiles = (pairs / tile as usize + pairs.min(EXPERTS)) as u32;
         let (rec, fmt) = (m.ex.rec_ptr(), m.ex.fmt_ptr());
         let gp = PfGroupedP {
             rec,
@@ -801,11 +801,11 @@ impl Engine {
             if split {
                 let p128 = PfPlanP { tile: 128, ..plan };
                 self.k("pf_plan_tiles", [1, 1, 1], [32, 1, 1], 0, &p128)?;
-                let mt = (pairs / 128 + pairs.min(256)) as u32;
-                self.k("pf_grouped_gu_128", [mt, 1024 / 128, 1], [256, 1, 1], smem(128), &gp)?;
+                let mt = (pairs / 128 + pairs.min(EXPERTS)) as u32;
+                self.k("pf_grouped_gu_128", [mt, (2 * INTER / 128) as u32, 1], [256, 1, 1], smem(128), &gp)?;
                 self.k("pf_plan_tiles", [1, 1, 1], [32, 1, 1], 0, &plan)?;
             } else {
-                self.k(gu_k, [max_tiles, 1024 / 128, 1], [256, 1, 1], smem(tile as usize), &gp)?;
+                self.k(gu_k, [max_tiles, (2 * INTER / 128) as u32, 1], [256, 1, 1], smem(tile as usize), &gp)?;
             }
             self.k(
                 "pf_exp_act",
@@ -829,25 +829,29 @@ impl Engine {
                 // misses are copied (DMA, full PCIe bandwidth) into the staging buffer, as many per round as fit, and
                 // run from there. A round's table holds only its experts (the kernels skip the others).
                 self.cuda.stream.sync()?;
-                let offs: Vec<i32> =
-                    b.offsets.bytes(0, 257 * 4)?.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+                let offs: Vec<i32> = b
+                    .offsets
+                    .bytes(0, (EXPERTS + 1) * 4)?
+                    .chunks(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
                 let st = &off.layers[li];
-                let slot: Vec<i32> = crate::device::cuda::DevBuf::read_at(st.param.slot, 256 * 4)?
+                let slot: Vec<i32> = crate::device::cuda::DevBuf::read_at(st.param.slot, EXPERTS * 4)?
                     .chunks(4)
                     .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
                     .collect();
                 let base: Vec<u64> =
                     m.ex.table
-                        .bytes(0, 256 * 8)?
+                        .bytes(0, EXPERTS * 8)?
                         .chunks(8)
                         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                         .collect();
-                let used: Vec<usize> = (0..256).filter(|&e| offs[e + 1] > offs[e]).collect();
+                let used: Vec<usize> = (0..EXPERTS).filter(|&e| offs[e + 1] > offs[e]).collect();
                 {
                     // routing counts for the slot pools (Engine::slots_rebalance)
                     let mut pf = off.pf_freq.borrow_mut();
                     for &e in &used {
-                        let c = &mut pf[li * 256 + e];
+                        let c = &mut pf[li * EXPERTS + e];
                         *c = c.saturating_add((offs[e + 1] - offs[e]) as u32);
                     }
                 }
@@ -856,7 +860,8 @@ impl Engine {
                 // CPU share of the misses (cost model): experts with few tokens go to the CPU workers while the GPU
                 // runs the resident experts and copies the other misses; the CPU takes an expert while its total time
                 // stays below the remaining copy time
-                let rb = |e: usize| crate::weights::store::record_bytes(off._host.fmt[li * 256 + e]).unwrap() as f64;
+                let rb =
+                    |e: usize| crate::weights::store::record_bytes(off._host.fmt[li * EXPERTS + e]).unwrap() as f64;
                 let toks = |e: usize| (offs[e + 1] - offs[e]) as usize;
                 let mut cpu_e: Vec<usize> = Vec::new();
                 if let (Some(_), Some(_)) = (&off._cpu, &off.pf_cpu) {
@@ -865,11 +870,11 @@ impl Engine {
                     let rate = |e: usize| {
                         off.opts.cpu_gbps as f64
                             * 1e9
-                            * st.param.cpu_rate[off._host.cls[li * 256 + e] as usize].max(0.05) as f64
+                            * st.param.cpu_rate[off._host.cls[li * EXPERTS + e] as usize].max(0.05) as f64
                     };
                     // cold records (memory-mapped file, not pinned) are copied through pageable memory: slower, so
                     // the CPU takes them with more tokens
-                    let cold = |e: usize| off._host.rec[li * 256 + e].1 == 0;
+                    let cold = |e: usize| off._host.rec[li * EXPERTS + e].1 == 0;
                     let dma = |e: usize| rb(e) / if cold(e) { pcie / 4.0 } else { pcie };
                     let tmax = |e: usize| if cold(e) { 4 * max_t } else { max_t };
                     let mut t_dma: f64 = miss.iter().map(|&e| dma(e)).sum();
@@ -878,7 +883,7 @@ impl Engine {
                     // trellis records only with the CPU trellis kernels (AVX2; not with MICRINF_CPU_NO_AVX2=1)
                     let cpu_trellis = crate::offload::cpu_experts::trellis_supported();
                     let cpu_ok =
-                        |e: usize| cpu_trellis || !crate::weights::store::is_trellis(off._host.fmt[li * 256 + e]);
+                        |e: usize| cpu_trellis || !crate::weights::store::is_trellis(off._host.fmt[li * EXPERTS + e]);
                     let mut cand: Vec<usize> =
                         miss.iter().copied().filter(|&e| toks(e) <= tmax(e) && cpu_ok(e)).collect();
                     cand.sort_by(|&a, &b| {
@@ -919,7 +924,7 @@ impl Engine {
                     cand.sort_by_key(|&e| std::cmp::Reverse(toks(e)));
                     let clock = crate::device::cuda::DevBuf::read_at(st.param.clock, 4)?;
                     for e in cand {
-                        let f = off._host.cls[li * 256 + e] as usize;
+                        let f = off._host.cls[li * EXPERTS + e] as usize;
                         let Some(sl) = free[f].pop() else { continue };
                         let dst = st.param.pool[f] + sl as u64 * st.param.slot_bytes[f] as u64;
                         crate::device::cuda::copy_h2d(st.param.owner[f] + sl as u64 * 4, &(e as i32).to_le_bytes())?;
@@ -938,13 +943,13 @@ impl Engine {
                     Some(&d) => d,
                     None => off.staging.at(((if dbl { r % 2 } else { 0 }) * half + j) * off.staging_rec),
                 };
-                let mut tables = vec![0u64; (1 + chunks.len()) * 256];
+                let mut tables = vec![0u64; (1 + chunks.len()) * EXPERTS];
                 for &e in &res {
                     tables[e] = base[e];
                 }
                 for (r, chunk) in chunks.iter().enumerate() {
                     for (j, &e) in chunk.iter().enumerate() {
-                        tables[(1 + r) * 256 + e] = slot_of(r, j);
+                        tables[(1 + r) * EXPERTS + e] = slot_of(r, j);
                     }
                 }
                 let tb = &off.round_table;
@@ -964,14 +969,14 @@ impl Engine {
                     let mut tok_map: Vec<i32> = vec![-1; s];
                     let mut rows: Vec<usize> = Vec::new();
                     for &e in &cpu_e {
-                        let (h, _) = off._host.rec[li * 256 + e];
+                        let (h, _) = off._host.rec[li * EXPERTS + e];
                         for &pr in &sorted[offs[e] as usize..offs[e + 1] as usize] {
                             let t = pr as usize / 8;
                             if tok_map[t] < 0 {
                                 tok_map[t] = rows.len() as i32;
                                 rows.push(t);
                             }
-                            cpu_items.push((h, off._host.fmt[li * 256 + e], tok_map[t] as usize, cpu_items.len()));
+                            cpu_items.push((h, off._host.fmt[li * EXPERTS + e], tok_map[t] as usize, cpu_items.len()));
                             cpu_w.push(wv[pr as usize]);
                         }
                     }
@@ -1003,7 +1008,7 @@ impl Engine {
                 }
                 let copy = |r: usize, st: &crate::device::cuda::Stream| -> Result<()> {
                     for (j, &e) in chunks[r].iter().enumerate() {
-                        let (h, _) = off._host.rec[li * 256 + e];
+                        let (h, _) = off._host.rec[li * EXPERTS + e];
                         st.h2d(slot_of(r, j), h as *const u8, rb(e) as usize)?;
                     }
                     Ok(())
@@ -1060,13 +1065,13 @@ impl Engine {
             }
         }
         self.g(pf, b.mixed.ptr, &m.sgu, b.sgu.ptr, s)?;
-        let n = (s * 512) as i64;
+        let n = (s * INTER) as i64;
         self.k(
             "pf_elt",
             [(n as usize).div_ceil(256) as u32, 1, 1],
             [256, 1, 1],
             0,
-            &PfEltP { x: b.sgu.ptr, out: b.sa.ptr, n, i: 512 },
+            &PfEltP { x: b.sgu.ptr, out: b.sa.ptr, n, i: INTER as i32 },
         )?;
         self.g(pf, b.sa.ptr, &m.sdown, b.sh.ptr, s)?;
         let p = PfCombineP { y: b.ydn.ptr, rl: b.rl.ptr, sh: b.sh.ptr, inj: b.inj.ptr, hx: b.hx.ptr };
@@ -1137,8 +1142,8 @@ pub(crate) fn pf_attn_smem(cap: usize, r: usize, small: bool) -> usize {
     let tk = if r == 4 || small { 32 } else { 64 };
     let ta =
         8 * r * 264 * 2 + 2 * tk * 264 * 2 + 8 * r * tk * 4 + 8 * r * (tk + 8) * 2 + 8 * r * 256 * 4 + 3 * 8 * r * 4;
-    let gw = (cap / 4).div_ceil(32);
-    ta + r * gw * 4 + (KG * 4 + 4) * 4
+    let gw = (cap / RATIO).div_ceil(32);
+    ta + r * gw * 4 + (KG * RATIO + 4) * 4
 }
 
 /// Largest KV capacity (a multiple of 2048) whose prefill attention fits in `max_smem` bytes of shared memory per block
@@ -1148,54 +1153,54 @@ pub(crate) fn max_capacity_for_smem(max_smem: usize) -> usize {
     let avail = max_smem.saturating_sub(8 * 1024);
     let base = pf_attn_smem(0, 2, small);
     // each 2048 positions add 2 rows x 512 bits = 128 bytes
-    avail.saturating_sub(base) / 128 * 2048
+    avail.saturating_sub(base) / 128 * BLOCK
 }
 
 /// The prefill buffers for chunks of `s` rows (`base`: views from that address; returns the bytes used).
 pub(crate) fn pf_bufs(s: usize, cap: usize, base: Option<u64>) -> Result<(PfBufs, usize)> {
     let mut a = PfAlloc { base, off: 0 };
     let b = PfBufs {
-        sc4: a.take((SC_ROWS.min(s) * 4 * (cap / 4)) * 4, false)?,
-        counts: a.take(256 * 4, true)?,
-        cursor: a.take(256 * 4, false)?,
-        offsets: a.take(257 * 4, false)?,
-        tiles: a.take(257 * 4, false)?,
+        sc4: a.take((SC_ROWS.min(s) * IDX_HEADS * (cap / RATIO)) * 4, false)?,
+        counts: a.take(EXPERTS * 4, true)?,
+        cursor: a.take(EXPERTS * 4, false)?,
+        offsets: a.take((EXPERTS + 1) * 4, false)?,
+        tiles: a.take((EXPERTS + 1) * 4, false)?,
         emb_rows: a.take((s * H) * 2, false)?,
         emb_ng: a.take((s * H) * 2, false)?,
         hx: a.take((s * HC) * 2, false)?,
         hn: a.take((s * HC) * 2, false)?,
         bip: a.take((s * 16) * 4, false)?,
-        dn: a.take((s * 256) * 2, false)?,
-        t: a.take((s * 256) * 2, false)?,
+        dn: a.take((s * HL) * 2, false)?,
+        t: a.take((s * HL) * 2, false)?,
         up: a.take((s * HC) * 2, false)?,
         mixed: a.take((s * H) * 2, false)?,
         inj: a.take((s * 4) * 2, false)?,
-        qkvz: a.take((s * 12288) * 2, false)?,
-        ba: a.take((s * 64) * 2, false)?,
-        cv: a.take((s * 8192) * 2, false)?,
-        dq: a.take((s * 2048) * 4, false)?,
-        dk: a.take((s * 2048) * 4, false)?,
-        bg: a.take((s * 64) * 4, false)?,
-        o: a.take((s * 4096) * 4, false)?,
-        xg: a.take((s * 4096) * 2, false)?,
+        qkvz: a.take((s * DN_QKVZ) * 2, false)?,
+        ba: a.take((s * DN_BA) * 2, false)?,
+        cv: a.take((s * DN_CONV) * 2, false)?,
+        dq: a.take((s * DN_QK) * 4, false)?,
+        dk: a.take((s * DN_QK) * 4, false)?,
+        bg: a.take((s * DN_BA) * 4, false)?,
+        o: a.take((s * DN_V) * 4, false)?,
+        xg: a.take((s * DN_V) * 2, false)?,
         y: a.take((s * H) * 2, false)?,
-        qg: a.take((s * 8192) * 2, false)?,
-        kv: a.take((s * 1024) * 2, false)?,
-        qk: a.take((s * 640) * 2, false)?,
-        q: a.take((s * 4096) * 2, false)?,
-        og: a.take((s * 4096) * 2, false)?,
-        iq: a.take((s * 512) * 2, false)?,
-        toks: a.take(s * (KG * 4 + 4) * 4, false)?,
-        rl: a.take((s * 260) * 2, false)?,
-        idx: a.take(s * 8 * 4, false)?,
-        w: a.take((s * 8) * 4, false)?,
+        qg: a.take((s * QG_DIM) * 2, false)?,
+        kv: a.take((s * KV_DIM) * 2, false)?,
+        qk: a.take((s * IQK_DIM) * 2, false)?,
+        q: a.take((s * Q_DIM) * 2, false)?,
+        og: a.take((s * Q_DIM) * 2, false)?,
+        iq: a.take((s * IQ_DIM) * 2, false)?,
+        toks: a.take(s * (KG * RATIO + 4) * 4, false)?,
+        rl: a.take((s * ROUTER_ROWS) * 2, false)?,
+        idx: a.take(s * PER_TOKEN * 4, false)?,
+        w: a.take((s * PER_TOKEN) * 4, false)?,
         xr: a.take((s * H) * 2, false)?,
-        sorted: a.take(s * 8 * 4, false)?,
-        gu: a.take((s * 8 * 1024) * 4, false)?,
-        act: a.take((s * 8 * 512) * 2, false)?,
+        sorted: a.take(s * PER_TOKEN * 4, false)?,
+        gu: a.take((s * PER_TOKEN * 2 * INTER) * 4, false)?,
+        act: a.take((s * PER_TOKEN * INTER) * 2, false)?,
         ydn: a.take((s * 8 * H) * 2, false)?,
-        sgu: a.take((s * 1024) * 2, false)?,
-        sa: a.take((s * 512) * 2, false)?,
+        sgu: a.take((s * 2 * INTER) * 2, false)?,
+        sa: a.take((s * INTER) * 2, false)?,
         sh: a.take((s * H) * 2, false)?,
         knr: a.take((s * HC) * 2, false)?,
         kn: a.take((s * HC) * 2, false)?,

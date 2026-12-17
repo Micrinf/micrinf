@@ -1,7 +1,7 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Full attention and the indexer of one decode token or verify pass: keys, join, indexer, norm + RoPE prep, tree
-// forms, paged-KV helpers, and the helpers of the long-context kernels (kLcHeader).
+// forms, paged-KV helpers, and the helpers of the long-context kernels (attention_header).
 //
 // SSD-tiered KV (engine/longseq.rs, engine/tiered.rs): kernels of the paged decode path.
 //
@@ -19,7 +19,7 @@
 //   prm[20..24) indexer key ring rows of the 4 members of the group the row completes
 //   prm[24..40) the row's path: row of its ancestor at depth d (prm[24 + depth] = r)
 //
-// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: rms_norm.metal (rms_single_row), rope.metal (kAttnPrep, kIdxGroupKey, kIdxQ and their tree forms))
+// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: rms_norm.metal (rms_single_row), rope.metal (attention_prep, attention_indexer_group_key, attention_indexer_query and their tree forms))
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
 //
 // MIT License
@@ -44,13 +44,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kAttnPrep
+// ===== attention_prep
   // Full-attention layer, after q_proj / kv_proj / indexer qk_proj (reference Model::attention + indexer, one token at
   // position pos = prm[0]):
   //   threadgroups 0..NH-1:  q head h = rms(qg[h * 2 HD ...], q_norm), RoPE (first RD dims, non-traditional) -> q[h]
   //   threadgroups NH..:     k head j = rms(kv[j HD ...], k_norm), RoPE -> kc[j][pos]; v head j -> vc[j][pos];
   //                          the first of them also appends the indexer key qk[IH * ID ...] -> ik[pos]
-  // RMS as kRms (64 threads for HD 256), RoPE as MLX rope_single (rope.metal: inv_freq = exp2(-d / (RD/2) * log2
+  // RMS as hyper_rms (64 threads for HD 256), RoPE as MLX rope_single (rope.metal: inv_freq = exp2(-d / (RD/2) * log2
   // base), fast::cos / fast::sin of (float(pos) * inv_freq), float math, fp16 out); rb[0] = log2(base) as computed by
   // the MLX reference (std::log2(float)). Cache layout [NKV][CAP][HD]; KQ > 0: INT8 rows quantized here
   // (engine_header.metal q4_kv8_put4). Grid ((NH + NKV) * 64, 1, 1), threadgroup (64, 1, 1).
@@ -128,15 +128,15 @@
       for (uint d = lid; d < ID; d += TG) ik[(size_t(pos) & 8191) * ID + d] = qk[IH * ID + d];  // ring of 8192 rows (kv::IK_RING)
     }
   }
-// ===== kAttnKeys
+// ===== attention_keys_nax
   // One query row's attention over the KV cache for the 8 heads of KV head kvh together, so a key and its value are
   // read once; both products run on the matrix units. Keys / values: cache [NKV][CAP][D] (KQ > 0: INT8 rows,
   // engine_header.metal q4_kv8_*); N = prm[1] keys, key i at position i, or (SPARSE) at the physical row tok[i]
-  // (kIdxSel). Threadgroup (a, kvh) adds up part a of the keys, the tiles of 32 keys a, a + SEG, ..: the keys' rows as
-  // fp16 into threadgroup memory, scores and weights under the running maximum (one simdgroup), the values' rows into
-  // the same memory, 32 channels a simdgroup. part[kvh][a] = maximum and sum of weights per head, weighted values
-  // (8 + 8 + 8 D f32), for kAttnJoin. The sums follow the row's own keys alone: a row gets the same numbers in plain
-  // decoding and in a pass with other rows. scale = sc[0].
+  // (attention_indexer_select). Threadgroup (a, kvh) adds up part a of the keys, the tiles of 32 keys a, a + SEG, ..:
+  // the keys' rows as fp16 into threadgroup memory, scores and weights under the running maximum (one simdgroup), the
+  // values' rows into the same memory, 32 channels a simdgroup. part[kvh][a] = maximum and sum of weights per head,
+  // weighted values (8 + 8 + 8 D f32), for attention_join_gate. The sums follow the row's own keys alone: a row gets
+  // the same numbers in plain decoding and in a pass with other rows. scale = sc[0].
   // Grid (SEG * 256, NKV, 1), threadgroup (256, 1, 1).
   using E2 = metal::dextents<int32_t, 2>;
   using S2 = metal::array<int32_t, 2>;
@@ -230,9 +230,10 @@
   device float* y = out + 16 + r * D + sg * 32 + c;
   *(device float4*)y = float4(o[0], o[1], o[2], o[3]);
   *(device float4*)(y + 16) = float4(o[8], o[9], o[10], o[11]);
-// ===== kAttnJoin
-  // The SEG parts of kAttnKeys together, then the output gate of reference Model::attention: og[h, d] = fp16(o) *
-  // sigmoid(gate) (fp16 ops) with gate = qg[h * 2 D + D + d]. Grid (NH * D / 4, 1, 1), threadgroup (D / 4, 1, 1).
+// ===== attention_join_gate
+  // The SEG parts of attention_keys_nax together, then the output gate of reference Model::attention: og[h, d] =
+  // fp16(o) * sigmoid(gate) (fp16 ops) with gate = qg[h * 2 D + D + d]. Grid (NH * D / 4, 1, 1), threadgroup (D / 4, 1,
+  // 1).
   const int h = threadgroup_position_in_grid.x, c = thread_position_in_threadgroup.x;
   const device float* p = part + size_t(h / 8 * SEG) * (16 + 8 * D);
   constexpr size_t ST = 16 + 8 * D;
@@ -250,10 +251,10 @@
   const half4 y = half4(o / w);
   device half4* z = (device half4*)(og + h * D) + c;
   for (int j = 0; j < 4; j++) (*z)[j] = y[j] * q4_sigmoid(g[j]);
-// ===== kIdxGroupKey
+// ===== attention_indexer_group_key
   // Indexer group key of group g = prm[2] (reference Model::indexer, computed when its 4th token is appended; every group is
   // independent of the others, so the values equal the reference batch computation): mean of the 4 fp16 keys in float32
-  // (MLX column sum from 0, * 0.25), fp16, rms(k_layernorm) as kRms, then rope_at (MLX ops, float32: inv = 1 /
+  // (MLX column sum from 0, * 0.25), fp16, rms(k_layernorm) as hyper_rms, then rope_at (MLX ops, float32: inv = 1 /
   // pow(theta, 2i / RD), f = pos * inv, precise cos / sin, x1 cos - x2 sin, x2 cos + x1 sin) at pos = 4 g, fp16 ->
   // kg[g]. th[0] = theta as float. Grid (32, 1, 1), threadgroup (32, 1, 1) (ID = 128: 4 values per lane).
   constexpr int NR = 4;
@@ -306,9 +307,9 @@
     }
     kg[size_t(kv_grp<LP>(pt, g)) * ID + d] = o;
   }
-// ===== kIdxQ
-  // Indexer query (reference Model::indexer): IH heads of ID = 128 from qk[0 : IH ID], rms(q_layernorm) as kRms, then MLX
-  // rope (rope_single, as kAttnPrep) at pos = prm[0] -> iq (fp16). Grid (IH * 32, 1, 1), threadgroup (32, 1, 1).
+// ===== attention_indexer_query
+  // Indexer query (reference Model::indexer): IH heads of ID = 128 from qk[0 : IH ID], rms(q_layernorm) as hyper_rms, then MLX
+  // rope (rope_single, as attention_prep) at pos = prm[0] -> iq (fp16). Grid (IH * 32, 1, 1), threadgroup (32, 1, 1).
   constexpr int NR = 4;
   threadgroup half normed[ID];
   uint lid = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.x;
@@ -345,7 +346,7 @@
     }
     iq[h * ID + d] = o;
   }
-// ===== kIdxScores
+// ===== attention_indexer_scores_nax
   // Indexer scores of the query rows of a pass, up to 8, on the matrix units: sc[r][g] = sum_h relu(iq[r][h] . kg[g]) /
   // sqrt(ID) for the groups g < ng = prm[r][3] (f32, the head sum ((h0 + h1) + h2) + h3). One tile of 32 query rows
   // (8 rows x 4 heads) x 32 groups a simdgroup, whatever the number of rows, so a row's scores do not depend on the
@@ -404,7 +405,7 @@
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
-// ===== kIdxSel
+// ===== attention_indexer_select
   // The keys of a query row as physical cache rows toks[0 .. T) (T = prm[4]): the 4 tokens of each of the top KG groups
   // of the ng = prm[3] scores (ties: the lower group), the groups in ascending order, then the tail 4 ng .. T - 1.
   // TREE (a row of a tree pass): position q < pos0 = prm[8] has its own row, q >= pos0 the slot pos0 + prm[24 + q - pos0]
@@ -452,30 +453,30 @@
     for (int r = 0; r < 4; r++) toks[at * 4 + r] = row(g * 4 + r);
   }
   if (int(tid) < T - ng * 4) toks[KG * 4 + tid] = row(ng * 4 + tid);
-// ===== kPageMap
+// ===== attention_page_map
   // Logical token positions of the QSA selection -> rows of the RAM slot pool: phys[i] = ptab[tok[i] / P] * SR +
-  // tok[i] % P for the n = prm[1] entries (the selection + tail of kIdxSel). Page-contiguous slots (SR = 4 P rows:
-  // K head 0, K head 1, V head 0, V head 1): kAttnKeys (SPARSE) reads the pool unchanged with CAP = P, its K argument at
-  // the pool and its V argument at pool + 2 P rows. ptab: the layer's page table (page -> slot, engine/longseq.rs); every
-  // selected page is resident when this runs (the CPU hand-off after kIdxSel). Grid (ceil(n / 256) * 256, 1, 1),
-  // threadgroup (256, 1, 1).
+  // tok[i] % P for the n = prm[1] entries (the selection + tail of attention_indexer_select). Page-contiguous slots (SR
+  // = 4 P rows: K head 0, K head 1, V head 0, V head 1): attention_keys_nax (SPARSE) reads the pool unchanged with CAP
+  // = P, its K argument at the pool and its V argument at pool + 2 P rows. ptab: the layer's page table (page -> slot,
+  // engine/longseq.rs); every selected page is resident when this runs (the CPU hand-off after
+  // attention_indexer_select). Grid (ceil(n / 256) * 256, 1, 1), threadgroup (256, 1, 1).
   uint i = thread_position_in_grid.x;
   if (int(i) >= prm[1]) return;
   int t = tok[i];
   int slot = ptab[t / P];
   phys[i] = slot < 0 ? 0 : slot * SR + t % P;  // never out of bounds (a caller bug: a non-resident page selected)
-// ===== kIdxMask
-  // The indexer scores raw (kIdxScores, as on the normal path) for kIdxSel when some pages are not resident: sc[g] =
-  // raw[g], or -inf for a group of the ng = prm[3] complete ones whose page is not in RAM (ptab[4 g / P] < 0), so the
-  // top-k is taken among resident groups. The CPU reads raw after the step to find the pages the exact selection
-  // wanted (engine/tiered.rs). Grid (groups, 1, 1), threadgroup (256, 1, 1).
+// ===== attention_indexer_resident_mask
+  // The indexer scores raw (attention_indexer_scores_nax, as on the normal path) for attention_indexer_select when some
+  // pages are not resident: sc[g] = raw[g], or -inf for a group of the ng = prm[3] complete ones whose page is not in
+  // RAM (ptab[4 g / P] < 0), so the top-k is taken among resident groups. The CPU reads raw after the step to find the
+  // pages the exact selection wanted (engine/tiered.rs). Grid (groups, 1, 1), threadgroup (256, 1, 1).
   const int g = thread_position_in_grid.x;
   if (g >= prm[3]) return;
   sc[g] = ptab[(g * 4) / P] >= 0 ? raw[g] : -INFINITY;
-// ===== kTAttnPrep
-  // kAttnPrep (kernels/norm.metal) of a tree row: RoPE / query at the logical position prm[0], the K / V row written
-  // at cache row prm[5] (logical slot pos0 + r, through the page table) and the raw indexer key at ring row prm[6].
-  // Everything else is kAttnPrep's code. Grid ((NH + NKV) * 64, 1, 1), threadgroup (64, 1, 1).
+// ===== attention_prep_tree
+  // attention_prep (kernels/norm.metal) of a tree row: RoPE / query at the logical position prm[0], the K / V row
+  // written at cache row prm[5] (logical slot pos0 + r, through the page table) and the raw indexer key at ring row
+  // prm[6]. Everything else is attention_prep's code. Grid ((NH + NKV) * 64, 1, 1), threadgroup (64, 1, 1).
   constexpr int NR = 4;
   constexpr int TG = HD / NR;
   threadgroup float local_inv_mean[1];
@@ -550,10 +551,11 @@
       for (uint d = lid; d < ID; d += TG) ik[(size_t(prm[6]) & 8191) * ID + d] = qk[IH * ID + d];  // ring (kv::IK_RING)
     }
   }
-// ===== kTIdxGroupKey
-  // kIdxGroupKey (kernels/attn.metal) of a tree row: the group g = prm[2] that the row completes (g < 0: none), its 4
-  // members read at ring rows prm[20..24) (committed positions, or the slots of the row's ancestors), the key written
-  // to the row's tree slot kgt[prm[7]] (the commit copies the accepted path's into kg). Grid (32, 1, 1), tg (32, 1, 1).
+// ===== attention_indexer_group_key_tree
+  // attention_indexer_group_key (kernels/attn.metal) of a tree row: the group g = prm[2] that the row completes (g < 0:
+  // none), its 4 members read at ring rows prm[20..24) (committed positions, or the slots of the row's ancestors), the
+  // key written to the row's tree slot kgt[prm[7]] (the commit copies the accepted path's into kg). Grid (32, 1, 1), tg
+  // (32, 1, 1).
   constexpr int NR = 4;
   threadgroup half normed[ID];
   uint lid = thread_position_in_threadgroup.x;
@@ -603,7 +605,7 @@
     }
     kgt[size_t(prm[7]) * ID + d] = o;
   }
-// ===== kLcHeader
+// ===== attention_header
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: unary_ops.h (Sigmoid), steel/gemm/mma.h (simdgroup fragment layout))

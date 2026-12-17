@@ -116,7 +116,7 @@ impl KvPages {
             hi: 0,
             regs: DevBuf::zeroed(64 * 32)?,
             pairs: DevBuf::zeroed(PAIRS_MAX * 8)?,
-            kgl: DevBuf::new(ctx / 4 * 256)?,
+            kgl: DevBuf::new(ctx / RATIO * ID * 2)?,
         };
         if seqs == 1 {
             k.map(0, np)?;
@@ -311,7 +311,7 @@ impl Engine {
             s.vc = None;
             s.vc = Some(DevBuf::zeroed(2 * rows * row)?);
             s.kg = None;
-            s.kg = Some(DevBuf::zeroed(rows / 4 * 256)?);
+            s.kg = Some(DevBuf::zeroed(rows / RATIO * ID * 2)?);
         }
         if let Some(m) = self.mtp.as_mut() {
             m.kc = DevBuf::new(0)?;
@@ -565,7 +565,7 @@ impl Engine {
             if let (Some(kc), Some(vc), Some(kg)) = (&s.kc, &s.vc, &s.kg) {
                 v.push(r(kc.ptr, 2, cap * row, KV_PAGE * row));
                 v.push(r(vc.ptr, 2, cap * row, KV_PAGE * row));
-                v.push(r(kg.ptr, 1, 0, KV_PAGE / 4 * 256));
+                v.push(r(kg.ptr, 1, 0, KV_PAGE / RATIO * ID * 2));
             }
         }
         if let Some((kc, vc)) = self.mtp_kv() {
@@ -777,7 +777,7 @@ impl Engine {
         let Some(k) = self.kvp.as_mut() else { return Ok(()) };
         let np = cap >> LP;
         k.kgl = DevBuf::new(256)?;
-        k.kgl = DevBuf::new(cap / 4 * 256)?;
+        k.kgl = DevBuf::new(cap / RATIO * ID * 2)?;
         if np > k.tab_cap {
             k.tbuf = DevBuf::zeroed(k.tabs.len() * np * 4)?;
             k.tab_cap = np;

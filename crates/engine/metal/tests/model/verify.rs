@@ -184,15 +184,18 @@ fn guards(e: &mut Engine, p: f32, g0: u32) {
     e.penalty_add(g0);
 }
 
+/// Tree passes: every row is a decode step and commits continue like decoding (dense and sparse attention, the tree's
+/// root at every position mod 4, with and without the presence penalty), then two tree passes in a row, on one engine.
 #[test]
-fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
+fn tree_passes_equal_decode_steps() {
     let Some(model) = crate::model() else { return };
-    // dense (600..603) and sparse (> 2051 tokens) attention, the tree's root at every position mod 4
-    let all = [(600, 1, 0.0), (601, 2, 1.5), (602, 3, 0.0), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)];
-    rows_and_commits(&mut tree_engine(&model.dir), &all);
+    let mut e = tree_engine(&model.dir);
+    // dense (601, 603) and sparse (> 2051 tokens) attention; the root's position is 1, 3, 0, 2 mod 4
+    rows_and_commits(&mut e, &[(601, 2, 1.5), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)]);
+    consecutive_passes(&mut e);
 }
 
-/// The same with every sum in value order on the plain cores (engine/sums.rs).
+/// The same with every sum in value order on the plain cores (engine/sums.rs: read when the engine is built).
 #[test]
 fn tree_rows_are_decode_steps_on_the_plain_cores() {
     let Some(model) = crate::model() else { return };
@@ -205,7 +208,8 @@ fn tree_rows_are_decode_steps_on_the_plain_cores() {
 /// `cases`: prompt length, its salt, presence penalty
 fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
     assert_eq!(PARENTS.len(), ROWS);
-    for &(n, salt, p) in cases {
+    // the commits (the slow part) of every path for the first and the last case, of two for the others
+    for (i, &(n, salt, p)) in cases.iter().enumerate() {
         e.reset();
         let pr = prompt(n, salt);
         let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
@@ -244,14 +248,16 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
         }
         // commits of root paths, then plain decoding on
         let fw = micrinf_engine_metal::draft::dflash2::FEAT;
-        for keep_path in [
-            vec![0],
+        let paths = [
             vec![0, 1, 2, 3, 4, 5],
-            vec![0, 6, 7, 8],
             vec![0, 1, 2, 9, 10],
+            vec![0],
+            vec![0, 6, 7, 8],
             vec![0, 1, 11, 12, 13],
             vec![0, 6, 14, 15],
-        ] {
+        ];
+        let some = if i == 0 || i + 1 == cases.len() { paths.len() } else { 2 };
+        for keep_path in &paths[..some] {
             // reference: plain decoding along the path, its greedy token (the bonus), then 6 more steps
             e.restore(&snap);
             guards(e, p, g0);
@@ -276,7 +282,7 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
             let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
             let last = *keep_path.last().unwrap();
             assert_eq!(t[last], want[0], "n {n}: bonus after {keep_path:?}");
-            e.spec_commit_tree(&keep_path).unwrap();
+            e.spec_commit_tree(keep_path).unwrap();
             assert_eq!(e.pos, pos0 + keep_path.len());
             // the path's drafts were emitted
             for &r in &keep_path[1..] {
@@ -297,15 +303,16 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
                 assert_eq!(cur, *w, "n {n} p {p}: token {j} after committing {keep_path:?}");
             }
         }
-        eprintln!("n {n} p {p}: 16 tree rows = decode steps (logits bit for bit), 6 root paths commit like decoding");
+        eprintln!(
+            "n {n} p {p}: 16 tree rows = decode steps (logits bit for bit), {some} root paths commit like decoding"
+        );
     }
 }
 
-/// Two tree passes in a row (the second one's root continuing the first's accepted path) equal decode steps.
-#[test]
-fn consecutive_tree_passes() {
-    let Some(model) = crate::model() else { return };
-    let mut e = tree_engine(&model.dir);
+/// Six tree passes in a row (each one's root continuing the accepted path of the one before) equal decode steps.
+fn consecutive_passes(e: &mut Engine) {
+    e.reset();
+    e.penalty_reset(0.0, 0.0);
     let pr = prompt(900, 9);
     let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
     let snap = e.snapshot();

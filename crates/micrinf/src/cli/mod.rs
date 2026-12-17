@@ -23,14 +23,14 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use micrinf_server::daemon;
-use micrinf_server::serve::{self, ServeArgs};
+use micrinf_server::run::daemon;
+use micrinf_server::run::serve::{self, ServeArgs};
 
 pub use chat::ChatArgs;
 
 /// Chat with the local Qwen4-35B-A3B, or run / control its resident server.
 #[derive(Parser, Debug)]
-#[command(name = micrinf_server::brand::CLI, version, args_conflicts_with_subcommands = true)]
+#[command(name = micrinf_server::run::brand::CLI, version, args_conflicts_with_subcommands = true)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Cmd>,
@@ -139,7 +139,7 @@ pub fn main() -> Result<()> {
                 if started { "started" } else { "already running:" },
                 r.file.pid,
                 r.file.url,
-                micrinf_server::brand::CLI
+                micrinf_server::run::brand::CLI
             );
             if let Some(app) = crate::menubar::ensure(&dir, no_menubar) {
                 println!("menu bar status: {} (--no-menubar skips it)", app.display());
@@ -160,7 +160,7 @@ pub fn main() -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         Some(Cmd::Connect(a)) => connect::run(a),
         Some(Cmd::Stats { state_dir, reset, json }) => {
-            println!("{}", micrinf_server::stats::cli(&daemon::state_dir(state_dir.as_deref()), reset, json)?);
+            println!("{}", micrinf_server::run::stats::cli(&daemon::state_dir(state_dir.as_deref()), reset, json)?);
             Ok(())
         }
         Some(Cmd::Context { tokens, state_dir }) => context(&daemon::state_dir(state_dir.as_deref()), tokens),
@@ -187,19 +187,22 @@ pub fn parse_context(s: &str) -> std::result::Result<usize, String> {
     };
     let n: usize = num.trim().parse().map_err(|_| format!("expected tokens such as 262144 or 256K, got {s:?}"))?;
     match n.checked_mul(mul) {
-        Some(v) if (1..=micrinf_server::memory::MAX_CONTEXT_LIMIT).contains(&v) => Ok(v),
-        _ => Err(format!("must be between 1 and {} (1M) tokens, got {s:?}", micrinf_server::memory::MAX_CONTEXT_LIMIT)),
+        Some(v) if (1..=micrinf_server::run::memory::MAX_CONTEXT_LIMIT).contains(&v) => Ok(v),
+        _ => Err(format!(
+            "must be between 1 and {} (1M) tokens, got {s:?}",
+            micrinf_server::run::memory::MAX_CONTEXT_LIMIT
+        )),
     }
 }
 
 /// `micrinf context [N]` through the running server (`POST /engine/v1/context`, `GET /engine/v1/context/plan`).
 fn context(dir: &std::path::Path, tokens: Option<usize>) -> Result<()> {
-    use micrinf_server::client;
+    use micrinf_server::api::client;
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     let Some(r) = daemon::find_running(dir) else {
         anyhow::bail!(
             "no server is running (start one with `{} start -- --max-context N`)",
-            micrinf_server::brand::CLI
+            micrinf_server::run::brand::CLI
         );
     };
     let key = r.file.api_key.as_deref();
@@ -226,7 +229,7 @@ fn context(dir: &std::path::Path, tokens: Option<usize>) -> Result<()> {
         if p.get("max_context_fits").is_some_and(|f| !f.is_null()) {
             println!(
                 "largest context {} can switch to now: {}",
-                micrinf_server::brand::THIS_MACHINE,
+                micrinf_server::run::brand::THIS_MACHINE,
                 u(&p, "max_context_fits")
             );
         }
@@ -264,11 +267,10 @@ mod tests {
         assert_eq!(parse_context("100000"), Ok(100000));
         assert!(parse_context("2M").is_err() && parse_context("0").is_err() && parse_context("big").is_err());
     }
-    /// Thinking is off unless asked for (the chat: `--effort`, else its last /effort, else off; `micrinf serve --default-effort`).
     /// Thinking is off unless asked for (the chat's `--effort`, `micrinf serve --default-effort`, a new session).
     #[test]
     fn effort_defaults_to_off() {
-        assert_eq!(Cli::parse_from([micrinf_server::brand::CLI]).chat.effort, None);
+        assert_eq!(Cli::parse_from([micrinf_server::run::brand::CLI]).chat.effort, None);
         match Cli::parse_from(["micrinf", "serve"]).command {
             Some(Cmd::Serve(a)) => assert_eq!(a.default_effort, "off"),
             c => panic!("{c:?}"),

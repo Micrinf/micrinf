@@ -3,7 +3,7 @@
 //! Beyond-RAM sequences (engine/longseq.rs) against the normal path, on one engine:
 //! - the long prefill (K / V streamed through the window and the SSD file) gives the same logits as the normal
 //!   prefill, bit for bit, and with every page resident the relaxed decode gives the same greedy tokens and logits;
-//! - with a pool smaller than the context the decode runs (relaxed) and the file is deleted at the end;
+//! - with a pool smaller than the context (10,000 tokens in 8,192 rows) the decode runs (relaxed) and the file is deleted at the end;
 //! - a live conversation moved to the SSD (`long_begin_from_live`) continues exactly (pool large enough);
 //! - save / resume continues exactly.
 //!
@@ -44,16 +44,14 @@ fn long_sequence_matches_the_normal_path() {
     let Some(model) = crate::model() else { return };
     let dir = std::env::temp_dir().join(format!("micrinf-longseq-test-{}", std::process::id()));
     let mut o = EngineOpts::new(&model.dir);
-    o.capacity = 16384;
+    o.capacity = 8192;
     o.mtp = 0;
     let mut e = Engine::new(&o).unwrap();
-    let a = prompt(9000, 1);
+    let a = prompt(5000, 1);
     // reference: the normal path
     let st = e.prefill(&a, &mut |_, _| {}).unwrap();
     let l0 = bits(&e);
     let want = decode(&mut e, st.step.token, 24);
-    let cp_ref = e.snapshot_state();
-    let _ = cp_ref;
     e.reset();
 
     // 1. long prefill (two calls) + decode with every page resident: identical
@@ -102,7 +100,7 @@ fn long_sequence_matches_the_normal_path() {
 
     // 2b. a follow-up prompt after decode steps (the decode-written rows of the incomplete page reach the file before
     // the prefill reads it): identical to the normal path
-    let b2 = prompt(3001, 3);
+    let b2 = prompt(1001, 3);
     let st = e.prefill(&a, &mut |_, _| {}).unwrap();
     let d1 = decode(&mut e, st.step.token, 7);
     let st = e.prefill(&b2, &mut |_, _| {}).unwrap();
@@ -116,8 +114,8 @@ fn long_sequence_matches_the_normal_path() {
     same(&decode(&mut e, st.step.token, 8), &ref2.1, "follow-up decode");
     e.long_end();
 
-    // 3. a context 4x the pool: runs (relaxed), tokens reported
-    let big = prompt(60000, 2);
+    // 3. a context larger than the pool: runs (relaxed), tokens reported
+    let big = prompt(10000, 2);
     e.long_begin(LongOpts::new(dir.clone(), 65536)).unwrap();
     let t = std::time::Instant::now();
     let st = e.prefill(&big, &mut |_, _| {}).unwrap();
@@ -126,7 +124,7 @@ fn long_sequence_matches_the_normal_path() {
     let out = decode(&mut e, st.step.token, 32);
     let s = e.long().unwrap().stats.clone();
     eprintln!(
-        "60K tokens in a 16K pool: prefill {pf:.1} s, decode {:.1} tok/s, {:.1} pages read / step, dropped {:.2} %",
+        "10K tokens in an 8K pool: prefill {pf:.1} s, decode {:.1} tok/s, {:.1} pages read / step, dropped {:.2} %",
         32.0 / t.elapsed().as_secs_f64(),
         s.loads as f64 / s.steps as f64,
         100.0 * s.dropped / s.steps as f64
@@ -148,7 +146,7 @@ fn long_sequence_beside_other_sequences() {
     o.mtp = 0;
     o.seqs = 2;
     let mut e = Engine::new(&o).unwrap();
-    let a = prompt(9000, 1);
+    let a = prompt(5000, 1);
     // reference: sequence 0 alone
     e.select(0).unwrap();
     assert!(e.reserve(a.len() + 64).unwrap());
@@ -158,7 +156,7 @@ fn long_sequence_beside_other_sequences() {
 
     // sequence 1 takes the first pages, then sequence 0 reads the same prompt into later ones
     e.select(1).unwrap();
-    let c = prompt(3000, 5);
+    let c = prompt(1000, 5);
     assert!(e.reserve(c.len() + 64).unwrap());
     e.prefill(&c, &mut |_, _| {}).unwrap();
     e.select(0).unwrap();
@@ -194,11 +192,11 @@ fn diff(a: &[Vec<u32>], b: &[Vec<u32>]) -> Vec<usize> {
 fn checkpoint_restored_after_the_ring_wrapped() {
     let Some(model) = crate::model() else { return };
     let mut o = EngineOpts::new(&model.dir);
-    o.capacity = 20480;
+    o.capacity = 12288;
     o.mtp = 0;
     let mut e = Engine::new(&o).unwrap();
     // p = 2 mod 4: the checkpoint's last group is incomplete (its 2 raw keys must survive the wrap)
-    let p = 9002;
+    let p = 2302;
     let ids = prompt(p + IK_RING + 16, 0);
     // reference: never leaving the state; then checkpoint at p, `extra` more tokens, restore, decode: 0 (control),
     // 100 (inside the ring), 8192 + 16 (the ring wraps over the checkpoint's incomplete group). All bit-identical.

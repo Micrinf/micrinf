@@ -142,7 +142,8 @@ pub fn slot_bytes(cfg: &Config, kv: KvCache, slot_cap: usize) -> usize {
     let lin = cfg.linear.iter().filter(|&&l| l).count();
     let attn = cfg.layers - lin;
     lin * (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4 + 2 * (cfg.conv_k - 1) * cd * 2)
-        + attn * (2 * 2 * slot_cap * kv.row_bytes() + crate::context::pages::IK_RING * 128 * 2 + slot_cap / 4 * 128 * 2)
+        + attn
+            * (2 * 2 * slot_cap * kv.row_bytes() + crate::context::pages::IK_RING * ID * 2 + slot_cap / RATIO * ID * 2)
         + 2 * 9 * HC * 2
 }
 
@@ -158,7 +159,7 @@ impl Engine {
         if self.kv_seqs() > 1 {
             return Err(Error("batched decoding and the paged KV pool of several sequences exclude each other".into()));
         }
-        let slot_cap = slot_cap.div_ceil(4) * 4;
+        let slot_cap = slot_cap.div_ceil(RATIO) * RATIO;
         if slots == 0 || slot_cap == 0 || slot_cap > self.capacity {
             return Err(Error(format!(
                 "batch: {slots} slots of {slot_cap} positions (1.. slots, 4..={} positions)",
@@ -209,8 +210,8 @@ impl Engine {
                     b.kv.push(Some([
                         DevBuf::zeroed(2 * slot_cap * row)?,
                         DevBuf::zeroed(2 * slot_cap * row)?,
-                        DevBuf::zeroed(crate::context::pages::IK_RING * 128 * 2)?,
-                        DevBuf::zeroed(slot_cap / 4 * 128 * 2)?,
+                        DevBuf::zeroed(crate::context::pages::IK_RING * ID * 2)?,
+                        DevBuf::zeroed(slot_cap / RATIO * ID * 2)?,
                     ]));
                 }
             }
@@ -244,10 +245,10 @@ impl Engine {
             vw,
             owner: [0; BM],
             gen: 0,
-            iq: DevBuf::zeroed(BM * 512 * 2)?,
-            sc: DevBuf::zeroed(BM * slot_cap / 4 * 4)?,
+            iq: DevBuf::zeroed(BM * IQ_DIM * 2)?,
+            sc: DevBuf::zeroed(BM * slot_cap / RATIO * 4)?,
             toks: DevBuf::zeroed(BM * B_TOKS * 4)?,
-            part: DevBuf::zeroed(BM * 16 * SDPA_SPLITS * (2 + 256) * 4)?,
+            part: DevBuf::zeroed(BM * NH * SDPA_SPLITS * (2 + HD) * 4)?,
             gemm_from: gemm_min(),
             gt: DevBuf::zeroed(BM * 512 * 2)?,
             gup: DevBuf::zeroed(BM * HC * 2)?,
@@ -295,10 +296,10 @@ impl Engine {
             vw,
             owner: [0; BM],
             gen: 0,
-            iq: DevBuf::zeroed(BM * 512 * 2)?,
-            sc: DevBuf::zeroed(BM * cap / 4 * 4)?,
+            iq: DevBuf::zeroed(BM * IQ_DIM * 2)?,
+            sc: DevBuf::zeroed(BM * cap / RATIO * 4)?,
             toks: DevBuf::zeroed(BM * B_TOKS * 4)?,
-            part: DevBuf::zeroed(BM * 16 * SDPA_SPLITS * (2 + 256) * 4)?,
+            part: DevBuf::zeroed(BM * NH * SDPA_SPLITS * (2 + HD) * 4)?,
             gemm_from: gemm_min(),
             gt: DevBuf::zeroed(BM * 512 * 2)?,
             gup: DevBuf::zeroed(BM * HC * 2)?,
@@ -453,12 +454,12 @@ impl Engine {
             while t < b {
                 let r = t % ring;
                 let n = (ring - r).min(b - t);
-                cp(ik.at(r * 256), k[2].at(r * 256), n * 256)?;
+                cp(ik.at(r * ID * 2), k[2].at(r * ID * 2), n * ID * 2)?;
                 t += n;
             }
-            let (g0, g1) = (a / 4, b / 4);
+            let (g0, g1) = (a / RATIO, b / RATIO);
             if g1 > g0 {
-                cp(kg.at(g0 * 256), k[3].at(g0 * 256), (g1 - g0) * 256)?;
+                cp(kg.at(g0 * ID * 2), k[3].at(g0 * ID * 2), (g1 - g0) * ID * 2)?;
             }
         }
         Ok(())
@@ -593,9 +594,9 @@ impl Engine {
             }
             self.batch.as_mut().unwrap().seq_mut(s)?.ctx = ctx;
             let t_ = p + 1;
-            let ng = t_ / 4;
-            let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_ % 4 == 0 { (t_ / 4) as i32 - 1 } else { -1 };
+            let ng = t_ / RATIO;
+            let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+            let g = if t_ % RATIO == 0 { (t_ / RATIO) as i32 - 1 } else { -1 };
             let prm: [i32; 8] = [p as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0];
             self.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&prm);
             // state table: DeltaNet state in place, conv / PLE par -> 1 - par, the slot's caches
@@ -836,23 +837,23 @@ impl Engine {
             match &l.mixer {
                 Mixer::Lin(w) => {
                     self.g(pf, b.mixed.ptr, &w.qkvz, b.qkvz.ptr, s)?;
-                    self.gh(pf, b.mixed.ptr, &w.ba, b.ba.ptr, s, 64)?;
+                    self.gh(pf, b.mixed.ptr, &w.ba, b.ba.ptr, s, DN_BA)?;
                     for &(sid, r0, n, _, par) in &segs {
                         let c = bt.bufs[sid].conv[li].as_ref().unwrap();
                         let p = PfDeltaConvP {
-                            qkvz: b.qkvz.at(r0 * 12288 * 2),
+                            qkvz: b.qkvz.at(r0 * DN_QKVZ * 2),
                             cst: c[par].ptr,
                             cw: w.conv_w,
-                            cv: b.cv.at(r0 * 8192 * 2),
+                            cv: b.cv.at(r0 * DN_CONV * 2),
                         };
-                        self.k("pf_delta_conv", [32, n as u32, 1], [256, 1, 1], 0, &p)?;
+                        self.k("pf_delta_conv", [(DN_CONV / 256) as u32, n as u32, 1], [256, 1, 1], 0, &p)?;
                         let p = PfConvStateP {
-                            qkvz: b.qkvz.at(r0 * 12288 * 2),
+                            qkvz: b.qkvz.at(r0 * DN_QKVZ * 2),
                             cst: c[par].ptr,
                             nst: c[1 - par].ptr,
                             s: n as i32,
                         };
-                        self.k("pf_conv_state", [32, 1, 1], [256, 1, 1], 0, &p)?;
+                        self.k("pf_conv_state", [(DN_CONV / 256) as u32, 1, 1], [256, 1, 1], 0, &p)?;
                     }
                     let p = PfDeltaQkP {
                         cv: b.cv.ptr,
@@ -868,16 +869,16 @@ impl Engine {
                     for &(sid, r0, n, _, _) in &segs {
                         let sd = bt.bufs[sid].st[li].as_ref().unwrap();
                         let p = PfDeltaScanP {
-                            q: b.dq.at(r0 * 2048 * 4),
-                            k: b.dk.at(r0 * 2048 * 4),
-                            cv: b.cv.at(r0 * 8192 * 2),
-                            bg: b.bg.at(r0 * 64 * 4),
+                            q: b.dq.at(r0 * DN_QK * 4),
+                            k: b.dk.at(r0 * DN_QK * 4),
+                            cv: b.cv.at(r0 * DN_CONV * 2),
+                            bg: b.bg.at(r0 * DN_BA * 4),
                             st: sd.ptr,
-                            o: b.o.at(r0 * 4096 * 4),
+                            o: b.o.at(r0 * DN_V * 4),
                             s: n as i32,
                         };
                         // (as prefill_chunk: 32 state rows per block)
-                        self.k("pf_delta_scan32", [(32 * 128 / 32) as u32, 1, 1], [(4 * 32) as u32, 1, 1], 0, &p)?;
+                        self.k("pf_delta_scan32", [(NV * DV / 32) as u32, 1, 1], [(4 * 32) as u32, 1, 1], 0, &p)?;
                     }
                     let p = PfGatedNormP { o: b.o.ptr, qkvz: b.qkvz.ptr, nw: w.nw, xg: b.xg.ptr, eps };
                     self.k("pf_gated_norm", [su, 1, 1], [256, 1, 1], 0, &p)?;
@@ -953,13 +954,13 @@ impl Engine {
         let b = &pf.b;
         let (kc, vc, ik, kg) = (&kv[0], &kv[1], &kv[2], &kv[3]);
         let a = AttnPrepP {
-            qg: b.qg.at(r0 * 8192 * 2),
-            kv: b.kv.at(r0 * 1024 * 2),
-            qk: b.qk.at(r0 * 640 * 2),
+            qg: b.qg.at(r0 * QG_DIM * 2),
+            kv: b.kv.at(r0 * KV_DIM * 2),
+            qk: b.qk.at(r0 * IQK_DIM * 2),
             qn: w.qn,
             kn: w.kn,
             prm: 0,
-            q: b.q.at(r0 * 4096 * 2),
+            q: b.q.at(r0 * Q_DIM * 2),
             kc: kc.ptr,
             vc: vc.ptr,
             ik: ik.ptr,
@@ -975,8 +976,8 @@ impl Engine {
             0,
             &PfAttnPrepP { a, p0: p0 as i32, pt: 0 },
         )?;
-        let g0 = p0.div_ceil(4);
-        let g1 = (p0 + n) / 4;
+        let g0 = p0.div_ceil(RATIO);
+        let g1 = (p0 + n) / RATIO;
         if g1 > g0 {
             let a = IdxGroupP {
                 ik: ik.ptr,
@@ -989,26 +990,41 @@ impl Engine {
             };
             self.k("pf_group_key", [(g1 - g0) as u32, 1, 1], [32, 1, 1], 0, &PfGroupP { a, g0: g0 as i32, pt: 0 })?;
         }
-        let toks = b.toks.at(r0 * (KG * 4 + 4) * 4);
-        if (p0 + n) / 4 > KG {
-            let a =
-                IdxQP { qk: b.qk.at(r0 * 640 * 2), w: w.iqn, prm: 0, iq: b.iq.at(r0 * 512 * 2), rb, eps: self.cfg.eps };
-            self.k("pf_idx_q", [4, n as u32, 1], [32, 1, 1], 0, &PfIdxQP { a, p0: p0 as i32 })?;
+        let toks = b.toks.at(r0 * (KG * RATIO + 4) * 4);
+        if (p0 + n) / RATIO > KG {
+            let a = IdxQP {
+                qk: b.qk.at(r0 * IQK_DIM * 2),
+                w: w.iqn,
+                prm: 0,
+                iq: b.iq.at(r0 * IQ_DIM * 2),
+                rb,
+                eps: self.cfg.eps,
+            };
+            self.k("pf_idx_q", [IDX_HEADS as u32, n as u32, 1], [32, 1, 1], 0, &PfIdxQP { a, p0: p0 as i32 })?;
             let mut j = 0;
             while j < n {
                 let rn = prefill::SC_ROWS.min(n - j);
-                let ngr = (p0 + j + rn) / 4;
+                let ngr = (p0 + j + rn) / RATIO;
                 if ngr > KG {
                     self.timed("gemm_indexer", &|| {
-                        pf.blas.gemm(b.iq.at((r0 + j) * 512 * 2), kg.ptr, b.sc4.ptr, rn * 4, ngr, 128, ngr, true)
+                        pf.blas.gemm(
+                            b.iq.at((r0 + j) * IQ_DIM * 2),
+                            kg.ptr,
+                            b.sc4.ptr,
+                            rn * IDX_HEADS,
+                            ngr,
+                            ID,
+                            ngr,
+                            true,
+                        )
                     })?;
                     let p = PfSelectP {
                         sc4: b.sc4.ptr,
-                        toks: b.toks.at((r0 + j) * (KG * 4 + 4) * 4),
+                        toks: b.toks.at((r0 + j) * (KG * RATIO + 4) * 4),
                         sc: b.sc4.ptr,
                         ldg: ngr as i32,
                         p0: (p0 + j) as i32,
-                        isq: (128f32).sqrt(),
+                        isq: (ID as f32).sqrt(),
                     };
                     self.k("pf_idx_select", [rn as u32, 1, 1], [1024, 1, 1], 0, &p)?;
                 }
@@ -1016,13 +1032,13 @@ impl Engine {
             }
         }
         let p = PfAttnP {
-            q: b.q.at(r0 * 4096 * 2),
+            q: b.q.at(r0 * Q_DIM * 2),
             kc: kc.ptr,
             vc: vc.ptr,
             toks,
-            qg: b.qg.at(r0 * 8192 * 2),
-            og: b.og.at(r0 * 4096 * 2),
-            scale: 1.0 / 16.0,
+            qg: b.qg.at(r0 * QG_DIM * 2),
+            og: b.og.at(r0 * Q_DIM * 2),
+            scale: 1.0 / (HD as f32).sqrt(),
             cap: cap as i32,
             p0: p0 as i32,
             s: n as i32,

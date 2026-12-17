@@ -27,7 +27,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kMtpHeader
+// ===== draft_mtp_header
 // Helpers of the MTP kernels (mtp_kernels.metal; specs in src/mtp/specs.rs). Copies of the engine_header.metal helpers
 // (q4_*) with an mq_ prefix, so the MTP module does not depend on a header another module is still changing and both
 // headers can share one library. Same arithmetic: MLX 0.32.5 quantized.h (qmv_fast), gemv.h, unary_ops.h.
@@ -415,7 +415,7 @@ struct mq_x1 {  // single vector
   const device half* x;
   half operator()(int i) const { return x[i]; }
 };
-// ===== kMtpRms
+// ===== draft_mtp_rms
   // Qwen4 RMSNorm (reference Model::rms) of R rows of AXIS fp16 values: y = fp16((x / rms(x)) * (1 + w)) in float32, the
   // 1/rms as MLX rms_norm on the float32 copy (N_READS 4, eps 1e-6): rms_single_row for AXIS <= 4096 (threadgroup
   // ceil(AXIS / 128) * 32), rms_looped above (threadgroup 1024). Row r reads x[r XS ...], w[(r % WR) AXIS ...]
@@ -490,7 +490,7 @@ struct mq_x1 {  // single vector
       }
     }
   }
-// ===== kMtpGemv
+// ===== draft_mtp_matvec
   // y = W x for an fp16 matrix W [N, K] per input row (MLX gemv, tiles as gemv_axbpy picks them; one row = one
   // mx::matmul of a single row). Row r: x[r K ...] -> y[r N ...]. NTG = ceil(N / (BM SM TM)) threadgroups per row.
   // Grid (NTG * 32 * R, BN, BM), threadgroup (32, BN, BM).
@@ -500,7 +500,7 @@ struct mq_x1 {  // single vector
   uint row = threadgroup_position_in_grid.x / NTG, tgx = threadgroup_position_in_grid.x % NTG;
   mq_gemv<K, N, BM, BN, SM, SN, TM, TN>(w, mq_x1{x + size_t(row) * K}, y + size_t(row) * N, tgp_memory, tgx,
                                         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-// ===== kMtpDot
+// ===== draft_mtp_shared_gate_dot
   // y[r] = fp16(dot(a_r, b)) per row r (shared_expert_gate [1, K]): MLX dot_product (dot.h, 32 items per thread, 512
   // threads), as mx::matmul of one [1, K] x [K, 1] product; OUT_SIG: sigmoid of the fp16 result (MLX Sigmoid, fp16).
   // Grid (512 R, 1, 1), threadgroup (512, 1, 1).
@@ -533,14 +533,14 @@ struct mq_x1 {  // single vector
     sum = simd_sum(sum);
     if (tid == 0) y[row] = OUT_SIG ? mq_sigmoid(static_cast<half>(sum)) : static_cast<half>(sum);
   }
-// ===== kMtpAttnPrep
+// ===== draft_mtp_attention_prep
   // MTP attention (reference Model::attention) for R rows at positions p0[0] + m: per row m (threadgroup y)
   //   threadgroups 0..NH-1: q head h = rms(qg[m][h 2 HD ...], q_norm), RoPE (first RD dims, non-traditional) -> q[m][h]
   //   threadgroups NH..:    k head j = rms(kv[m][j HD ...], k_norm), RoPE -> kc[j][pos]; v head j -> vc[j][pos]
-  // RMS as kMtpRms (64 threads for HD 256), RoPE as MLX rope (inv_freq = exp2(-d / (RD/2) * log2 base), fast cos / sin
-  // of float(pos) * inv_freq, float math, fp16 out); rb[0] = log2(base) (std::log2(float) of the reference). Q: rows whose
-  // queries are not needed may hold garbage (their q rows are not read). Cache [NKV][CAP][HD]; KQ > 0: INT8 rows
-  // (engine_header.metal q4_kv8_put4). Grid ((NH + NKV) * 64, R, 1), threadgroup (64, 1, 1).
+  // RMS as draft_mtp_rms (64 threads for HD 256), RoPE as MLX rope (inv_freq = exp2(-d / (RD/2) * log2 base), fast cos
+  // / sin of float(pos) * inv_freq, float math, fp16 out); rb[0] = log2(base) (std::log2(float) of the reference). Q:
+  // rows whose queries are not needed may hold garbage (their q rows are not read). Cache [NKV][CAP][HD]; KQ > 0: INT8
+  // rows (engine_header.metal q4_kv8_put4). Grid ((NH + NKV) * 64, R, 1), threadgroup (64, 1, 1).
   constexpr int NR = 4;
   constexpr int TG = HD / NR;
   threadgroup float local_inv_mean[1];
@@ -611,7 +611,7 @@ struct mq_x1 {  // single vector
       q4_kv8_put4<HD, KQ>((device char*)vc + r, lid, *(const device half4*)(kv + size_t(m) * 2 * NKV * HD + NKV * HD + j * HD + 4 * lid));
     }
   }
-// ===== kMtpSdpa
+// ===== draft_mtp_attention
   // Causal attention of R query rows over the MTP KV cache: row m attends keys 0 .. n0[0] + m - 1 (key i at cache row
   // i), MLX sdpa_vector (BN = BD = 32, 1024 threads) per row — with a causal mask MLX skips the masked keys, so each row
   // equals the unmasked one-query kernel over its visible keys — then the output gate of reference Model::attention:
@@ -734,9 +734,9 @@ struct mq_x1 {  // single vector
       og[size_t(m) * NH * D + head * D + d] = ov * mq_sigmoid(qg[size_t(m) * NH * 2 * D + head * 2 * D + D + d]);
     }
   }
-// ===== kMtpRouter
-  // kernels/trellis.metal kRouterTopK (softmax in float32 over the fp16 logits, the K largest, renormalised) for row
-  // r = threadgroup: logits[r E ...] -> idx[r K ...], w[r K ...]. Grid (E R, 1, 1), threadgroup (E, 1, 1).
+// ===== draft_mtp_router_topk
+  // kernels/trellis.metal experts_router_topk (softmax in float32 over the fp16 logits, the K largest, renormalised)
+  // for row r = threadgroup: logits[r E ...] -> idx[r K ...], w[r K ...]. Grid (E R, 1, 1), threadgroup (E, 1, 1).
   uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   uint row = threadgroup_position_in_grid.x;
   constexpr uint NSG = E / 32;
@@ -822,7 +822,7 @@ struct mq_x1 {  // single vector
     for (uint k = 0; k < K; ++k) sum += topv[k];
     for (uint k = 0; k < K; ++k) { idx[row * K + k] = topi[k]; w[row * K + k] = static_cast<half>(topv[k] / sum); }
   }
-// ===== kMtpCombine
+// ===== draft_mtp_experts_combine
   // End of the MTP MoE block for row m (reference Model::mtp_moe + the inject of mtp_step), fp16 ops:
   //   acc = sum_k fp16(y[m KE + k] * w[m KE + k])   (from 0, in k order)
   //   z = acc + fp16(sg[m] * sh[m])                 (sg = sigmoid(shared_expert_gate x), sh = shared expert output)
@@ -841,12 +841,12 @@ struct mq_x1 {  // single vector
     size_t o = size_t(m) * NS * H + s * H + r;
     hx[o] = h0[o] + p;
   }
-// ===== kMtpScatter
+// ===== draft_mtp_scatter
   // Stage 2 write-back: logits[(r / MPR) * VP + idx[r]] = y[r] (put_along_axis of the reference; y from kernels/lmhead.metal
   // kQ8Rows with the same MPR). Grid (M, 1, 1).
   uint r = thread_position_in_grid.x;
   logits[size_t(r / MPR) * VP + idx[r]] = y[r];
-// ===== kMtpArgmax
+// ===== draft_mtp_argmax
   // Greedy pick per row m = threadgroup y: first index of the maximum of V fp16 logits at logits[m VP ...] (MLX
   // argmax); out[2 m] = index (vocabulary A), out[2 m + 1] = vmap[index] (token id). Grid (1024, R, 1),
   // threadgroup (1024, 1, 1).
@@ -878,11 +878,11 @@ struct mq_x1 {  // single vector
     }
     if (lane == 0) { out[2 * m] = ix; out[2 * m + 1] = vmap[ix]; }
   }
-// ===== kMtpKvPrep
-  // K/V half of kMtpAttnPrep (MTP prefill rows through the GEMM path): per row m (threadgroup y) and KV head j
-  // (threadgroup x): k = rms(kv[m][j HD ...], k_norm), RoPE at position p0[0] + m -> kc[j][pos]; v -> vc[j][pos].
-  // Same arithmetic as kMtpAttnPrep's K threadgroups (KQ > 0: INT8 rows, q4_kv8_put4). Grid (NKV * 64, R, 1),
-  // threadgroup (64, 1, 1).
+// ===== draft_mtp_kv_prep_prefill
+  // K/V half of draft_mtp_attention_prep (MTP prefill rows through the GEMM path): per row m (threadgroup y) and KV
+  // head j (threadgroup x): k = rms(kv[m][j HD ...], k_norm), RoPE at position p0[0] + m -> kc[j][pos]; v ->
+  // vc[j][pos]. Same arithmetic as draft_mtp_attention_prep's K threadgroups (KQ > 0: INT8 rows, q4_kv8_put4). Grid
+  // (NKV * 64, R, 1), threadgroup (64, 1, 1).
   constexpr int NR = 4;
   constexpr int TG = HD / NR;
   threadgroup float local_inv_mean[1];

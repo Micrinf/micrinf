@@ -7,9 +7,9 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLIndirectCommandBuffer,
-    MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand, MTLLanguageVersion,
-    MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption, MTLResidencySet,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily,
+    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand,
+    MTLLanguageVersion, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption, MTLResidencySet,
     MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 
@@ -80,13 +80,21 @@ impl Gpu {
                 }
             }
         };
-        Ok(Gpu {
+        let gpu = Gpu {
             device,
             queue,
             icb_pipelines: std::cell::Cell::new(false),
             residency,
             resid_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        };
+        // (what the GPU can do is settled before any route is chosen: crate::device::choose)
+        crate::device::choose::matrix_units(&gpu);
+        Ok(gpu)
+    }
+
+    /// Whether the device is of Apple GPU family 10 or later (M5 / A19: the neural accelerators in every GPU core).
+    pub(crate) fn supports_apple10(&self) -> bool {
+        self.device.supportsFamily(MTLGPUFamily::Apple10)
     }
 
     /// Adds `raw` to the residency set; the returned [`Pin`] takes it out again (and forgets its mlock region) when
@@ -184,7 +192,7 @@ impl Gpu {
     /// during development): math mode `Safe` (no reassociation / fma contraction) with the framework-default `Fast`
     /// single-precision math functions, Metal 4.0 (needed by the NAX / MetalPerformancePrimitives header; 3.2 gives
     /// the same bits). `setFastMathEnabled(false)` is NOT equivalent: it also selects the precise exp/log, which
-    /// changes kDeltaStep's state (max 4.8e-7 off).
+    /// changes deltanet_step's state (max 4.8e-7 off).
     pub fn compile(&self, source: &str) -> Result<Library> {
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Safe);

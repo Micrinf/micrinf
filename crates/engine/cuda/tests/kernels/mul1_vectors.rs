@@ -4,6 +4,7 @@
 //! otherwise). The mul1 codebook, the trellis tensors (rows4 and rows1, C8 1024 / C5 768 / C8 896 bits), the n-gram
 //! rows (132-byte records) and the SSD embedding rows are decoded by the engine's own code and compared with the
 //! reference (fp16 rounding of the reference values, tolerance of one fp16 ulp).
+use crate::{f32s, u16s, u32s};
 use micrinf_engine_cuda::c8::{codebook_of, decode_row, Coded, SsdRows};
 use micrinf_engine_cuda::npy::f32_to_f16;
 use micrinf_engine_cuda::store::Inst3;
@@ -13,15 +14,6 @@ fn dir() -> Option<std::path::PathBuf> {
 }
 fn raw(d: &std::path::Path, name: &str) -> Vec<u8> {
     std::fs::read(d.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-fn f32s(b: Vec<u8>) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-fn u32s(b: Vec<u8>) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-fn u16s(b: Vec<u8>) -> Vec<u16> {
-    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 /// |got - want| within one fp16 ulp of want (the engine's FP16 output vs the reference's f32 value)
 fn close(got: f32, want: f32) -> bool {
@@ -85,7 +77,7 @@ fn mul1_ngram_rows_match_reference() {
     let c = Coded { n: 1024, rows4: false, consts: [0; 4], mul1: true };
     for i in 0..recs.len() / 132 {
         let rec = &recs[i * 132..(i + 1) * 132];
-        let words = u32s(rec[..128].to_vec());
+        let words = u32s(&rec[..128]);
         let scale = micrinf_engine_cuda::util::f16_to_f32(u16::from_le_bytes([rec[128], rec[129]]));
         let mut out = vec![0f32; 128];
         decode_row(&words, scale, &signs, 0, c, &cb, &mut out);

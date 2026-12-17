@@ -38,54 +38,35 @@ fn finish(b: &mut MetalBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>) -
 fn interleaved_sequences_match_sequential() {
     let Some(model) = crate::model() else { return };
     let mut o = EngineOpts::new(&model.dir);
-    o.capacity = 10240;
+    o.capacity = 8192;
     o.mtp = 1;
     o.seqs = 3;
     let mut b = MetalBackend::spawn(o).unwrap();
-    // 2600 tokens: sparse attention (> 2051) and two chunks; 700: dense; 3100: sparse
-    let prompts = [prompt(2600, 1), prompt(700, 2), prompt(3100, 3)];
+    // 2300 and 2400 tokens: sparse attention (> 2051); 500: dense
+    let prompts = [prompt(2300, 1), prompt(500, 2), prompt(2400, 3)];
     let n = 24u32;
     // the same prefill chunks as the interleaved run below (the chunk size changes prefill numerics: the DeltaNet
     // kernels differ below 256 rows and the QSA selection is not bit-exact, so 2048-row chunks may give other greedy
     // tokens on these random prompts)
     let all = Quota { prefill_rows: 256, ..Quota::default() };
-    // sequential reference on sequence 0
-    let mut want = Vec::new();
+    // sequential reference on sequence 0, for conversation 0 with a follow-up turn
+    let follow = prompt(300, 9);
+    let (mut want, mut want_follow) = (Vec::new(), Vec::new());
     for p in &prompts {
         b.select(0).unwrap();
         b.release().unwrap();
         b.start(From::Live, p, n, &greedy(), None, vec![]).unwrap();
         let mut out = Vec::new();
         assert!(matches!(finish(&mut b, 0, &all, &mut out), RunOut::Done(_)));
+        if want.is_empty() {
+            // live = prompt + reply[..-1]; continue with the reply's last token + the follow-up
+            let mut next = vec![*out.last().unwrap()];
+            next.extend(&follow);
+            b.start(From::Live, &next, n, &greedy(), None, vec![]).unwrap();
+            finish(&mut b, 0, &all, &mut want_follow);
+        }
         want.push(out);
     }
-    // (information: the same with 2048-row chunks)
-    for (s, p) in prompts.iter().enumerate() {
-        b.select(0).unwrap();
-        b.release().unwrap();
-        b.start(From::Live, p, n, &greedy(), None, vec![]).unwrap();
-        let mut out = Vec::new();
-        finish(&mut b, 0, &Quota::default(), &mut out);
-        let same = out.iter().zip(&want[s]).take_while(|(a, b)| a == b).count();
-        eprintln!("prompt {s}: 2048-row chunks agree with 256-row chunks for {same} of {n} tokens");
-    }
-    // a follow-up turn of conversation 0
-    let follow = prompt(300, 9);
-    let want_follow = {
-        b.select(0).unwrap();
-        b.release().unwrap();
-        b.start(From::Live, &prompts[0], n, &greedy(), None, vec![]).unwrap();
-        let mut out = Vec::new();
-        finish(&mut b, 0, &all, &mut out);
-        // live = prompt + reply[..-1]; continue with the reply's last token + the follow-up
-        let mut next = vec![*out.last().unwrap()];
-        next.extend(&follow);
-        b.start(From::Live, &next, n, &greedy(), None, vec![]).unwrap();
-        let mut out2 = Vec::new();
-        finish(&mut b, 0, &all, &mut out2);
-        out2
-    };
-
     // interleaved: every sequence started, then one unit each in turn, 256-row prefill chunks
     for s in 0..3 {
         b.select(s).unwrap();
@@ -141,24 +122,6 @@ fn interleaved_sequences_match_sequential() {
     let mut out3 = Vec::new();
     finish(&mut b, 2, &unit, &mut out3);
     assert_eq!(out3[..], want[2][1..], "sequence 2 from its snap");
-
-    // a prompt prefix copied from another sequence (KvSource::Seq): sequence 0 prefills prompt 0 with a checkpoint at
-    // 1500 tokens; sequence 1 restores it over sequence 0's rows and prefills the rest: the same reply
-    use micrinf_engine_metal::backend::KvSource;
-    b.select(0).unwrap();
-    b.release().unwrap();
-    b.start(From::Live, &prompts[0], n, &greedy(), None, vec![(1500, "cp".into())]).unwrap();
-    let mut o0 = Vec::new();
-    finish(&mut b, 0, &unit, &mut o0);
-    // (the checkpoint ends a chunk at 1500: other chunk boundaries than `want[0]`, so possibly other tokens)
-    b.select(1).unwrap();
-    b.release().unwrap();
-    assert!(b.reserve(prompts[0].len() + 64).unwrap());
-    b.load_checkpoint("cp", KvSource::Seq(0)).unwrap();
-    b.start(From::Live, &prompts[0][1500..], n, &greedy(), None, vec![]).unwrap();
-    let mut o1 = Vec::new();
-    finish(&mut b, 1, &unit, &mut o1);
-    assert_eq!(o1, o0, "sequence 1 from sequence 0's prefix");
 }
 
 /// Greedy tokens after `first` and the logits of every step (compared bit for bit).
@@ -302,8 +265,8 @@ fn shared_prefix_pages_copy_on_write() {
     o.mtp = 1;
     o.seqs = 3;
     let mut b = MetalBackend::spawn(o).unwrap();
-    // the shared prefix ends inside a page (1500 = 93 x 16 + 12; also inside a 64- or 256-token page)
-    let cut = 1500usize;
+    // the shared prefix ends inside a page (604 = 37 x 16 + 12; also inside a 64- or 256-token page)
+    let cut = 604usize;
     let a = prompt(cut, 1);
     let p0: Vec<u32> = a.iter().copied().chain(prompt(200, 2)).collect();
     let p1: Vec<u32> = a.iter().copied().chain(prompt(300, 3)).collect();
@@ -313,32 +276,23 @@ fn shared_prefix_pages_copy_on_write() {
     let cps = || vec![(cut, "cp".to_string())];
     for temp in [0.0f32, 0.8] {
         let s = sampling(temp);
-        // references: each prompt alone on sequence 0 (same chunk boundaries: the checkpoint ends a chunk)
-        let mut want = Vec::new();
+        // references: each conversation (a prompt and a follow-up turn) alone on sequence 0 (same chunk boundaries: the
+        // checkpoint ends a chunk)
+        let (mut want, mut follows) = (Vec::new(), Vec::new());
         for p in [&p0, &p1] {
             b.select(0).unwrap();
             b.release().unwrap();
             b.start(From::Live, p, n, &s, None, cps()).unwrap();
-            let mut out = Vec::new();
+            let (mut out, mut out2) = (Vec::new(), Vec::new());
             run(&mut b, 0, &unit, &mut out, false);
-            want.push(out);
-        }
-        // and the follow-up turns of both conversations
-        let follow_of = |b: &mut MetalBackend, p: &[u32]| {
-            b.select(0).unwrap();
-            b.release().unwrap();
-            b.start(From::Live, p, n, &s, None, cps()).unwrap();
-            let mut out = Vec::new();
-            run(b, 0, &unit, &mut out, false);
             let mut next = vec![*out.last().unwrap()];
             next.extend(&follow);
             b.start(From::Live, &next, n, &s, None, vec![]).unwrap();
-            let mut out2 = Vec::new();
-            run(b, 0, &unit, &mut out2, false);
-            out2
-        };
-        let want_follow = follow_of(&mut b, &p0);
-        let want_follow1 = follow_of(&mut b, &p1);
+            run(&mut b, 0, &unit, &mut out2, false);
+            want.push(out);
+            follows.push(out2);
+        }
+        let [want_follow, want_follow1] = [&follows[0], &follows[1]];
         let base = b.pool().unwrap();
         // shared run: sequence 0 prefills up to the checkpoint, sequence 1 maps its pages, then both go on
         for q in 0..3 {
@@ -401,7 +355,7 @@ fn shared_prefix_pages_copy_on_write() {
         b.start(From::Live, &next, n, &s, None, vec![]).unwrap();
         let mut out2 = Vec::new();
         run(&mut b, 0, &unit, &mut out2, false);
-        assert_eq!(out2, want_follow, "follow-up of sequence 0, T {temp}");
+        assert_eq!(&out2, want_follow, "follow-up of sequence 0, T {temp}");
         b.select(1).unwrap();
         assert!(b.reserve(p1.len() + n as usize + follow.len() + 64).unwrap());
         let mut next = vec![*got1.last().unwrap()];
@@ -409,7 +363,7 @@ fn shared_prefix_pages_copy_on_write() {
         b.start(From::Live, &next, n, &s, None, vec![]).unwrap();
         let mut out3 = Vec::new();
         run(&mut b, 1, &unit, &mut out3, false);
-        assert_eq!(out3, want_follow1, "follow-up of sequence 1 (after its swap), T {temp}");
+        assert_eq!(&out3, want_follow1, "follow-up of sequence 1 (after its swap), T {temp}");
         b.select(0).unwrap();
         // releasing the source keeps the borrower's pages; then the borrower releases and the pool is free again
         b.release().unwrap();

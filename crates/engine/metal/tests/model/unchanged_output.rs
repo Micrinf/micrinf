@@ -85,15 +85,20 @@ fn reading_ahead_never_changes_the_logits() {
     o.capacity = 8192;
     o.mtp = 0;
     let mut e = Engine::new(&o).unwrap();
-    let ids: Vec<u32> = (0..6000u32).map(|i| 1000 + (i * 7919 + 104729) % 20000).collect();
-    // one long chunk, one of a length of its own, several chunks
-    for n in [2048, 1700, 5000] {
+    let ids: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919 + 104729) % 20000).collect();
+    // one long chunk, one of a length of its own, two chunks. The outputs must not depend on how far the reading is
+    // when the chunk starts (the chunk waits for it): just started, or finished (given time, for a longer chunk)
+    for n in [2048, 1700, 2500] {
         let mut want: Option<Vec<u32>> = None;
-        for (how, ahead) in [("not read ahead", 0), ("read ahead", n), ("read for a longer chunk", n + 300)] {
+        for (how, ahead, wait) in [
+            ("not read ahead", 0, 0),
+            ("read ahead, still running", n, 0),
+            ("read for a longer chunk, finished", n + 300, 1500),
+        ] {
             e.reset();
             if ahead > 0 {
                 e.prefill_soon(&[], &ids[..ahead], 0);
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::thread::sleep(std::time::Duration::from_millis(wait));
             }
             e.prefill(&ids[..n], &mut |_, _| {}).unwrap();
             let got: Vec<u32> = e.logits().iter().map(|x| x.to_bits()).collect();

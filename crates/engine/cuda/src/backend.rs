@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub use crate::run::repeat::Repeat;
-use crate::run::{Engine, EngineOpts, Snapshot, Step};
+use crate::run::{Engine, EngineOpts, Snapshot, Step, TOPK};
 use crate::util::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -840,7 +840,7 @@ fn pick(e: &Engine, s: &Sampling, rng: &mut Rng, greedy: u32, row: Option<usize>
     if s.temperature <= 0.0 {
         return Ok(greedy);
     }
-    let i = if (1..=64).contains(&s.top_k) {
+    let i = if (1..=TOPK as u32).contains(&s.top_k) {
         let c = match row {
             Some(r) => e.candidates_row(r)?,
             None => e.candidates()?,
@@ -1012,7 +1012,7 @@ fn row_pick(e: &Engine, s: &Sampling, rng: &mut Rng, row: usize, st: Step, draft
     if s.temperature <= 0.0 {
         return crate::draft::mtp::greedy(e, row, st, draft);
     }
-    let (cand, p) = if (1..=64).contains(&s.top_k) {
+    let (cand, p) = if (1..=TOPK as u32).contains(&s.top_k) {
         let c = e.candidates_row(row)?;
         let logits: Vec<f32> = c.iter().map(|x| x.0).collect();
         let (cc, p) = dist(&logits, s);

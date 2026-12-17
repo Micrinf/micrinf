@@ -3,7 +3,8 @@ use micrinf_engine_metal::{
     specs::{self, b, i, spec},
 };
 
-/// The indexer scores of up to 8 query rows (kIdxScores), `groups` score columns, parameter rows `ps` ints apart.
+/// The indexer scores of up to 8 query rows (attention_indexer_scores_nax), `groups` score columns, parameter rows `ps`
+/// ints apart.
 pub struct Scores {
     pipe: Pipeline,
     counts: Buffer,
@@ -14,7 +15,7 @@ impl Scores {
     pub fn new(gpu: &Gpu, groups: usize, ps: usize, lp: usize, tree: bool) -> Scores {
         let n = |v: usize| i(v as i64);
         let t = [("ID", i(128)), ("KG", i(512)), ("PS", n(ps)), ("SS", n(groups)), ("LP", n(lp)), ("TREE", b(tree))];
-        let pipe = specs::build(gpu, &[spec("kIdxScores").instance(&t, &[])]).unwrap().pop().unwrap();
+        let pipe = specs::build(gpu, &[spec("attention_indexer_scores_nax").instance(&t, &[])]).unwrap().pop().unwrap();
         Scores { pipe, counts: gpu.buffer_from(&(0..=8).collect::<Vec<i32>>()).unwrap(), groups }
     }
 

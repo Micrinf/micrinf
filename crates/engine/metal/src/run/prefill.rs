@@ -163,10 +163,10 @@ impl Engine {
     /// every completed group key, DeltaNet + conv states, PLE conv state and n-gram context, conv ping-pong parity) is left
     /// exactly as decode steps would leave it, so decoding, snapshots and slots work unchanged after a prefill.
     ///
-    /// Validation: apart from the routed-expert GEMM (kGroupedNax2 applies the trellis row scale after the
-    /// MMA, so it rounds differently from a dequantize-then-matmul reference: same quality, chaotic divergence) every
-    /// stage is bit-identical to the MLX reference op sequence; chunks at > 2051 tokens of context use the gather QSA path
-    /// (identical to MLX's dense masked form until the first top-512 near-tie).
+    /// Validation: apart from the routed-expert GEMM (experts_grouped_prefill_nax applies the trellis row scale after
+    /// the MMA, so it rounds differently from a dequantize-then-matmul reference: same quality, chaotic divergence)
+    /// every stage is bit-identical to the MLX reference op sequence; chunks at > 2051 tokens of context use the gather
+    /// QSA path (identical to MLX's dense masked form until the first top-512 near-tie).
     ///
     /// Runs `tokens` (appended at position `pos`) through the model and returns the greedy next token, with the logits
     /// of the last token in [`Engine::logits`]. Chunks of `EngineOpts::prefill_rows` rows; <= 4 tokens (and a tail
@@ -296,7 +296,7 @@ impl Engine {
             self.pf.as_mut().unwrap().head.insert(self.slot, cmds);
         }
         let tc = Instant::now();
-        let new_groups = (pos / 4, (pos + s) / 4);
+        let new_groups = (pos / RATIO, (pos + s) / RATIO);
         let nl = self.layers.len();
         let first_ple = self.layers.iter().position(|l| l.ple.is_some()).unwrap_or(nl);
         let encode = |e: &Engine, lo: usize, hi: usize, fin: bool| -> Result<crate::device::gpu::Encoded> {
@@ -476,10 +476,9 @@ impl PrefillHost for Host<'_> {
                 dmap: &b.dmap,
                 codecs: b.codecs,
             },
-            special: m
-                .special
-                .as_ref()
-                .map(|sp| (FW { w: Arg::from(&sp.gu), k: H, n: 2 * 512 }, FW { w: Arg::from(&sp.dn), k: 512, n: H })),
+            special: m.special.as_ref().map(|sp| {
+                (FW { w: Arg::from(&sp.gu), k: H, n: 2 * INTER }, FW { w: Arg::from(&sp.dn), k: INTER, n: H })
+            }),
             spe: Arg { buf: &e.act.spprm, offset: li * 8 },
         }
     }

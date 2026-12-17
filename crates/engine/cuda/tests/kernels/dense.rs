@@ -276,7 +276,7 @@ fn multi_row_bit_exact() {
     let Some(c) = cuda() else { return };
     let mut r = Rng(11);
     let bits = |b: &DevBuf, n: usize| -> Vec<u16> { b.to_vec::<u16>().unwrap()[..n].to_vec() };
-    // INT8 GEMVs (direct, swiglu, hup)
+    // INT8 GEMVs (direct, swiglu)
     for (name, rows, n, k, staged) in [
         ("qmv8_direct_l32_s1", 32, 4096, 2048, false),
         ("qmv8_direct_l32_s2", 16, 2048, 4096, false),

@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const REPO: &str = micrinf_server::brand::MODEL_REPO;
+const REPO: &str = micrinf_server::run::brand::MODEL_REPO;
 
 struct Fixture {
     files: Vec<(String, Vec<u8>, bool)>,
@@ -135,7 +135,13 @@ fn download(base: &str, dir: &Path, extra: &[&str], token: &str) -> (bool, Vec<V
         .args(extra)
         .env("HF_ENDPOINT", base)
         .env("HF_TOKEN", token)
-        .env("HF_HOME", dir.join("no-hf-home")) // never the user's token file
+        // never the user's token file, settings or models folder
+        .env("HF_HOME", dir.join("no-hf-home"))
+        .env("HOME", dir.join("no-home"))
+        .env("MICRINF_HOME", dir.join("no-home"))
+        .env("MICRINF_APP_SETTINGS", dir.join("no-home/app.json"))
+        .env_remove("MICRINF_MODELS_DIR")
+        .env("MICRINF_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
     let events = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -204,11 +210,12 @@ fn download_resumes_verifies_and_skips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// HTTP 429 and 5xx answers to a file request are retried (with the backoff of network errors); a 404 is not.
+/// An HTTP 5xx answer to a file request is retried (after the backoff of 2 s); a 404 is not. That 429 is retried too
+/// is checked in the unit test `download::tests::helpers` (a second retry here would wait 4 s more).
 #[test]
 fn download_retries_server_errors() {
     let fx = fixture(vec![("README.md", b"# model\n".to_vec(), false), ("config.json", b"{}".to_vec(), false)]);
-    fx.fail.lock().unwrap().extend([503, 429]);
+    fx.fail.lock().unwrap().push(503);
     let base = serve(fx.clone());
     let dir = std::env::temp_dir().join(format!("micrinf-download-retry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -217,7 +224,7 @@ fn download_retries_server_errors() {
     assert!(ok, "{err}");
     let retries: Vec<&str> =
         events.iter().filter(|e| e["event"] == "retry").map(|e| e["error"].as_str().unwrap()).collect();
-    assert!(retries.len() == 2 && retries[0].contains("HTTP 503") && retries[1].contains("HTTP 429"), "{events:?}");
+    assert!(retries.len() == 1 && retries[0].contains("HTTP 503"), "{events:?}");
     assert_eq!(std::fs::read(dir.join("README.md")).unwrap(), b"# model\n");
 
     fx.fail.lock().unwrap().push(404);

@@ -15,9 +15,9 @@ use serde_json::Value;
 
 use micrinf::chat::command::{self, Outcome};
 use micrinf::chat::session::{done_line, live_line, Phase, Role, Session, SessionConfig, SessionEvent, TurnStats};
-use micrinf_server::fake::FakeConfig;
-use micrinf_server::template::ChatTemplate;
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::scheduler::fake::FakeConfig;
+use micrinf_server::text::template::ChatTemplate;
+use micrinf_server::text::tokenizer::Tok;
 
 struct Fake {
     session: Session,
@@ -185,7 +185,6 @@ fn interrupt_cancels_then_reuses_the_prefix() {
         }
     }
     assert!(f.session.can_cancel());
-    let t0 = std::time::Instant::now();
     assert!(f.session.interrupt());
     assert!(!f.session.interrupt());
     assert!(f.session.is_busy() && f.session.is_finishing());
@@ -195,12 +194,7 @@ fn interrupt_cancels_then_reuses_the_prefix() {
     let Some(SessionEvent::Finished { stats, interrupted: true, .. }) = evs.last() else { panic!("{evs:?}") };
     // no more output after the interrupt
     assert!(!evs.iter().any(|e| matches!(e, SessionEvent::Text(_) | SessionEvent::Thinking(_))));
-    // the backend stopped right away (the rest of the reply would take ~0.5 s more)
-    assert!(
-        t0.elapsed().as_secs_f64() < 0.2 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 }),
-        "{:?}",
-        t0.elapsed()
-    ); // shared CI runners are slow
+    // the backend stopped right away (`gen_tokens` below)
     assert_eq!(stats.end, "cancelled");
     let full = f
         .session

@@ -12,34 +12,21 @@ pub(crate) fn a(b: &Buffer) -> Arg<'_> {
     Arg::from(b)
 }
 
-/// Qwen4-35B-A3B dimensions used by the prefill kernels.
+/// Qwen4-35B-A3B dimensions used by the prefill kernels: the model's list (common/model.rs) and what is derived from it.
 pub mod dims {
-    pub const H: usize = 2048;
-    pub const NS: usize = 4;
-    pub const HC: usize = NS * H;
-    pub const NK: usize = 16;
-    pub const NV: usize = 32;
-    pub const DK: usize = 128;
-    pub const DV: usize = 128;
-    pub const CD: usize = 2 * NK * DK + NV * DV;
-    pub const QZ: usize = CD + NV * DV;
-    pub const NH: usize = 16;
-    pub const NKV: usize = 2;
-    pub const HD: usize = 256;
-    pub const RD: usize = 64;
-    pub const ID: usize = 128;
-    pub const IH: usize = 4;
-    pub const KG: usize = 512;
+    pub use crate::specs::decode::{CD, QZ};
+    pub use micrinf_engine_common::model::{DK, DV, H, HC, HD, HL, ID, IH, KG, NH, NK, NKV, NS, NV, RATIO, RD};
+    use micrinf_engine_common::model::{EXPERTS, INTER, PER_TOKEN};
+    /// Routed experts, experts routed per token (the router's top-k; not the lm_head's candidates, `run::TOPK`), expert
+    /// intermediate size, shared expert intermediate size.
+    pub const E: usize = EXPERTS;
+    pub const TOPK: usize = PER_TOKEN;
+    pub const I: usize = INTER;
+    pub const SI: usize = INTER;
     pub const THETA: f32 = 1e7;
     pub const EPS: f32 = 1e-6;
-    /// experts, routed per token, expert intermediate size, shared expert intermediate size
-    pub const E: usize = 256;
-    pub const TOPK: usize = 8;
-    pub const I: usize = 512;
-    pub const SI: usize = 512;
-    /// hyper-connection low rank
-    pub const HL: usize = 256;
-    /// template value of kLcPfSelect's MAXG (no longer a limit: the selection handles any group count)
+    /// template value of attention_select_per_query_prefill's MAXG (no longer a limit: the selection handles any group
+    /// count)
     pub const MAXG: usize = 32768;
 }
 use dims::*;
@@ -185,7 +172,7 @@ pub struct ChunkBuffers {
     pub g: Buffer,
     pub beta: Buffer,
     pub yd: Buffer,
-    /// what kPfGdnPre leaves for kPfGdnScan: [ceil(rows / 32)][NV][GDN_STEP] f32
+    /// what deltanet_scan_prep_prefill_nax leaves for deltanet_scan_prefill_nax: [ceil(rows / 32)][NV][GDN_STEP] f32
     pub gpre: Buffer,
     pub hout: Buffer,
     pub qg: Buffer,
@@ -245,7 +232,7 @@ pub struct ChunkBuffers {
     pub spy: Buffer,
 }
 
-/// Routed-expert tile rows of kGroupedNax2.
+/// Routed-expert tile rows of experts_grouped_prefill_nax.
 pub const TILE_ROWS: usize = 64;
 /// Worst-case number of routed-expert tiles for `rows` rows.
 pub fn max_tiles(rows: usize) -> usize {
@@ -279,7 +266,7 @@ impl ChunkBuffers {
             og: h(NH * HD)?,
             iq: h(IH * ID)?,
             mask: gpu.buffer(4)?,
-            lsc: gpu.buffer_prio(rows * (cap / 4) * 4, crate::device::mlock::Prio::State)?,
+            lsc: gpu.buffer_prio(rows * (cap / RATIO) * 4, crate::device::mlock::Prio::State)?,
             rsel: i32s(rows * KG)?,
             words: i32s(16)?,
             prm: gpu.buffer(64 * 4)?,
@@ -374,31 +361,31 @@ pub(crate) mod slot {
 ///
 /// | kernel | replaces (reference / MLX op) |
 /// |---|---|
-/// | `kPfF16Gemm` | fp16 `Linear` with N > 64 and M > 64 (`steel_gemm_fused_nax`; MLX's NAX split-K for router / indexer qk at 64 < M < 1024 is not ported) |
-/// | `kPfThinGemm` | fp16 `Linear` with N <= 64 or M <= 64 (`gemm_thin_nax`: in_proj_ba, block_inject) |
+/// | `dense_matmul_staged_prefill_nax` | fp16 `Linear` with N > 64 and M > 64 (`steel_gemm_fused_nax`; MLX's NAX split-K for router / indexer qk at 64 < M < 1024 is not ported) |
+/// | `dense_matmul_thin_prefill_nax` | fp16 `Linear` with N <= 64 or M <= 64 (`gemm_thin_nax`: in_proj_ba, block_inject) |
 /// | `kPfGemv` | shared_expert_gate (`mx::matmul` with N = 1 = MLX gemv over the rows) |
 /// | `kPfRms` | `Model::rms` (rms_single_row) |
-/// | `kPfHyperAct`, `kPfHyperMix` | hyper-connection element-wise ops, `h0 + y * inj` |
-/// | `kPfInjectRms`, `kPfMoeCombineRms` | `h0 + y * inj` (mixer) / the MoE combine, each fused with the `Model::rms` of the hyper-connection that follows (same arithmetic as `h0 + y * inj` / `kPfMoeCombine` + `kPfRms`) |
-/// | `kPfPleGate`, `kPfPleConv` | `Model::ple` (gate, dilated short conv with the 9-row state) |
-/// | `kPfGdnPrep`, `kPfGdnChunk` / `kPfGdnPre` + `kPfGdnScan`, `kPfGdnOut` | DeltaNet (conv + silu, l2norm, `gated_delta_update` = MLX `gated_delta_fused_nax`, RMSNormGated); large chunks split the delta rule into steps of 32 rows: what needs no state (all steps in parallel), then the walk of the state (other order of the sums) |
-/// | `kPfAttnPrep`, `kPfAttn` | q/k norm, RoPE, KV append, causal SDPA (`attention_nax_dsplit`) + gate |
-/// | `kPfIdxQ`, `kPfIdxGroupKeys` | indexer queries / pooled group keys |
-/// | `kLcPfScoreNax`, `kLcPfSelectList`, `kLcPfGatherAttn` | QSA (T > 2051): scores, per-row top-512, sparse attention (src/specs/prefill.rs; NOT bit-exact: MLX runs a dense masked SDPA and an f32 NAX GEMM for the scores) |
-/// | `kPfRouter` | softmax + argpartition (stable sort; parallel argmax, ties to the lower index) + renormalisation |
-/// | `kPfMoeTiles` | the host-side pair sort of `routed_prefill_banks` (GPU, worst-case tile list) |
-/// | `kPfMoeHad`, `kGroupedNax2`, `kPfMoeAct`, `kPfMoeCombine` | routed experts: H(x * sin) per token (gathered per tile inside kGroupedNax2), gate_up, swiglu + H(. * sdn), down, weighted sum + FP16 expert + shared expert + inject (kGroupedNax2 applies the row scale after the MMA, so it is not bit-identical to a dequantize-then-matmul reference) |
+/// | `hyper_act_prefill`, `hyper_mix_prefill` | hyper-connection element-wise ops, `h0 + y * inj` |
+/// | `hyper_inject_rms_prefill`, `experts_combine_rms_prefill` | `h0 + y * inj` (mixer) / the MoE combine, each fused with the `Model::rms` of the hyper-connection that follows (same arithmetic as `h0 + y * inj` / `experts_combine_prefill` + `kPfRms`) |
+/// | `hyper_ple_gate_prefill`, `hyper_ple_conv_prefill` | `Model::ple` (gate, dilated short conv with the 9-row state) |
+/// | `deltanet_prep_prefill`, `deltanet_chunk_prefill_nax` / `deltanet_scan_prep_prefill_nax` + `deltanet_scan_prefill_nax`, `deltanet_out_prefill` | DeltaNet (conv + silu, l2norm, `gated_delta_update` = MLX `gated_delta_fused_nax`, RMSNormGated); large chunks split the delta rule into steps of 32 rows: what needs no state (all steps in parallel), then the walk of the state (other order of the sums) |
+/// | `attention_prep_prefill`, `attention_split_dim_prefill_nax` | q/k norm, RoPE, KV append, causal SDPA (`attention_nax_dsplit`) + gate |
+/// | `attention_indexer_query_prefill`, `attention_indexer_group_keys_prefill` | indexer queries / pooled group keys |
+/// | `attention_indexer_scores_per_query_prefill_nax`, `kLcPfSelectList`, `attention_per_query_gather_prefill` | QSA (T > 2051): scores, per-row top-512, sparse attention (src/specs/prefill.rs; NOT bit-exact: MLX runs a dense masked SDPA and an f32 NAX GEMM for the scores) |
+/// | `experts_router_prefill` | softmax + argpartition (stable sort; parallel argmax, ties to the lower index) + renormalisation |
+/// | `experts_tiles_prefill` | the host-side pair sort of `routed_prefill_banks` (GPU, worst-case tile list) |
+/// | `experts_hadamard_prefill`, `experts_grouped_prefill_nax`, `experts_swiglu_hadamard_prefill`, `experts_combine_prefill` | routed experts: H(x * sin) per token (gathered per tile inside experts_grouped_prefill_nax), gate_up, swiglu + H(. * sdn), down, weighted sum + FP16 expert + shared expert + inject (experts_grouped_prefill_nax applies the row scale after the MMA, so it is not bit-identical to a dequantize-then-matmul reference) |
 ///
 /// Chunks of 256 rows or more replace some of these:
 ///
 /// | kernel | instead of |
 /// |---|---|
-/// | `kPfMm` | `kPfF16Gemm` (same bits): one matmul2d tile per simdgroup, operands read straight from device memory |
-/// | `kPfMmDown`, `kPfMmMix` | a hyper-connection's two products with `kPfHyperAct` / `kPfHyperMix` (same bits) |
-/// | `kPfKvCopy` + `kPfAttnTile` | `kPfAttn` (same sums in another order: not bit-exact) |
-/// | `kPfKeyCopy`, `kPfScores`, `kPfLimits`, `kPfBlockGroups` | `kLcPfScoreNax`, `kLcPfSelectList`: the same scores and groups, per token only the last group it takes, per 4 tokens the union |
-/// | `kPfQueryRows`, `kPfAttnGroups` | `kLcPfGatherAttn`: 4 tokens at a time over the union of their groups, each token seeing its own (other order of the sums) |
-/// | `kPfRowsInt8` + `kGroupedNax2` in INT8 | `kGroupedNax2` for part codecs of at most 5 bits (ops/experts.rs; rounds to INT8) |
+/// | `dense_matmul_prefill_nax` | `dense_matmul_staged_prefill_nax` (same bits): one matmul2d tile per simdgroup, operands read straight from device memory |
+/// | `dense_matmul_down_prefill_nax`, `dense_matmul_mix_prefill_nax` | a hyper-connection's two products with `hyper_act_prefill` / `hyper_mix_prefill` (same bits) |
+/// | `attention_kv_copy_prefill` + `attention_tile_prefill_nax` | `attention_split_dim_prefill_nax` (same sums in another order: not bit-exact) |
+/// | `attention_key_copy_prefill`, `attention_indexer_scores_prefill_nax`, `attention_select_limits_prefill`, `attention_block_groups_prefill` | `attention_indexer_scores_per_query_prefill_nax`, `kLcPfSelectList`: the same scores and groups, per token only the last group it takes, per 4 tokens the union |
+/// | `attention_query_rows_prefill`, `attention_blocked_sparse_prefill_nax` | `attention_per_query_gather_prefill`: 4 tokens at a time over the union of their groups, each token seeing its own (other order of the sums) |
+/// | `experts_rows_int8_prefill` + `experts_grouped_prefill_nax` in INT8 | `experts_grouped_prefill_nax` for part codecs of at most 5 bits (ops/experts.rs; rounds to INT8) |
 ///
 /// # One chunk (S rows at positions off .. off + S), per layer
 ///
@@ -414,8 +401,8 @@ pub(crate) mod slot {
 /// inject + rms             hx += y * inj, hn = rms(hx) (the mlp hyper's norm)
 /// mlp hyper-connection     as above (rms already done)
 /// MoE                      f16 router | q8 shared gate_up | gemv shared gate [| f16 FP16-expert gate_up] -> router top-8
-///                          | H(x * sin) | swiglu -> GPU tiles -> kGroupedNax2 gate_up (rows via tok) | q8 shared down
-///                          [| f16 FP16-expert down] -> swiglu + Hadamard -> kGroupedNax2 down -> combine + inject
+///                          | H(x * sin) | swiglu -> GPU tiles -> experts_grouped_prefill_nax gate_up (rows via tok) | q8 shared down
+///                          [| f16 FP16-expert down] -> swiglu + Hadamard -> experts_grouped_prefill_nax down -> combine + inject
 ///                          (+ rms of the next hyper-connection)
 /// ```
 /// After the last layer the final mixer hyper-connection runs on all S rows (MLX numerics of the reference prefill) and the
@@ -424,10 +411,10 @@ pub(crate) mod slot {
 /// # Routed experts: GPU tiles
 ///
 /// A host-side implementation would sync once per layer, sort the (token, expert) pairs by expert on the CPU and
-/// upload tiles of <= 64 rows per expert. Here one threadgroup (`kPfMoeTiles`) counts the pairs per
+/// upload tiles of <= 64 rows per expert. Here one threadgroup (`experts_tiles_prefill`) counts the pairs per
 /// expert, assigns rows expert by expert and writes the tiles into a worst-case list (ceil(8 S / 64) + 256 tiles);
-/// kGroupedNax2 runs on that fixed grid and threadgroups of empty tiles return at once. Rows are independent in the
-/// GEMM, so the order of the rows inside an expert (atomics) does not change any output.
+/// experts_grouped_prefill_nax runs on that fixed grid and threadgroups of empty tiles return at once. Rows are
+/// independent in the GEMM, so the order of the rows inside an expert (atomics) does not change any output.
 ///
 /// Compiled prefill pipelines for the model's shapes.
 pub struct Prefill {
@@ -438,25 +425,28 @@ pub struct Prefill {
     pub rows: usize,
     pipes: HashMap<String, Pipeline>,
     pub(crate) gemm: GemmCfg,
-    /// part codecs of the store, each with its own kGroupedNax2 instance
+    /// part codecs of the store, each with its own experts_grouped_prefill_nax instance
     pub(crate) fmts: Vec<i64>,
     /// those whose large tiles run in INT8
     pub(crate) int8: crate::ops::experts::prefill::int8::Int8,
     /// fp16 scratch of the trellis projections ([`Prefill::enable_c8`])
     pub(crate) c8: Option<Buffer>,
-    /// which trellis projections run natively (kPfC8Rot + kC8Nax) instead of kC8Deq + an fp16 GEMM
+    /// which trellis projections run natively (dense_trellis_rotate_prefill + dense_trellis_matmul_prefill_nax) instead
+    /// of dense_trellis_decode_prefill + an fp16 GEMM
     pub(crate) c8_route: C8Route,
     /// chunks from [`LARGE`] rows on use the kernels made for them (false, for the tests: those of smaller chunks)
     pub large: bool,
 }
 
-/// Rows of a large chunk: its dense products run on kPfMm and its attention on kPfAttnTile / kPfAttnGroups, which touch
-/// whole tiles of up to 64 rows, and its experts of few bits in INT8 (ops/experts.rs)
+/// Rows of a large chunk: its dense products run on dense_matmul_prefill_nax and its attention on
+/// attention_tile_prefill_nax / attention_blocked_sparse_prefill_nax, which touch whole tiles of up to 64 rows, and its
+/// experts of few bits in INT8 (ops/experts.rs)
 pub(crate) const LARGE: usize = 256;
 /// (H, H): the MTP head's fc_embedding / fc_hidden (prefill rows of the draft cache, run/verify.rs)
 pub(crate) const Q8_SHAPES: [(usize, usize); 8] =
     [(H, QZ), (NV * DV, H), (H, NH * 2 * HD), (HC, HL), (HL, HC), (H, 2 * SI), (SI, H), (H, H)];
-/// kC8Nax template arguments: K, the tensor's rows, the output row stride, the x' row stride, the tile
+/// dense_trellis_matmul_prefill_nax template arguments: K, the tensor's rows, the output row stride, the x' row stride,
+/// the tile
 pub(crate) fn c8_nax_targs(k: usize, rows: usize, ys: usize, xs: usize) -> Vec<i64> {
     let [bm, bn, nsg] = C8_NAX;
     [k, rows, ys, xs, bm, bn, nsg].map(|v| v as i64).to_vec()
@@ -472,27 +462,14 @@ pub(crate) fn LPG() -> i64 {
     crate::context::page_log() as i64
 }
 pub(crate) const ATT_TILE: [i64; 4] = [64, 32, 4, 2]; // BQ, BK, WM, WN: MLX's NAX configuration for head dim 256
-/// MLX gemv_axbpy tile choice (non-transposed kernel) for y[N] = W[N, K] x: [BM, BN, SM, SN, TM, TN]
-pub fn gemv_cfg(n: usize, k: usize) -> [usize; 6] {
-    let (tn, mut sm, mut sn, mut bn) = (4, 1, 32, 1);
-    let mut bm = if n >= 4096 { 8 } else { 4 };
-    if k <= 64 {
-        bm = 1;
-        sm = 8;
-        sn = 4;
-    } else if k >= 16 * n {
-        bm = 1;
-        bn = 8;
-    }
-    let tm = if n < 4 { 1 } else { 4 };
-    [bm, bn, sm, sn, tm, tn]
-}
-/// f32 values of kPfGdnPre per step of 32 rows and value head: two 32 x 32 matrices in fp16, 2 x 32 values
+pub use crate::specs::decode::gemv_cfg;
+/// f32 values of deltanet_scan_prep_prefill_nax per step of 32 rows and value head: two 32 x 32 matrices in fp16, 2 x
+/// 32 values
 pub(crate) const GDN_STEP: usize = 1024 + 64;
 /// Positions up to which every token attends to every earlier one (the sparse selection starts beyond KG groups of 4)
-pub(crate) const DENSE: usize = 4 * KG;
+pub(crate) const DENSE: usize = RATIO * KG;
 /// Groups 4 tokens can attend to together: KG selected and one unfinished each, rounded up to the tile's 8
-pub(crate) const UNION: usize = (4 * (KG + 1)).next_multiple_of(8);
+pub(crate) const UNION: usize = (RATIO * (KG + 1)).next_multiple_of(8);
 pub(crate) fn host_name(spec: &'static PfSpec, targs: &[i64]) -> String {
     spec.host_name(targs)
 }
@@ -512,63 +489,66 @@ impl Prefill {
         let mut insts: Vec<PfInstance> = Vec::new();
         insts.extend(F16_SHAPES.iter().map(|&(k, n)| gemm.instance_f16(k, n)));
         insts.extend(
-            F16_SHAPES.iter().filter(|&&(k, n)| mm_fits(k, n)).map(|&(k, n)| PF_MM.instance(&[k as i64, n as i64])),
+            F16_SHAPES
+                .iter()
+                .filter(|&&(k, n)| mm_fits(k, n))
+                .map(|&(k, n)| DENSE_MATMUL_PREFILL_NAX.instance(&[k as i64, n as i64])),
         );
         for &(k, n) in F16_SHAPES.iter().chain(THIN_SHAPES.iter()) {
             for (sn, ks) in [(1, 4), (2, 2)] {
-                insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
+                insts.push(DENSE_MATMUL_THIN_PREFILL_NAX.instance(&[k as i64, n as i64, sn, ks]));
             }
         }
         let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
-        insts.push(PF_GDN_PREP.instance(&[nk, nv, dk, dv]));
-        insts.push(PF_GDN_CHUNK.instance(&[dk, dv, nk, nv, 16]));
-        insts.push(PF_GDN_PRE.instance(&[dk, nk, nv]));
-        insts.push(PF_GDN_SCAN.instance(&[dk, dv, nk, nv]));
-        insts.push(PF_GDN_OUT.instance(&[nk, nv, dk, dv]));
+        insts.push(DELTANET_PREP_PREFILL.instance(&[nk, nv, dk, dv]));
+        insts.push(DELTANET_CHUNK_PREFILL_NAX.instance(&[dk, dv, nk, nv, 16]));
+        insts.push(DELTANET_SCAN_PREP_PREFILL_NAX.instance(&[dk, nk, nv]));
+        insts.push(DELTANET_SCAN_PREFILL_NAX.instance(&[dk, dv, nk, nv]));
+        insts.push(DELTANET_OUT_PREFILL.instance(&[nk, nv, dk, dv]));
         insts.extend(Self::cap_instances(cap, kv));
-        insts.push(PF_IDX_Q.instance(&[ID as i64, RD as i64, IH as i64]));
-        insts.push(PF_IDX_GROUP_KEYS.instance(&[RD as i64, LPG()]));
-        insts.push(PF_LC_SCORE_NAX.instance(&[LPG()]));
-        insts.push(PF_LC_SELECT_LIST.instance(&[KG as i64, 16, MAXG as i64, 1]));
-        insts.push(PF_LC_GATHER_ATTN.instance(&Self::gather_targs(kq)));
-        insts.push(PF_KEY_COPY.instance(&[LPG()]));
-        insts.push(PF_SCORES.instance(&[]));
-        insts.push(PF_LIMITS.instance(&[KG as i64]));
-        insts.push(PF_BLOCK_GROUPS.instance(&[UNION as i64]));
-        insts.push(PF_QUERY_ROWS.instance(&[NH as i64, NKV as i64, HD as i64]));
+        insts.push(ATTENTION_INDEXER_QUERY_PREFILL.instance(&[ID as i64, RD as i64, IH as i64]));
+        insts.push(ATTENTION_INDEXER_GROUP_KEYS_PREFILL.instance(&[RD as i64, LPG()]));
+        insts.push(ATTENTION_INDEXER_SCORES_PER_QUERY_PREFILL_NAX.instance(&[LPG()]));
+        insts.push(ATTENTION_SELECT_PER_QUERY_PREFILL.instance(&[KG as i64, 16, MAXG as i64, 1]));
+        insts.push(ATTENTION_PER_QUERY_GATHER_PREFILL.instance(&Self::gather_targs(kq)));
+        insts.push(ATTENTION_KEY_COPY_PREFILL.instance(&[LPG()]));
+        insts.push(ATTENTION_INDEXER_SCORES_PREFILL_NAX.instance(&[]));
+        insts.push(ATTENTION_SELECT_LIMITS_PREFILL.instance(&[KG as i64]));
+        insts.push(ATTENTION_BLOCK_GROUPS_PREFILL.instance(&[UNION as i64]));
+        insts.push(ATTENTION_QUERY_ROWS_PREFILL.instance(&[NH as i64, NKV as i64, HD as i64]));
         // glue
         let (h, ns) = (H as i64, NS as i64);
-        insts.push(PF_HYPER_ACT.instance(&[HL as i64, ns]));
-        insts.push(PF_HYPER_MIX.instance(&[h, ns, 1]));
-        insts.push(PF_HYPER_MIX.instance(&[h, ns, 0]));
-        insts.push(PF_PLE_GATE.instance(&[h, ns]));
-        insts.push(PF_PLE_CONV.instance(&[HC as i64]));
-        insts.push(PF_ROUTER.instance(&[E as i64, TOPK as i64]));
-        insts.push(PF_MOE_TILES.instance(&[TOPK as i64, max_tiles(rows) as i64, TILE_ROWS as i64]));
+        insts.push(HYPER_ACT_PREFILL.instance(&[HL as i64, ns]));
+        insts.push(HYPER_MIX_PREFILL.instance(&[h, ns, 1]));
+        insts.push(HYPER_MIX_PREFILL.instance(&[h, ns, 0]));
+        insts.push(HYPER_PLE_GATE_PREFILL.instance(&[h, ns]));
+        insts.push(HYPER_PLE_CONV_PREFILL.instance(&[HC as i64]));
+        insts.push(EXPERTS_ROUTER_PREFILL.instance(&[E as i64, TOPK as i64]));
+        insts.push(EXPERTS_TILES_PREFILL.instance(&[TOPK as i64, max_tiles(rows) as i64, TILE_ROWS as i64]));
         let fmts: Vec<i64> = codecs.iter().map(|&c| crate::weights::store::codec_index(c) as i64).collect();
         let int8 = crate::ops::experts::prefill::int8::Int8::new(codecs);
         insts.extend(int8.instances());
         for &f in &fmts {
-            insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS, f)));
-            insts.push(PF_GROUPED_NAX2.instance(&Self::nax2_targs(I, H, TILE_ROWS, f)));
+            insts.push(EXPERTS_GROUPED_PREFILL_NAX.instance(&Self::nax2_targs(H, 2 * I, TILE_ROWS, f)));
+            insts.push(EXPERTS_GROUPED_PREFILL_NAX.instance(&Self::nax2_targs(I, H, TILE_ROWS, f)));
         }
         if col_min() > 1 {
-            insts.push(PF_COL_A.instance(&[col_min() as i64, col_fast() as i64]));
-            insts.push(PF_COL_B.instance(&[col_min() as i64, col_fast() as i64]));
+            insts.push(EXPERTS_UP_TILES_PREFILL.instance(&[col_min() as i64, col_fast() as i64]));
+            insts.push(EXPERTS_DOWN_TILES_PREFILL.instance(&[col_min() as i64, col_fast() as i64]));
         }
-        insts.push(PF_MOE_HAD.instance(&[]));
-        insts.push(PF_MOE_ACT.instance(&[I as i64]));
-        insts.push(PF_SWIGLU.instance(&[I as i64]));
-        insts.push(PF_SWIGLU.instance(&[SI as i64]));
-        insts.push(PF_MOE_COMBINE.instance(&[h, ns, TOPK as i64, 0]));
-        insts.push(PF_MOE_COMBINE.instance(&[h, ns, TOPK as i64, 1]));
-        insts.push(PF_ROW_COPY.instance(&[h]));
-        insts.push(PF_INJECT_RMS.instance(&[h, ns]));
-        insts.push(PF_MOE_COMBINE_RMS.instance(&[h, ns, TOPK as i64, 0]));
-        insts.push(PF_MOE_COMBINE_RMS.instance(&[h, ns, TOPK as i64, 1]));
-        insts.push(PF_RMS.instance(&[h, h, h, ns]));
+        insts.push(EXPERTS_HADAMARD_PREFILL.instance(&[]));
+        insts.push(EXPERTS_SWIGLU_HADAMARD_PREFILL.instance(&[I as i64]));
+        insts.push(EXPERTS_SWIGLU_PREFILL.instance(&[I as i64]));
+        insts.push(EXPERTS_SWIGLU_PREFILL.instance(&[SI as i64]));
+        insts.push(EXPERTS_COMBINE_PREFILL.instance(&[h, ns, TOPK as i64, 0]));
+        insts.push(EXPERTS_COMBINE_PREFILL.instance(&[h, ns, TOPK as i64, 1]));
+        insts.push(HYPER_ROW_COPY_PREFILL.instance(&[h]));
+        insts.push(HYPER_INJECT_RMS_PREFILL.instance(&[h, ns]));
+        insts.push(EXPERTS_COMBINE_RMS_PREFILL.instance(&[h, ns, TOPK as i64, 0]));
+        insts.push(EXPERTS_COMBINE_RMS_PREFILL.instance(&[h, ns, TOPK as i64, 1]));
+        insts.push(HYPER_RMS_PREFILL.instance(&[h, h, h, ns]));
         for n in Self::gemv_classes(rows) {
-            insts.push(PF_GEMV.instance(&Self::gemv_targs(n, H)));
+            insts.push(DENSE_FP16_MATVEC_PREFILL.instance(&Self::gemv_targs(n, H)));
         }
         let mut seen = std::collections::HashSet::new();
         insts.retain(|i| seen.insert(i.host_name.clone()));
@@ -593,11 +573,42 @@ impl Prefill {
         let (c, kq) = (cap as i64, kv.kq() as i64);
         let [bq, bk, wm, wn] = ATT_TILE;
         [
-            PF_ATTN_PREP.instance(&[NH as i64, NKV as i64, HD as i64, RD as i64, c, ID as i64, IH as i64, kq, LPG()]),
-            PF_ATTN.instance(&[NH as i64, NKV as i64, HD as i64, c, bq, bk, wm, wn, 1, 0, kq, LPG()]),
-            PF_KV_COPY.instance(&[NKV as i64, HD as i64, c, DENSE as i64, kq, LPG()]),
-            PF_ATTN_TILE.instance(&[NH as i64, NKV as i64, HD as i64, DENSE as i64]),
-            PF_ATTN_GROUPS.instance(&[NH as i64, NKV as i64, HD as i64, c, UNION as i64, kq, LPG()]),
+            ATTENTION_PREP_PREFILL.instance(&[
+                NH as i64,
+                NKV as i64,
+                HD as i64,
+                RD as i64,
+                c,
+                ID as i64,
+                IH as i64,
+                kq,
+                LPG(),
+            ]),
+            ATTENTION_SPLIT_DIM_PREFILL_NAX.instance(&[
+                NH as i64,
+                NKV as i64,
+                HD as i64,
+                c,
+                bq,
+                bk,
+                wm,
+                wn,
+                1,
+                0,
+                kq,
+                LPG(),
+            ]),
+            ATTENTION_KV_COPY_PREFILL.instance(&[NKV as i64, HD as i64, c, DENSE as i64, kq, LPG()]),
+            ATTENTION_TILE_PREFILL_NAX.instance(&[NH as i64, NKV as i64, HD as i64, DENSE as i64]),
+            ATTENTION_BLOCKED_SPARSE_PREFILL_NAX.instance(&[
+                NH as i64,
+                NKV as i64,
+                HD as i64,
+                c,
+                UNION as i64,
+                kq,
+                LPG(),
+            ]),
         ]
     }
 
@@ -624,15 +635,16 @@ impl Prefill {
         vec![k as i64, n as i64, c[0] as i64, c[1] as i64, c[2] as i64, c[3] as i64, c[4] as i64, c[5] as i64, 0, 0]
     }
 
-    /// kLcPfGatherAttn template arguments: KG, NSG, KQ, KVS = 1 (K and V of a tile staged one after the other in one
-    /// buffer), QR = 1 (query fragments in registers, the staging reuses the query's threadgroup memory): 21.1 KB ->
-    /// 8.4 KB of threadgroup memory, more threadgroups per core; measured -10..-15 % (KVS) and a further ~-7 % (QR)
-    /// kernel time, same bits.
+    /// attention_per_query_gather_prefill template arguments: KG, NSG, KQ, KVS = 1 (K and V of a tile staged one after
+    /// the other in one buffer), QR = 1 (query fragments in registers, the staging reuses the query's threadgroup
+    /// memory): 21.1 KB -> 8.4 KB of threadgroup memory, more threadgroups per core; measured -10..-15 % (KVS) and a
+    /// further ~-7 % (QR) kernel time, same bits.
     pub fn gather_targs(kq: i64) -> [i64; 6] {
         [KG as i64, crate::specs::prefill::longctx::GATHER_NSG as i64, kq, 1, 1, LPG()]
     }
 
-    /// kGroupedNax2 template arguments (BM = tile rows, BN 128, XK 64, NSW 8, NSTK 1); XIND: X rows through c.tok
+    /// experts_grouped_prefill_nax template arguments (BM = tile rows, BN 128, XK 64, NSW 8, NSTK 1); XIND: X rows
+    /// through c.tok
     pub(crate) fn nax2_targs(c: usize, r: usize, bm: usize, fmt: i64) -> Vec<i64> {
         vec![c as i64, r as i64, bm as i64, 128, 64, 8, 1, (c == H) as i64, col_min() as i64, fmt]
     }
@@ -653,32 +665,32 @@ impl Prefill {
             // the fused pairs (qkv + z, shared gate + up) split at their first tensor's rows
             for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
                 for bits in 4..=8 {
-                    insts.push(PF_C8_DEQ.instance(&[k as i64, n as i64, n0 as i64, bits]));
+                    insts.push(DENSE_TRELLIS_DECODE_PREFILL.instance(&[k as i64, n as i64, n0 as i64, bits]));
                 }
             }
             insts.push(self.gemm.instance_f16(k, n));
             if mm_fits(k, n) {
-                insts.push(PF_MM.instance(&[k as i64, n as i64]));
+                insts.push(DENSE_MATMUL_PREFILL_NAX.instance(&[k as i64, n as i64]));
             }
             for n0 in [n, if n == QZ { CD } else { n }, if n == 2 * SI { SI } else { n }] {
                 if c8_nax_fits(k, n, n0) {
                     // a pair rotates once (shared signs, x' row stride K) or per tensor (stride 2 K)
                     for nt in 1..=1 + (n0 < n) as usize {
-                        insts.push(PF_C8_ROT.instance(&[k as i64, nt as i64]));
+                        insts.push(DENSE_TRELLIS_ROTATE_PREFILL.instance(&[k as i64, nt as i64]));
                         for part in [n0, n - n0].into_iter().filter(|&p| p > 0) {
-                            insts.push(PF_C8_NAX.instance(&c8_nax_targs(k, part, n, nt * k)));
+                            insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&c8_nax_targs(k, part, n, nt * k)));
                         }
                     }
                 }
             }
             for (sn, ks) in [(1, 4), (2, 2)] {
-                insts.push(PF_THIN_GEMM.instance(&[k as i64, n as i64, sn, ks]));
+                insts.push(DENSE_MATMUL_THIN_PREFILL_NAX.instance(&[k as i64, n as i64, sn, ks]));
             }
         }
         // the model's own projections (K, N, the first tensor's rows, CK: other rates, pairs of two rates)
-        insts.extend(dense.iter().map(|d| PF_C8_DEQ.instance(&d.map(|x| x as i64))));
-        insts.push(PF_MM_DOWN.instance(&[HC as i64, HL as i64]));
-        insts.extend([0, 1].map(|inj| PF_MM_MIX.instance(&[HL as i64, inj])));
+        insts.extend(dense.iter().map(|d| DENSE_TRELLIS_DECODE_PREFILL.instance(&d.map(|x| x as i64))));
+        insts.push(DENSE_MATMUL_DOWN_PREFILL_NAX.instance(&[HC as i64, HL as i64]));
+        insts.extend([0, 1].map(|inj| DENSE_MATMUL_MIX_PREFILL_NAX.instance(&[HL as i64, inj])));
         let mut seen = std::collections::HashSet::new();
         insts.retain(|i| !self.pipes.contains_key(&i.host_name) && seen.insert(i.host_name.clone()));
         let pipes = build(gpu, &insts)?;
@@ -698,7 +710,7 @@ impl Prefill {
     /// Writes the parameter blocks of a chunk (call while the GPU does not use `c`).
     pub fn set_params(&self, c: &ChunkBuffers, s: usize, off: usize, new_groups: (usize, usize)) {
         let t = off + s;
-        let scs = self.cap / 4;
+        let scs = self.cap / RATIO;
         // SAFETY: the caller guarantees the GPU is not using the chunk buffers
         let p = unsafe { c.prm.as_mut_slice::<i32>() };
         p[slot::S] = s as i32;
@@ -800,7 +812,12 @@ impl Prefill {
 
     /// Copies row c.prm[ROW] (the chunk's last row) of c.m into `dst` [H].
     pub fn copy_last_row(&self, enc: &dyn Enc, c: &ChunkBuffers, dst: Arg) -> Result<()> {
-        enc.dispatch(self.pipe(&PF_ROW_COPY, &[H as i64]), &[a(&c.m), prm(c, slot::ROW), dst], [H, 1, 1], [256, 1, 1])
+        enc.dispatch(
+            self.pipe(&HYPER_ROW_COPY_PREFILL, &[H as i64]),
+            &[a(&c.m), prm(c, slot::ROW), dst],
+            [H, 1, 1],
+            [256, 1, 1],
+        )
     }
 }
 

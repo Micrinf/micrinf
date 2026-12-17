@@ -1,5 +1,5 @@
 //! Speed figures of one generation, measured where the tokens are made: the worker timestamps the backend's events
-//! (`crate::engine`) as they arrive from the engine thread, which sends a prefill chunk's progress when the chunk is
+//! (`crate::scheduler`) as they arrive from the engine thread, which sends a prefill chunk's progress when the chunk is
 //! done and every token when it is committed (an MTP / DFlash2 cycle commits its tokens together). Clients show them
 //! as one line (`done_line`):
 //!

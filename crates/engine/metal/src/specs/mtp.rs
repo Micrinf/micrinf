@@ -22,8 +22,6 @@ use TKind::{Bool as B, Int as N, Type as T};
 /// single-row kernel it replaces during development (bit-exact).
 #[derive(Debug)]
 pub struct MtpSpec {
-    /// body identifier (`kMtpGemv`, `kBlockTopkR`)
-    pub source: &'static str,
     /// MLX kernel name (prefix of the host names)
     pub name: &'static str,
     pub inputs: &'static [(&'static str, Dtype)],
@@ -43,119 +41,107 @@ const QMV_IN: &[(&str, Dtype)] =
 pub static SPECS: &[MtpSpec] = &[
     // ------------------------------------------------------------------ MTP layer (kernels/draft_mtp.metal)
     MtpSpec {
-        source: "kMtpRms",
-        name: "mtp_rms",
+        name: "draft_mtp_rms",
         inputs: &[("x", F16), ("w", F16)],
         outputs: &[("y", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("AXIS", N), ("XS", N), ("YS", N), ("WR", N)],
-        body: kernels::kMtpRms,
+        body: kernels::draft_mtp_rms,
         launch: "grid (TG R,1,1) tg (TG,1,1), TG = AXIS <= 4096 ? ceil(AXIS/128)*32 : 1024",
     },
     MtpSpec {
-        source: "kA1Q8",
-        name: "a1_q8",
+        name: "dense_int8_matvec_rows_nax",
         inputs: QMV_IN,
         outputs: &[("y", F16)],
-        header: &[kernels::kMtpHeader, kernels::kNaxHeader, kernels::kA1Lib],
-        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("MB", N), ("SPLIT", N), ("ORD", N), ("W16", B)],
-        body: kernels::kA1Q8,
+        header: &[kernels::draft_mtp_header, kernels::nax_header, kernels::dense_int8_matvec_lib],
+        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("MB", N), ("SPLIT", N), ("ORD", N)],
+        body: kernels::dense_int8_matvec_rows_nax,
         launch: "grid (128, ceil(N/64), ceil(R/16)) tg (128,1,1)",
     },
     MtpSpec {
-        source: "kA1Q8A",
-        name: "a1_q8a",
+        name: "dense_int8_matvec_rows",
         inputs: QMV_IN,
         outputs: &[("y", F16)],
-        header: &[kernels::kMtpHeader, kernels::kNaxHeader, kernels::kA1Lib],
-        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("NR", N), ("W16", B)],
-        body: kernels::kA1Q8A,
+        header: &[kernels::draft_mtp_header, kernels::nax_header, kernels::dense_int8_matvec_lib],
+        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("NR", N)],
+        body: kernels::dense_int8_matvec_rows,
         launch: "grid (128, ceil(N/(4 RS)), 1) tg (128,1,1)",
     },
     MtpSpec {
-        source: "kMtpGemv",
-        name: "mtp_gemv",
+        name: "draft_mtp_matvec",
         inputs: &[("w", F16), ("x", F16)],
         outputs: &[("y", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("K", N), ("N", N), ("BM", N), ("BN", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N)],
-        body: kernels::kMtpGemv,
+        body: kernels::draft_mtp_matvec,
         launch: "grid (NTG*32*R, BN, BM) tg (32, BN, BM)",
     },
     MtpSpec {
-        source: "kMtpDot",
-        name: "mtp_dot",
+        name: "draft_mtp_shared_gate_dot",
         inputs: &[("a", F16), ("b", F16)],
         outputs: &[("y", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("K", N), ("OUT_SIG", B)],
-        body: kernels::kMtpDot,
+        body: kernels::draft_mtp_shared_gate_dot,
         launch: "grid (512 R,1,1) tg (512,1,1)",
     },
     MtpSpec {
-        source: "kMtpAttnPrep",
-        name: "mtp_attn_prep",
+        name: "draft_mtp_attention_prep",
         inputs: &[("qg", F16), ("kv", F16), ("qn", F16), ("kn", F16), ("p0", I32), ("rb", Dtype::F32), ("pt", I32)],
         outputs: &[("q", F16), ("kc", F16), ("vc", F16)],
-        header: &[kernels::kMtpHeader, kernels::kEngineHeader],
+        header: &[kernels::draft_mtp_header, kernels::kEngineHeader],
         tparams: &[("NH", N), ("NKV", N), ("HD", N), ("RD", N), ("CAP", N), ("KQ", N), ("LP", N)],
-        body: kernels::kMtpAttnPrep,
+        body: kernels::draft_mtp_attention_prep,
         launch: "grid ((NH+NKV)*64, R, 1) tg (64,1,1)",
     },
     MtpSpec {
-        source: "kMtpSdpa",
-        name: "mtp_sdpa",
+        name: "draft_mtp_attention",
         inputs: &[("q", F16), ("kc", F16), ("vc", F16), ("qg", F16), ("n0", I32), ("sc", Dtype::F32), ("pt", I32)],
         outputs: &[("og", F16)],
-        header: &[kernels::kMtpHeader, kernels::kEngineHeader],
+        header: &[kernels::draft_mtp_header, kernels::kEngineHeader],
         tparams: &[("NH", N), ("NKV", N), ("D", N), ("CAP", N), ("KQ", N), ("LP", N)],
-        body: kernels::kMtpSdpa,
+        body: kernels::draft_mtp_attention,
         launch: "grid (NH*1024, R, 1) tg (1024,1,1)",
     },
     MtpSpec {
-        source: "kMtpRouter",
-        name: "mtp_router",
+        name: "draft_mtp_router_topk",
         inputs: &[("logits", F16)],
         outputs: &[("idx", I32), ("w", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("E", N), ("K", N)],
-        body: kernels::kMtpRouter,
+        body: kernels::draft_mtp_router_topk,
         launch: "grid (E R,1,1) tg (E,1,1)",
     },
     MtpSpec {
-        source: "kMtpCombine",
-        name: "mtp_combine",
+        name: "draft_mtp_experts_combine",
         inputs: &[("y", F16), ("w", F16), ("sh", F16), ("sg", F16), ("inj", F16), ("h0", F16)],
         outputs: &[("hx", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("H", N), ("NS", N), ("KE", N)],
-        body: kernels::kMtpCombine,
+        body: kernels::draft_mtp_experts_combine,
         launch: "grid (H, R, 1)",
     },
     MtpSpec {
-        source: "kMtpScatter",
-        name: "mtp_scatter",
+        name: "draft_mtp_scatter",
         inputs: &[("y", F16), ("idx", I32)],
         outputs: &[("logits", F16)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("MPR", N), ("VP", N)],
-        body: kernels::kMtpScatter,
+        body: kernels::draft_mtp_scatter,
         launch: "grid (M,1,1)",
     },
     MtpSpec {
-        source: "kMtpArgmax",
-        name: "mtp_argmax",
+        name: "draft_mtp_argmax",
         inputs: &[("logits", F16), ("vmap", I32)],
         outputs: &[("out", I32)],
-        header: &[kernels::kMtpHeader],
+        header: &[kernels::draft_mtp_header],
         tparams: &[("V", N), ("VP", N)],
-        body: kernels::kMtpArgmax,
+        body: kernels::draft_mtp_argmax,
         launch: "grid (1024, R, 1) tg (1024,1,1)",
     },
     // ------------------------------------------------------------------ base verify pass (the verify forms in kernels/dense.metal, deltanet.metal and draft_mtp.metal)
     MtpSpec {
-        source: "kVDeltaStep",
-        name: "v_deltanet_steps",
+        name: "deltanet_step_verify",
         inputs: &[
             ("qkvz", F16),
             ("ba", F16),
@@ -170,13 +156,12 @@ pub static SPECS: &[MtpSpec] = &[
         outputs: &[("hout", F16), ("nst0", Dtype::F32), ("nsts", Dtype::F32), ("ncst0", F16), ("ncsts", F16)],
         header: &[],
         tparams: &[("NK", N), ("NV", N), ("DK", N), ("DV", N), ("NT", N)],
-        body: kernels::kVDeltaStep,
-        launch: "grid (NV*1024,1,1) tg (1024,1,1): NT kDeltaStep tokens, state kept in registers",
+        body: kernels::deltanet_step_verify,
+        launch: "grid (NV*1024,1,1) tg (1024,1,1): NT deltanet_step tokens, state kept in registers",
     },
     // ------------------------------------------------------------------ tree verify pass (the tree forms in kernels/attention.metal, deltanet.metal and hyper.metal)
     MtpSpec {
-        source: "kTDeltaStep",
-        name: "t_deltanet_steps",
+        name: "deltanet_step_tree",
         inputs: &[
             ("qkvz", F16),
             ("ba", F16),
@@ -192,22 +177,20 @@ pub static SPECS: &[MtpSpec] = &[
         outputs: &[("hout", F16), ("tape", Dtype::F32), ("ncsts", F16)],
         header: &[],
         tparams: &[("NK", N), ("NV", N), ("DK", N), ("DV", N), ("NT", N)],
-        body: kernels::kTDeltaStep,
+        body: kernels::deltanet_step_tree,
         launch: "grid (NV*1024,1,1) tg (1024,1,1): NT tree rows, the tape in threadgroup memory",
     },
     MtpSpec {
-        source: "kTDeltaFold",
-        name: "t_deltanet_fold",
+        name: "deltanet_fold_tree",
         inputs: &[("tape", Dtype::F32), ("pr", I32)],
         outputs: &[("st", Dtype::F32)],
         header: &[],
         tparams: &[("NV", N), ("DK", N), ("DV", N)],
-        body: kernels::kTDeltaFold,
+        body: kernels::deltanet_fold_tree,
         launch: "grid (NV*1024,1,1) tg (1024,1,1)",
     },
     MtpSpec {
-        source: "kTAttnPrep",
-        name: "t_attn_prep",
+        name: "attention_prep_tree",
         inputs: &[
             ("qg", F16),
             ("kv", F16),
@@ -221,255 +204,231 @@ pub static SPECS: &[MtpSpec] = &[
         outputs: &[("q", F16), ("kc", F16), ("vc", F16), ("ik", F16)],
         header: &[kernels::kEngineHeader],
         tparams: &[("NH", N), ("NKV", N), ("HD", N), ("RD", N), ("CAP", N), ("ID", N), ("IH", N), ("KQ", N), ("LP", N)],
-        body: kernels::kTAttnPrep,
+        body: kernels::attention_prep_tree,
         launch: "grid ((NH+NKV)*64,1,1) tg (64,1,1)",
     },
     MtpSpec {
-        source: "kTIdxGroupKey",
-        name: "t_idx_group_key",
+        name: "attention_indexer_group_key_tree",
         inputs: &[("ik", F16), ("kw", F16), ("prm", I32), ("th", Dtype::F32)],
         outputs: &[("kgt", F16)],
         header: &[kernels::kEngineHeader],
         tparams: &[("ID", N), ("RD", N)],
-        body: kernels::kTIdxGroupKey,
+        body: kernels::attention_indexer_group_key_tree,
         launch: "grid (32,1,1) tg (32,1,1)",
     },
     MtpSpec {
-        source: "kTPleConv",
-        name: "t_ple_conv",
+        name: "hyper_ple_conv_tree",
         inputs: &[("root", F16), ("scr", F16), ("gvn", F16), ("gv", F16), ("cw", F16), ("h0", F16), ("prm", I32)],
         outputs: &[("hx", F16), ("nst", F16)],
         header: &[kernels::kEngineHeader],
         tparams: &[("HC", N)],
-        body: kernels::kTPleConv,
+        body: kernels::hyper_ple_conv_tree,
         launch: "grid (HC,1,1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kPenTopk",
-        name: "pen_topk",
+        name: "head_penalty_topk",
         inputs: &[("approx", F16), ("pen", U32)],
         outputs: &[("cand", I32)],
         header: &[],
         tparams: &[("V", N), ("BLOCK", N), ("TOPK", N)],
-        body: kernels::kPenTopk,
+        body: kernels::head_penalty_topk,
         launch: "grid (NB*256, R, 1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kPenArgmax",
-        name: "pen_argmax",
+        name: "head_penalty_argmax",
         inputs: &[("vmap", I32), ("pen", U32)],
         outputs: &[("logits", F16), ("out", I32)],
         header: &[],
         tparams: &[("V", N), ("VP", N)],
-        body: kernels::kPenArgmax,
+        body: kernels::head_penalty_argmax,
         launch: "grid (1024, R, 1) tg (1024,1,1)",
     },
     MtpSpec {
-        source: "kBlockTopkR",
-        name: "block_topk_r",
+        name: "head_block_topk",
         inputs: &[("approx", F16)],
         outputs: &[("cand", I32)],
         header: &[],
         tparams: &[("V", N), ("BLOCK", N), ("TOPK", N)],
-        body: kernels::kBlockTopkR,
+        body: kernels::head_block_topk,
         launch: "grid (NB*256, R, 1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kVGemvM",
-        name: "v_gemv_m",
+        name: "dense_fp16_matvec_rows",
         inputs: &[("w", F16), ("x", F16), ("nr", I32)],
         outputs: &[("y", F16)],
         header: &[],
         tparams: &[("K", N), ("N", N), ("BM", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N), ("MR", N)],
-        body: kernels::kVGemvM,
+        body: kernels::dense_fp16_matvec_rows,
         launch: "grid (NTG*32, 1, BM*ceil(R/MR)) tg (32,1,BM), BN = 1 tiles only",
     },
     MtpSpec {
-        source: "kMGemvM",
-        name: "m_gemv_m",
+        name: "dense_fp16_matvec_rows_merged",
         inputs: &[("w", F16), ("x", F16), ("nr", I32)],
         outputs: &[("y", F16)],
         header: &[],
         tparams: &[("K", N), ("N", N), ("BM", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N), ("MR", N)],
-        body: kernels::kMGemvM,
+        body: kernels::dense_fp16_matvec_rows_merged,
         launch: "grid (NTG*32, 1, BM*ceil(R/MR)) tg (32,1,BM), BN = 1 tiles only",
     },
     MtpSpec {
-        source: "kMtpKvPrep",
-        name: "mtp_kv_prep",
+        name: "draft_mtp_kv_prep_prefill",
         inputs: &[("kv", F16), ("kn", F16), ("p0", I32), ("rb", Dtype::F32), ("pt", I32)],
         outputs: &[("kc", F16), ("vc", F16)],
         header: &[kernels::kEngineHeader],
         tparams: &[("NKV", N), ("HD", N), ("RD", N), ("CAP", N), ("KQ", N), ("LP", N)],
-        body: kernels::kMtpKvPrep,
+        body: kernels::draft_mtp_kv_prep_prefill,
         launch: "grid (NKV*64, R, 1) tg (64,1,1)",
     },
     MtpSpec {
-        source: "kVAddTile",
-        name: "v_add_tile",
+        name: "dense_add_streams",
         inputs: &[("e", F16)],
         outputs: &[("hx", F16)],
         header: &[],
         tparams: &[("H", N), ("NS", N)],
-        body: kernels::kVAddTile,
+        body: kernels::dense_add_streams,
         launch: "grid (H, R*NS, 1)",
     },
     // ------------------------------------------------------------------ DFlash2 draft (kernels/draft_dflash2.metal)
     MtpSpec {
-        source: "kDfLinear",
-        name: "df_linear",
+        name: "draft_dflash2_linear",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F32), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("K", N), ("N", N)],
-        body: kernels::kDfLinear,
+        body: kernels::draft_dflash2_linear,
         launch: "grid (32, N/4, ceil(R/8)) tg (32,2,1)",
     },
     MtpSpec {
-        source: "kDfLinearH",
-        name: "df_linear_h",
+        name: "draft_dflash2_linear_half",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F16), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("K", N), ("N", N)],
-        body: kernels::kDfLinear,
+        body: kernels::draft_dflash2_linear,
         launch: "grid (32, N/4, ceil(R/8)) tg (32,2,1)",
     },
     MtpSpec {
-        source: "kDfLinearW",
-        name: "df_linear_w",
+        name: "draft_dflash2_linear_weights_left",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F32), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("K", N), ("N", N), ("NT", N)],
-        body: kernels::kDfLinearW,
+        body: kernels::draft_dflash2_linear_weights_left,
         launch: "grid (32, 2 ceil(N / (16 NT)), 1) tg (32,2,1)",
     },
     MtpSpec {
-        source: "kDfLinearWH",
-        name: "df_linear_wh",
+        name: "draft_dflash2_linear_weights_left_half",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F16), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("K", N), ("N", N), ("NT", N)],
-        body: kernels::kDfLinearW,
+        body: kernels::draft_dflash2_linear_weights_left,
         launch: "grid (32, 2 ceil(N / (16 NT)), 1) tg (32,2,1)",
     },
     MtpSpec {
-        source: "kDfLinearN",
-        name: "df_linear_n",
+        name: "draft_dflash2_linear_nax",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F32), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader, kernels::kNaxHeader],
+        header: &[kernels::draft_dflash2_header, kernels::nax_header],
         tparams: &[("K", N), ("N", N), ("OT", T)],
-        body: kernels::kDfLinearN,
+        body: kernels::draft_dflash2_linear_nax,
         launch: "grid (128, ceil(N / 64), ceil(R / 16)) tg (128,1,1)",
     },
     MtpSpec {
-        source: "kDfLinearNH",
-        name: "df_linear_nh",
+        name: "draft_dflash2_linear_half_nax",
         inputs: &[("w", U8), ("s", F32), ("b", F32), ("x", F16), ("nr", I32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader, kernels::kNaxHeader],
+        header: &[kernels::draft_dflash2_header, kernels::nax_header],
         tparams: &[("K", N), ("N", N), ("OT", T)],
-        body: kernels::kDfLinearN,
+        body: kernels::draft_dflash2_linear_nax,
         launch: "grid (128, ceil(N / 64), ceil(R / 16)) tg (128,1,1)",
     },
     MtpSpec {
-        source: "kDfRms",
-        name: "df_rms",
+        name: "draft_dflash2_rms",
         inputs: &[("x", F32), ("w", U16)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("H", N), ("XS", N), ("YS", N)],
-        body: kernels::kDfRms,
+        body: kernels::draft_dflash2_rms,
         launch: "grid (256 R,1,1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kDfConv",
-        name: "df_conv",
+        name: "draft_dflash2_conv",
         inputs: &[("x", F32), ("coef", F32), ("base", U16), ("res", F32)],
         outputs: &[("y", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("H", N), ("SIDE", N), ("RES", B)],
-        body: kernels::kDfConv,
+        body: kernels::draft_dflash2_conv,
         launch: "grid (H, T, 1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kDfQkRope",
-        name: "df_qk_rope",
+        name: "draft_dflash2_qk_rope",
         inputs: &[("qkv", F32), ("qn", U16), ("kn", U16), ("rope", F32)],
         outputs: &[("q", F32), ("kb", F32), ("vb", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("NH", N), ("NKV", N), ("D", N)],
-        body: kernels::kDfQkRope,
+        body: kernels::draft_dflash2_qk_rope,
         launch: "grid (D (NH + 2 NKV), T, 1) tg (D,1,1)",
     },
     MtpSpec {
-        source: "kDfCtxKv",
-        name: "df_ctx_kv",
+        name: "draft_dflash2_context_kv",
         inputs: &[("kv", F32), ("kn", U16), ("rope", F32), ("slot", I32)],
         outputs: &[("kc", F16), ("vc", F16)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("NKV", N), ("D", N)],
-        body: kernels::kDfCtxKv,
+        body: kernels::draft_dflash2_context_kv,
         launch: "grid (D 2 NKV, R, 1) tg (D,1,1)",
     },
     MtpSpec {
-        source: "kDfCtxAttn",
-        name: "df_ctx_attn",
+        name: "draft_dflash2_context_attention_nax",
         inputs: &[("q", F32), ("kc", F16), ("vc", F16), ("tags", I32), ("prm", I32), ("nr", I32)],
         outputs: &[("part", F32)],
-        header: &[kernels::kDfHeader, kernels::kNaxHeader],
+        header: &[kernels::draft_dflash2_header, kernels::nax_header],
         tparams: &[("NH", N), ("NKV", N), ("D", N), ("WIN", N), ("SEG", N)],
-        body: kernels::kDfCtxAttn,
+        body: kernels::draft_dflash2_context_attention_nax,
         launch: "grid (128 SEG, NKV, ceil(T / 4)) tg (128,1,1)",
     },
     MtpSpec {
-        source: "kDfAttn",
-        name: "df_attn",
+        name: "draft_dflash2_attention",
         inputs: &[("q", F32), ("kb", F32), ("vb", F32), ("part", F32)],
         outputs: &[("o", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("NH", N), ("NKV", N), ("D", N), ("SEG", N)],
-        body: kernels::kDfAttn,
+        body: kernels::draft_dflash2_attention,
         launch: "grid (32 NH, T, 1) tg (32,1,1)",
     },
     MtpSpec {
-        source: "kDfSwiglu",
-        name: "df_swiglu",
+        name: "draft_dflash2_swiglu",
         inputs: &[("gu", F32)],
         outputs: &[("act", F32)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("I", N)],
-        body: kernels::kDfSwiglu,
+        body: kernels::draft_dflash2_swiglu,
         launch: "grid (I, T, 1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kDfHalf",
-        name: "df_half",
+        name: "draft_dflash2_to_fp16",
         inputs: &[("x", F32)],
         outputs: &[("y", F16)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[],
-        body: kernels::kDfHalf,
+        body: kernels::draft_dflash2_to_fp16,
         launch: "grid (N,1,1) tg (256,1,1)",
     },
     MtpSpec {
-        source: "kDfCapture",
-        name: "df_capture",
+        name: "draft_dflash2_capture",
         inputs: &[("src", F16)],
         outputs: &[("dst", F16)],
-        header: &[kernels::kDfHeader],
+        header: &[kernels::draft_dflash2_header],
         tparams: &[("H", N), ("STRIDE", N)],
-        body: kernels::kDfCapture,
+        body: kernels::draft_dflash2_capture,
         launch: "grid (H, R, 1) tg (256,1,1)",
     },
 ];
 
-/// Spec by body identifier.
-pub fn spec(source: &str) -> &'static MtpSpec {
-    SPECS.iter().find(|s| s.source == source).unwrap_or_else(|| panic!("no MTP kernel spec {source}"))
+/// The spec of a kernel by name.
+pub fn spec(name: &str) -> &'static MtpSpec {
+    SPECS.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no MTP kernel spec {name}"))
 }
 
 /// One instantiation of a spec.
@@ -484,18 +443,18 @@ impl MtpSpec {
     /// `targs` in declaration order. All inputs are `device` (the row-count / position inputs are bound at offsets
     /// of one table buffer, which `constant` buffers would not allow on macOS: 256-byte offset alignment).
     pub fn instance(&'static self, targs: &[(&'static str, TArg)]) -> Instance {
-        assert_eq!(targs.len(), self.tparams.len(), "{}: template arguments", self.source);
+        assert_eq!(targs.len(), self.tparams.len(), "{}: template arguments", self.name);
         for ((n, a), (pn, k)) in targs.iter().zip(self.tparams) {
-            assert_eq!(n, pn, "{}: template parameter order", self.source);
+            assert_eq!(n, pn, "{}: template parameter order", self.name);
             let ok = matches!(
                 (a, k),
                 (TArg::Int(_), TKind::Int) | (TArg::Bool(_), TKind::Bool) | (TArg::Type(_), TKind::Type)
             );
-            assert!(ok, "{}: template parameter {n} kind", self.source);
+            assert!(ok, "{}: template parameter {n} kind", self.name);
         }
         let k =
             MlxKernel { name: self.name, inputs: self.inputs, outputs: self.outputs, body: self.body, constant: &[] };
-        assert!(!k.has_shape_params(), "{}: body uses _shape/_strides", self.source);
+        assert!(!k.has_shape_params(), "{}: body uses _shape/_strides", self.name);
         Instance { spec: self, host_name: k.host_name(targs), function: k.function(targs) }
     }
 }
@@ -575,23 +534,9 @@ pub fn t(d: Dtype) -> TArg {
     TArg::Type(d)
 }
 
-/// MLX gemv_axbpy tile choice (non-transposed kernel) for y[N] = W[N, K] x: [BM, BN, SM, SN, TM, TN].
-pub fn gemv_cfg(n: usize, k: usize) -> [usize; 6] {
-    let (tn, mut sm, mut sn, mut bn) = (4, 1, 32, 1);
-    let mut bm = if n >= 4096 { 8 } else { 4 };
-    if k <= 64 {
-        bm = 1;
-        sm = 8;
-        sn = 4;
-    } else if k >= 16 * n {
-        bm = 1;
-        bn = 8;
-    }
-    let tm = if n < 4 { 1 } else { 4 };
-    [bm, bn, sm, sn, tm, tn]
-}
+pub(crate) use crate::specs::decode::gemv_cfg;
 
-/// kMtpGemv template arguments for y[N] = W[N, K] x.
+/// draft_mtp_matvec template arguments for y[N] = W[N, K] x.
 pub fn t_gemv(n: usize, k: usize) -> Vec<(&'static str, TArg)> {
     let c = gemv_cfg(n, k);
     vec![
@@ -606,7 +551,7 @@ pub fn t_gemv(n: usize, k: usize) -> Vec<(&'static str, TArg)> {
     ]
 }
 
-/// kMtpRms threadgroup size for an axis (MLX rms_norm dispatch).
+/// draft_mtp_rms threadgroup size for an axis (MLX rms_norm dispatch).
 pub fn rms_tg(axis: usize) -> usize {
     if axis > 4096 {
         1024

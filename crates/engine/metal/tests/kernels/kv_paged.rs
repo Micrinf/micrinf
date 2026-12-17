@@ -2,19 +2,22 @@
 //!
 //! Paged KV addressing in the attention kernels (template `LP`, kernels/engine.metal `kv_row` / `kv_grp`): with
 //! the pages of a cache scattered by a random page table, every reader gives the bits of the contiguous kernel
-//! (`LP = 0`) on the contiguous cache: kAttnKeys dense and sparse, kIdxScores, kPfAttn (causal NAX, INT8 and fp16 caches),
-//! kLcPfGatherAttn, kMtpSdpa, at pages of 16, 64 and 256 tokens. Random data; needs neither the model nor reference
-//! files.
+//! (`LP = 0`) on the contiguous cache: attention_keys_nax dense and sparse, attention_indexer_scores_nax, attention_split_dim_prefill_nax (causal NAX, INT8 and fp16 caches),
+//! attention_per_query_gather_prefill, draft_mtp_attention, at pages of 16, 64 and 256 tokens. Random data; needs
+//! neither the model nor reference files.
 //!
-//! Paged sparse decode attention for the SSD-tiered KV (engine/longseq.rs): kPageMap (selection -> slot pool rows) + the
-//! unchanged kAttnKeys over a page-contiguous slot pool (CAP = P, K at the pool, V at pool + 2 P rows)
-//! with the pages in shuffled slots equals kAttnKeys over the contiguous cache, bit for bit (fp16 and INT8 caches). Random data; needs neither the model nor reference files.
+//! Paged sparse decode attention for the SSD-tiered KV (engine/longseq.rs): attention_page_map (selection -> slot pool rows) + the
+//! unchanged attention_keys_nax over a page-contiguous slot pool (CAP = P, K at the pool, V at pool + 2 P rows)
+//! with the pages in shuffled slots equals attention_keys_nax over the contiguous cache, bit for bit (fp16 and INT8 caches). Random data; needs neither the model nor reference files.
+use crate::a;
 use crate::common;
 use crate::common::XorShift;
-use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::device::gpu::{Arg, Gpu, Pipeline};
 use micrinf_engine_metal::specs::mtp as ms;
 use micrinf_engine_metal::specs::prefill::longctx::GATHER_NSG;
-use micrinf_engine_metal::specs::prefill::{self as pk, PF_ATTN, PF_LC_GATHER_ATTN};
+use micrinf_engine_metal::specs::prefill::{
+    self as pk, ATTENTION_PER_QUERY_GATHER_PREFILL, ATTENTION_SPLIT_DIM_PREFILL_NAX,
+};
 use micrinf_engine_metal::specs::{self, i, spec};
 use micrinf_engine_metal::weights::npy::f32_to_f16 as h;
 
@@ -27,10 +30,6 @@ const D: usize = 256;
 const KQ: usize = 32;
 
 const ROW8: usize = D + 2 * (D / KQ);
-
-fn a(b: &Buffer) -> Arg<'_> {
-    Arg::from(b)
-}
 
 /// INT8 cache rows (values in [-127, 127], fp16 scales ~0.01-0.03): `blocks` x `rows` rows of ROW8 bytes.
 fn int8_rows(r: &mut XorShift, n: usize) -> Vec<u8> {
@@ -113,13 +112,13 @@ fn paged_kernels_match_contiguous() {
             }
         };
 
-        // ---- kAttnKeys dense (N = t) and sparse (2051 tokens)
+        // ---- attention_keys_nax dense (N = t) and sparse (2051 tokens)
         for sparse in [false, true] {
             let pp = [0, lp].map(|l| common::attn::Attn::new(&gpu, cap, sparse, KQ, l));
             let n = if sparse { 2051 } else { t };
             let toks: Vec<i32> = (0..n).map(|k| if sparse { (r.u() % t as u64) as i32 } else { k as i32 }).collect();
             let (q, qg, tok) = (buf16(&r.f16s(NH * D, 1.0)), buf16(&r.f16s(NH * 2 * D, 1.0)), bufi(&toks));
-            // (sparse: kIdxSel hands kAttnKeys physical rows)
+            // (sparse: attention_indexer_select hands attention_keys_nax physical rows)
             let ptoks: Vec<i32> = if sparse {
                 toks.iter().map(|&x| (pm[x as usize >> lp] << lp) | (x & (p as i32 - 1))).collect()
             } else {
@@ -138,16 +137,16 @@ fn paged_kernels_match_contiguous() {
             both(&gpu, run!(pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(pp[1], &kcp, &vcp, &ptok, &ptb, &o1));
             if !sparse {
                 both(&gpu, run!(pp[0], &kcb, &vcb, &tok, &dummy_pt, &o0), run!(pp[1], &kcb, &vcb, &tok, &idb, &o1));
-                check("kAttnKeys dense 32K, identity table", o0.to_vec(), o1.to_vec());
+                check("attention_keys_nax dense 32K, identity table", o0.to_vec(), o1.to_vec());
             }
             check(
-                if sparse { "kAttnKeys sparse 2051 of 32K" } else { "kAttnKeys dense 32K" },
+                if sparse { "attention_keys_nax sparse 2051 of 32K" } else { "attention_keys_nax dense 32K" },
                 o0.to_vec(),
                 o1.to_vec(),
             );
         }
 
-        // ---- kIdxScores over all groups
+        // ---- attention_indexer_scores_nax over all groups
         {
             let ng = t / 4;
             let pp = [0, lp].map(|l| common::scores::Scores::new(&gpu, ng, 8, l, false));
@@ -161,14 +160,21 @@ fn paged_kernels_match_contiguous() {
             );
             let (x, y): (Vec<u32>, Vec<u32>) = (o0.to_vec(), o1.to_vec());
             let halves = |w: Vec<u32>| w.iter().flat_map(|&v| [v as u16, (v >> 16) as u16]).collect::<Vec<u16>>();
-            check("kIdxScores 8K groups", halves(x), halves(y));
+            check("attention_indexer_scores_nax 8K groups", halves(x), halves(y));
         }
 
-        // ---- kPfAttn causal (the dense prefill attention: chunks up to 2048 tokens of context), a 2048-row chunk
-        // at offset 0 and a 1024-row one at 1024 (INT8 and fp16 caches)
+        // ---- attention_split_dim_prefill_nax causal (the dense prefill attention: chunks up to 2048 tokens of
+        // context), a 2048-row chunk at offset 0 and a 1024-row one at 1024 (INT8 and fp16 caches)
         for (kq, s, off) in [(KQ, 2048usize, 0usize), (KQ, 1024, 1024), (0, 2048, 0)] {
             let tp_ = |l: usize| [NH as i64, NKV as i64, D as i64, cap as i64, 64, 32, 4, 2, 1, 0, kq as i64, l as i64];
-            let pp = pk::build(&gpu, &[PF_ATTN.instance(&tp_(0)), PF_ATTN.instance(&tp_(lp))]).unwrap();
+            let pp = pk::build(
+                &gpu,
+                &[
+                    ATTENTION_SPLIT_DIM_PREFILL_NAX.instance(&tp_(0)),
+                    ATTENTION_SPLIT_DIM_PREFILL_NAX.instance(&tp_(lp)),
+                ],
+            )
+            .unwrap();
             let q = buf16(&r.f16s(s * NH * D, 1.0));
             let qg = buf16(&r.f16s(s * NH * 2 * D, 1.0));
             let mask = gpu.buffer(16).unwrap();
@@ -189,21 +195,27 @@ fn paged_kernels_match_contiguous() {
             let (kk, vv, kp, vp) = if kq == 0 { (&kc16b, &vc16b, &kc16p, &vc16p) } else { (&kcb, &vcb, &kcp, &vcp) };
             both(&gpu, run!(&pp[0], kk, vv, &dummy_pt, &o0), run!(&pp[1], kp, vp, &ptb, &o1));
             let name = match (kq, off) {
-                (0, _) => "kPfAttn 2048 rows at 0 (fp16)",
-                (_, 0) => "kPfAttn 2048 rows at 0 (INT8)",
-                _ => "kPfAttn 1024 rows at 1024 (INT8)",
+                (0, _) => "attention_split_dim_prefill_nax 2048 rows at 0 (fp16)",
+                (_, 0) => "attention_split_dim_prefill_nax 2048 rows at 0 (INT8)",
+                _ => "attention_split_dim_prefill_nax 1024 rows at 1024 (INT8)",
             };
             check(name, o0.to_vec(), o1.to_vec());
         }
 
-        // ---- kLcPfGatherAttn: 256 rows at the end, each with its own 512 groups
+        // ---- attention_per_query_gather_prefill: 256 rows at the end, each with its own 512 groups
         {
             let (s, kgn) = (256usize, 512usize);
             let off = t - s;
             let ng = t / 4;
             let tg = |l: usize| [kgn as i64, GATHER_NSG as i64, KQ as i64, 1, 1, l as i64];
-            let pp =
-                pk::build(&gpu, &[PF_LC_GATHER_ATTN.instance(&tg(0)), PF_LC_GATHER_ATTN.instance(&tg(lp))]).unwrap();
+            let pp = pk::build(
+                &gpu,
+                &[
+                    ATTENTION_PER_QUERY_GATHER_PREFILL.instance(&tg(0)),
+                    ATTENTION_PER_QUERY_GATHER_PREFILL.instance(&tg(lp)),
+                ],
+            )
+            .unwrap();
             let mut rsel = Vec::with_capacity(s * kgn);
             for row in 0..s {
                 let nv = ((off + row + 1) / 4).min(ng);
@@ -242,10 +254,10 @@ fn paged_kernels_match_contiguous() {
                 };
             }
             both(&gpu, run!(&pp[0], &kcb, &vcb, &dummy_pt, &o0), run!(&pp[1], &kcp, &vcp, &ptb, &o1));
-            check("kLcPfGatherAttn 256 rows x 2048 tokens", o0.to_vec(), o1.to_vec());
+            check("attention_per_query_gather_prefill 256 rows x 2048 tokens", o0.to_vec(), o1.to_vec());
         }
 
-        // ---- kMtpSdpa: 2 query rows over the whole MTP cache
+        // ---- draft_mtp_attention: 2 query rows over the whole MTP cache
         {
             let tm = |l: usize| {
                 vec![
@@ -257,7 +269,8 @@ fn paged_kernels_match_contiguous() {
                     ("LP", i(l as i64)),
                 ]
             };
-            let insts = [ms::spec("kMtpSdpa").instance(&tm(0)), ms::spec("kMtpSdpa").instance(&tm(lp))];
+            let insts =
+                [ms::spec("draft_mtp_attention").instance(&tm(0)), ms::spec("draft_mtp_attention").instance(&tm(lp))];
             let k = ms::Kernels::build(&gpu, &insts).unwrap();
             let pl = |n: usize| -> &Pipeline { k.pipeline_by_host(&insts[n].host_name).unwrap() };
             let rr = 2usize;
@@ -279,8 +292,8 @@ fn paged_kernels_match_contiguous() {
             }
             both(&gpu, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcp, &vcp, &ptb, &o1));
             both(&gpu, run!(pl(0), &kcb, &vcb, &dummy_pt, &o0), run!(pl(1), &kcb, &vcb, &idb, &o1));
-            check("kMtpSdpa 2 rows over 32K, identity table", o0.to_vec(), o1.to_vec());
-            check("kMtpSdpa 2 rows over 32K", o0.to_vec(), o1.to_vec());
+            check("draft_mtp_attention 2 rows over 32K, identity table", o0.to_vec(), o1.to_vec());
+            check("draft_mtp_attention 2 rows over 32K", o0.to_vec(), o1.to_vec());
         }
     }
     assert!(bad.is_empty(), "paged != contiguous: {bad:?}");
@@ -300,9 +313,9 @@ fn paged_sparse_attention_matches_contiguous() {
     let slots = pages + 37; // pool with spare slots
     for kq in [0usize, 32] {
         let row = if kq == 0 { 2 * D } else { D + 2 * (D / kq) };
-        let insts = [spec("kPageMap").instance(&[("P", i(P as i64)), ("SR", i(4 * P as i64))], &[])];
+        let insts = [spec("attention_page_map").instance(&[("P", i(P as i64)), ("SR", i(4 * P as i64))], &[])];
         let p = specs::build(&gpu, &insts).unwrap();
-        // (contiguous addressing, LP = 0: this pool's own page layout goes through kPageMap)
+        // (contiguous addressing, LP = 0: this pool's own page layout goes through attention_page_map)
         let (whole, paged) =
             (common::attn::Attn::new(&gpu, cap, true, kq, 0), common::attn::Attn::new(&gpu, P, true, kq, 0));
         let mut r = XorShift(0xfeed_beef_1234_5678 + kq as u64);

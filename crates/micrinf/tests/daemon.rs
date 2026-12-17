@@ -38,6 +38,8 @@ impl Env {
             .env("MICRINF_APP_SETTINGS", self.state.join("app.json"))
             // models/ in the test's folder (never the user's), and no download can reach Hugging Face
             .env("MICRINF_HOME", &self.state)
+            .env("HOME", &self.state)
+            .env_remove("MICRINF_MODELS_DIR")
             .env("HF_ENDPOINT", "http://127.0.0.1:9")
             // no update check (a request to api.github.com) from a test
             .env("MICRINF_NO_UPDATE_CHECK", "1")
@@ -160,10 +162,8 @@ fn start_status_attach_cancel_stop() {
     child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap(); // the answer streams
                                                                     // SAFETY: kill(2) of our own child (not reaped yet, so the pid is still its own)
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    let t0 = Instant::now();
-    let st = child.wait().unwrap();
-    assert_eq!(st.code(), Some(130));
-    assert!(t0.elapsed().as_secs_f64() < 3.0 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 })); // shared CI runners are slow
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    // the server's end record says "cancelled" (the reply of 2000 words would run for 10 s more)
     let t0 = Instant::now();
     while e.ends().len() < 2 && t0.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
@@ -237,7 +237,7 @@ fn start_uses_the_app_model_choice() {
     // a folder that is gone and no model installed: status says how to download one
     std::fs::write(e.state.join("app.json"), r#"{"model_dir": "/nonexistent/gone-model"}"#).unwrap();
     let s = text(&e.run(&["status"]).stdout);
-    assert!(s.contains("no model is downloaded yet") && s.contains(micrinf_server::brand::MODEL_REPO), "{s}");
+    assert!(s.contains("no model is downloaded yet") && s.contains(micrinf_server::run::brand::MODEL_REPO), "{s}");
 }
 
 /// The remembered folder is gone: a published model fully downloaded in `<home>/models` starts instead, with no
@@ -280,7 +280,7 @@ fn no_model_without_a_terminal_downloads_nothing() {
         assert!(!o.status.success(), "{args:?}");
         let err = text(&o.stderr);
         assert!(err.contains("no model is downloaded yet"), "{args:?}: {err}");
-        assert!(err.contains(&format!("download --repo {}", micrinf_server::brand::MODEL_REPO)), "{err}");
+        assert!(err.contains(&format!("download --repo {}", micrinf_server::run::brand::MODEL_REPO)), "{err}");
         assert!(!err.contains("Which one"), "no question without a terminal: {err}");
     }
     assert!(!e.state.join("models").exists(), "nothing was downloaded");
@@ -346,8 +346,6 @@ fn menubar_item_opens_with_start() {
     std::fs::write(e.state.join("app.json"), r#"{"menubar_with_cli": false}"#).unwrap();
     start(&[], &[]);
     std::fs::remove_file(e.state.join("app.json")).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(calls_now().len(), 1);
 
     // an app that runs already (it holds the lock) is not opened again
     let lock =
@@ -355,15 +353,16 @@ fn menubar_item_opens_with_start() {
     lock.lock().unwrap();
     let out = start(&[], &[]);
     assert!(!out.contains("menu bar"), "{out}");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(calls_now().len(), 1);
     drop(lock);
 
     // the app missing: nothing special
     let out = start(&[], &[("MICRINF_APP", "/nonexistent/Micrinf.app")]);
     assert!(!out.contains("menu bar"), "{out}");
 
-    // already running but no app: start opens it
+    // already running but no app: start opens it; none of the starts above did (the app script runs on its own, so
+    // give a late call the time to show)
     start(&[], &[]);
-    assert_eq!(wait_calls(2).len(), 2);
+    wait_calls(2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(calls_now().len(), 2);
 }

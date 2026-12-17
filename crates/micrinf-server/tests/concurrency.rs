@@ -63,7 +63,10 @@ impl Server {
             }
         };
         std::thread::spawn(move || for _ in lines.map_while(Result::ok) {});
-        Server { child, base, log_path, state_dir }
+        let s = Server { child, base, log_path, state_dir };
+        // (after `s` exists: a panic here stops the server)
+        common::wait_ready(&s.base, common::api_key(extra));
+        s
     }
 
     fn url(&self, p: &str) -> String {
@@ -126,8 +129,8 @@ fn slow(f: f64) -> f64 {
     }
 }
 
-fn tok() -> micrinf_server::tokenizer::Tok {
-    micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap()
+fn tok() -> micrinf_server::text::tokenizer::Tok {
+    micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap()
 }
 
 /// Prompt ids whose fake reply is `reply` (+ EOS); `pad` filler words in the prompt make it longer.

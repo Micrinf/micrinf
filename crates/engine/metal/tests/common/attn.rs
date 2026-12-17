@@ -3,7 +3,7 @@ use micrinf_engine_metal::{
     specs::{self, b, i, spec},
 };
 
-/// The decode attention (16 heads, 2 KV heads of 256): kAttnKeys in 5 parts and kAttnJoin.
+/// The decode attention (16 heads, 2 KV heads of 256): attention_keys_nax in 5 parts and attention_join_gate.
 pub struct Attn {
     keys: Pipeline,
     join: Pipeline,
@@ -23,8 +23,10 @@ impl Attn {
             ("LP", n(lp)),
             ("SEG", i(5)),
         ];
-        let insts =
-            [spec("kAttnKeys").instance(&t, &[]), spec("kAttnJoin").instance(&[("D", i(256)), ("SEG", i(5))], &[])];
+        let insts = [
+            spec("attention_keys_nax").instance(&t, &[]),
+            spec("attention_join_gate").instance(&[("D", i(256)), ("SEG", i(5))], &[]),
+        ];
         let mut p = specs::build(gpu, &insts).unwrap();
         let (join, keys) = (p.pop().unwrap(), p.pop().unwrap());
         Attn { keys, join, part: gpu.buffer(2 * 5 * (16 + 8 * 256) * 4).unwrap() }

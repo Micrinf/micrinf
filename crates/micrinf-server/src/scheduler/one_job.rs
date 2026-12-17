@@ -18,7 +18,7 @@ pub(super) struct Prepared {
     /// `generated[..resumed]` came before the backend's current generation (the reasoning the budget ended and the
     /// early-stop text); 0: one generation
     pub(super) resumed: usize,
-    /// the speed figures (`crate::timing`)
+    /// the speed figures (`crate::scheduler::timing`)
     pub(super) meter: Meter,
 }
 
@@ -125,7 +125,7 @@ pub(super) fn prepare_job(
     let cached = n_prompt.saturating_sub(remainder);
     let _ = job.events.send(WorkerEvent::Started { reused: cached, base: source.clone() });
     let think = job.think.take().map(|mut b| ThinkRun {
-        hint: b.hint.take().and_then(|src| crate::think_hint::Hint::new(src.0)).map(Box::new),
+        hint: b.hint.take().and_then(|src| crate::text::think_hint::Hint::new(src.0)).map(Box::new),
         b,
         seen: 0,
         closed: false,
@@ -292,7 +292,7 @@ pub(super) fn finish_job(
                 prefill_tok_s: remainder.len() as f64 / end.prefill_s.max(1e-9),
                 decode_tok_s: generated.len() as f64 / end.decode_s.max(1e-9),
                 end: end.reason.as_str(),
-                thermal_state: crate::model::thermal_state(),
+                thermal_state: crate::run::model::thermal_state(),
                 think_budget: budget,
                 timing,
             };

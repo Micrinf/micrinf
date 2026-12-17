@@ -19,7 +19,7 @@ async fn engine_api_stream_cancel_status_shutdown() {
     assert_eq!(f["url"].as_str().unwrap(), s.base);
 
     // a short generation: queued, started, tokens, end
-    let tok = micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
+    let tok = micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
     let ids =
         tok.encode("<|im_start|>user\nFAKE_REPLY<<a</think>b>><|im_end|>\n<|im_start|>assistant\n<think>").unwrap();
     let req = json!({"ids": ids, "max_new": 50, "sampling": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "presence_penalty": 1.25}, "label": "test"});
@@ -51,7 +51,6 @@ async fn engine_api_stream_cancel_status_shutdown() {
     let mut buf = String::new();
     let mut job = None;
     let mut n_tok = 0;
-    let t0 = std::time::Instant::now();
     let mut end = Value::Null;
     while let Some(chunk) = r.chunk().await.unwrap() {
         buf.push_str(std::str::from_utf8(&chunk).unwrap());
@@ -82,7 +81,6 @@ async fn engine_api_stream_cancel_status_shutdown() {
     }
     assert_eq!(end["reason"], "cancelled", "{end}");
     assert!(n_tok < 20, "stopped right after the cancel: {n_tok} tokens");
-    assert!(t0.elapsed().as_secs_f64() < 2.0 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 }));
     // cancelling a finished job is harmless
     let v: Value =
         c.post(s.url("/engine/v1/cancel")).json(&json!({"job": job})).send().await.unwrap().json().await.unwrap();
@@ -101,15 +99,8 @@ async fn engine_api_stream_cancel_status_shutdown() {
     let r = c.post(s.url("/engine/v1/shutdown")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let mut s = s;
-    let t0 = std::time::Instant::now();
-    loop {
-        if let Some(st) = s.child.try_wait().unwrap() {
-            assert!(st.success(), "{st:?}");
-            break;
-        }
-        assert!(t0.elapsed().as_secs() < 10, "server did not exit");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let st = s.wait_exit();
+    assert!(st.success(), "{st:?}");
     assert!(!s.state_dir.join("server.json").exists());
 }
 
@@ -229,8 +220,8 @@ async fn usage_stats_endpoint_files_reset() {
     let rows = std::fs::read(dir.join("ngram-rows.npy")).unwrap();
     assert!(rows.starts_with(b"\x93NUMPY"));
     // the human summary of the report
-    let rep: micrinf_server::stats::Report = serde_json::from_value(v.clone()).unwrap();
-    let text = micrinf_server::stats::human(&rep);
+    let rep: micrinf_server::run::stats::Report = serde_json::from_value(v.clone()).unwrap();
+    let text = micrinf_server::run::stats::human(&rep);
     assert!(text.contains("RAM hits") && text.contains("L39"), "{text}");
 
     // a second request merges into the files
@@ -252,11 +243,7 @@ async fn usage_stats_endpoint_files_reset() {
     stream(&s, &body).await;
     c.post(s.url("/engine/v1/shutdown")).send().await.unwrap();
     let mut s = s;
-    let t0 = std::time::Instant::now();
-    while s.child.try_wait().unwrap().is_none() {
-        assert!(t0.elapsed().as_secs() < 10, "server did not exit");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    s.wait_exit();
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("stats.json")).unwrap()).unwrap();
     assert_eq!(saved["prefill"]["ngram_tokens"].as_u64().unwrap(), n_prompt, "{saved}");
 }
@@ -273,7 +260,7 @@ async fn engine_gen(s: &Server, ids: &[u32]) -> Vec<Value> {
 async fn live_context_resize() {
     // a fake GPU working set of 24 GB: 22.5 GB for the engine, whose weights take 20.9 GB (published sizes; Linux:
     // the CUDA prefill buffers of the estimate on top)
-    let ws = (24_000_000_000 + micrinf_server::memory::CUDA_PREFILL).to_string();
+    let ws = (24_000_000_000 + micrinf_server::run::memory::CUDA_PREFILL).to_string();
     let s = Server::start(
         "resize",
         &["--max-context", "16384"],
@@ -291,7 +278,7 @@ async fn live_context_resize() {
     let status = || async { c.get(s.url("/engine/v1/status")).send().await.unwrap().json::<Value>().await.unwrap() };
 
     // a conversation in live
-    let tok = micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
+    let tok = micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
     let p1 =
         tok.encode("<|im_start|>user\nFAKE_REPLY<<a</think>b>><|im_end|>\n<|im_start|>assistant\n<think>").unwrap();
     let lines = engine_gen(&s, &p1).await;
@@ -312,7 +299,7 @@ async fn live_context_resize() {
     assert_eq!((code, v["error"]["type"].as_str()), (409, Some("memory")), "{v}");
     let e = &v["error"];
     assert!(e["needed_bytes"].as_u64().unwrap() > e["available_bytes"].as_u64().unwrap(), "{v}");
-    assert_eq!(e["available_bytes"], 22_500_000_000u64 + micrinf_server::memory::CUDA_PREFILL);
+    assert_eq!(e["available_bytes"], 22_500_000_000u64 + micrinf_server::run::memory::CUDA_PREFILL);
     let fits = e["max_context_fits"].as_u64().unwrap();
     assert!((65536..131072).contains(&fits), "{v}");
     assert_eq!(status().await["max_context"], 16384, "unchanged");

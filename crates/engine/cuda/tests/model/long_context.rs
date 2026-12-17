@@ -3,7 +3,7 @@
 //! its first 32 tokens again at the end; the model must continue the passage (copying through the QSA selection over
 //! the whole context). Per context size: load, prefill time, decode speed and how many of the next 16 tokens match.
 //! The recall is required up to [`RECALL_MAX`] tokens: beyond, the indexer does not single out a passage of random
-//! tokens among random filler (v0.2.0 alike; a natural-text needle is found at 230K through the server),
+//! tokens among random filler (a natural-text needle is found at 230K through the server),
 //! so longer contexts only report it.
 //! Loads the model, so it runs only when `MICRINF_TEST_MODEL=<model dir>` is set (one model at a time);
 //! `MICRINF_TEST_CONTEXTS` lists the context sizes (default 32768; on Thor 294912 takes ~3.5 min of prefill, 524288
