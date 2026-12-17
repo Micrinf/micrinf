@@ -1,9 +1,8 @@
 //! Where the model lives, and the start-up checks (hardware, OS, model files) with friendly errors.
 //!
 //! A model directory is laid out like the Hugging Face upload (`hf download Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac
-//! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, `ngram-fp8/` + `ngram-tiers/` (or the
-//! C8 table `ngram-c8b/` + `ngram-c8b-tiers/`, or the trellis n-gram store `ngram-trellis/`, CUDA engine),
-//! `tokenizer/`, optional `mtp/`. `micrinf download` puts it in
+//! --local-dir <dir>`): `cpp-meta.txt`, `dense-remote.safetensors`, `d4p-rows4/`, the C8 n-gram table
+//! `ngram-c8b/` + `ngram-c8b-tiers/`, `tokenizer/`, optional `mtp/`. `micrinf download` puts it in
 //! `<home>/models/<repository name>`. Which one starts: `--model <dir>`, else the `MICRINF_MODEL` environment
 //! variable, else the remembered default or an installed published model (`micrinf_models::start_dir`).
 use std::path::{Path, PathBuf};
@@ -295,21 +294,6 @@ pub const REQUIRED_FILES: &[(&str, u64)] = &[
     ("tokenizer/tokenizer.json", 1 << 20),
     ("tokenizer/chat_template.jinja", 100),
 ];
-/// The FP8 n-gram table (required unless the model has the trellis store, `ngram-trellis/format.json`)
-pub const NGRAM_FP8_FILES: &[(&str, u64)] = &[
-    ("ngram-fp8/ngram-fp8-00.safetensors", 1 << 30),
-    ("ngram-fp8/ngram-fp8-01.safetensors", 1 << 30),
-    ("ngram-fp8/ngram-fp8-02.safetensors", 1 << 30),
-    ("ngram-fp8/ngram-fp8-03.safetensors", 1 << 30),
-    ("ngram-tiers/resident.bin", 1 << 20),
-    ("ngram-tiers/resident-ids.npy", 1),
-];
-/// The trellis n-gram store (tools/ngram-trellis/convert.py); its shard files are listed in format.json
-pub const NGRAM_TRELLIS_FILES: &[(&str, u64)] = &[
-    ("ngram-trellis/format.json", 100),
-    ("ngram-trellis/resident.bin", 1 << 20),
-    ("ngram-trellis/resident-ids.npy", 1),
-];
 
 /// Bytes of experts.bin its index.npy describes: the end of the last record, max(offset + size) over the entries
 /// (structured array of 32-byte entries: layer, expert, format, pad i4; offset, size i8; little endian). None when
@@ -350,35 +334,20 @@ pub const NGRAM_C8_FILES: &[(&str, u64)] = &[
     ("ngram-c8b-tiers/resident-rank.npy", 1),
 ];
 
-/// The n-gram files of `dir` (relative path, minimum size): the C8 table or the trellis store when its format.json
-/// is there (with the shard files it lists, at their exact sizes), else the FP8 table.
+/// The n-gram files of `dir` (relative path, minimum size): the C8 table's, with the shard files its format.json lists
+/// at their exact sizes. A folder of an old edition (FP8 or trellis n-gram table) has no ngram-c8b/format.json: it is
+/// reported as incomplete, and downloading again replaces it.
 fn ngram_files(dir: &Path) -> Vec<(String, u64)> {
     let cj = dir.join("ngram-c8b/format.json");
-    if cj.exists() {
-        let mut v: Vec<(String, u64)> = NGRAM_C8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
-        let j: serde_json::Value =
-            std::fs::read_to_string(&cj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        // records per block: 31 at 8 bits per value, 60 at 4
-        let per = j["records_per_block"].as_u64().filter(|&n| n > 0).unwrap_or(31);
-        for f in j["shards"].as_array().into_iter().flatten() {
-            if let (Some(name), Some(rows)) = (f["file"].as_str(), f["rows"].as_u64()) {
-                // a 4096-byte header page, then the blocks of 4096 bytes
-                v.push((format!("ngram-c8b/{name}"), 4096 + rows.div_ceil(per) * 4096));
-            }
-        }
-        return v;
-    }
-    let fj = dir.join("ngram-trellis/format.json");
-    if !fj.exists() {
-        return NGRAM_FP8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
-    }
-    let mut v: Vec<(String, u64)> = NGRAM_TRELLIS_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+    let mut v: Vec<(String, u64)> = NGRAM_C8_FILES.iter().map(|(p, n)| (p.to_string(), *n)).collect();
     let j: serde_json::Value =
-        std::fs::read_to_string(&fj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let rb = j["record_bytes"].as_u64().unwrap_or(0);
-    for f in j["files"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(rows)) = (f["name"].as_str(), f["rows"].as_u64()) {
-            v.push((format!("ngram-trellis/{name}"), rows * rb));
+        std::fs::read_to_string(&cj).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // records per block: 31 at 8 bits per value, 60 at 4
+    let per = j["records_per_block"].as_u64().filter(|&n| n > 0).unwrap_or(31);
+    for f in j["shards"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(rows)) = (f["file"].as_str(), f["rows"].as_u64()) {
+            // a 4096-byte header page, then the blocks of 4096 bytes
+            v.push((format!("ngram-c8b/{name}"), 4096 + rows.div_ceil(per) * 4096));
         }
     }
     v
@@ -661,20 +630,20 @@ mod tests {
         assert!(r.errors.iter().any(|e| e.contains("does not describe")), "{r:?}");
         assert!(r.warnings[0].contains("mtp"));
         assert!(r.clone().into_result().unwrap_err().to_string().contains("--skip-checks"));
-        assert!(r.errors.iter().any(|e| e.contains("ngram-fp8/ngram-fp8-00.safetensors")), "{r:?}");
-        // with the trellis n-gram store: its files (shards from format.json, exact sizes) instead of the FP8 table
-        std::fs::create_dir_all(m.join("ngram-trellis")).unwrap();
+        // a folder of an old edition (FP8 n-gram table) has no C8 table: reported as incomplete
+        assert!(r.errors.iter().any(|e| e.contains("ngram-c8b/format.json")), "{r:?}");
+        // with the C8 table: its shard files (from format.json, exact sizes)
+        std::fs::create_dir_all(m.join("ngram-c8b")).unwrap();
         std::fs::write(
-            m.join("ngram-trellis/format.json"),
-            r#"{"format": "micrinf-ngram-trellis-v1", "record_bytes": 100, "files": [{"name": "ngram-t6-00.bin", "rows": 3}]}"#,
+            m.join("ngram-c8b/format.json"),
+            r#"{"format": "fmt2-ngram-c8-block-v1", "records_per_block": 31, "shards": [{"file": "ngram-c8b-000.bin", "rows": 3}]}"#,
         )
         .unwrap();
-        std::fs::write(m.join("ngram-trellis/ngram-t6-00.bin"), [0u8; 200]).unwrap();
+        std::fs::write(m.join("ngram-c8b/ngram-c8b-000.bin"), [0u8; 200]).unwrap();
         let r = check_model(&m);
-        assert!(!r.errors.iter().any(|e| e.contains("ngram-fp8")), "{r:?}");
-        assert!(r.errors.iter().any(|e| e.contains("ngram-t6-00.bin is only 200 bytes")), "{r:?}");
-        assert!(r.errors.iter().any(|e| e.contains("ngram-trellis/resident.bin")), "{r:?}");
-        std::fs::remove_dir_all(m.join("ngram-trellis")).unwrap();
+        assert!(r.errors.iter().any(|e| e.contains("ngram-c8b-000.bin is only 200 bytes")), "{r:?}");
+        assert!(r.errors.iter().any(|e| e.contains("ngram-c8b-tiers/resident.bin")), "{r:?}");
+        std::fs::remove_dir_all(m.join("ngram-c8b")).unwrap();
 
         // --model wins over the environment; the environment is used without --model; the default without both
         let other = tmp.join("Other");

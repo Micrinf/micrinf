@@ -9,19 +9,15 @@
 //! banned tokens: the ban bitmap in every row and the once token in the flagged rows get -inf, alone and with P, B
 //! and the mask. And the DRY penalty (engine/repeat.rs): per-row (index, amount) lists added to the shift, alone and
 //! with P, B and the ban.
-//! Run:  cargo test --release --test penalty_kernels -- --nocapture
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
-mod common;
-
+use crate::common;
+use crate::common::Rng;
+use micrinf_engine_metal::gpu::{Arg, Buffer};
+use micrinf_engine_metal::mtp::specs::{self, i, Kernels};
+use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
 use std::collections::HashSet;
-
-use micrinf_engine_metal::{
-    gpu::{Arg, Buffer, Gpu},
-    mtp::specs::{self, i, Kernels},
-    npy::{f16_to_f32, f32_to_f16},
-};
 
 const V: usize = 148_000; // the crafted cases below are tuned for this size (kernels take any V: also checked at 148_104)
 const BLOCK: usize = 2048;
@@ -32,23 +28,6 @@ const HEAD: usize = 16;
 /// rows with flags / DRY entries / path masks (engine/penalty.rs FLAGS)
 const FL: usize = 16;
 const WORDS: usize = V.div_ceil(32);
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn f(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 struct Case {
     /// exact (INT8 stage) and approximate (4-bit stage) logits, fp16 bits, R rows of V
@@ -235,7 +214,7 @@ fn topk(row: &[u16], k: usize) -> Vec<usize> {
 }
 
 struct Gpus {
-    gpu: Gpu,
+    gpu: common::Held,
     k: Kernels,
 }
 
@@ -247,7 +226,15 @@ fn ta() -> Vec<(&'static str, micrinf_engine_metal::mlx_kernel::TArg)> {
 }
 
 fn setup() -> Option<Gpus> {
-    let gpu = common::gpu()?;
+    Some(build(common::gpu()?))
+}
+
+/// The same for a test that measures time: nothing else runs on the GPU meanwhile.
+fn setup_alone() -> Option<Gpus> {
+    Some(build(common::gpu_alone()?))
+}
+
+fn build(gpu: common::Held) -> Gpus {
     let insts = vec![
         specs::spec("kPenTopk").instance(&tb()),
         specs::spec("kPenArgmax").instance(&ta()),
@@ -255,7 +242,7 @@ fn setup() -> Option<Gpus> {
         specs::spec("kMtpArgmax").instance(&ta()),
     ];
     let k = Kernels::build(&gpu, &insts).unwrap();
-    Some(Gpus { gpu, k })
+    Gpus { gpu, k }
 }
 
 fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
@@ -665,7 +652,7 @@ fn penalty_zero_is_bit_identical() {
 /// must not slow decoding noticeably. Informational (prints µs per call), asserts only a loose bound.
 #[test]
 fn penalty_kernel_cost() {
-    let Some(g) = setup() else { return };
+    let Some(g) = setup_alone() else { return };
     let time = |p: f32, ban: bool, dry: bool| -> (f64, f64, f64, f64) {
         let mut c = make_case(5, p);
         c.gen = vec![false; V];

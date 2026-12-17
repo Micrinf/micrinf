@@ -11,4 +11,4 @@ pub mod weights;
 pub use cycle::{generate, BusView, CycleOut, Drafter, Features, Greedy, MtpDrafter, Policy, SpecBase, SpecStats};
 pub use head::TrellisMoe;
 pub use head::{Bus, HeadGroup, HeadOpts, MtpCache, MtpHead, StepOut};
-pub use weights::{BaseHead, Embeddings, LmHead, MtpExperts, MtpStore, MtpWeights};
+pub use weights::{Embeddings, LmHead, MtpExperts, MtpStore, MtpWeights};

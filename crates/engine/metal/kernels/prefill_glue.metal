@@ -145,17 +145,6 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
     inj[s * NS + c] = half(2) * q4_sigmoid(t);
   }
 
-// ===== kPfInject
-  // hx[s, r H + c] = hx[s, r H + c] + fp16(y[s, c] * inj[s, r]) (reference Model::hidden: h0 + y * inj, fp16 product then
-  // sum). y half [S, H], inj half [S, NS], hx half [S, NS H] in place. Grid (H, S, 1).
-  uint c = thread_position_in_grid.x, s = thread_position_in_grid.y;
-  half yv = y[size_t(s) * H + c];
-  for (int r = 0; r < NS; r++) {
-    half p = yv * inj[s * NS + r];
-    size_t o = (size_t(s) * NS + r) * H + c;
-    hx[o] = hx[o] + p;
-  }
-
 // ===== kPfPleGate
   // PLE gate (reference Model::ple) for row s, stream r: kPleGate per row (MLX row reduce of 2048 float products by 512
   // threads: row_reduce_simple / looped have the same per-row order). kn, qn half [S, NS H], val half [S, H], sq float

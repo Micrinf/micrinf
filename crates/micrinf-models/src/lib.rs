@@ -311,16 +311,6 @@ pub const MODELS: &[Model] = &[
         available: true,
         heads: BOTH_MODES,
     },
-    Model {
-        repo: "Micrinf/Qwen4-35B-A3B-Trellis-6bit-Cuda",
-        label: "6-bit",
-        memory_gb: 0.0,
-        note: ("closest to the original", "원본에 가장 가까움"),
-        bytes: 52_280_000_000,
-        experts: 25_352_681_984,
-        available: true,
-        heads: KOREAN_ONLY,
-    },
 ];
 
 /// The default model (the first of [`MODELS`]).
@@ -537,7 +527,7 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
 pub fn edition_files(model: &Model) -> &'static [&'static str] {
     #[cfg(not(target_os = "macos"))]
     return match model.label {
-        // the mul1-C editions of the CUDA engine (the 6-bit edition is the earlier format and stays as it is)
+        // the mul1-C editions of the CUDA engine
         "2.5-bit" => &["ngram-c8b/format.json", "embed-c8b/format.json"],
         "3.8-bit" | "5.2-bit" => &["ngram-c8b/format.json"],
         _ => &[],
@@ -574,8 +564,7 @@ const LEGACY_FILES: &[&str] = &["ngram-trellis/format.json", "ngram-fp8/format.j
 const LEGACY_PATHS: &[&str] = &["lm_head-q4.bin", "ngram-trellis", "ngram-fp8", "ngram-tiers"];
 
 /// Legacy packages share their repository name with the current edition (Linux: the 2.5 / 3.8 / 5.2-bit CUDA
-/// editions; the 6-bit one has no newer revision). A completed update can still have the old files alongside the new
-/// ones.
+/// editions). A completed update can still have the old files alongside the new ones.
 pub fn needs_update(dir: &Path) -> bool {
     known(dir).is_some_and(|m| m.available && (cfg!(target_os = "macos") || !edition_files(m).is_empty()))
         && !dir.join("ngram-c8b/format.json").is_file()
@@ -741,14 +730,13 @@ mod tests {
     }
 
     /// Linux: a folder of an updated CUDA edition (2.5 / 3.8 / 5.2-bit) with the earlier layout's files is "legacy";
-    /// with the new files it is ready; the earlier files are then offered for deletion, nothing else. The 6-bit
-    /// edition has no newer revision and stays as it is.
+    /// with the new files it is ready; the earlier files are then offered for deletion, nothing else.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn legacy_cuda_folders() {
         let root = tmp("legacy-cuda");
         let none = std::collections::HashSet::new();
-        for m in MODELS.iter().filter(|m| m.label != "6-bit") {
+        for m in MODELS {
             let d = root.join(m.name());
             fake_model(&d);
             assert_ne!(download_state(&d), "legacy", "{}: no legacy marker yet", m.label);
@@ -782,13 +770,6 @@ mod tests {
             std::fs::write(d.join(INSTALL_PENDING), b"").unwrap();
             assert_eq!(download_state(&d), "partial");
         }
-        // the 6-bit edition: no edition files, never legacy, nothing obsolete
-        let six = MODELS.iter().find(|m| m.label == "6-bit").unwrap();
-        let d = root.join(six.name());
-        fake_model(&d);
-        std::fs::write(d.join("lm_head-q4.bin"), b"x").unwrap();
-        assert!(!needs_update(&d) && is_complete(&d));
-        assert!(obsolete_files(&d, &none).is_empty());
         // a folder that is not a published edition is never touched
         let other = root.join("my-model");
         fake_model(&other);
@@ -847,7 +828,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit", "6-bit"]);
+        assert_eq!(labels, ["2.5-bit", "3.8-bit", "5.2-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
@@ -974,9 +955,9 @@ mod tests {
             let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
             assert_eq!(both, ["3.8-bit", "2.5-bit", "1.9-bit", "5.2-bit"]);
         }
-        // Linux: the mul1-C editions carry both heads; the 6-bit edition is the earlier format
+        // Linux: the mul1-C editions carry both heads
         #[cfg(not(target_os = "macos"))]
-        assert!(MODELS.iter().all(|m| m.heads == if m.label == "6-bit" { KOREAN_ONLY } else { BOTH_MODES }));
+        assert!(MODELS.iter().all(|m| m.heads == BOTH_MODES));
         assert!(MODELS.iter().all(|m| m.heads.first() == Some(&LangMode::Korean)));
         for (s, m) in [
             ("korean", LangMode::Korean),

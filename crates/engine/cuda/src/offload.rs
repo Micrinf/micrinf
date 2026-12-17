@@ -26,8 +26,8 @@ const CHUNK: usize = 1 << 30;
 
 /// Options (environment): MICRINF_OFFLOAD_VRAM_GB (slot budget; default: free VRAM minus MICRINF_OFFLOAD_RESERVE_MB,
 /// 640), MICRINF_OFFLOAD_CPU_THREADS (physical cores - 1, 1..12), MICRINF_OFFLOAD_CPU_EXPERTS (CPU experts per pass, 8),
-/// MICRINF_OFFLOAD_CPU_GBPS (22), MICRINF_OFFLOAD_PCIE_GBPS (12.5), MICRINF_OFFLOAD_TRELLIS_RATE (CPU 4-bit trellis
-/// throughput relative to INT8, 0.8), MICRINF_OFFLOAD_STATS=1 (counters at exit), MICRINF_OFFLOAD_CPU_CALIBRATE=0
+/// MICRINF_OFFLOAD_CPU_GBPS (22), MICRINF_OFFLOAD_PCIE_GBPS (12.5), MICRINF_OFFLOAD_TRELLIS_RATE (CPU trellis
+/// throughput, 0.8), MICRINF_OFFLOAD_STATS=1 (counters at exit), MICRINF_OFFLOAD_CPU_CALIBRATE=0
 /// (the built-in CPU rates instead of the start-up measurement: run to run identical, for exact-digest tests).
 #[derive(Clone, Debug)]
 pub struct OffloadOpts {
@@ -70,15 +70,11 @@ impl OffloadOpts {
     }
 }
 
-/// CPU throughput of a K-bit trellis record relative to a 4-bit one, in record bytes per second (the planners charge
-/// bytes / rate). The AVX2 kernels decode every weight whatever K, so a record's CPU time hardly follows its size:
-/// per routed pair (one thread, i7-8700) k2 359 us, k3 373, k4 418, k6 505, while the bytes are 0.53 / 0.77 / 1 /
-/// 1.47 times k4's. Without this the planners sent the 2- and 3-bit misses to the CPU as if they were 2x / 1.3x
-/// cheaper than they are, and kept the 6-bit ones off it.
-pub fn cpu_trellis_rate(k: usize, slot_bytes: usize) -> f32 {
-    let k4 = store::record_bytes(2).unwrap().div_ceil(256) * 256;
-    (slot_bytes as f64 / k4 as f64 / cpu_time(k as f64)) as f32
-}
+/// Bytes of the 4-bit trellis record (1 686 016, a multiple of 256) that the CPU cost model measures against: the
+/// planners charge record bytes / rate, and the AVX2 kernels decode every weight whatever the rate, so a record's CPU
+/// time hardly follows its size (per routed pair, one thread, i7-8700: 2 bits 359 us, 3 bits 373, 4 bits 418, 6 bits
+/// 505, while the bytes are 0.53 / 0.77 / 1 / 1.47 times the 4-bit record's).
+const K4_RECORD_BYTES: usize = 1_686_016;
 
 /// CPU time of a trellis projection at `bpw` bits per weight relative to 4 bits (measured at 2 / 3 / 4 / 6, linear in
 /// between and flat outside).
@@ -95,12 +91,12 @@ fn cpu_time(bpw: f64) -> f64 {
     PTS[3].1
 }
 
-/// cpu_rate of a trellis record format with slots of `slot_bytes`: [`cpu_trellis_rate`] for formats 2 / 3 / 5 / 6;
-/// fmt2 records by their parts' rates (gate_up 2/3 of the weights, down 1/3).
+/// cpu_rate of a trellis record format with slots of `slot_bytes`: fmt2 records by their parts' rates (gate_up 2/3 of
+/// the weights, down 1/3).
 pub fn cpu_record_rate(format: i32, slot_bytes: usize) -> Option<f32> {
     let g = store::part_bpw(format, false)?;
     let d = store::part_bpw(format, true)?;
-    let k4 = store::record_bytes(2).unwrap().div_ceil(256) * 256;
+    let k4 = K4_RECORD_BYTES;
     Some((slot_bytes as f64 / k4 as f64 / (2.0 / 3.0 * cpu_time(g) + 1.0 / 3.0 * cpu_time(d))) as f32)
 }
 
@@ -383,11 +379,11 @@ pub fn layer_state(
     cpu_trellis: bool,
     dev: i32,
 ) -> Result<OffLayerState> {
-    // slots per class (formats 0..6, fmt2 sizes: store::classes): the layer's records in file order until the share is
+    // slots per class (format 0, fmt2 sizes: store::classes): the layer's records in file order until the share is
     // used (then rebalanced by use, Engine::slots_rebalance)
     // A pool is backed in whole VMM chunks (gran, 2 MiB): an fmt2 class is charged its rounded-up bytes, since a layer
     // can hold some 25 of them (a chunk each of rounding would take ~2 GB over 40 layers, more than the reserve, and
-    // leave no VRAM for CUDA graphs); formats 0..6 keep the v0.2 rule (record bytes; at most 6 pools of rounding).
+    // leave no VRAM for CUDA graphs).
     let gran = crate::cuda::VmmArena::granularity(dev)?;
     let mut slots = [0usize; NFMT];
     let mut backed = [0usize; NFMT];
@@ -400,7 +396,7 @@ pub fn layer_state(
             continue;
         }
         let n = host.class_bytes[f].div_ceil(256) * 256;
-        let add = if f >= store::FMT2_CLASS0 { ((slots[f] + 1) * n).div_ceil(gran) * gran - backed[f] } else { n };
+        let add = ((slots[f] + 1) * n).div_ceil(gran) * gran - backed[f];
         if used + add > share {
             break;
         }
@@ -435,10 +431,9 @@ pub fn layer_state(
             pools.push((f, a));
         }
         let cf = host.class_fmt[f];
-        param.cpu_rate[f] = match (store::trellis_bits(cf), cpu_record_rate(cf, sb)) {
-            (Some(k), _) => o.trellis_rate * cpu_trellis_rate(k, sb),
-            (None, Some(r)) => o.trellis_rate * r,
-            _ => 1.0,
+        param.cpu_rate[f] = match cpu_record_rate(cf, sb) {
+            Some(r) => o.trellis_rate * r,
+            None => 1.0,
         };
     }
     // arrays: host [256] u64, hrec [256] u64, slot [256] i32, freq [256] u32, clock
@@ -448,8 +443,8 @@ pub fn layer_state(
     }
     for e in 0..EXPERTS {
         let f = host.fmt[layer * EXPERTS + e];
-        // CPU-capable records: INT8, INT4, and trellis when the CPU has AVX2 (FP16 is resident)
-        let cpu = f == 1 || f == 4 || (store::is_trellis(f) && cpu_trellis);
+        // CPU-capable records: trellis when the CPU has AVX2 (FP16 is resident)
+        let cpu = store::is_trellis(f) && cpu_trellis;
         let h = if cpu { host.rec[layer * EXPERTS + e].0 } else { 0 };
         a.extend_from_slice(&h.to_le_bytes());
     }
@@ -457,7 +452,7 @@ pub fn layer_state(
         let s: i32 = if host.fmt[layer * EXPERTS + e] == 0 { -2 } else { -1 };
         a.extend_from_slice(&s.to_le_bytes());
     }
-    a.extend(std::iter::repeat(0u8).take(EXPERTS * 4 + 16));
+    a.extend(std::iter::repeat_n(0u8, EXPERTS * 4 + 16));
     for e in 0..EXPERTS {
         a.extend_from_slice(&host.cls[layer * EXPERTS + e].to_le_bytes());
     }
@@ -482,7 +477,7 @@ pub fn layer_state(
             l.extend_from_slice(&(-1i32).to_le_bytes());
         }
     }
-    l.extend(std::iter::repeat(0u8).take(total * 4 + 8));
+    l.extend(std::iter::repeat_n(0u8, total * 4 + 8));
     let lru = DevBuf::from_slice(&l)?;
     let (mut oo, mut so) = (0usize, total * 4);
     for f in 0..NFMT {
@@ -604,15 +599,12 @@ mod tests {
     }
 
     #[test]
-    fn cpu_time_per_trellis_record_follows_the_measured_ratios() {
-        // bytes / rate = CPU time; relative to the 4-bit record's
-        let t = |f: i32| {
-            let sb = store::record_bytes(f).unwrap().div_ceil(256) * 256;
-            sb as f64 / cpu_trellis_rate(store::trellis_bits(f).unwrap(), sb) as f64
-        };
-        let k4 = t(2);
-        for (f, r) in [(6, 0.86), (5, 0.89), (2, 1.0), (3, 1.21)] {
-            assert!((t(f) / k4 - r).abs() < 1e-3, "format {f}: {}", t(f) / k4);
+    fn cpu_time_follows_the_measured_ratios() {
+        // CPU time of a trellis projection relative to 4 bits, at the measured points (bits per weight)
+        for (bpw, r) in [(2.0, 0.86), (3.0, 0.89), (4.0, 1.0), (6.0, 1.21)] {
+            assert!((cpu_time(bpw) - r).abs() < 1e-9, "{bpw} bits: {}", cpu_time(bpw));
         }
+        // linear in between and flat outside
+        assert!((cpu_time(5.0) - 1.105).abs() < 1e-9 && cpu_time(1.5) == 0.86 && cpu_time(8.0) == 1.21);
     }
 }

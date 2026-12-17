@@ -129,58 +129,6 @@
       if (pos < TOPK) cand[(size_t(m) * NB + b) * TOPK + pos] = int(min(b * BLOCK + li, uint(V - 1)));
     }
   }
-// ===== kQ8RowsScatter
-  // Stage 2: kernels/lmhead.metal kQ8Rows (exact INT8 rows, MLX qmv_fast arithmetic order) writing straight into the
-  // logits (put_along_axis of the reference). Grid (((M + 7) / 8) * 256, 1, 1), threadgroup (256, 1, 1).
-  constexpr uint G = K / 128;
-  uint r = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-  if (r >= M) return;
-  uint row = uint(idx[r]);
-  const device uint8_t* wl = (const device uint8_t*)(w + size_t(row) * (K / 4)) + lane * 8;
-  const device half* xl = x + lane * 8;
-  const device half* sl = s + size_t(row) * G + lane / 16;
-  const device half* bl = b + size_t(row) * G + lane / 16;
-  float result = 0.0f;
-  for (uint k = 0; k < K; k += 256) {
-    float sum = 0.0f, xt[8];
-    for (uint i = 0; i < 8; ++i) { sum += xl[i]; xt[i] = xl[i]; }
-    float accum = 0.0f;
-    for (uint i = 0; i < 8; ++i) accum += xt[i] * wl[i];
-    float sc = sl[0], bi = bl[0];
-    result += sc * accum + sum * bi;
-    wl += 256; xl += 256; sl += 2; bl += 2;
-  }
-  result = simd_sum(result);
-  if (lane == 0) logits[row] = static_cast<half>(result);
-// ===== kArgmax
-  // greedy pick: first index of the maximum of V fp16 logits (MLX argmax), token = vmap[index].
-  // Grid (1024, 1, 1), threadgroup (1024, 1, 1).
-  threadgroup half bv[32];
-  threadgroup int bix[32];
-  uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  half v = -INFINITY;
-  int ix = 0x7fffffff;
-  for (int i = tid; i < V; i += 1024) {
-    half c = logits[i];
-    if (c > v || ix == 0x7fffffff) { v = c; ix = i; }
-  }
-  for (uint o = 16; o > 0; o >>= 1) {
-    half v2 = simd_shuffle_xor(v, o);
-    int i2 = simd_shuffle_xor(ix, o);
-    if (v2 > v || (v2 == v && i2 < ix)) { v = v2; ix = i2; }
-  }
-  if (lane == 0) { bv[sg] = v; bix[sg] = ix; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0) {
-    v = bv[lane];
-    ix = bix[lane];
-    for (uint o = 16; o > 0; o >>= 1) {
-      half v2 = simd_shuffle_xor(v, o);
-      int i2 = simd_shuffle_xor(ix, o);
-      if (v2 > v || (v2 == v && i2 < ix)) { v = v2; ix = i2; }
-    }
-    if (lane == 0) { out[0] = ix; out[1] = vmap[ix]; }
-  }
 // ===== kPleGate
   // PLE gate (reference Model::ple), one threadgroup of 512 per stream s:
   //   g = sum(f32(kn) * f32(qn)) over the stream (MLX row_reduce_looped: 4 values per thread from 0, simd sums)
@@ -228,56 +176,6 @@
   hx[c] = h0[c] + o;
   for (int i = 0; i < 8; i++) nst[i * HC + c] = st[(i + 1) * HC + c];
   nst[8 * HC + c] = r9;
-// ===== kDeq8
-  // MLX affine_dequantize<half, 128, 8>: out[i] = scale * u + bias in fp16 (FMA: the precompiled MLX kernel
-  // contracts it when FMA is set). Grid (N * K, 1, 1).
-  uint i = thread_position_in_grid.x;
-  uint g = i / 128;
-  half scale = s[g], bias = b[g];
-  uint8_t d = ((const device uint8_t*)w)[i];
-  out[i] = FMA ? fma(scale, half(d), bias) : scale * d + bias;
-// ===== kQuant4
-  // MLX affine_quantize<half, 128, 4> (quantized.h): 4 values per thread, a group of 128 per simdgroup.
-  // Grid (N * K / 4, 1, 1), threadgroup (1024, 1, 1).
-  constexpr float eps = 1e-7;
-  constexpr float n_bins = 15;
-  constexpr int values_per_reduce = 4;
-  uint offset = thread_position_in_grid.x;
-  uint in_index = offset * values_per_reduce;
-  uint out_index = offset * 2;
-  float w_thread[values_per_reduce];
-  float w_min = 65504.0f;
-  float w_max = -65504.0f;
-  for (int i = 0; i < values_per_reduce; i++) {
-    float val = w[in_index + i];
-    w_thread[i] = val;
-    w_min = min(w_min, val);
-    w_max = max(w_max, val);
-  }
-  w_min = simd_min(w_min);
-  w_max = simd_max(w_max);
-  float scale = max((w_max - w_min) / n_bins, eps);
-  bool side = abs(w_min) > abs(w_max);
-  scale = side ? scale : -scale;
-  float edge = side ? w_min : w_max;
-  float q0 = round(edge / scale);
-  bool at_zero = q0 == 0.0f;
-  scale = at_zero ? scale : edge / q0;
-  float bias = at_zero ? 0 : edge;
-  uint gindex = in_index / 128;
-  if (in_index % 128 == 0) {
-    scales[gindex] = static_cast<half>(scale);
-    biases[gindex] = static_cast<half>(bias);
-  }
-  uint8_t output = 0;
-  for (int i = 0; i < values_per_reduce; i++) {
-    uint8_t val = min(round((w_thread[i] - bias) / scale), n_bins);
-    output |= val << (4 * (i % 2));
-    if (i % 2 == 1) {
-      ((device uint8_t*)q)[out_index + i / 2] = output;
-      output = 0;
-    }
-  }
 // ===== kPenTopk
   // Presence penalty, stage 1: kBlockTopkR over penalized keys. Word layout (engine/penalty.rs, PH = 16 header
   // words, FL = 16 flagged rows, W = ceil(V / 32)): P = as_type<float>(pen[0]); entry i of row m is penalized when

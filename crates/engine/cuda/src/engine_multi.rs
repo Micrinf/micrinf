@@ -252,7 +252,7 @@ impl Engine {
                 let t_ = p + 1;
                 let ng = t_ / 4;
                 let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-                let g = if t_ % 4 == 0 { (t_ / 4) as i32 - 1 } else { -1 };
+                let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
                 // (row t of n: prm[5] = t, prm[6] = n, for delta_multi; prm[7]: the sequence's page table)
                 let prm: [i32; 8] =
                     [p as i32, n_attn as i32, g, ng as i32, t_ as i32, t as i32, n as i32, self.kv_prm_pt()];

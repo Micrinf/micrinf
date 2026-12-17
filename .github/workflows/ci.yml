@@ -18,8 +18,14 @@ env:
   MICRINF_GPU_TESTS: "0"
 
 jobs:
-  build-and-test:
-    runs-on: macos-latest
+  # What builds on Linux: the CUDA engine (its kernels are not compiled: MICRINF_CUDA_SKIP, no nvcc and no GPU on
+  # the runner; its GPU tests skip themselves), the server, the CLI and the model list. The Metal engine and the
+  # app are Mac only.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MICRINF_CUDA_SKIP: "1"
     steps:
       # actions/checkout cannot fetch from a SHA-256 repository (it creates a SHA-1 one first), so clone directly
       - name: Checkout
@@ -38,6 +44,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy -p micrinf-engine-cuda -p micrinf-models -p micrinf-server -p micrinf --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --release --no-fail-fast -p micrinf-engine-cuda -p micrinf-models -p micrinf-server -p micrinf
+
+  # The whole workspace but the CUDA crate: the Metal engine and the app only build here, and the server, the CLI
+  # and the model list have code that differs on the Mac (cfg(target_os)).
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      # actions/checkout cannot fetch from a SHA-256 repository (it creates a SHA-1 one first), so clone directly
+      - name: Checkout
+        run: |
+          git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
+          if [ -n "${{ github.event.pull_request.number }}" ]; then
+            git fetch --depth 1 origin "pull/${{ github.event.pull_request.number }}/head"
+          else
+            # the pushed commit, not whatever the default branch points to by now
+            git fetch --depth 1 origin "$GITHUB_SHA"
+          fi
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --exclude micrinf-engine-cuda --all-targets -- -D warnings
       # cargo test builds every target (lib, bins, examples, tests; no benches); the CUDA engine is Linux-only

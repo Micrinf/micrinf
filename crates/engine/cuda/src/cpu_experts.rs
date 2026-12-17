@@ -2,9 +2,8 @@
 //! CPU experts of the Offload strategy: a poller thread watches the host-mapped job that `off_plan` publishes (its
 //! sequence number is written last) and computes each routed pair y = down(SwiGLU(gate_up(x))) from the expert's
 //! host record with a pool of worker threads, then writes the FP16 rows and the job's sequence to `done`, which the
-//! combine kernel waits for. INT8 (g128 symmetric) and INT4 (g64 asymmetric) records run plain FP32 dot products
-//! (memory-bound); trellis records run the AVX2 kernels of csrc/trellis_cpu.cpp (int8 activations, the mul1 byte-sum
-//! formulation of ExLlamaV3's CPU kernel; see that file).
+//! combine kernel waits for. Trellis records run the AVX2 kernels of csrc/trellis_cpu.cpp (int8 activations, the mul1
+//! byte-sum formulation of ExLlamaV3's CPU kernel; see that file).
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -51,27 +50,6 @@ extern "C" {
     );
     fn micrinf_trellis_rotate(v: *mut f32, sign: *const i8, n: i32);
     fn micrinf_trellis_set_inst3(consts: *const u32);
-    fn micrinf_dots_avx2() -> i32;
-    fn micrinf_int8_dot(q: *const i8, scales: *const u16, x: *const f32, cols: i32) -> f32;
-    fn micrinf_int4_dot(
-        q: *const u8,
-        params: *const u16,
-        xe: *const f32,
-        xo: *const f32,
-        gs: *const f32,
-        cols: i32,
-    ) -> f32;
-}
-
-/// INT4 activation split: even / odd elements and the sums of 64-element groups.
-fn split4(x: &[f32], e: &mut [f32], o: &mut [f32], g: &mut [f32]) {
-    for i in 0..x.len() / 2 {
-        e[i] = x[2 * i];
-        o[i] = x[2 * i + 1];
-    }
-    for (k, s) in g.iter_mut().enumerate() {
-        *s = x[k * 64..(k + 1) * 64].iter().sum();
-    }
 }
 
 /// Trellis records can run on this CPU (x86_64 with AVX2, FMA, F16C; not with MICRINF_CPU_NO_AVX2=1).
@@ -85,12 +63,12 @@ fn layout(f: i32) -> (usize, usize, usize, usize) {
     let l = crate::store::record_layout(f).expect("CPU expert: unknown record format");
     (l[0], l[1], l[2], l[3])
 }
-/// Whether a record is trellis-coded (0: plain formats).
+/// Whether a record is trellis-coded (0: FP16).
 fn tbits(f: i32) -> i32 {
     crate::store::is_trellis(f) as i32
 }
-/// The CPU gemv's `bits` for one part of a trellis record (store::part_bits: 2 / 3 / 4 / 6, or fmt2's bits per
-/// segment; + INST_BITS for a 3INST part).
+/// The CPU gemv's `bits` for one part of a trellis record (store::part_bits: fmt2's bits per segment; + INST_BITS for
+/// a 3INST part).
 fn pbits(f: i32, down: bool) -> i32 {
     crate::store::part_bits(f, down).unwrap_or(0) as i32 + if crate::store::part_inst(f, down) { INST_BITS } else { 0 }
 }
@@ -112,13 +90,10 @@ fn f16(h: u16) -> f32 {
 struct Work {
     items: Vec<(u64, i32, usize, usize)>, // record, format, token, pair
     x: Vec<f32>,                          // [tokens][H]
-    xs: Vec<f32>,                         // INT4 split of x: [tokens][H / 2 even, H / 2 odd, H / 64 sums]
-    as_: Vec<f32>,                        // INT4 split of act: [items][I / 2, I / 2, I / 64]
-    avx2: bool,
-    gu: Vec<f32>,           // [items][2 I]
-    act: Vec<f32>,          // [items][I]
-    down: Vec<f32>,         // [items][H]
-    xslots: Vec<SlotWords>, // trellis gate_up input: [items][2]
+    gu: Vec<f32>,                         // [items][2 I]
+    act: Vec<f32>,                        // [items][I]
+    down: Vec<f32>,                       // [items][H]
+    xslots: Vec<SlotWords>,               // trellis gate_up input: [items][2]
     xprep: Vec<Prepared>,
     aslots: Vec<SlotWords>, // trellis down input: [items][2]
     aprep: Vec<Prepared>,
@@ -159,10 +134,6 @@ impl CpuRunner {
         let w = Work {
             items: Vec::new(),
             x: vec![0.0; 4 * H],
-            xs: vec![0.0; 4 * (H + H / 64)],
-            as_: vec![0.0; OFF_MAX_PAIRS * (I + I / 64)],
-            // SAFETY: pure query
-            avx2: unsafe { micrinf_dots_avx2() } != 0 && !crate::hw::no_avx2_override(),
             gu: vec![0.0; OFF_MAX_PAIRS * 2 * I],
             act: vec![0.0; OFF_MAX_PAIRS * I],
             down: vec![0.0; OFF_MAX_PAIRS * H],
@@ -206,8 +177,6 @@ impl Work {
             }
         };
         grow(&mut self.x, tokens * H);
-        grow(&mut self.xs, tokens * (H + H / 64));
-        grow(&mut self.as_, items * (I + I / 64));
         grow(&mut self.gu, items * 2 * I);
         grow(&mut self.act, items * I);
         grow(&mut self.down, items * H);
@@ -225,7 +194,10 @@ impl CpuRunner {
     /// Prefill: computes `items` (record, format, input row, output row) on the worker threads (this thread
     /// included) from the fp16 input rows `x` ([rows][H]) and writes fp16(fp16(y) w) of item i into row `items[i].3`
     /// of `out` ([..][H] fp16). Must not overlap a decode job (the GPU publishes none during a prefill).
-    pub fn run_batch(&self, items: &[(u64, i32, usize, usize)], x: &[u16], w: &[f32], out: *mut u16) {
+    ///
+    /// # Safety
+    /// `out` is valid for writes of `H` fp16 values at every row index in `items`.
+    pub unsafe fn run_batch(&self, items: &[(u64, i32, usize, usize)], x: &[u16], w: &[f32], out: *mut u16) {
         let s = &*self.shared;
         // SAFETY: the poller is idle (no decode job during a prefill)
         let wk = unsafe { &mut *s.work.get() };
@@ -262,7 +234,8 @@ impl CpuRunner {
         let mut best = f64::MAX;
         for rep in 0..4 {
             let t = std::time::Instant::now();
-            self.run_batch(&item, &x, &[1.0], out.as_mut_ptr());
+            // SAFETY: `out` holds the one row of the one item
+            unsafe { self.run_batch(&item, &x, &[1.0], out.as_mut_ptr()) };
             if rep > 0 {
                 best = best.min(t.elapsed().as_secs_f64());
             }
@@ -404,14 +377,6 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
     match phase {
         0 => {
             let (rec, f, tok, _) = w.items[u];
-            if f == 4 {
-                // (two items of one token may split it concurrently: they write the same values)
-                let x = w.x[tok * H..(tok + 1) * H].to_vec();
-                let s = &mut w.xs[tok * (H + H / 64)..(tok + 1) * (H + H / 64)];
-                let (e, rest) = s.split_at_mut(H / 2);
-                let (o, g) = rest.split_at_mut(H / 2);
-                split4(&x, e, o, g);
-            }
             if tbits(f) != 0 {
                 let (_, gus, _, _) = layout(f);
                 let mut v = w.x[tok * H..(tok + 1) * H].to_vec();
@@ -432,7 +397,7 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
         1 => {
             let per = 2 * I / GU_UNIT;
             let (t, r0) = (u / per, (u % per) * GU_UNIT);
-            let (rec, f, tok, _) = w.items[t];
+            let (rec, f, _, _) = w.items[t];
             let (guv, gus, _, _) = layout(f);
             let out = &mut w.gu[t * 2 * I..(t + 1) * 2 * I];
             if tbits(f) != 0 {
@@ -448,12 +413,6 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
                     out.as_mut_ptr(),
                     (2 * I) as i32,
                 );
-            } else {
-                let x = &w.x[tok * H..(tok + 1) * H];
-                let xs = &w.xs[tok * (H + H / 64)..(tok + 1) * (H + H / 64)];
-                for r in r0..r0 + GU_UNIT {
-                    out[r] = dot(w.avx2, f, rec as usize + guv, rec as usize + gus, r, H, x, xs);
-                }
             }
         }
         2 => {
@@ -463,13 +422,6 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
             for i in 0..I {
                 let gate = g[i];
                 a[i] = gate / (1.0 + (-gate).exp()) * g[I + i];
-            }
-            if f == 4 {
-                let av = a.to_vec();
-                let s = &mut w.as_[u * (I + I / 64)..(u + 1) * (I + I / 64)];
-                let (e, rest) = s.split_at_mut(I / 2);
-                let (o, g) = rest.split_at_mut(I / 2);
-                split4(&av, e, o, g);
             }
             if tbits(f) != 0 {
                 let (_, _, _, dns) = layout(f);
@@ -506,76 +458,7 @@ unsafe fn unit(w: &mut Work, phase: i32, u: usize) {
                     out.as_mut_ptr(),
                     H as i32,
                 );
-            } else {
-                let a = &w.act[t * I..(t + 1) * I];
-                let as_ = &w.as_[t * (I + I / 64)..(t + 1) * (I + I / 64)];
-                for r in r0..r0 + DN_UNIT {
-                    out[r] = dot(w.avx2, f, rec as usize + dnv, rec as usize + dns, r, I, a, as_);
-                }
             }
-        }
-    }
-}
-
-/// Row `r` of an INT8 (g128 symmetric, fp16 scales) or INT4 (g64 asymmetric, fp16 scale + min per group, two values
-/// per byte) projection with `cols` inputs, dotted with x.
-#[allow(clippy::too_many_arguments)]
-fn dot(avx2: bool, f: i32, values: usize, scales: usize, r: usize, cols: usize, x: &[f32], xs: &[f32]) -> f32 {
-    // SAFETY: record parts of the host record (sizes from the record layout)
-    unsafe {
-        if avx2 {
-            return if f == 1 {
-                micrinf_int8_dot(
-                    (values + r * cols) as *const i8,
-                    (scales + r * (cols / 128) * 2) as *const u16,
-                    x.as_ptr(),
-                    cols as i32,
-                )
-            } else {
-                let (e, rest) = xs.split_at(cols / 2);
-                let (o, g) = rest.split_at(cols / 2);
-                micrinf_int4_dot(
-                    (values + r * (cols / 2)) as *const u8,
-                    (scales + r * (cols / 64) * 4) as *const u16,
-                    e.as_ptr(),
-                    o.as_ptr(),
-                    g.as_ptr(),
-                    cols as i32,
-                )
-            };
-        }
-        if f == 1 {
-            let q = std::slice::from_raw_parts((values + r * cols) as *const i8, cols);
-            let sc = std::slice::from_raw_parts((scales + r * (cols / 128) * 2) as *const u16, cols / 128);
-            let mut acc = 0.0f32;
-            for g in 0..cols / 128 {
-                let mut d = [0.0f32; 8];
-                for j in 0..16 {
-                    for l in 0..8 {
-                        let i = g * 128 + j * 8 + l;
-                        d[l] += q[i] as f32 * x[i];
-                    }
-                }
-                acc += f16(sc[g]) * d.iter().sum::<f32>();
-            }
-            acc
-        } else {
-            let q = std::slice::from_raw_parts((values + r * (cols / 2)) as *const u8, cols / 2);
-            let pm = std::slice::from_raw_parts((scales + r * (cols / 64) * 4) as *const u16, cols / 64 * 2);
-            let mut acc = 0.0f32;
-            for g in 0..cols / 64 {
-                let (mut d, mut sx) = ([0.0f32; 8], [0.0f32; 8]);
-                for j in 0..4 {
-                    for l in 0..8 {
-                        let b = q[g * 32 + j * 8 + l];
-                        let i = g * 64 + 2 * (j * 8 + l);
-                        d[l] += (b & 15) as f32 * x[i] + (b >> 4) as f32 * x[i + 1];
-                        sx[l] += x[i] + x[i + 1];
-                    }
-                }
-                acc += f16(pm[2 * g]) * d.iter().sum::<f32>() + f16(pm[2 * g + 1]) * sx.iter().sum::<f32>();
-            }
-            acc
         }
     }
 }
@@ -586,7 +469,7 @@ mod tests {
 
     /// fmt2 states of a tail-biting segment of n bits (the format's reference decode)
     fn tb_states(seg: &[u32], n: usize) -> Vec<u32> {
-        let bit = |i: usize| (seg[(i % n) >> 5] >> (i % n & 31)) & 1;
+        let bit = |i: usize| (seg[(i % n) >> 5] >> ((i % n) & 31)) & 1;
         (0..128).map(|t| (0..16).map(|j| bit(((t + 1) * n) / 128 - n / 128 + j) << j).sum()).collect()
     }
     fn mul1(s: u32) -> f64 {

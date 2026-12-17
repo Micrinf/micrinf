@@ -75,37 +75,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn f16_conversion() {
-        use super::f16_to_f32;
-        assert_eq!(f16_to_f32(0x3C00), 1.0);
-        assert_eq!(f16_to_f32(0xC000), -2.0);
-        assert_eq!(f16_to_f32(0x7BFF), 65504.0);
-        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
-        assert_eq!(f16_to_f32(0x0200), 2f32.powi(-15));
-        assert_eq!(f16_to_f32(0x03FF), 1023.0 * 2f32.powi(-24));
-        assert!(f16_to_f32(0x7C00).is_infinite());
-    }
-
-    #[test]
-    fn f16_round_trip() {
-        use super::{f16_to_f32, f32_to_f16};
-        for h in 0..=0xFFFFu16 {
-            let v = f16_to_f32(h);
-            if v.is_nan() {
-                continue;
-            }
-            assert_eq!(f32_to_f16(v), h, "{h:#06x}");
-        }
-        assert_eq!(f32_to_f16(1.0 + 2f32.powi(-11)), 0x3C00); // tie -> even
-        assert_eq!(f32_to_f16(1.0 + 3.0 * 2f32.powi(-11)), 0x3C02); // tie -> even (up)
-        assert_eq!(f32_to_f16(65520.0), 0x7C00);
-        assert_eq!(f32_to_f16(-1.0), 0xBC00);
-    }
-}
-
 /// f32 -> IEEE half bits, round to nearest even (overflow to inf, NaN kept quiet).
 pub fn f32_to_f16(v: f32) -> u16 {
     let x = v.to_bits();
@@ -194,5 +163,36 @@ impl F32Writer {
         use std::io::Write;
         self.f.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn f16_conversion() {
+        use super::f16_to_f32;
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert_eq!(f16_to_f32(0x7BFF), 65504.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x0200), 2f32.powi(-15));
+        assert_eq!(f16_to_f32(0x03FF), 1023.0 * 2f32.powi(-24));
+        assert!(f16_to_f32(0x7C00).is_infinite());
+    }
+
+    #[test]
+    fn f16_round_trip() {
+        use super::{f16_to_f32, f32_to_f16};
+        for h in 0..=0xFFFFu16 {
+            let v = f16_to_f32(h);
+            if v.is_nan() {
+                continue;
+            }
+            assert_eq!(f32_to_f16(v), h, "{h:#06x}");
+        }
+        assert_eq!(f32_to_f16(1.0 + 2f32.powi(-11)), 0x3C00); // tie -> even
+        assert_eq!(f32_to_f16(1.0 + 3.0 * 2f32.powi(-11)), 0x3C02); // tie -> even (up)
+        assert_eq!(f32_to_f16(65520.0), 0x7C00);
+        assert_eq!(f32_to_f16(-1.0), 0xBC00);
     }
 }

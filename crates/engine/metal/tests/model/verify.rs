@@ -1,24 +1,157 @@
+//! Verify passes: blocks of rows and trees.
+//!
+//! Block verify passes (up to 8 rows: a DFlash2 anchor + 7 drafts, `Engine::set_verify_rows`) on the real model: the
+//! greedy token after every row whose inputs are the greedy tokens equals the plain decode step's, and committing any
+//! prefix (1..=8 rows, the first wrong draft at every position) continues exactly like plain decoding. With the
+//! DFlash2 feature capture on, verify passes and prefill chunks capture the same rows of the same layers.
+//!
 //! Tree verify passes (engine/tree.rs) on the real model: every row of a 16-row tree (branches at several depths,
 //! dense and sparse attention, every position mod 4) gives exactly the logits and greedy token of plain decoding
 //! along its path, with and without the presence penalty; committing a root path (the main chain, side branches,
 //! the root alone) continues exactly like plain decoding, and the path's captured feature rows move to rows 0..k.
+use crate::prompt;
 use micrinf_engine_metal::engine::sums::{set_sums, Sums};
-use micrinf_engine_metal::engine::{Engine, EngineOpts, TREE_MAX_ROWS};
+use micrinf_engine_metal::engine::{Engine, EngineOpts, TREE_MAX_ROWS, VERIFY_BLOCK_ROWS};
+use micrinf_engine_metal::npy::f16_to_f32;
+
+const CAPTURE: [usize; 5] = [20, 24, 28, 32, 36];
+
+fn engine(dir: &std::path::Path) -> Engine {
+    let mut o = EngineOpts::new(dir);
+    o.capacity = 8192;
+    o.mtp = 0;
+    let mut e = Engine::new(&o).unwrap();
+    e.set_verify_rows(VERIFY_BLOCK_ROWS).unwrap();
+    e.set_capture(&CAPTURE).unwrap();
+    e.enable_verify().unwrap();
+    e
+}
+
+/// Feature rows of the last prefill / verify call as float.
+fn features(e: &Engine) -> (usize, Vec<f32>) {
+    let f = e.spec_features().expect("features captured");
+    let n = f.rows * micrinf_engine_metal::dflash::FEAT;
+    let all = f.buf.to_vec::<u16>();
+    (f.pos0, all[f.offset / 2..f.offset / 2 + n].iter().map(|&h| f16_to_f32(h)).collect())
+}
+
+#[test]
+fn block_verify_commits_like_decode_steps() {
+    let Some(model) = crate::model() else { return };
+    let mut e = engine(&model.dir);
+    // dense attention (600 tokens) and sparse attention (> 2051 tokens)
+    for (n, salt) in [(600, 1), (2300, 2)] {
+        e.reset();
+        let p = prompt(n, salt);
+        let g0 = e.prefill(&p, &mut |_, _| {}).unwrap().step.token;
+        let snap = e.snapshot();
+        // plain greedy continuation
+        let mut g = vec![g0];
+        for _ in 0..20 {
+            let t = e.step(*g.last().unwrap()).unwrap().token;
+            g.push(t);
+        }
+        for keep in 1..=VERIFY_BLOCK_ROWS {
+            e.restore(&snap);
+            // [g0, g1 .. g7] with the draft at row `keep` wrong (keep = 8: all right)
+            let mut ids: Vec<u32> = g[..VERIFY_BLOCK_ROWS].to_vec();
+            if keep < VERIFY_BLOCK_ROWS {
+                ids[keep] = if g[keep] == 1001 { 1002 } else { 1001 };
+            }
+            let t = e.spec_verify(&ids).unwrap();
+            for r in 0..keep {
+                assert_eq!(t[r], g[r + 1], "n {n} keep {keep}: row {r}");
+            }
+            let pos0 = e.pos;
+            e.spec_commit(&ids, keep).unwrap();
+            assert_eq!(e.pos, pos0 + keep);
+            // continue plainly from the bonus token t[keep - 1] = g[keep]
+            let mut cur = t[keep - 1];
+            for (j, want) in g.iter().enumerate().skip(keep + 1).take(8) {
+                cur = e.step(cur).unwrap().token;
+                assert_eq!(cur, *want, "n {n} keep {keep}: token {j} after the commit");
+            }
+        }
+        eprintln!("n {n}: commits of 1..={VERIFY_BLOCK_ROWS} rows continue like decode steps");
+    }
+}
+
+/// relative L2 difference of feature slot `j` of rows `ra..ra + n` of `a` and `rb..` of `b`
+fn rel(a: &[f32], ra: usize, b: &[f32], rb: usize, n: usize, ja: usize, jb: usize) -> f64 {
+    let w = micrinf_engine_metal::dflash::FEAT;
+    let (mut d, mut s) = (0f64, 0f64);
+    for r in 0..n {
+        for i in 0..2048 {
+            let (x, y) = (a[(ra + r) * w + ja * 2048 + i] as f64, b[(rb + r) * w + jb * 2048 + i] as f64);
+            d += (x - y).powi(2);
+            s += y * y;
+        }
+    }
+    (d / s).sqrt()
+}
+
+#[test]
+fn verify_and_prefill_capture_the_same_rows() {
+    let Some(model) = crate::model() else { return };
+    let mut e = engine(&model.dir);
+    let p = prompt(700, 7);
+    let n0 = p.len() - 8;
+    // V8: the last 8 tokens through one verify pass after a prefill of the first 692
+    let _ = e.spec_prefill(&p[..n0]).unwrap();
+    let _ = e.spec_verify(&p[n0..]).unwrap();
+    let (vpos, v8) = features(&e);
+    assert_eq!(vpos, n0);
+    // V4 + V4: the same rows through two verify passes (rows are decode steps: bit-identical to V8)
+    e.reset();
+    let _ = e.spec_prefill(&p[..n0]).unwrap();
+    let _ = e.spec_verify(&p[n0..n0 + 4]).unwrap();
+    e.spec_commit(&p[n0..n0 + 4], 4).unwrap();
+    let _ = e.spec_verify(&p[n0 + 4..]).unwrap();
+    let (_, v4) = features(&e);
+    // P8: the same 8 rows as a prefill chunk after the same 692
+    e.reset();
+    let _ = e.spec_prefill(&p[..n0]).unwrap();
+    let _ = e.spec_prefill(&p[n0..]).unwrap();
+    let (ppos, p8) = features(&e);
+    assert_eq!(ppos, n0);
+    // Verify rows are decode steps: bit-identical however the rows are split into passes. Prefill chunks and decode
+    // steps are not (GEMM vs GEMV rounding): the captured rows agree to ~2e-3 (fp16 level) up to the first layer
+    // where a row's router top-8 has a near-tie that the two roundings break differently; from there that row
+    // (and, through attention, the later ones) follows other experts (~5e-2 .. 1.5e-1). On this prompt that
+    // happens around layer 28; the same holds for v0.2.3's prefill vs decode logits (2.8e-2 apart on another
+    // prompt). What the test pins down is that both paths capture the same tensor, row and layer: the matching
+    // comparison is that difference, every shifted one (next row, neighbouring layer) is ~1.
+    for j in 0..5 {
+        let vv = rel(&v4, 0, &v8, 4, 4, j, j);
+        let pv = rel(&p8, 0, &v8, 0, 8, j, j);
+        let mut shifted = vec![rel(&p8, 1, &v8, 0, 7, j, j)];
+        if j > 0 {
+            shifted.push(rel(&p8, 0, &v8, 0, 8, j - 1, j));
+        }
+        if j < 4 {
+            shifted.push(rel(&p8, 0, &v8, 0, 8, j + 1, j));
+        }
+        let near = shifted.iter().cloned().fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "slot {j} (layer {}): verify 4+4 vs 8 {vv:.1e}; prefill vs verify {pv:.2e}; shifted >= {near:.2e}",
+            CAPTURE[j]
+        );
+        assert_eq!(vv, 0.0, "slot {j}: verify rows are decode steps");
+        // (how early a routing flip comes depends on the model: on the 3.8-bit model slots 0-1 stay at fp16 level,
+        // on the 2.5-bit one layer 20 is already ~8e-2)
+        assert!(pv < 0.3 && pv * 3.0 < near, "slot {j}: prefill {pv} vs shifted {near}");
+    }
+}
 
 /// rows of the test trees (guard flags cover 16 rows: exact trees stay at most 16)
 const ROWS: usize = 16;
+
 const _: () = assert!(ROWS <= TREE_MAX_ROWS);
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
-
-const CAPTURE: [usize; 5] = [20, 24, 28, 32, 36];
 
 /// 16 rows: the main chain 0..5 (greedy tokens), branches off rows 0, 1, 2 and 6, depth up to 5
 const PARENTS: [i32; 16] = [-1, 0, 1, 2, 3, 4, 0, 6, 7, 2, 9, 1, 11, 12, 6, 14];
 
-fn engine(dir: &std::path::Path) -> Engine {
+fn tree_engine(dir: &std::path::Path) -> Engine {
     let mut o = EngineOpts::new(dir);
     o.capacity = 8192;
     o.mtp = 0;
@@ -38,7 +171,7 @@ fn path(r: usize) -> Vec<usize> {
 }
 
 /// Feature rows of the last verify call as raw fp16.
-fn features(e: &Engine) -> Vec<u16> {
+fn tree_features(e: &Engine) -> Vec<u16> {
     e.settle().unwrap();
     let f = e.spec_features().expect("features captured");
     let n = f.rows * micrinf_engine_metal::dflash::FEAT;
@@ -56,7 +189,7 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
     let Some(model) = crate::model() else { return };
     // dense (600..603) and sparse (> 2051 tokens) attention, the tree's root at every position mod 4
     let all = [(600, 1, 0.0), (601, 2, 1.5), (602, 3, 0.0), (603, 4, 0.0), (2300, 5, 0.0), (2302, 6, 1.5)];
-    rows_and_commits(&mut engine(&model.dir), &all);
+    rows_and_commits(&mut tree_engine(&model.dir), &all);
 }
 
 /// The same with every sum in value order on the plain cores (engine/sums.rs).
@@ -64,7 +197,7 @@ fn tree_rows_are_decode_steps_and_commits_continue_like_decoding() {
 fn tree_rows_are_decode_steps_on_the_plain_cores() {
     let Some(model) = crate::model() else { return };
     set_sums(Sums::Cores);
-    let mut e = engine(&model.dir);
+    let mut e = tree_engine(&model.dir);
     rows_and_commits(&mut e, &[(601, 2, 1.5), (2300, 5, 0.0)]);
     set_sums(Sums::Mixed);
 }
@@ -91,7 +224,7 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
         guards(e, p, g0);
         let t = e.spec_verify_tree(&ids, &PARENTS).unwrap();
         let lg: Vec<Vec<f32>> = (0..16).map(|r| e.spec_logits(r)).collect();
-        let feat = features(e);
+        let feat = tree_features(e);
         // drop the pass (commit the root) before the reference decoding
         e.spec_commit_tree(&[0]).unwrap();
         for r in 0..16 {
@@ -149,7 +282,7 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
             for &r in &keep_path[1..] {
                 e.penalty_add(ids[r]);
             }
-            let f = features(e);
+            let f = tree_features(e);
             for (d, &r) in keep_path.iter().enumerate() {
                 assert!(
                     f[d * fw..(d + 1) * fw] == feat[r * fw..(r + 1) * fw],
@@ -172,7 +305,7 @@ fn rows_and_commits(e: &mut Engine, cases: &[(usize, u32, f32)]) {
 #[test]
 fn consecutive_tree_passes() {
     let Some(model) = crate::model() else { return };
-    let mut e = engine(&model.dir);
+    let mut e = tree_engine(&model.dir);
     let pr = prompt(900, 9);
     let g0 = e.prefill(&pr, &mut |_, _| {}).unwrap().step.token;
     let snap = e.snapshot();
@@ -286,7 +419,7 @@ fn trees_of_several_sequences() {
             let toks = e.spec_verify_tree(&ids, parents).unwrap();
             let logits = (0..ids.len()).map(|r| e.spec_logits(r)).collect();
             e.spec_commit_tree(keep).unwrap();
-            let feat = features(&e)[..keep.len() * fw].to_vec();
+            let feat = tree_features(&e)[..keep.len() * fw].to_vec();
             root = toks[*keep.last().unwrap()];
             let kept: Vec<u32> = keep[1..].iter().map(|&r| ids[r]).chain([root]).collect();
             kept.iter().for_each(|&t| e.penalty_add(t));

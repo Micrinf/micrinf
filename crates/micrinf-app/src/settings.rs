@@ -622,14 +622,7 @@ impl Files {
             lm4: if heads.is_some_and(|h| h.trellis) || model.is_none() { 0 } else { size("lm_head-q4.bin", 0) },
             // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
             mtp: size("mtp/mtp-int8.safetensors", 52_861_984) + size("mtp/experts/experts.bin", 406_845_952),
-            ngram: model.and_then(micrinf_models::c8_ngram_resident).unwrap_or_else(|| {
-                // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
-                let t = match model {
-                    Some(m) if m.join("ngram-trellis/format.json").exists() => "ngram-trellis",
-                    _ => "ngram-tiers",
-                };
-                size(&format!("{t}/resident.bin"), 400_000_000) + size(&format!("{t}/resident-ids.npy"), 12_500_128)
-            }),
+            ngram: model.and_then(micrinf_models::c8_ngram_resident).unwrap_or(412_500_128),
         }
     }
 

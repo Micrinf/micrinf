@@ -239,7 +239,7 @@ pub fn direct_ok(c: &Coded, rows: usize, cols: usize) -> bool {
         && matches!(c.n, 512 | 640 | 768 | 896 | 1024)
         && cols.is_power_of_two()
         && (256..=8192).contains(&cols)
-        && rows % 4 == 0
+        && rows.is_multiple_of(4)
 }
 
 /// The F32 row scales of `<base>.<tag>` (an F16 entry is widened) and its I8 column signs.
@@ -323,7 +323,7 @@ pub fn decode_row(words: &[u32], scale: f32, signs: &[i8], r: usize, c: Coded, c
         for (w, s) in seg.iter_mut().enumerate() {
             *s = words[word_index(c.rows4, r, w, g, nw, segs)];
         }
-        let bit = |i: usize| (seg[(i % c.n) >> 5] >> (i % c.n & 31)) & 1;
+        let bit = |i: usize| (seg[(i % c.n) >> 5] >> ((i % c.n) & 31)) & 1;
         for t in 0..128 {
             let p = ((t + 1) * c.n) / 128 - c.n / 128;
             let st: u32 = (0..16).map(|j| bit(p + j) << j).sum();

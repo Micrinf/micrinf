@@ -1,12 +1,10 @@
 //! N-gram embedding table (PLE input), a port of the reference's `NGram::embed` (copied from micrinf-engine).
 //!
-//! Two row formats ([`Store::locate`]): FP8 E4M3 with one table-wide scale (ngram-fp8/ + ngram-tiers/, 128 bytes per
-//! row), or the trellis store (ngram-trellis/, written by tools/ngram-trellis/convert.py; 100 bytes per row at 6 bits),
-//! used when ngram-trellis/format.json exists (MICRINF_NGRAM_FORMAT=fp8 forces the FP8 table). Rows stay in their
-//! stored format in RAM and on disk and are decoded on the CPU when a token looks them up ([`RowFmt::decode`]).
+//! The rows are the C8 trellis store (ngram-c8b/ and ngram-c8b-tiers/, [`Store::locate`]). Rows stay in their stored
+//! format in RAM and on disk and are decoded on the CPU when a token looks them up ([`RowFmt::decode`]).
 //!
-//! Rows in RAM: the resident tiers 0+1 (resident.bin: sorted row ids + rows, ~2 GB in FP8, found through
-//! micrinf-engine's O(1) [`ResIndex`]), or the whole table (~20 GB in FP8, [`NGram::load_full`]) when the memory allows
+//! Rows in RAM: the resident tiers 0+1 (resident.bin: sorted row ids + rows, found through
+//! micrinf-engine's O(1) [`ResIndex`]), or the whole table ([`NGram::load_full`]) when the memory allows
 //! it (the engine decides after the expert store is in; MICRINF_NGRAM_FULL=1|0 forces it). The rows in RAM are
 //! mlock'ed when RLIMIT_MEMLOCK allows (crate::mlock). Other rows (tiers 2+3) are read per token from the flat shards
 //! without filling the page cache (MICRINF_NGRAM_COLD: `direct` = O_DIRECT reads of the aligned block(s) holding the
@@ -101,45 +99,17 @@ impl ResIndex {
     }
 }
 
-/// Trellis store format id (ngram-trellis/format.json `format`).
-pub const TRELLIS_FORMAT: &str = "micrinf-ngram-trellis-v1";
-
 /// How one stored row becomes `dim` values.
 pub enum RowFmt {
-    /// FP8 E4M3 bytes, the LUT holding value x table scale
-    Fp8(Box<[f32; 256]>),
-    /// trellis record (tools/ngram-trellis/convert.py): FP16 scale, u16 initial state, 127 k-bit symbols MSB first;
-    /// state_t = (symbol_t << (16 - k)) | (state_{t-1} >> k), value_t = cb[state_t] * scale
-    Trellis { k: u32, cb: Vec<f32> },
     /// C8 record (fmt2 spec 8.2 Part C, 132 B): 32 u32 LE words (one 1024-bit tail-biting segment), FP16 scale, 2
     /// zero bytes; e = signs ⊙ H128(CB_C8[states] · scale), H unnormalized, no table scale
     C8 { cb: Vec<f32>, signs: Vec<i8> },
 }
 
 impl RowFmt {
-    fn fp8(scale: f32) -> RowFmt {
-        let mut lut = Box::new([0f32; 256]);
-        for (b, l) in lut.iter_mut().enumerate() {
-            let s = if b & 0x80 != 0 { -1f32 } else { 1f32 };
-            let e = ((b >> 3) & 0xF) as i32;
-            let m = (b & 7) as f32;
-            let v = if e == 15 && m == 7.0 {
-                f32::NAN
-            } else if e == 0 {
-                s * (m / 8.0) * 2f32.powi(-6)
-            } else {
-                s * (1.0 + m / 8.0) * 2f32.powi(e - 7)
-            };
-            *l = v * scale;
-        }
-        RowFmt::Fp8(lut)
-    }
-
-    /// Bytes of one stored row of `dim` values.
-    pub fn row_bytes(&self, dim: usize) -> usize {
+    /// Bytes of one stored row.
+    pub fn row_bytes(&self) -> usize {
         match self {
-            RowFmt::Fp8(_) => dim,
-            RowFmt::Trellis { k, .. } => 4 + ((dim - 1) * *k as usize).div_ceil(8),
             RowFmt::C8 { .. } => C8_RECORD,
         }
     }
@@ -148,30 +118,6 @@ impl RowFmt {
     #[inline]
     pub fn decode(&self, row: &[u8], out: &mut [f32]) {
         match self {
-            RowFmt::Fp8(lut) => {
-                for (o, &b) in out.iter_mut().zip(row) {
-                    *o = lut[b as usize];
-                }
-            }
-            RowFmt::Trellis { k, cb } => {
-                let k = *k;
-                let scale = f16_to_f32(u16::from_le_bytes([row[0], row[1]]));
-                let mut st = u16::from_le_bytes([row[2], row[3]]) as u32;
-                out[0] = cb[st as usize] * scale;
-                let (mut acc, mut nb, mut p) = (0u32, 0u32, 4usize);
-                let mask = (1u32 << k) - 1;
-                for o in out[1..].iter_mut() {
-                    if nb < k {
-                        acc = (acc << 8) | row[p] as u32;
-                        p += 1;
-                        nb += 8;
-                    }
-                    nb -= k;
-                    st = (((acc >> nb) & mask) << (16 - k)) | (st >> k);
-                    acc &= (1u32 << nb) - 1;
-                    *o = cb[st as usize] * scale;
-                }
-            }
             RowFmt::C8 { cb, signs } => {
                 let mut words = [0u32; 32];
                 for (w, c) in words.iter_mut().zip(row[..128].chunks_exact(4)) {
@@ -260,33 +206,16 @@ pub struct Store {
     pub tiers: PathBuf,
     pub fmt: RowFmt,
     pub dim: usize,
-    /// C8 stores: records in 4096-byte blocks of C8_PER_BLOCK (row r of a shard at data offset + (r / 31) 4096 +
-    /// (r % 31) 132); others: row r at data offset + r * row bytes
-    pub blocked: bool,
 }
 
 impl Store {
-    /// The trellis store when `wd`/ngram-trellis/format.json exists (unless MICRINF_NGRAM_FORMAT=fp8), else the FP8
-    /// table of cpp-meta.txt (ngram-fp8/, ngram-tiers/).
+    /// The C8 table of `wd` (ngram-c8b/format.json); an error when the model folder has none.
     pub fn locate(c: &Config, wd: &Path) -> Result<Store> {
         let cd = wd.join("ngram-c8b");
         if cd.join("format.json").exists() {
             return Store::c8b(c, wd, &cd);
         }
-        let td = wd.join("ngram-trellis");
-        let force_fp8 = std::env::var("MICRINF_NGRAM_FORMAT").is_ok_and(|v| v == "fp8");
-        if !force_fp8 && td.join("format.json").exists() {
-            return Store::trellis(c, &td);
-        }
-        let dim = c.shards.last().map_or(128, |sh| sh.dim);
-        Ok(Store {
-            dir: wd.join("ngram-fp8"),
-            shards: c.shards.iter().map(|sh| (sh.file.clone(), sh.offset, sh.rows)).collect(),
-            tiers: wd.join("ngram-tiers"),
-            fmt: RowFmt::fp8(c.ngram_scale),
-            dim,
-            blocked: false,
-        })
+        Err(Error(format!("{}: no n-gram table (ngram-c8b/format.json)", wd.display())))
     }
 
     /// The C8 table (fmt2 spec 8.2 Part C): ngram-c8b/ shards of 4096-byte blocks, ngram-c8b-tiers/ resident rows.
@@ -353,39 +282,7 @@ impl Store {
         }
         let cb = if mul1 { codebook_mul1() } else { crate::c8::codebook(crate::c8::C8) };
         let fmt = RowFmt::C8 { cb, signs };
-        Ok(Store { dir: cd.to_path_buf(), shards, tiers: wd.join("ngram-c8b-tiers"), fmt, dim: 128, blocked: true })
-    }
-
-    fn trellis(c: &Config, td: &Path) -> Result<Store> {
-        let p = td.join("format.json");
-        let bad = |m: &str| Error(format!("{}: {m}", p.display()));
-        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| bad(&e.to_string()))?)
-            .map_err(|e| bad(&e.to_string()))?;
-        if j["format"].as_str() != Some(TRELLIS_FORMAT) || j["codebook"].as_str() != Some("mul1") {
-            return Err(bad(&format!("not a {TRELLIS_FORMAT} store with the mul1 codebook")));
-        }
-        let k = j["k"].as_u64().filter(|k| (1..=8).contains(k)).ok_or_else(|| bad("k"))? as u32;
-        let dim = j["dim"].as_u64().ok_or_else(|| bad("dim"))? as usize;
-        let fmt = RowFmt::Trellis { k, cb: codebook_mul1() };
-        if j["record_bytes"].as_u64() != Some(fmt.row_bytes(dim) as u64) {
-            return Err(bad("record_bytes"));
-        }
-        let mut shards = Vec::new();
-        for f in j["files"].as_array().ok_or_else(|| bad("files"))? {
-            let name = f["name"].as_str().ok_or_else(|| bad("files.name"))?.to_string();
-            let rows = f["rows"].as_i64().ok_or_else(|| bad("files.rows"))?;
-            let len = std::fs::metadata(td.join(&name)).map_err(|e| bad(&format!("{name}: {e}")))?.len();
-            if len != rows as u64 * fmt.row_bytes(dim) as u64 {
-                return Err(bad(&format!("{name}: {len} bytes, expected {} rows", rows)));
-            }
-            shards.push((name, 0, rows));
-        }
-        let rows: i64 = shards.iter().map(|s| s.2).sum();
-        let need: i64 = c.ngram_sizes.iter().sum();
-        if j["rows"].as_i64() != Some(rows) || rows < need {
-            return Err(bad(&format!("{rows} rows, the model's n-gram heads need {need}")));
-        }
-        Ok(Store { dir: td.to_path_buf(), shards, tiers: td.to_path_buf(), fmt, dim, blocked: false })
+        Ok(Store { dir: cd.to_path_buf(), shards, tiers: wd.join("ngram-c8b-tiers"), fmt, dim: 128 })
     }
 
     pub fn resident_path(&self) -> PathBuf {
@@ -394,14 +291,12 @@ impl Store {
 
     /// Bytes of the whole table.
     pub fn full_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.2 as u64).sum::<u64>() * self.fmt.row_bytes(self.dim) as u64
+        self.shards.iter().map(|s| s.2 as u64).sum::<u64>() * self.fmt.row_bytes() as u64
     }
 
     /// Short name of the row format.
     pub fn describe(&self) -> String {
         match &self.fmt {
-            RowFmt::Fp8(_) => "FP8".into(),
-            RowFmt::Trellis { k, .. } => format!("trellis {k}-bit"),
             RowFmt::C8 { .. } => "C8 trellis".into(),
         }
     }
@@ -431,8 +326,6 @@ pub struct NGram {
     dim: usize,
     /// bytes of a stored row
     rb: usize,
-    /// C8 block layout of the shards (Store::blocked)
-    blocked: bool,
     mult: Vec<i64>,
     sizes: Vec<i64>,
     eos: i64,
@@ -452,7 +345,7 @@ impl NGram {
     pub fn new(c: &Config, store: Store, plan: &mut Plan) -> Result<NGram> {
         let (dir, tiers) = (store.dir.as_path(), store.tiers.as_path());
         let dim = store.dim;
-        let rb = store.fmt.row_bytes(dim);
+        let rb = store.fmt.row_bytes();
         let mut files: Vec<File> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut shards = Vec::new();
@@ -541,7 +434,6 @@ impl NGram {
             res,
             locked: false,
             fmt_name: store.describe(),
-            blocked: store.blocked,
             fmt: store.fmt,
             dim,
             rb,
@@ -579,67 +471,6 @@ impl NGram {
     /// Reads every row of the table into RAM (`threads` parallel reads; the file pages are dropped from the page cache
     /// behind the reads) and frees the resident tiers; afterwards no row is read from the SSD.
     pub fn load_full(&mut self, threads: usize) -> Result<()> {
-        if self.blocked {
-            return self.load_full_blocked(threads);
-        }
-        let t0 = std::time::Instant::now();
-        let n = self.full_bytes() as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(n);
-        // pieces of 64 MB, (dst offset, file, file offset, len)
-        const PIECE: usize = 64 << 20;
-        let mut pieces = Vec::new();
-        for (sh, &(fi, off)) in self.shards.iter().enumerate() {
-            let (r0, r1) = (self.starts[sh] as usize, self.starts[sh + 1] as usize);
-            let len = (r1 - r0) * self.rb;
-            let mut o = 0;
-            while o < len {
-                let m = PIECE.min(len - o);
-                pieces.push((r0 * self.rb + o, fi, off + o as u64, m));
-                o += m;
-            }
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let base = buf.as_mut_ptr() as usize;
-        let files = &self.rd.files;
-        let pieces_r = &pieces;
-        let r: Vec<Result<()>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads.max(1))
-                .map(|_| {
-                    let next = &next;
-                    s.spawn(move || -> Result<()> {
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&(dst, fi, off, len)) = pieces_r.get(i) else { return Ok(()) };
-                            // SAFETY: disjoint ranges of the buffer's capacity (set_len after all reads)
-                            let b = unsafe { std::slice::from_raw_parts_mut((base + dst) as *mut u8, len) };
-                            files[fi].read_exact_at(b, off).map_err(|e| Error(format!("n-gram table read: {e}")))?;
-                            drop_cache(&files[fi], off, len as u64);
-                        }
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("n-gram read thread".into())))).collect()
-        });
-        for x in r {
-            x?;
-        }
-        // SAFETY: every byte written above
-        unsafe { buf.set_len(n) };
-        self.unlock();
-        self.res = Res::Vec(buf);
-        self.index = None;
-        self.n_res = n / self.rb;
-        eprintln!(
-            "n-gram: the whole table ({}, {:.2} GB) read into RAM in {:.1} s (no SSD reads per token)",
-            self.fmt_name,
-            n as f64 / 1e9,
-            t0.elapsed().as_secs_f64()
-        );
-        Ok(())
-    }
-
-    /// load_full of a C8 block store: whole blocks read, their records packed (row r at r * 132).
-    fn load_full_blocked(&mut self, threads: usize) -> Result<()> {
         let t0 = std::time::Instant::now();
         let n = self.full_bytes() as usize;
         let mut buf: Vec<u8> = Vec::with_capacity(n);
@@ -831,12 +662,9 @@ impl NGram {
 
     fn locate(&self, r: i64) -> (usize, u64) {
         let sh = self.starts.partition_point(|&s| s <= r) - 1;
-        let (fi, off) = self.shards[sh];
+        let (fi, _) = self.shards[sh];
         let rr = (r - self.starts[sh]) as u64;
-        if self.blocked {
-            return (fi, c8_offset(rr));
-        }
-        (fi, off + rr * self.rb as u64)
+        (fi, c8_offset(rr))
     }
 
     /// Embedding (float32, head-major) of the token `id` that follows `ctx`; updates `ctx`.
@@ -1160,11 +988,7 @@ impl Drop for Res {
 
 #[cfg(test)]
 mod tests {
-    use super::{codebook_mul1, f16_to_f32, f32_to_f16, ResIndex, RowFmt};
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
+    use super::{codebook_mul1, f16_to_f32, f32_to_f16, ResIndex};
 
     #[test]
     fn f16_round_trip() {
@@ -1176,29 +1000,14 @@ mod tests {
         assert_eq!(f32_to_f16(65520.0), 0x7C00);
     }
 
-    /// Values of tools/ngram-trellis/convert.py (codebook_raw, Coder + pack + decode on N(0, 0.25^2) rows).
+    /// Values of the mul1 codebook (as computed by the converter).
     #[test]
-    fn trellis_matches_the_converter() {
+    fn codebook_mul1_values() {
         let cb = codebook_mul1();
         let bits = |i: usize| f32_to_f16(cb[i]);
         assert_eq!([bits(0), bits(1), bits(12345), bits(65535)], [0xc2e8, 0x3921, 0xbda3, 0xb936]);
         assert_eq!(cb.iter().map(|&v| v as f64).sum::<f64>(), -126.55587005615234);
         assert_eq!(cb.iter().map(|&v| v.abs() as f64).sum::<f64>(), 52981.75151824951);
-        let cases = [
-            (6, "ec345cf358a944551c0664698a7da7dd201c277ebc0b4ba64d444c6cb7744c0bfabf607db37375e199e6e51158f6a866bd47771d325c8a9abeb7dd60d3d6beb04b7b6cd81ee8b5d55327f1c7aade3671f026243f7a27eba30ede93f5bda46f87ed1aaa80",
-             [0x3f02f7d0u32, 0xbf22bac0, 0x3ddc8fc0, 0x3e437da0, 0x3d30b9e0], -0.4622120037674904),
-            (5, "5e34cb552dfca0fa5bdf163b12a4d5f999d78c81b45d680ebff14e813aa69dadfa7b1527fb6ac805dc761dfb64ecb983112a49c54858e1681f8b86a748c99e0216e49fa5ecc4e7eb67edc9bd82e263eb4bc99a20",
-             [0x3ee0c610, 0x3e425700, 0x3eb55ff0, 0x3e833868, 0x3d0da920], 1.9156132265925407),
-        ];
-        for (k, rec, want, sum) in cases {
-            let fmt = RowFmt::Trellis { k, cb: cb.clone() };
-            let rec = hex(rec);
-            assert_eq!(rec.len(), fmt.row_bytes(128));
-            let mut out = [0f32; 128];
-            fmt.decode(&rec, &mut out);
-            assert_eq!([0, 1, 2, 63, 127].map(|i| out[i].to_bits()), want, "k = {k}");
-            assert_eq!(out.iter().map(|&v| v as f64).sum::<f64>(), sum, "k = {k}");
-        }
     }
 
     #[test]
@@ -1211,7 +1020,7 @@ mod tests {
             s ^= s >> 7;
             s ^= s << 17;
             // dense and sparse stretches, block boundaries included
-            let keep = if (r / 3000) % 2 == 0 { s % 3 == 0 } else { s % 97 == 0 };
+            let keep = if (r / 3000) % 2 == 0 { s.is_multiple_of(3) } else { s.is_multiple_of(97) };
             if keep || r == 447 || r == 448 || r == total - 1 {
                 ids.push(r as i32);
             }

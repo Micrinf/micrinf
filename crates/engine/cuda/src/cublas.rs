@@ -171,6 +171,7 @@ impl Cublas {
             Ok(p)
         };
         // SAFETY: the symbols have these C signatures (cublas_api.h)
+        #[allow(clippy::missing_transmute_annotations)] // the target types are the fields of Api
         let api = unsafe {
             Api {
                 cublasCreate_v2: std::mem::transmute::<*mut c_void, _>(sym("cublasCreate_v2")?),

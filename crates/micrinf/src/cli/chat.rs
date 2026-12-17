@@ -467,6 +467,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
         s.mode = Some(ModeInfo { active: mode, modes: micrinf_models::modes_in(&paths.model_dir) });
         let a2 = a.clone();
         s.reload = Some(Box::new(move |m| {
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut a = a2.clone();
             #[cfg(target_os = "macos")]
             {

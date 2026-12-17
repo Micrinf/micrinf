@@ -1184,48 +1184,6 @@ constexpr int GT_K = 64;
 constexpr int GT_LD = GT_K + 8;
 constexpr int GT_THREADS = 128;
 
-// K-bit trellis rows (K = 6, 3, 2) of a weight tile: thread t decodes 32 weights of row t / 2 (states offset ..
-// offset + 31 of segment k0 / 128). offset is a multiple of 32, so their bits start at word K offset / 32 of the
-// segment's stream and the bit positions below are compile-time constants (the words stay in registers); unscaled
-// codebook values (the row scale is applied to the GEMM output).
-template <int K>
-__device__ __forceinline__ void gt_load_trellis_k(const uint8_t* values, int row0, int k0, int cols, half* tile)
-{
-    const int t = threadIdx.x % GT_THREADS;
-    constexpr int kWords = tr::trellisWordsK<K>();
-    constexpr int kTileWords = (31 * K + 16 + 31) / 32 + 1;
-    int n = t / 2, segments = cols / 128, offset = k0 % 128 + (t % 2) * 32;
-    long long row = row0 + n;
-    int first = K * (offset / 32);
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(int(row), 0, k0 / 128, kWords, segments);
-    uint32_t word[kTileWords];
-#pragma unroll
-    for (int i = 0; i < kTileWords; ++i)
-        word[i] = first + i < kWords ? __ldg(w + (first + i) * 4 * segments) : 0u;
-    half2 out[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-    {
-        constexpr int kStep = 2 * K;
-        const int b0 = kStep * j, b1 = b0 + K;
-        uint32_t s0 = __funnelshift_r(word[b0 / 32], word[b0 / 32 + 1], b0 % 32) & 0xffffu;
-        uint32_t s1 = __funnelshift_r(word[b1 / 32], word[b1 / 32 + 1], b1 % 32) & 0xffffu;
-        out[j] = tr::mul1Pair(s0, s1);
-    }
-    uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + (t % 2) * 32);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
-}
-
-// The 3- / 2-bit tile loaders as calls: inlined, their registers would push the grouped GEMMs of the other formats
-// into spills (64-register budget).
-template <int K>
-__device__ __noinline__ void gt_load_trellis_k_call(const uint8_t* values, int row0, int k0, int cols, half* tile)
-{
-    gt_load_trellis_k<K>(values, row0, k0, cols, tile);
-}
-
 // fmt2 tail-biting rows of N bits per segment: thread t decodes the 32 states offset .. offset + 31 of row t / 2
 // (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset N / 128 = (offset / 32) N / 4 of the segment
 // (a multiple of 16), so the in-word shift S is 0 or 16 (a template argument: the bit positions stay compile-time
@@ -1321,72 +1279,6 @@ __device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values
     const int t = threadIdx.x % GT_THREADS;
     if (tr::isTB(format))
         gt_load_trellis_tb_c(tr::tbCode(format), tr::isInstPart(format), values, row0, k0, cols, tile);
-    else if (format == tr::kINT8)
-    {
-        const half* s = reinterpret_cast<const half*>(scales);
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-        {
-            int idx = t + GT_THREADS * i, n = idx / 4, part = idx % 4;
-            long long row = row0 + n;
-            uint4 packed = __ldg(reinterpret_cast<const uint4*>(values + row * cols + k0 + part * 16));
-            half2 scale = __half2half2(s[row * (cols / 128) + k0 / 128]);
-            const int8_t* q = reinterpret_cast<const int8_t*>(&packed);
-            half2 out[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-                out[j] = __hmul2(__floats2half2_rn(float(q[2 * j]), float(q[2 * j + 1])), scale);
-            uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + part * 16);
-            dst[0] = *reinterpret_cast<const uint4*>(&out[0]);
-            dst[1] = *reinterpret_cast<const uint4*>(&out[4]);
-        }
-    }
-    else if (format == tr::kTRELLIS6)
-        gt_load_trellis_k<6>(values, row0, k0, cols, tile);
-    else if (format == tr::kTRELLIS3)
-        gt_load_trellis_k_call<3>(values, row0, k0, cols, tile);
-    else if (format == tr::kTRELLIS2)
-        gt_load_trellis_k_call<2>(values, row0, k0, cols, tile);
-    else if (format == tr::kTRELLIS)
-    {
-        int n = t / 2, segments = cols / 128, offset = k0 % 128 + (t % 2) * 32;
-        long long row = row0 + n;
-        const uint32_t* w = reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(int(row), offset / 8, k0 / 128, tr::kTRELLIS_WORDS, segments);
-        uint32_t word[5];
-#pragma unroll
-        for (int i = 0; i < 5; ++i)
-            word[i] = __ldg(w + i * 4 * segments);
-        half2 out[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-        {
-            int a = 2 * j;
-            uint32_t s0 = __funnelshift_r(word[a / 8], word[a / 8 + 1], 4 * (a % 8)) & 0xffffu;
-            uint32_t s1 = __funnelshift_r(word[(a + 1) / 8], word[(a + 1) / 8 + 1], 4 * ((a + 1) % 8)) & 0xffffu;
-            out[j] = tr::mul1Pair(s0, s1);
-        }
-        uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + (t % 2) * 32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
-    }
-    else if (format == tr::kINT4)
-    {
-        const half2* params = reinterpret_cast<const half2*>(scales);
-        int n = t / 2, part = t % 2;
-        long long row = row0 + n;
-        uint4 packed = __ldg(reinterpret_cast<const uint4*>(values + row * (cols / 2) + k0 / 2 + part * 16));
-        float2 sm = __half22float2(params[row * (cols / 64) + k0 / 64]);
-        const uint8_t* q = reinterpret_cast<const uint8_t*>(&packed);
-        half2 out[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-            out[j] = __floats2half2_rn(float(q[j] & 15) * sm.x + sm.y, float(q[j] >> 4) * sm.x + sm.y);
-        uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + part * 32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
-    }
     else
     {
 #pragma unroll

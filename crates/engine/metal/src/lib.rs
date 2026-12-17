@@ -25,7 +25,7 @@ pub mod specs;
 pub mod stats;
 pub mod store;
 
-/// Kernel bodies (see build.rs): `kernels::<file>::kName` for `kernels/{trellis,deltanet,lmhead,nax}.metal` (`nax`:
+/// Kernel bodies (see build.rs): `kernels::<file>::kName` for `kernels/{trellis,deltanet,nax}.metal` (`nax`:
 /// the MLX steel NAX header), and `kernels::own` for the engine's other `kernels/*.metal` files.
 pub mod kernels {
     include!(concat!(env!("OUT_DIR"), "/kernels.rs"));

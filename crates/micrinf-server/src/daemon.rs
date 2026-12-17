@@ -5,8 +5,7 @@
 //!     removed when it exits;
 //!   * `server.log`  - stdout / stderr of a daemon started in the background;
 //!   * `start.lock`  - held while a client starts a daemon (two clients starting at once share one server);
-//!   * `cache/lm4-*.bin` - the engine's 4-bit lm_head copy when the model has none (built at the first start, see
-//!     micrinf-engine `EngineOpts::cache_dir`).
+//!   * `cache/` - derived files of the engine (micrinf-engine `EngineOpts::cache_dir`).
 //!
 //! The home directory also holds the model (`models/`, `micrinf download`).
 use std::io::{Read, Seek, SeekFrom, Write};

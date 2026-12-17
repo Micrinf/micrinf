@@ -65,9 +65,7 @@ impl Engine {
     pub(crate) fn new_prefill(&self, rows: usize) -> Result<Pf> {
         let t = Instant::now();
         let mut pre = Prefill::new(&self.gpu, self.capacity, rows, self.kv, &self.codecs)?;
-        if self.has_trellis_dense() || self.mtp_c8 {
-            pre.enable_c8(&self.gpu, &self.trellis_dense())?;
-        }
+        pre.enable_c8(&self.gpu, &self.trellis_dense())?;
         let mut c = ChunkBuffers::new(&self.gpu, rows, self.capacity)?;
         if self.idx_stride > 0 {
             c = c.with_layer_idx(&self.gpu, self.layers.len())?;
@@ -82,24 +80,15 @@ impl Engine {
     }
 
     fn q<'a>(&'a self, l: &QLin) -> QW<'a> {
-        match l.c8 {
-            Some(c) => QW {
-                w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)],
-                k: l.k,
-                n: l.n,
-                // (a fused pair of two rates: the second's bits shifted left by 4, as kernels/c8.metal's CK)
-                bits: l.ck(),
-                c8: Some(c.n0),
-                one_x: c.one_x,
-            },
-            None => QW {
-                w: [self.wa(l.w), self.wa(l.s), self.wa(l.b)],
-                k: l.k,
-                n: l.n,
-                bits: l.bits,
-                c8: None,
-                one_x: false,
-            },
+        let c = l.c8;
+        QW {
+            w: [self.wa(l.w), self.wa(l.s), self.wa(c.sg)],
+            k: l.k,
+            n: l.n,
+            // (a fused pair of two rates: the second's bits shifted left by 4, as kernels/c8.metal's CK)
+            bits: l.ck(),
+            c8: c.n0,
+            one_x: c.one_x,
         }
     }
     fn f<'a>(&'a self, l: &HLin) -> FW<'a> {

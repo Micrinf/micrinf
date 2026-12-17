@@ -380,7 +380,7 @@ fn prefill_kernels_paged_equal_contiguous() {
         same_rows(name, &vc0, &vcp, 2, CAP, row, tt, &f);
         assert_eq!(bytes(&ik0), bytes(&ikp), "{name}: indexer key ring");
         // group keys completed in the chunk
-        let (g0, g1) = ((p0 + 3) / 4, tt / 4);
+        let (g0, g1) = (p0.div_ceil(4), tt / 4);
         let ig = |ik: &DevBuf, kg: &DevBuf| IdxGroupP {
             ik: ik.ptr,
             w: kn.ptr,

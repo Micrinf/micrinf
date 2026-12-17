@@ -16,7 +16,6 @@ pub mod engine;
 pub mod hw;
 pub mod kernels;
 pub mod kv;
-pub mod lm4;
 pub mod loader;
 pub mod mlock;
 pub mod ngram;

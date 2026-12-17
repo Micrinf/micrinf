@@ -1,14 +1,10 @@
 //! The DFlash2 draft forward on Metal (src/dflash, kernels/dflash.metal) against a CPU reference written from the
 //! algorithm (f64 accumulation, the draft's matrices as the engine quantizes them: INT8 `dequantize_q8`), on the real
-//! draft weights and synthetic target features. Needs the draft checkpoint (no target model): `MICRINF_TEST_DRAFT=<dir with config.json and
-//! model.safetensors>`, else the Hugging Face cache copy of incoai/Qwen4-35B-A3B-DFlash2; skipped when absent.
+//! draft weights (`dflash2/` of the model folder) and synthetic target features; the target model is not loaded.
 //!
-//! With `MICRINF_DFLASH2_FIXTURE=<dir>` the outputs are also checked against an independent PyTorch oracle's (inputs and
-//! outputs as .npy, written by a separate script from the same weights, with its MLX-style INT8 rounding of the
-//! matrices).
-//!   cargo test --release -p micrinf-engine-metal --test dflash2 -- --nocapture
-mod common;
-
+//! With `dflash2_oracle/` in `MICRINF_TEST_DATA` the outputs are also checked against an independent PyTorch oracle's
+//! (inputs and outputs as .npy, written by a separate script from the same weights, with its MLX-style INT8 rounding of
+//! the matrices).
 use std::path::{Path, PathBuf};
 
 use micrinf_engine_metal::dflash::draft::{dequantize_q8, rope_rows};
@@ -16,28 +12,12 @@ use micrinf_engine_metal::dflash::{Candidates, Checkpoint, DraftModel, FeatRows,
 use micrinf_engine_metal::gpu::Gpu;
 use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
 
-fn draft_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("MICRINF_TEST_DRAFT") {
-        return Some(PathBuf::from(d));
-    }
-    let snaps = PathBuf::from(std::env::var_os("HOME")?)
-        .join(".cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots");
-    std::fs::read_dir(snaps)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| p.join("model.safetensors").exists())
-}
-
-fn setup() -> Option<(Gpu, PathBuf)> {
-    let gpu = common::gpu()?;
-    match draft_dir() {
-        Some(d) => Some((gpu, d)),
-        None => {
-            eprintln!("skipped: no DFlash2 draft (MICRINF_TEST_DRAFT)");
-            None
-        }
-    }
+/// The model (held while the test runs), the GPU and the draft folder.
+fn setup() -> Option<(crate::common::Model, Gpu, PathBuf)> {
+    let model = crate::model()?;
+    let dir = model.file("dflash2")?;
+    let gpu = model.gpu();
+    Some((model, gpu, dir))
 }
 
 /// splitmix64 normal-ish values
@@ -271,7 +251,7 @@ const TOL_NAX: f64 = 4e-3;
 
 #[test]
 fn draft_forward_matches_cpu_reference() {
-    let Some((gpu, dir)) = setup() else { return };
+    let Some((_model, gpu, dir)) = setup() else { return };
     // (with the candidate stage's kernels for the 3.8bit model's vocabulary A: compiled, not run here)
     let mut d = DraftModel::load(&gpu, &dir, 1, 16, Some(148104)).unwrap();
     let cpu = Cpu::new(&dir);
@@ -302,7 +282,7 @@ fn draft_forward_matches_cpu_reference() {
 
 #[test]
 fn draft_context_window_and_gaps() {
-    let Some((gpu, dir)) = setup() else { return };
+    let Some((_model, gpu, dir)) = setup() else { return };
     let mut d = DraftModel::load(&gpu, &dir, 2, 256, None).unwrap();
     d.set_nax(0);
     let cpu = Cpu::new(&dir);
@@ -348,11 +328,8 @@ fn npy_i32(dir: &Path, name: &str) -> Vec<i32> {
 /// the selector walk over its synthetic candidates.
 #[test]
 fn draft_matches_pytorch_oracle_fixture() {
-    let Some(fx) = std::env::var_os("MICRINF_DFLASH2_FIXTURE").map(PathBuf::from) else {
-        eprintln!("skipped: MICRINF_DFLASH2_FIXTURE not set");
-        return;
-    };
-    let Some((gpu, dir)) = setup() else { return };
+    let Some(fx) = crate::common::data("dflash2_oracle") else { return };
+    let Some((_model, gpu, dir)) = setup() else { return };
     let mut d = DraftModel::load(&gpu, &dir, 1, 64, None).unwrap();
     d.set_nax(0);
     let meta = npy_i32(&fx, "meta.npy");

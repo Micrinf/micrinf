@@ -139,8 +139,7 @@ impl Engine {
                 Mixer::Lin(w) => w.qkvz,
                 Mixer::Attn(w) => w.q,
             })
-            .chain(self.lm_s1)
-            .filter(|l| l.c8.is_some())
+            .chain([self.lm_s1])
             .collect();
         if sums() != Sums::Mixed || wide.is_empty() || self.pos > 0 || self.mapped(self.slot) < ROWS[1] {
             return Ok(None);

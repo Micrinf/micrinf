@@ -6,6 +6,7 @@
 //! - backend `run_merged` with MTP drafts: every stream of a merged pass verifies its next token + its k = 1 draft
 //!   (2 rows per stream, up to 8 rows), and its tokens equal the tokens of the same generation run alone (MTP k = 1
 //!   cycles), greedy and sampled (the same rows, policy and RNG draws).
+use crate::prompt;
 use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut, Sampling};
 use micrinf_engine_metal::engine::{DraftOpts, Engine, EngineOpts, TREE_MAX_ROWS};
 
@@ -61,10 +62,6 @@ fn sample(logits: &[f32], rng: &mut Rng) -> usize {
         u -= p[j];
     }
     c[n - 1].1
-}
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
 }
 
 /// Generations of `prompts` (sampling temperature `t`) alone, one after the other, each on its own sequence: the

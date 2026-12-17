@@ -5,8 +5,8 @@
 //!   fmt2_testvectors.npz and its extended draft: `seg_*` (random segments of the ten tail-biting rates 0..9 with their
 //!   states; mul1, QTIP and C5 values at the rates 0..7, C8 values at 8 and 9), `inst_*` / `c5_*` (3INST edge states:
 //!   inexact sums, round-half-even ties, extremes), the constant tables, `embed_*` (INT8 embedding rows), `t8_*` (a
-//!   small C8 tensor, tests/c8_tensors.rs);
-//! * with MICRINF_FMT2_VECTORS=<path of fmt2_testvectors.npz or the extended draft> (not in the repository) also the
+//!   small C8 tensor, tests/kernels/dense.rs);
+//! * with `fmt2_testvectors.npz` (or the extended draft) in `MICRINF_TEST_DATA` (not in the repository) also the
 //!   whole codebooks (`cb_raw`, `cb_3inst`, `cb_c5`, `cb_c8`) and the whole records (`rec_<id>`, read as the mul1 id
 //!   and as the 3INST id + 128 with the default rule, all-3INST and all-C5 where the vectors list its rows; the
 //!   extended records `rec_ext_<id>` with the extended table; `rec7` read as format 6 in older vectors): every listed
@@ -14,20 +14,20 @@
 //!
 //! The rate codes 10 and 11 (1 and 1.25 bits per weight; N = 128 and 160 stream bits per segment): always
 //! tests/data/fmt2_rates_10_11/ (raw little-endian arrays of the reference decoder: 8 random segments of each code, their states,
-//! the C5 values, the twelve constant sets); with MICRINF_FMT2_RATES_10_11=<folder of the reference's vectors> also whole
+//! the C5 values, the twelve constant sets); with `fmt2_rates_10_11/` in `MICRINF_TEST_DATA` (the reference's vectors) also whole
 //! records of the extended ids that use them (`rec_<id>.bin` with the rows `rec_<id>.rows.gu.f32` / `.dn.f32`, the ids
 //! in `list.txt`), bit for bit.
 //!
-//! The INT8 embedding (dense-remote.safetensors `model.embed_tokens` as U32 + F16 scales / biases): the vectors' 8 rows
-//! dequantized bit for bit (f32), and looked up through engine::weights::EmbedTable from a safetensors file holding
-//! them (the fp16 rows the engine feeds = the f32 rows rounded to fp16), next to an F16 table.
+//! The F16 embedding (dense-remote.safetensors `model.embed_tokens`): the vectors' 8 rows (the f32 rows of the reference
+//! rounded to fp16) looked up through engine::weights::EmbedTable from a safetensors file holding them.
 //!
-//! Run:  cargo test -p micrinf-engine-metal --test fmt2_vectors -- --nocapture
 use std::path::Path;
+
+use crate::common;
 
 use micrinf_engine_metal::{
     codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
-    engine::weights::{dequant_int8_row, EmbedTable},
+    engine::weights::EmbedTable,
     npy::{f16_to_f32, f32_to_f16, Npz},
     safetensors::SafeTensors,
     store::Format,
@@ -131,14 +131,11 @@ fn segments_rate_codes_10_11() {
 }
 
 /// Whole records of the extended ids with the rate codes 10 / 11 (and mixed with other codes) against the reference
-/// decoder's rows (MICRINF_FMT2_RATES_10_11: the reference's vectors folder; not in the repository).
+/// decoder's rows (`fmt2_rates_10_11/` in `MICRINF_TEST_DATA`: the reference's vectors folder; not in the repository).
 #[test]
 fn records_rate_codes_10_11() {
-    let Ok(dir) = std::env::var("MICRINF_FMT2_RATES_10_11") else {
-        eprintln!("skipped: MICRINF_FMT2_RATES_10_11 (folder of the rate code 10 / 11 vectors) not set");
-        return;
-    };
-    let dir = Path::new(&dir);
+    let Some(dir) = common::data("fmt2_rates_10_11") else { return };
+    let dir = dir.as_path();
     let mut t = Inst3Table::uniform(Inst3Consts::C5);
     t.max_rate_code = Some(11);
     let ids: Vec<i32> =
@@ -197,11 +194,8 @@ fn store_table(z: &Npz, name: &str, max: usize) -> Inst3Table {
 
 #[test]
 fn full_vectors() {
-    let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else {
-        eprintln!("skipped: MICRINF_FMT2_VECTORS (path of fmt2_testvectors.npz) not set");
-        return;
-    };
-    let z = Npz::open(Path::new(&path)).unwrap();
+    let Some(path) = common::data("fmt2_testvectors.npz") else { return };
+    let z = Npz::open(&path).unwrap();
     let names: Vec<String> = z.names().map(String::from).collect();
     let has = |n: &str| names.iter().any(|m| m == n);
     for (name, cb) in [
@@ -224,8 +218,7 @@ fn full_vectors() {
     for n in names.iter().filter(|n| n.starts_with("rec_") && n.matches('_').count() == 1) {
         let id: i32 = n[4..].parse().unwrap();
         let (_, rec) = z.get::<u8>(n, "'|u1'").unwrap();
-        check_record(&z, &rec, id, &default, n);
-        ids.push(id);
+        // the engine no longer reads the ids below 128 (the mul1 records of earlier editions); their bytes still serve:
         // the same bytes as the 3INST id (rows `rec_<id + 128>_*`): default rule, all 3INST, all C5
         let f = id + 128;
         let readings = [("", Some(default)), ("_all3i", Some(all3i)), ("_c5", c5)];
@@ -247,14 +240,9 @@ fn full_vectors() {
             ids.push(id);
         }
     }
-    if has("rec7") {
-        let (_, rec7) = z.get::<u8>("rec7", "'|u1'").unwrap();
-        check_record(&z, &rec7, 6, &default, "rec7_as6");
-        ids.push(6);
-    }
     ids.sort();
     eprintln!("records bit-exact: formats {ids:?}");
-    assert!(ids.len() >= 6, "expected the six fmt2 test records");
+    assert!(ids.len() >= 6, "expected at least six records of the ids the engine reads");
 }
 
 /// A safetensors file of `tensors` (name, dtype, shape, bytes).
@@ -278,50 +266,32 @@ fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)])
 }
 
 #[test]
-fn embed_int8_rows() {
+fn embed_f16_rows() {
     let z = small();
-    let (shape, q) = z.get::<u8>("embed_q", "'|u1'").unwrap();
-    let (_, s) = z.get::<u16>("embed_s", "'<f2'").unwrap();
-    let (_, b) = z.get::<u16>("embed_b", "'<f2'").unwrap();
+    let (shape, _) = z.get::<u8>("embed_q", "'|u1'").unwrap();
     let (_, deq) = z.get::<u32>("embed_deq", "'<f4'").unwrap();
     let (v, h) = (shape[0], shape[1]);
     assert_eq!((v, h), (8, 2048));
-    for r in 0..v {
-        let row = dequant_int8_row(&q[r * h..(r + 1) * h], &s[r * 16..(r + 1) * 16], &b[r * 16..(r + 1) * 16]);
-        assert_eq!(row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), deq[r * h..(r + 1) * h], "row {r}");
-    }
     let bytes16 = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    let dir = std::env::temp_dir().join(format!("micrinf-embed8-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micrinf-embed16-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let want: Vec<u16> = deq.iter().map(|&x| f32_to_f16(f32::from_bits(x))).collect();
-    // the INT8 table, and an F16 table of the same rows
-    let int8 = [
-        ("model.embed_tokens.weight", "U32", vec![v, h / 4], q.clone()),
-        ("model.embed_tokens.scales", "F16", vec![v, h / 128], bytes16(&s)),
-        ("model.embed_tokens.biases", "F16", vec![v, h / 128], bytes16(&b)),
-    ];
-    let f16 = [("model.embed_tokens.weight", "F16", vec![v, h], bytes16(&want))];
-    for (name, t) in [("int8", &int8[..]), ("f16", &f16[..])] {
-        let path = dir.join(format!("{name}.safetensors"));
-        write_safetensors(&path, t);
-        let st = SafeTensors::open(&path).unwrap();
-        let table = EmbedTable::locate(&st, h).unwrap();
-        assert_eq!((table.vocab, table.hidden), (v, h));
-        for r in (0..v).rev() {
-            let mut out = vec![0u16; h];
-            table.read_row(&st.file, r, &mut out).unwrap();
-            assert_eq!(out, want[r * h..(r + 1) * h], "{name} row {r}");
-        }
-        assert!(table.read_row(&st.file, v, &mut vec![0u16; h]).is_err(), "{name}: token out of range");
-        assert!(table.read_row(&st.file, 0, &mut vec![0u16; h - 1]).is_err(), "{name}: short output");
-        assert!(EmbedTable::locate(&st, 1024).is_err(), "{name}: wrong width");
+    let path = dir.join("f16.safetensors");
+    write_safetensors(&path, &[("model.embed_tokens.weight", "F16", vec![v, h], bytes16(&want))]);
+    let st = SafeTensors::open(&path).unwrap();
+    let table = EmbedTable::locate(&st, h).unwrap();
+    assert_eq!((table.vocab, table.hidden), (v, h));
+    for r in (0..v).rev() {
+        let mut out = vec![0u16; h];
+        table.read_row(&st.file, r, &mut out).unwrap();
+        assert_eq!(out, want[r * h..(r + 1) * h], "row {r}");
     }
-    // scales of the wrong shape are refused
-    let path = dir.join("bad.safetensors");
-    write_safetensors(
-        &path,
-        &[int8[0].clone(), int8[1].clone(), ("model.embed_tokens.biases", "F16", vec![v, 8], bytes16(&b[..v * 8]))],
-    );
+    assert!(table.read_row(&st.file, v, &mut vec![0u16; h]).is_err(), "token out of range");
+    assert!(table.read_row(&st.file, 0, &mut vec![0u16; h - 1]).is_err(), "short output");
+    assert!(EmbedTable::locate(&st, 1024).is_err(), "wrong width");
+    // a table of the INT8 convention (U32 + scales / biases) is an earlier edition's and is refused
+    let path = dir.join("int8.safetensors");
+    write_safetensors(&path, &[("model.embed_tokens.weight", "U32", vec![v, h / 4], vec![0u8; v * h])]);
     assert!(EmbedTable::locate(&SafeTensors::open(&path).unwrap(), h).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -518,18 +488,15 @@ fn dense_table_384() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; MICRINF_FMT2_VECTORS = the extended draft
+/// The n-gram C8 records of the extended draft vectors (spec 8.2 Part C; `fmt2_testvectors.npz` = the extended draft
 /// with `ng_records`): engine decode (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
 #[test]
 fn ngram_c8_vectors() {
     use micrinf_engine_metal::engine::ngram::RowFmt;
-    let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else {
-        eprintln!("skipped: MICRINF_FMT2_VECTORS not set");
-        return;
-    };
-    let z = Npz::open(Path::new(&path)).unwrap();
+    let Some(path) = common::data("fmt2_testvectors.npz") else { return };
+    let z = Npz::open(&path).unwrap();
     if !z.names().any(|n| n == "ng_records") {
-        eprintln!("skipped: no ng_records in {path}");
+        eprintln!("skipped: no ng_records in {}", path.display());
         return;
     }
     let (sh, rec) = z.get::<u8>("ng_records", "'|u1'").unwrap();
@@ -559,9 +526,10 @@ fn ngram_c8_vectors() {
 #[test]
 fn mixed_dense_vectors() {
     use micrinf_engine_metal::c8::C8Table;
-    let Ok(path) = std::env::var("MICRINF_FMT2_VECTORS") else { return };
-    let z = Npz::open(Path::new(&path)).unwrap();
+    let Some(path) = common::data("fmt2_testvectors.npz") else { return };
+    let z = Npz::open(&path).unwrap();
     if !z.names().any(|n| n == "es_file") {
+        eprintln!("skipped: no es_file in {}", path.display());
         return;
     }
     let dir = std::env::temp_dir().join(format!("micrinf-mixed-{}", std::process::id()));

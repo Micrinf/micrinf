@@ -4,17 +4,15 @@
 use super::*;
 
 // ------------------------------------------------------------------ weights
-/// A quantized linear in the arena: INT8 / INT4 (MLX affine g128: `w` weight, `s` scales, `b` biases) or a trellis
-/// tensor (`c8`: `w` words (rows4 or rows1), `s` f32 row scales, the signs in [`C8Lin`]).
+/// A trellis-coded linear in the arena: `w` the words (rows4 or rows1), `s` the f32 row scales, the signs in [`C8Lin`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct QLin {
     pub(super) w: usize,
     pub(super) s: usize,
-    pub(super) b: usize,
     pub(super) n: usize,
     pub(super) k: usize,
     pub(super) bits: usize,
-    pub(super) c8: Option<C8Lin>,
+    pub(super) c8: C8Lin,
 }
 /// The trellis part of a [`QLin`] (src/c8.rs).
 #[derive(Clone, Copy, Debug)]
@@ -33,13 +31,7 @@ impl QLin {
     /// The `CK` of the trellis dense kernels (kernels/c8.metal DenseCodec): the bits per weight of the tensor; a fused
     /// pair of two rates: the first tensor's, and the second's shifted left by 4.
     pub(super) fn ck(&self) -> usize {
-        self.bits | self.c8.map_or(0, |c| c.bits2 << 4)
-    }
-}
-impl QLin {
-    /// the 4-bit lm_head copy's view (lm4 buffers bound separately)
-    pub(super) fn lm4(n: usize) -> QLin {
-        QLin { w: 0, s: 0, b: 0, n, k: H, bits: 4, c8: None }
+        self.bits | self.c8.bits2 << 4
     }
 }
 #[derive(Clone, Copy, Debug)]

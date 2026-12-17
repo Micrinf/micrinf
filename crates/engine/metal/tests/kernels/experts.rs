@@ -1,62 +1,63 @@
+//! Routed experts: the trellis records of the model, then the expert store of the MTP head.
+//!
 //! Routed-expert trellis kernels on records of the trellis formats of store::FORMATS against the CPU reference decode
-//! (store::TrellisMat::decode, src/codec.rs; bit-exact with the reference encoder's vectors, tests/fmt2_vectors.rs):
+//! (store::TrellisMat::decode, src/codec.rs; bit-exact with the reference encoder's vectors, formats/reference_vectors.rs):
 //! the free-first-state formats 2, 3, 5, 6 (4-, 6-, 3-, 2-bit mul1) and fmt2 records (tail-biting, per-part rates;
 //! mul1 ids 64..127 and 3INST ids 192..255 with QTIP's constants and with the C5 table; extended ids 256..443 with
 //! the C5 / C8 table, also with the 7 / 8-bit parts in mul1, and the 1- and 1.25-bit parts of the rate codes 10 and 11) covering every part codec in both parts. One-hot inputs
 //! read every weight of a record back through the kernels:
 //! bit for bit through the decode down projection (kExpB) and the prefill grouped GEMM (kPfMoeTiles + kGroupedNax2,
 //! gate_up and down), through the decode gate_up (kExpA) up to the swiglu's exp. The 2-row verify kernels (kVExpA,
-//! kVExpB), the merged 3-4 row ones (kVExpAN, kVExpBN) and the grouped ones of up to 16 rows (kVExpAG, kVHad + kVExpBG)
+//! kVExpB) and the grouped ones of up to 16 rows (kVExpAG, kVHad + kVExpBG)
 //! are bit-identical per row with the decode kernels on random inputs. The records are loaded through
 //! store::load_layer_bank (one bank per part for all formats, per-expert maps, sign check).
 //! Random records always (formats 2, 3, 5, 6: three per format in one synthetic layer; fmt2: two records of each of 8
-//! formats in another, the same for the 3INST ids in a third and in an all-3INST store in a fourth); with MICRINF_TEST_STORE=<store dir> (a model's
+//! formats in another, the same for the 3INST ids in a third and in an all-3INST store in a fourth); with `MICRINF_TEST_MODEL` (its
 //! d4p-rows4/) also real records: the layer with the most trellis formats, two experts per format.
-//! Run:  cargo test --release -p micrinf-engine-metal --test trellis_experts -- --nocapture
+//!
+//! The MTP expert store (fmt2 spec 6: `mtp/experts/`, a one-layer trellis store) on a synthetic store directory:
+//! mtp::MtpStore reads and checks it (store.json, layer 0 with experts 0..255, trellis records only, one sign vector),
+//! and mtp::TrellisMoe (the MTP head's MoE on the routed-expert kernels: kHadamardSin per row, kExpA with XDIV = KE,
+//! kExpB over rows x KE pairs) gives every (row, expert) pair bit for bit what the base layers' decode MoE (the same
+//! kernels on one row) gives, on a mix of fmt2 (mul1 and 3INST) and free-first-state formats.
+//! The MTP head itself (mtp-int8.safetensors without the expert tensors) needs a real model: not covered here.
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
-mod common;
-
-use std::{fs::File, io::Write, os::unix::fs::FileExt, path::Path};
-
-use micrinf_engine_metal::{
-    codec::{Codec, Inst3Consts, Inst3Table},
-    gpu::{Arg, Buffer, Gpu, Pipeline},
-    npy::{f16_to_f32, f32_to_f16},
-    prefill::{
-        int8::{self, PF_GROUPED_INT8, PF_ROWS_INT8},
-        kernels::{build_for as pf_build_for, PF_COL_A, PF_COL_B, PF_GROUPED_NAX2, PF_MOE_TILES},
-        max_tiles, TILE_ROWS,
-    },
-    specs::{self, i, spec},
-    store::{
-        check_store_json, codec_index, codecs_of, load_layer_bank, read_index, Format, IndexEntry, LayerBank,
-        TrellisMat, EMAP_STRIDE,
-    },
+use crate::common;
+use crate::common::Rng;
+use micrinf_engine_metal::codec::{Codec, Inst3Consts, Inst3Table};
+use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::loader::Plan;
+use micrinf_engine_metal::mtp::weights::expert_store_dir;
+use micrinf_engine_metal::mtp::{MtpStore, TrellisMoe};
+use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::prefill::int8::{self, PF_GROUPED_INT8, PF_ROWS_INT8};
+use micrinf_engine_metal::prefill::kernels::{
+    build_for as pf_build_for, PF_COL_A, PF_COL_B, PF_GROUPED_NAX2, PF_MOE_TILES,
 };
+use micrinf_engine_metal::prefill::{max_tiles, TILE_ROWS};
+use micrinf_engine_metal::specs::{self, i, spec};
+use micrinf_engine_metal::store::{
+    check_store_json, codec_index, codecs_of, load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat,
+    EMAP_STRIDE,
+};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 const H: usize = 2048;
-/// grouped passes: experts with at least this many rows on the canonical NAX tiles (the others on column tiles)
-const XSMIN: usize = 3;
+
+/// grouped passes: no expert reaches this many rows: column tiles only (the engine's configuration)
+const XSMIN: usize = 17;
+
 const I: usize = 512;
+
 const TOPK: usize = 8;
+
 /// one-hot input value (fp16 1024: v * M exact in fp16 for every mul1 and 3INST value)
 const M: f32 = 1024.0;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn f(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-}
 
 /// One trellis matrix of a record: codebook values (fp16 bits, [rows][cols], column = segment * 128 + t) and row scales.
 struct Mat {
@@ -105,11 +106,8 @@ fn random_record(r: &mut Rng, format: i32, gsign: &[i8], dsign: &[i8]) -> Vec<u8
     rec
 }
 
-/// The free-first-state mul1 formats of the published stores (4-, 6-, 3-, 2-bit).
-const LEGACY: [i32; 4] = [2, 3, 5, 6];
-
-/// fmt2 formats of the codebook family starting at `first` (64: mul1, 192: 3INST) covering every part codec of the
-/// family in both parts: first + 8 c + (7 - c) (rates c / 7 - c).
+/// fmt2 formats of the codebook family starting at `first` (192: 3INST) covering every part codec of the family in
+/// both parts: first + 8 c + (7 - c) (rates c / 7 - c).
 fn fmt2_ids(first: i32) -> Vec<i32> {
     (0..8).map(|c| first + 8 * c + (7 - c)).collect()
 }
@@ -199,18 +197,11 @@ struct Kernels {
     exp_b: Pipeline,
     vexp_a: Pipeline,
     vexp_b: Pipeline,
-    vexp_n: [(Pipeline, Pipeline); 2],
     /// verify passes grouped by expert: (rows, kVExpAG, kVExpBG), and kVHad
     vexp_g: Vec<(usize, Pipeline, Pipeline)>,
-    /// grouped verify passes (expert tiles): (R, kXGroup) and gather A, gather B, kXColA, kXColB
+    /// grouped verify passes (expert tiles): (R, kXGroup) and kXColA, kXColB
     xg: Vec<(usize, Pipeline)>,
-    xt: [Pipeline; 4],
-    /// A1 canonical NAX tiles (kXCanA / kXCanB) and kXGroup (SMIN 1, CAP 16) of R rows
-    xcan: [Pipeline; 2],
-    /// kExpAW / kExpBW with MW = 2 / 4 rows per lane (XDIV 8)
-    exp_aw: Vec<(usize, Pipeline)>,
-    exp_bw: Vec<(usize, Pipeline)>,
-    xcg: Vec<(usize, Pipeline)>,
+    xt: [Pipeline; 2],
     had: Pipeline,
     tiles: Pipeline,
     /// kGroupedNax2 gate_up and down, one instance per part codec
@@ -218,8 +209,6 @@ struct Kernels {
     /// prefill column tiles (MINR past any expert's rows: every tile), (gate_up, down) with FAST 0 / 1
     col: Vec<(Pipeline, Pipeline)>,
     rows: usize,
-    /// the routed experts in the A1 canonical order (store::a1_experts when built): the NAX twins are checked
-    canon: bool,
     nt: usize,
 }
 
@@ -233,12 +222,8 @@ impl Kernels {
             spec("kExpB").instance(&[("RB", i(1))], &[]),
             spec("kVExpA").instance(&[("RP", i(1))], &[]),
             spec("kVExpB").instance(&[("RB", i(1))], &[]),
-            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &[]),
-            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &[]),
-            spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
-            spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
         ];
-        let [exp_a1, exp_a8, exp_b, vexp_a, vexp_b, an3, bn3, an4, bn4] =
+        let [exp_a1, exp_a8, exp_b, vexp_a, vexp_b] =
             specs::build_for(gpu, &insts, codecs).unwrap().try_into().ok().unwrap();
         let gr = [3usize, 5, 8, 16];
         let mut insts = vec![spec("kVHad").instance(&[], &[])];
@@ -250,35 +235,17 @@ impl Kernels {
         let mut ps = specs::build_for(gpu, &insts, codecs).unwrap().into_iter();
         let had = ps.next().unwrap();
         let vexp_g = gr.iter().map(|&r| (r, ps.next().unwrap(), ps.next().unwrap())).collect();
-        let xr = [6usize, 16, 64];
-        let mut insts = vec![
-            spec("kXGather").instance(&[("W", i(H as i64)), ("DIV", i(8))], &[]),
-            spec("kXGather").instance(&[("W", i(I as i64)), ("DIV", i(1))], &[]),
-            spec("kXColA").instance(&[("RP", i(1))], &[]),
-            spec("kXColB").instance(&[("RB", i(1))], &[]),
-        ];
+        let xr = [6usize, 16];
+        let mut insts =
+            vec![spec("kXColA").instance(&[("RP", i(1))], &[]), spec("kXColB").instance(&[("RB", i(1))], &[])];
         insts.extend(
             xr.iter().map(|&r| {
                 spec("kXGroup").instance(&[("R", i(r as i64)), ("SMIN", i(XSMIN as i64)), ("CAP", i(16))], &[])
             }),
         );
         let mut ps = specs::build_for(gpu, &insts, codecs).unwrap().into_iter();
-        let xt: [Pipeline; 4] = std::array::from_fn(|_| ps.next().unwrap());
+        let xt: [Pipeline; 2] = std::array::from_fn(|_| ps.next().unwrap());
         let xg = xr.iter().map(|&r| (r, ps.next().unwrap())).collect();
-        let cr = [1usize, 2, 3, 8, 16];
-        let mut insts = vec![spec("kXCanA").instance(&[], &[]), spec("kXCanB").instance(&[], &[])];
-        insts.extend(
-            cr.iter().map(|&r| spec("kXGroup").instance(&[("R", i(r as i64)), ("SMIN", i(1)), ("CAP", i(16))], &[])),
-        );
-        let mut ps = specs::build_for(gpu, &insts, codecs).unwrap().into_iter();
-        let xcan: [Pipeline; 2] = std::array::from_fn(|_| ps.next().unwrap());
-        let mws = [2usize, 4];
-        let insts: Vec<_> =
-            mws.iter().map(|&m| spec("kExpAW").instance(&[("MW", i(m as i64)), ("XDIV", i(8))], &[])).collect();
-        let exp_aw = mws.iter().copied().zip(specs::build_for(gpu, &insts, codecs).unwrap()).collect();
-        let insts: Vec<_> = mws.iter().map(|&m| spec("kExpBW").instance(&[("MW", i(m as i64))], &[])).collect();
-        let exp_bw = mws.iter().copied().zip(specs::build_for(gpu, &insts, codecs).unwrap()).collect();
-        let xcg = cr.iter().map(|&r| (r, ps.next().unwrap())).collect();
         let nt = max_tiles(tokens);
         let ts = TILE_ROWS as i64;
         let insts = vec![
@@ -296,20 +263,14 @@ impl Kernels {
             exp_b,
             vexp_a,
             vexp_b,
-            vexp_n: [(an3, bn3), (an4, bn4)],
             vexp_g,
             xg,
-            xcan,
-            exp_aw,
-            exp_bw,
-            xcg,
             xt,
             had,
             tiles,
             nax: nax_pipes(gpu, codecs),
             col,
             rows: tokens * TOPK,
-            canon: micrinf_engine_metal::store::a1_experts(),
             nt,
         }
     }
@@ -338,9 +299,6 @@ fn check_int8(
     rows: &[(Codec, &[f32])],
     nt: usize,
 ) {
-    if !micrinf_engine_metal::store::a1_experts() {
-        return; // (the prefill's tiles are the same in both decode orders: once is enough)
-    }
     let (c, r) = if gate { (H, 2 * I) } else { (I, H) };
     let coarse: Vec<Codec> = codecs.iter().copied().filter(|&c| int8::fits(c)).collect();
     let mut insts: Vec<_> = coarse.iter().map(|&c| PF_GROUPED_INT8.instance(&int8::targs(gate, c))).collect();
@@ -400,7 +358,7 @@ fn map_entries(map: &Buffer) -> Vec<(i32, i32, i32)> {
         .collect()
 }
 
-/// kExpA (and kVExpA / kVExpAN) arguments: input xh, idx, the bank (gate/up), output h
+/// kExpA (and kVExpA) arguments: input xh, idx, the bank (gate/up), output h
 fn exp_a_args<'a>(bk: &'a LayerBank, xh: &'a Buffer, idx: &'a Buffer, h: &'a Buffer) -> Vec<Arg<'a>> {
     [vec![Arg::from(xh), Arg::from(idx)], bank_args(bk, true), vec![Arg::from(h)]].concat()
 }
@@ -417,7 +375,7 @@ fn tile_args<'a>(
     [vec![Arg::from(x), Arg::from(gp), Arg::from(tiles), Arg::from(cnt)], bank, vec![Arg::from(out)]].concat()
 }
 
-/// kExpB (and kVExpB / kVExpBN) arguments: inputs h, sdn, idx, the bank (down), output y
+/// kExpB (and kVExpB) arguments: inputs h, sdn, idx, the bank (down), output y
 fn exp_b_args<'a>(bk: &'a LayerBank, h: &'a Buffer, idx: &'a Buffer, y: &'a Buffer) -> Vec<Arg<'a>> {
     [vec![Arg::from(h), Arg::from(&bk.sdn), Arg::from(idx)], bank_args(bk, false), vec![Arg::from(y)]].concat()
 }
@@ -491,42 +449,11 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
         run(gpu, p, &exp_a_args(bk, &xv, &idx, hh), grid);
     }
     assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kVExpA != kExpA");
-    for (mw, p) in &k.exp_aw {
-        run(gpu, p, &exp_a_args(bk, &xv, &idx, &hb), [(I / (8 * mw)) * 256, 16, 1]);
-        assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kExpAW (MW {mw}) != kExpA");
-    }
     assert!(ha.to_vec::<u16>().iter().any(|&v| v & 0x7FFF != 0), "{name}: kExpA output all zero");
     for (p, yy) in [(&k.exp_b, &ya), (&k.vexp_b, &yb)] {
         run(gpu, p, &exp_b_args(bk, &ha, &idx, yy), [(H * 4 / 256) * 256, 16, 1]);
     }
     assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kVExpB != kExpB");
-    for (mw, p) in &k.exp_bw {
-        run(gpu, p, &exp_b_args(bk, &ha, &idx, &yb), [(H * 4 / (256 * mw)) * 256, 16, 1]);
-        assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kExpBW (MW {mw}) != kExpB");
-    }
-
-    // merged passes of R = 3 / 4 rows (kVExpAN / kVExpBN) vs the decode kernels over the 8 R pairs: rows sharing
-    // 0..8 experts with earlier rows (row 3 = row 0 reordered: every expert shared)
-    let mut r3 = ids[..8].to_vec();
-    r3.reverse();
-    let rows = [ids[..8].to_vec(), ids[4..12].to_vec(), [&ids[2..6], &ids[8..12]].concat(), r3];
-    for (ri, (pa, pb)) in k.vexp_n.iter().enumerate() {
-        let nr = ri + 3;
-        let xs: Vec<f32> = (0..nr * H).map(|_| r.f() * 2.0 - 1.0).collect();
-        let xv = gpu.buffer_from(&h16(&xs)).unwrap();
-        let idx = gpu.buffer_from(&rows[..nr].concat()).unwrap();
-        let np = 8 * nr;
-        let (ha, hb) = (gpu.buffer(np * I * 2).unwrap(), gpu.buffer(np * I * 2).unwrap());
-        let (ya, yb) = (gpu.buffer(np * H * 2).unwrap(), gpu.buffer(np * H * 2).unwrap());
-        for (p, hh) in [(&k.exp_a8, &ha), (pa, &hb)] {
-            run(gpu, p, &exp_a_args(bk, &xv, &idx, hh), [(I / 8) * 256, np, 1]);
-        }
-        assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kVExpAN (R {nr}) != kExpA");
-        for (p, yy) in [(&k.exp_b, &ya), (pb, &yb)] {
-            run(gpu, p, &exp_b_args(bk, &ha, &idx, yy), [(H * 4 / 256) * 256, np, 1]);
-        }
-        assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kVExpBN (R {nr}) != kExpB");
-    }
 
     // verify passes grouped by expert (kVExpAG, kVHad + kVExpBG) of R = 3..16 rows vs the decode kernels over the
     // 8 R pairs: row j takes 8 consecutive experts of a short list from 3 j on, so experts are shared by up to 16 rows
@@ -560,47 +487,10 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
         assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kVExpBG (R {nr}) != kExpB");
     }
 
-    // A1: every pick of passes of R = 1 / 2 / 3 / 8 / 16 rows on the canonical NAX tiles (kXGroup SMIN 1, tiles of
-    // at most 16 rows; kXCanA, kVHad + kXCanB): every row's output bit-identical with the 1-row decode kernels, so a row
-    // gets the same bits whatever the number of rows of its pass
-    for (nr, pg) in k.xcg.iter().filter(|_| k.canon) {
-        let nr = *nr;
-        let rows: Vec<i32> = (0..nr).flat_map(|j| (0..8).map(|c| ids[(3 * j + c) % n]).collect::<Vec<_>>()).collect();
-        let xs: Vec<f32> = (0..nr * H).map(|_| r.f() * 2.0 - 1.0).collect();
-        let xv = gpu.buffer_from(&h16(&xs)).unwrap();
-        let idx = gpu.buffer_from(&rows).unwrap();
-        let np = 8 * nr;
-        let b = |n: usize| gpu.buffer(n).unwrap();
-        let (gp, st, ct, cnt) = (b(np * 4), b(256 * 16), b(256 * 16), b(16));
-        let (gx, ghs) = (b((np + 64) * H * 2), b((np + 64) * I * 2));
-        let (ha, hb, hs, ya, yb) = (b(np * I * 2), b(np * I * 2), b(np * I * 2), b(np * H * 2), b(np * H * 2));
-        run(gpu, &k.exp_a8, &exp_a_args(bk, &xv, &idx, &ha), [(I / 8) * 256, np, 1]);
-        run(gpu, pg, &[Arg::from(&idx), Arg::from(&gp), Arg::from(&st), Arg::from(&ct), Arg::from(&cnt)], [256, 1, 1]);
-        assert_eq!(cnt.to_vec::<u32>()[1], 0, "{name}: R {nr}: column tiles with SMIN 1");
-        let p = &k.xt;
-        gpu.run(|enc| {
-            enc.dispatch(&p[0], &[Arg::from(&xv), Arg::from(&gp), Arg::from(&gx)], [H / 8, np, 1], [H / 8, 1, 1])
-        })
-        .unwrap();
-        let a = tile_args(&gx, &gp, &st, &cnt, bank_args(bk, true), &hb);
-        gpu.run(|enc| enc.dispatch(&k.xcan[0], &a, [64 * 512, np, 1], [512, 1, 1])).unwrap();
-        assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: kXCanA (R {nr}) != kExpA");
-        run(gpu, &k.exp_b, &exp_b_args(bk, &ha, &idx, &ya), [(H * 4 / 256) * 256, np, 1]);
-        run(gpu, &k.had, &[Arg::from(&ha), Arg::from(&bk.sdn), Arg::from(&hs)], [256, nr, 1]);
-        gpu.run(|enc| {
-            enc.dispatch(&p[1], &[Arg::from(&hs), Arg::from(&gp), Arg::from(&ghs)], [I / 8, np, 1], [I / 8, 1, 1])
-        })
-        .unwrap();
-        let a = tile_args(&ghs, &gp, &st, &cnt, bank_args(bk, false), &yb);
-        gpu.run(|enc| enc.dispatch(&k.xcan[1], &a, [32 * 512, np, 1], [512, 1, 1])).unwrap();
-        assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: kXCanB (R {nr}) != kExpB");
-    }
-
-    // grouped passes (expert tiles): the picks grouped by expert (kXGroup), experts with fewer than XSMIN rows on
-    // column tiles, the others on the canonical NAX tiles (kXCanA / kXCanB, tiles of at most 16 rows): every pick
-    // bit-identical with kExpA / kExpB. Experts shared by up to all rows (R 64: ~37 rows).
+    // grouped passes (expert tiles): the picks grouped by expert (kXGroup), every expert on column tiles (XSMIN is
+    // above any expert's rows): every pick bit-identical with kExpA / kExpB.
     let p = &k.xt;
-    for (nr, pg) in k.xg.iter().filter(|_| k.canon) {
+    for (nr, pg) in k.xg.iter() {
         let nr = *nr;
         let rows: Vec<i32> = (0..nr).flat_map(|j| (0..8).map(|c| ids[(3 * j + c) % n]).collect::<Vec<_>>()).collect();
         let xs: Vec<f32> = (0..nr * H).map(|_| r.f() * 2.0 - 1.0).collect();
@@ -609,31 +499,19 @@ fn check_decode(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], name
         let np = 8 * nr;
         let b = |n: usize| gpu.buffer(n).unwrap();
         let (gp, st, ct, cnt) = (b(np * 4), b(256 * 16), b(256 * 16), b(16));
-        let (gx, ghs) = (b((np + 64) * H * 2), b((np + 64) * I * 2));
         let (ha, hb, hs, ya, yb) = (b(np * I * 2), b(np * I * 2), b(np * I * 2), b(np * H * 2), b(np * H * 2));
         run(gpu, &k.exp_a8, &exp_a_args(bk, &xv, &idx, &ha), [(I / 8) * 256, np, 1]);
         run(gpu, pg, &[Arg::from(&idx), Arg::from(&gp), Arg::from(&st), Arg::from(&ct), Arg::from(&cnt)], [256, 1, 1]);
-        gpu.run(|enc| {
-            enc.dispatch(&p[0], &[Arg::from(&xv), Arg::from(&gp), Arg::from(&gx)], [H / 8, np, 1], [H / 8, 1, 1])
-        })
-        .unwrap();
-        run(gpu, &p[2], &tile_args(&xv, &gp, &ct, &cnt, bank_args(bk, true), &hb), [(I / 8) * 256, np, 1]);
-        let a = tile_args(&gx, &gp, &st, &cnt, bank_args(bk, true), &hb);
-        gpu.run(|enc| enc.dispatch(&k.xcan[0], &a, [64 * 512, np, 1], [512, 1, 1])).unwrap();
+        run(gpu, &p[0], &tile_args(&xv, &gp, &ct, &cnt, bank_args(bk, true), &hb), [(I / 8) * 256, np, 1]);
         let cv = cnt.to_vec::<u32>();
-        assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: R {nr}: kXColA / kXCanA tiles != kExpA");
+        assert_eq!(cv[0], 0, "{name}: R {nr}: expert tiles with SMIN above the rows");
+        assert_eq!(ha.to_vec::<u16>(), hb.to_vec::<u16>(), "{name}: R {nr}: kXColA tiles != kExpA");
         // down from the same inputs (kExpA's h)
         run(gpu, &k.exp_b, &exp_b_args(bk, &ha, &idx, &ya), [(H * 4 / 256) * 256, np, 1]);
         run(gpu, &k.had, &[Arg::from(&ha), Arg::from(&bk.sdn), Arg::from(&hs)], [256, nr, 1]);
-        gpu.run(|enc| {
-            enc.dispatch(&p[1], &[Arg::from(&hs), Arg::from(&gp), Arg::from(&ghs)], [I / 8, np, 1], [I / 8, 1, 1])
-        })
-        .unwrap();
-        run(gpu, &p[3], &tile_args(&hs, &gp, &ct, &cnt, bank_args(bk, false), &yb), [(H * 4 / 256) * 256, np, 1]);
-        let a = tile_args(&ghs, &gp, &st, &cnt, bank_args(bk, false), &yb);
-        gpu.run(|enc| enc.dispatch(&k.xcan[1], &a, [32 * 512, np, 1], [512, 1, 1])).unwrap();
-        assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: R {nr}: kXColB / kXCanB tiles != kExpB");
-        eprintln!("{name}: tiles R {nr}: {} canonical NAX tiles, {} column tiles: = kExpA / kExpB", cv[0], cv[1]);
+        run(gpu, &p[1], &tile_args(&hs, &gp, &ct, &cnt, bank_args(bk, false), &yb), [(H * 4 / 256) * 256, np, 1]);
+        assert_eq!(ya.to_vec::<u16>(), yb.to_vec::<u16>(), "{name}: R {nr}: kXColB tiles != kExpB");
+        eprintln!("{name}: tiles R {nr}: {} column tiles: = kExpA / kExpB", cv[1]);
     }
 }
 
@@ -740,34 +618,28 @@ fn check_prefill(gpu: &Gpu, k: &Kernels, bk: &LayerBank, experts: &[Expert], nam
 fn trellis_formats_against_cpu_decode() {
     let Some(gpu) = common::gpu() else { return };
     let mut cases = vec![
-        ("random", synthetic(&gpu, &LEGACY, &Inst3Table::DEFAULT, 12)),
-        ("fmt2", synthetic(&gpu, &fmt2_ids(64), &Inst3Table::DEFAULT, 16)),
         ("3inst", synthetic(&gpu, &fmt2_ids(192), &Inst3Table::DEFAULT, 16)),
         ("3inst C5", synthetic(&gpu, &fmt2_ids(192), &c5c8_table(7), 16)),
         ("ext C5/C8", synthetic(&gpu, &ext_ids(), &c5c8_table(9), 24)),
         ("ext mul1 7/8", synthetic(&gpu, &ext_ids(), &c5c8_table(7), 24)),
         ("ext C5 1 / 1.25 bits", synthetic(&gpu, &ext_ids(), &c5_table(), 24)),
     ];
-    match std::env::var("MICRINF_TEST_STORE") {
-        Ok(dir) => cases.push(("real", real(&gpu, Path::new(&dir)))),
-        Err(_) => eprintln!("MICRINF_TEST_STORE not set: random records only"),
+    match common::model_dir() {
+        Some(dir) => cases.push(("real", real(&gpu, &dir.join("d4p-rows4")))),
+        None => eprintln!("skipped: the real records (MICRINF_TEST_MODEL not set); random records only"),
     }
-    // the routed experts in both orders (A1 canonical with the NAX twins, and the half2 order)
-    for canon in [true, false] {
-        micrinf_engine_metal::store::set_a1_experts(canon);
-        for (name, (bank, experts, codecs)) in &cases {
-            let k = Kernels::new(&gpu, H, codecs);
-            check_decode(&gpu, &k, bank, experts, name);
-            check_prefill(&gpu, &k, bank, experts, name);
-            let fmts: Vec<String> = experts.iter().map(|e| format!("E{} f{}", e.e, e.format)).collect();
-            eprintln!("{name} (canonical {canon}): {} records bit-exact ({})", experts.len(), fmts.join(", "));
-        }
+    for (name, (bank, experts, codecs)) in &cases {
+        let k = Kernels::new(&gpu, H, codecs);
+        check_decode(&gpu, &k, bank, experts, name);
+        check_prefill(&gpu, &k, bank, experts, name);
+        let fmts: Vec<String> = experts.iter().map(|e| format!("E{} f{}", e.e, e.format)).collect();
+        eprintln!("{name}: {} records bit-exact ({})", experts.len(), fmts.join(", "));
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Output hashes on a mixed layer: the exact bits every routed-expert kernel produces on random inputs, pinned by
-// constants (decode kernels: taken when they moved to the A1 canonical order, seg_canon), so that a change of the bank layout,
+// constants (taken from the kernels, which are bit-exact with the CPU reference in trellis_formats_against_cpu_decode), so that a change of the bank layout,
 // the per-expert map or the kernels' format dispatch that is not bit-identical fails here.
 
 /// FNV-1a 64 of the fp16 / i32 words
@@ -781,11 +653,11 @@ fn fnv<T: Copy + Into<i64>>(v: &[T]) -> u64 {
     h
 }
 
-/// Record bytes of the non-trellis formats (FP16 0, INT8 1, INT4 4): the trellis kernels must skip these experts.
-const SPECIAL_RECORDS: [(i32, usize); 3] = [(0, 6291456), (1, 3194880), (4, 1769472)];
+/// Record bytes of the non-trellis format (FP16 0): the trellis kernels must skip this expert.
+const SPECIAL_RECORDS: [(i32, usize); 1] = [(0, 6291456)];
 
 /// Synthetic layer 3: twelve experts of the trellis formats `formats` (in turn) at scattered ids, plus one record of
-/// each non-trellis format. Returns the bank, the trellis expert ids, the special ids and the layer's part codecs.
+/// the non-trellis format. Returns the bank, the trellis expert ids, the special ids and the layer's part codecs.
 fn mixed(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> (LayerBank, Vec<i32>, Vec<i32>, Vec<Codec>) {
     let mut r = Rng(77);
     let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1i8 } else { -1 }).collect::<Vec<_>>();
@@ -802,7 +674,7 @@ fn mixed(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> (LayerBank, Vec<i32>, Ve
         off += size + pad;
     };
     let tr: Vec<i32> = (0..12).map(|j| (j * 37 + 5) % 256).collect();
-    let sp = vec![0, 100, 255];
+    let sp = vec![0];
     for (j, &e) in tr.iter().enumerate() {
         let format = formats[j % formats.len()];
         add(&mut f, e, format, &random_record(&mut r, format, &gsign, &dsign));
@@ -825,64 +697,46 @@ fn tiles_args<'a>(bk: &'a LayerBank, idx: &'a Buffer, prm: &'a Buffer) -> Vec<Ar
     [idx, &bk.emap, prm].map(Arg::from).to_vec()
 }
 
-/// (name, FNV-1a 64) of every output, in check order: the formats of the published stores
-const MIXED_HASHES: &[(&str, u64)] = &[
-    ("kExpA", 0x158c337520cfbffc),
-    ("kExpB", 0x4e2026c0dbf46444),
-    ("kVExp 2", 0x9f9f40f663dcf7ba),
-    ("kVExpN 3", 0x9e1aa5a449d8fc39),
-    ("kVExpN 4", 0x89cc7ef497277774),
-    ("kGroupedNax2 gate/up", 0x949105ec3d91e31e),
-    ("kGroupedNax2 down", 0x09f13764ce2aebc4),
-];
+/// 3INST ids (2 / 2, 2.5 / 2.5, 3 / 3.5 bits; 4-bit mul1 / 1.5-bit 3INST) in one layer
+const INST3_MIXED: [i32; 4] = [192 + 9, 192 + 18, 192 + 28, 192 + 40];
 
-/// 3INST ids (2 / 2, 2.5 / 2.5, 3 / 3.5 bits; 4-bit mul1 / 1.5-bit 3INST) in one layer with mul1 records (format 6,
-/// fmt2 2 / 2 bits)
-const INST3_MIXED: [i32; 6] = [6, 64 + 9, 192 + 9, 192 + 18, 192 + 28, 192 + 40];
 /// the same for a layer of the [`INST3_MIXED`] formats (taken from the first 3INST kernels, which are bit-exact with
 /// the CPU reference: trellis_formats_against_cpu_decode)
 const INST3_HASHES: &[(&str, u64)] = &[
-    ("kExpA", 0x5922c61d9977b739),
-    ("kExpB", 0x273395dc3d06539d),
-    ("kVExp 2", 0x6c7424b66129052f),
-    ("kVExpN 3", 0xe598587e82b390fa),
-    ("kVExpN 4", 0x1745eda5e37b1003),
-    ("kGroupedNax2 gate/up", 0x8d2633502bc6a2e6),
-    ("kGroupedNax2 down", 0x1d9cbb11f64a242a),
+    ("kExpA", 0x9353489e32eecfcb),
+    ("kExpB", 0xbcd79665ffbb37b9),
+    ("kVExp 2", 0x662fde481599489d),
+    ("kGroupedNax2 gate/up", 0x06ed75b3dcff548f),
+    ("kGroupedNax2 down", 0x575362422aada438),
 ];
 
 /// the [`INST3_MIXED`] layer read with the C5 table, every 3INST id part 3INST-C5 (max rate code 7)
-/// (A1 canonical order; the kernels bit-exact with the CPU reference in trellis_formats_against_cpu_decode)
+/// (the kernels bit-exact with the CPU reference in trellis_formats_against_cpu_decode)
 const C5_HASHES: &[(&str, u64)] = &[
-    ("kExpA", 0x32f1c64052bb9877),
-    ("kExpB", 0x5275ebd821e17556),
-    ("kVExp 2", 0x1ee76c7e38a80171),
-    ("kVExpN 3", 0x1c2f66c6b51a5da6),
-    ("kVExpN 4", 0x961a11f0117972db),
-    ("kGroupedNax2 gate/up", 0x0d85f84b2f56666c),
-    ("kGroupedNax2 down", 0xd550e2664c9309d7),
+    ("kExpA", 0x43d12e9e75d9fced),
+    ("kExpB", 0x3e995fccb6f39bec),
+    ("kVExp 2", 0xd2ba3d79f28332c4),
+    ("kGroupedNax2 gate/up", 0x3d051e7a0b897e6d),
+    ("kGroupedNax2 down", 0x3329753b5b2a9ef1),
 ];
-/// extended ids (8 / 8, 7 / 4, 2 / 2 bits, 8 / 1.5) with 3INST ids and a mul1 record, the C5 / C8 table
-const EXT_MIXED: [i32; 6] = [6, 192 + 28, 256 + 16 * 9 + 9, 256 + 16 * 8 + 5, 256 + 16 + 1, 256 + 16 * 9];
+
+/// extended ids (8 / 8, 7 / 4, 2 / 2 bits, 8 / 1.5) with a 3INST id, the C5 / C8 table
+const EXT_MIXED: [i32; 5] = [192 + 28, 256 + 16 * 9 + 9, 256 + 16 * 8 + 5, 256 + 16 + 1, 256 + 16 * 9];
+
 const EXT_HASHES: &[(&str, u64)] = &[
-    ("kExpA", 0xb7bc3bd0177e2cd3),
-    ("kExpB", 0x77a5a875bd985e29),
-    ("kVExp 2", 0xf10c4e17a3e69cde),
-    ("kVExpN 3", 0x9f9124bb9a2bb559),
-    ("kVExpN 4", 0x58f76b3b6c4e9081),
-    ("kGroupedNax2 gate/up", 0xf6dc4b58dade5b43),
-    ("kGroupedNax2 down", 0xb7cd3172e7d9c616),
+    ("kExpA", 0xc73674303aa5aac6),
+    ("kExpB", 0xa5fb6b3e1f293ec9),
+    ("kVExp 2", 0x60b468701a5b19d9),
+    ("kGroupedNax2 gate/up", 0x18732bc100af92d9),
+    ("kGroupedNax2 down", 0xa0acb925cb184ad1),
 ];
 
 #[test]
 fn trellis_mixed_layer_hashes() {
     let Some(gpu) = common::gpu() else { return };
-    // pinned in the A1 canonical order
-    micrinf_engine_metal::store::set_a1_experts(true);
     let hex = |v: &[(&str, u64)]| v.iter().map(|(n, h)| format!("{n} {h:016x}")).collect::<Vec<_>>();
     let d = Inst3Table::DEFAULT;
     let cases = [
-        (&LEGACY[..], d, MIXED_HASHES),
         (&INST3_MIXED[..], d, INST3_HASHES),
         (&INST3_MIXED[..], c5c8_table(7), C5_HASHES),
         (&EXT_MIXED[..], c5c8_table(9), EXT_HASHES),
@@ -912,18 +766,14 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
         spec("kExpB").instance(&[("RB", i(1))], &[]),
         spec("kVExpA").instance(&[("RP", i(1))], &[]),
         spec("kVExpB").instance(&[("RB", i(1))], &[]),
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(3))], &[]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(3))], &[]),
-        spec("kVExpAN").instance(&[("RP", i(1)), ("R", i(4))], &[]),
-        spec("kVExpBN").instance(&[("RB", i(1)), ("R", i(4))], &[]),
     ];
-    let [ea, eb, va, vb, an3, bn3, an4, bn4] = specs::build_for(gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
+    let [ea, eb, va, vb] = specs::build_for(gpu, &insts, &codecs).unwrap().try_into().ok().unwrap();
     let a = |k: usize| all[k];
     let rows: Vec<i32> = [
         (0..8).map(a).collect::<Vec<_>>(),
         (4..12).map(a).collect(),
-        [10, 11, 12, 13, 14, 0, 1, 2].map(a).to_vec(),
-        [14, 7, 3, 12, 9, 1, 13, 5].map(a).to_vec(),
+        [10, 11, 12, 9, 8, 0, 1, 2].map(a).to_vec(),
+        [12, 7, 3, 12, 9, 1, 10, 5].map(a).to_vec(),
     ]
     .concat();
     let mut r = Rng(2026);
@@ -944,7 +794,8 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
     }
     got.push(("kExpA", fnv(&hv)));
     got.push(("kExpB", fnv(&yv)));
-    for (n, pa, pb) in [(2, &va, &vb), (3, &an3, &bn3), (4, &an4, &bn4)] {
+    {
+        let (n, pa, pb) = (2, &va, &vb);
         let (h2, y2) = (gpu.buffer(8 * n * I * 2).unwrap(), gpu.buffer(8 * n * H * 2).unwrap());
         run(gpu, pa, &exp_a_args(&bk, &xh, &idx, &h2), ga(8 * n));
         // the down pass reads kExpA's h (the same per row: checked by the hash of h2)
@@ -952,7 +803,7 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
         let (h2, y2) = (h2.to_vec::<u16>(), y2.to_vec::<u16>());
         assert_eq!(h2[..], hv[..8 * n * I], "merged gate/up of {n} rows != kExpA");
         assert_eq!(y2[..], yv[..8 * n * H], "merged down of {n} rows != kExpB");
-        got.push((["", "", "kVExp 2", "kVExpN 3", "kVExpN 4"][n], fnv(&h2) ^ fnv(&y2).rotate_left(1)));
+        got.push(("kVExp 2", fnv(&h2) ^ fnv(&y2).rotate_left(1)));
     }
 
     // prefill: S tokens x TOPK distinct experts of the layer (specials included: no rows), tile list + grouped GEMMs
@@ -1019,4 +870,170 @@ fn mixed_hashes(gpu: &Gpu, formats: &[i32], t: &Inst3Table) -> Vec<(&'static str
     got.push(("kGroupedNax2 gate/up", hg));
     got.push(("kGroupedNax2 down", hd));
     got
+}
+
+const KE: usize = 8;
+
+/// index.npy of (layer, expert, format, offset, size) records (the store's structured dtype)
+fn write_index(path: &Path, recs: &[(i32, i32, i32, u64, u64)]) {
+    let descr =
+        "[('layer', '<i4'), ('expert', '<i4'), ('format', '<i4'), ('pad', '<i4'), ('offset', '<i8'), ('size', '<i8')]";
+    let mut hdr = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': ({},), }}", recs.len());
+    while (10 + hdr.len() + 1) % 64 != 0 {
+        hdr.push(' ');
+    }
+    hdr.push('\n');
+    let mut b = b"\x93NUMPY\x01\x00".to_vec();
+    b.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+    b.extend_from_slice(hdr.as_bytes());
+    for &(l, e, f, o, s) in recs {
+        for v in [l, e, f, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&o.to_le_bytes());
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+/// store.json with the rows4 layout, the fmt2 parameters and the parts of `ids` (`fmt2`: include trellis.fmt2)
+fn store_json(ids: &[i32], fmt2: bool) -> String {
+    let parts: Vec<String> = ids
+        .iter()
+        .map(|&id| {
+            let b = Format::of(id).unwrap().part_bytes().unwrap();
+            format!(
+                r#""{id}": [["uint32", [], {}], ["uint8", [], {}], ["uint32", [], {}], ["uint8", [], {}]]"#,
+                b[0], b[1], b[2], b[3]
+            )
+        })
+        .collect();
+    let f2 = r#""fmt2": {"rate_bits": [192, 256, 320, 384, 448, 512, 640, 768], "tail_biting": true, "segment": 128}"#;
+    format!(
+        r#"{{"trellis_layout": "rows4", "layers": 1, "experts": 256, "trellis": {{"codebook": "mul1"{}}}, "parts": {{{}}}}}"#,
+        if fmt2 { format!(", {f2}") } else { String::new() },
+        parts.join(", ")
+    )
+}
+
+/// Format of expert e: mostly 1.5-bit 3INST (small records), some 4-bit (the proposed MTP rate, mul1 parts), 6 / 5-bit
+/// (mul1 parts), 2-bit 3INST and a 3INST id of 2 / 3.5 bits.
+fn format_of(e: usize) -> i32 {
+    match e % 16 {
+        1 => 237,
+        2 => 254,
+        3 => 201,
+        4 => 192 + 8 + 4,
+        _ => 192,
+    }
+}
+
+/// A one-layer store of 256 experts in `dir` (random code words and scales for the experts in `live`, zeros else;
+/// one set of signs).
+fn write_store(dir: &Path, live: &[i32], layer: i32) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut r = Rng(31);
+    let sgn = |r: &mut Rng, n: usize| (0..n).map(|_| if r.next() & 1 == 0 { 1u8 } else { 0xFF }).collect::<Vec<u8>>();
+    let (gsign, dsign) = (sgn(&mut r, 2048), sgn(&mut r, 512));
+    let mut f = File::create(dir.join("experts.bin")).unwrap();
+    let (mut index, mut off) = (Vec::new(), 0u64);
+    for e in 0..256 {
+        let format = format_of(e);
+        let fm = Format::of(format).unwrap();
+        let (gu, dn) = fm.layout().unwrap();
+        let mut rec = vec![0u8; fm.bytes()];
+        for (m, sc, sg) in [(gu, 1e-3, &gsign), (dn, 1e-2, &dsign)] {
+            if live.contains(&(e as i32)) {
+                for o in (m.vals..m.scale).step_by(4) {
+                    rec[o..o + 4].copy_from_slice(&(r.next() as u32).to_le_bytes());
+                }
+                for k in 0..m.rows {
+                    rec[m.scale + 4 * k..][..4].copy_from_slice(&((0.5 + r.f()) * sc).to_le_bytes());
+                }
+            }
+            rec[m.sign..m.sign + sg.len()].copy_from_slice(sg);
+        }
+        let size = rec.len() as u64;
+        f.write_all(&rec).unwrap();
+        let pad = size.next_multiple_of(4096) - size;
+        f.write_all(&vec![0u8; pad as usize]).unwrap();
+        index.push((layer, e as i32, format, off, size));
+        off += size + pad;
+    }
+    write_index(&dir.join("index.npy"), &index);
+    std::fs::write(dir.join("store.json"), store_json(&[192, 237, 254, 201, 204], true)).unwrap();
+}
+
+fn load(gpu: &Gpu, dir: &Path) -> micrinf_engine_metal::gpu::Result<MtpStore> {
+    let mut plan = Plan::new();
+    let mut s = MtpStore::plan(gpu, dir, &mut plan)?;
+    plan.run()?;
+    s.finish()?;
+    Ok(s)
+}
+
+#[test]
+fn mtp_expert_store() {
+    let Some(gpu) = common::gpu() else { return };
+    let root = std::env::temp_dir().join(format!("micrinf-mtp-experts-{}", std::process::id()));
+    let dir = root.join("mtp/experts");
+    // the experts the rows pick (every format; rows share some)
+    let rows: [[i32; KE]; 3] =
+        [[0, 1, 2, 3, 17, 18, 19, 4], [1, 33, 2, 35, 50, 51, 0, 19], [3, 2, 1, 0, 255, 34, 35, 49]];
+    let live: Vec<i32> = rows.concat();
+    write_store(&dir, &live, 0);
+    assert_eq!(expert_store_dir(&root.join("mtp/mtp-int8.safetensors")), Some(dir.clone()));
+    assert_eq!(expert_store_dir(&root.join("nothing/mtp-int8.safetensors")), None);
+    let store = load(&gpu, &dir).unwrap();
+    eprintln!("MTP store: {:.0} MB, codecs {:?}", store.bytes as f64 / 1e6, store.codecs);
+    assert_eq!(store.codecs.len(), 6, "1.5-bit 3INST; 4-bit, 6-bit, 5-bit mul1; 2, 3.5-bit 3INST");
+
+    // the MTP pass: 3 rows x KE pairs, kernels compiled for the store's codecs
+    let moe = TrellisMoe::build(&gpu, &store.codecs).unwrap();
+    let mut r = Rng(7);
+    let x: Vec<u16> = (0..rows.len() * H).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect();
+    let xb = gpu.buffer_from(&x).unwrap();
+    let idx = gpu.buffer_from(&live).unwrap();
+    let np = live.len();
+    let [xh, h, y] = [H, I, H].map(|n| gpu.buffer(np * n * 2).unwrap());
+    let bk = &store.bank;
+    gpu.run(|enc| moe.encode(enc, bk, Arg::from(&xb), rows.len(), Arg::from(&idx), &xh, &h, &y)).unwrap();
+    let (hv, yv) = (h.to_vec::<u16>(), y.to_vec::<u16>());
+    assert!(yv.iter().any(|&v| v & 0x7FFF != 0), "all-zero output");
+
+    // reference: the base decode MoE's kernels (built for every codec), one row at a time
+    let insts = [
+        spec("kHadamardSin").instance(&[("RZ", specs::b(false))], &[]),
+        spec("kExpA").instance(&[("RP", i(1)), ("XDIV", i(8))], &[]),
+        spec("kExpB").instance(&[("RB", i(1))], &[]),
+    ];
+    let [had, ea, eb] = specs::build(&gpu, &insts).unwrap().try_into().ok().unwrap();
+    for (ri, row) in rows.iter().enumerate() {
+        let xr = gpu.buffer_from(&x[ri * H..(ri + 1) * H]).unwrap();
+        let ix = gpu.buffer_from(row).unwrap();
+        let [xh1, h1, y1] = [H, KE * I, KE * H].map(|n| gpu.buffer(n * 2).unwrap());
+        gpu.run(|enc| {
+            enc.dispatch(&had, &[Arg::from(&xr), Arg::from(&bk.sin), Arg::from(&xh1)], [128, 1, 1], [128, 1, 1])?;
+            enc.barrier();
+            let a = [&xh1, &ix, &bk.emap, &bk.gv, &bk.gs, &h1].map(Arg::from);
+            enc.dispatch(&ea, &a, [(I / 8) * 256, KE, 1], [256, 1, 1])?;
+            enc.barrier();
+            let b = [&h1, &bk.sdn, &ix, &bk.dmap, &bk.dv, &bk.ds, &y1].map(Arg::from);
+            enc.dispatch(&eb, &b, [(H * 4 / 256) * 256, KE, 1], [256, 1, 1])
+        })
+        .unwrap();
+        assert_eq!(h1.to_vec::<u16>()[..], hv[ri * KE * I..(ri + 1) * KE * I], "row {ri}: gate_up + SwiGLU");
+        assert_eq!(y1.to_vec::<u16>()[..], yv[ri * KE * H..(ri + 1) * KE * H], "row {ri}: down");
+    }
+
+    // refused stores: no fmt2 parameters, another layer, a non-trellis record
+    std::fs::write(dir.join("store.json"), store_json(&[192, 237, 254, 201, 204], false)).unwrap();
+    assert!(load(&gpu, &dir).err().unwrap().0.contains("trellis.fmt2"));
+    write_store(&dir, &[], 1);
+    assert!(load(&gpu, &dir).err().unwrap().0.contains("layer 0"));
+    let recs: Vec<(i32, i32, i32, u64, u64)> =
+        (0..256).map(|e| if e == 5 { (0, e, 0, 0, 6291456) } else { (0, e, 192, 0, 604672) }).collect();
+    write_index(&dir.join("index.npy"), &recs);
+    assert!(load(&gpu, &dir).err().unwrap().0.contains("E5: format 0 records are not supported"));
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -9,7 +9,11 @@ use micrinf_engine_cuda::npy::f32_to_f16;
 use micrinf_engine_cuda::store::Inst3;
 
 fn dir() -> Option<std::path::PathBuf> {
-    std::env::var("MICRINF_TEST_MUL1_DIR").ok().map(Into::into)
+    let d = std::env::var("MICRINF_TEST_MUL1_DIR").ok().map(Into::into);
+    if d.is_none() {
+        eprintln!("MICRINF_TEST_MUL1_DIR not set: skipped");
+    }
+    d
 }
 fn raw(d: &std::path::Path, name: &str) -> Vec<u8> {
     std::fs::read(d.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -32,7 +36,7 @@ fn close(got: f32, want: f32) -> bool {
 
 #[test]
 fn mul1_codebook_is_reference() {
-    let Some(d) = dir() else { return eprintln!("MICRINF_TEST_MUL1_DIR not set: skipped") };
+    let Some(d) = dir() else { return };
     let want = u16s(raw(&d, "m_cb_raw.f16"));
     assert_eq!(want.len(), 65536);
     let cb = codebook_of(Coded { n: 1024, rows4: false, consts: [0; 4], mul1: true });

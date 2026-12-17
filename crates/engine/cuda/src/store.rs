@@ -1,8 +1,7 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
-//! Expert store (`d4p-rows4/` or any store of the same format: store.json + index.npy + experts.bin). Every record
-//! format is supported: 0 FP16, 1 INT8 g128 (symmetric), 2 trellis 4-bit, 3 trellis 6-bit, 5 trellis 3-bit, 6 trellis
-//! 2-bit (rows4 word order), 4 INT4 asymmetric g64 ("plain-asym"), and the fmt2 records 64..127: tail-biting trellis
-//! segments with a rate per part, 64 + 8 c_gu + c_dn, rate code c = 1.5 / 2 / 2.5 / 3 / 3.5 / 4 / 5 / 6 bits per weight.
+//! Expert store (`d4p-rows4/` or any store of the same format: store.json + index.npy + experts.bin). Record formats:
+//! 0 FP16, the fmt2 records 64..127: tail-biting trellis segments with a rate per part, 64 + 8 c_gu + c_dn, rate code
+//! c = 1.5 / 2 / 2.5 / 3 / 3.5 / 4 / 5 / 6 bits per weight (mul1 codebook), and the extended fmt2 records 256..511.
 //! Each layer's records are copied into one device buffer with a per-expert table (record address, format) that the
 //! routed-expert kernels index with the router's choice (Resident strategy).
 use std::fs::File;
@@ -49,27 +48,27 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexEntry>> {
         .collect())
 }
 
-/// Offload slot classes (per-class arrays, `kFORMATS` in trellis.cuh): record formats 0..6 are classes 0..6, the
-/// fmt2 records are grouped by record size into classes 7.. (a slot holds any record of its size).
+/// Offload slot classes (per-class arrays, `kFORMATS` in trellis.cuh): record format 0 is class 0, the fmt2 records
+/// are grouped by record size into classes 7.. (a slot holds any record of its size).
 pub const NFMT: usize = 32;
-/// first slot class of the fmt2 records (classes 0..6 are formats 0..6)
+/// first slot class of the fmt2 records (class 0 is format 0, FP16)
 pub const FMT2_CLASS0: usize = 7;
-/// Record format ids: 0..6, 64..127 (fmt2), 192..255 (fmt2 with 3INST parts) and 256..511 (extended fmt2, spec 8.2).
+/// Record format ids: 0, 64..127 (fmt2) and 256..511 (extended fmt2, spec 8.2).
 pub const NCODES: usize = 512;
 /// Extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..9, every part 3INST up to the store's highest
 /// 3INST code (mul1 above).
 pub const EXT_FIRST: i32 = 256;
-/// fmt2 records with the 3INST codebook on their parts of rate code <= the store's highest 3INST code (mul1 above):
-/// 192 + 8 c_gu + c_dn.
+/// Records at or above this id (the extended ones, 256..511) read their parts of rate code <= the store's highest
+/// 3INST code with the 3INST codebook (mul1 above); the kernels' part formats of 3INST parts start at this value.
 pub const INST_FIRST: i32 = 192;
 /// Highest 3INST rate code without a store table (store.json inst3).
 pub const INST_MAX_CODE: usize = 4;
 /// fmt2 bits per 128-weight segment of rate code c (codes 8 / 9: 7 / 8 bits, extended records only).
 pub const TB_BITS: [usize; 10] = [192, 256, 320, 384, 448, 512, 640, 768, 896, 1024];
 
-/// fmt2 rate codes (gate_up, down) of a record format (64..127, 192..255, 256..511 with codes <= 9), None otherwise.
+/// fmt2 rate codes (gate_up, down) of a record format (64..127, 256..511 with codes <= 9), None otherwise.
 pub fn tb_codes(format: i32) -> Option<(usize, usize)> {
-    if (64..128).contains(&format) || (192..256).contains(&format) {
+    if (64..128).contains(&format) {
         return Some((((format >> 3) & 7) as usize, (format & 7) as usize));
     }
     let (g, d) = (((format >> 4) & 15) as usize, (format & 15) as usize);
@@ -80,7 +79,7 @@ pub fn tb_codes(format: i32) -> Option<(usize, usize)> {
 pub const INST3_QTIP: [u32; 4] = [89_226_354, 64_248_484, 0x8FFF_8FFF, 0x3B60_3B60];
 
 /// A store's 3INST table (store.json "inst3": {"max_rate_code": n, "consts": {"<rate code>": [MULT, ADD, MASK, XOR]}}):
-/// the parts of rate code <= max_code of records 192..255 read 3INST with their code's constants; codes absent from
+/// the parts of rate code <= max_code of records 256..511 read 3INST with their code's constants; codes absent from
 /// "consts" use QTIP's. Without the table: QTIP's constants at codes 0..INST_MAX_CODE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inst3 {
@@ -137,7 +136,7 @@ impl Inst3 {
     }
 }
 
-/// One 3INST table for two stores (the kernels hold one): every part of a record 192..511 of either store must decode
+/// One 3INST table for two stores (the kernels hold one): every part of a record 256..511 of either store must decode
 /// as under its own table (3INST with its code's constants, or mul1 above its highest 3INST code). None when no
 /// table satisfies both.
 pub fn merge_inst3(a: &Inst3, fa: &[i32], b: &Inst3, fb: &[i32]) -> Option<Inst3> {
@@ -203,7 +202,7 @@ pub fn cb_3inst(s: u32) -> f32 {
     cb_3inst_with(s, INST3_QTIP)
 }
 
-/// Whether one part of an fmt2 record uses the 3INST codebook (records 192..255 at rate codes <= the table's highest).
+/// Whether one part of an fmt2 record uses the 3INST codebook (records 256..511 at rate codes <= the table's highest).
 pub fn part_inst(format: i32, down: bool) -> bool {
     match tb_codes(format) {
         Some((g, d)) => format >= INST_FIRST && ((if down { d } else { g }) as i32) <= inst3().max_code,
@@ -211,44 +210,20 @@ pub fn part_inst(format: i32, down: bool) -> bool {
     }
 }
 
-/// Bits per trellis step of a trellis record format (2: 4, 3: 6, 5: 3, 6: 2), None for the other formats (fmt2
-/// included: see [`part_bits`]).
-pub fn trellis_bits(format: i32) -> Option<usize> {
-    match format {
-        2 => Some(4),
-        3 => Some(6),
-        5 => Some(3),
-        6 => Some(2),
-        _ => None,
-    }
-}
-
-/// Whether a record format is trellis-coded (formats 2 / 3 / 5 / 6 and fmt2).
+/// Whether a record format is trellis-coded (fmt2).
 pub fn is_trellis(format: i32) -> bool {
-    trellis_bits(format).is_some() || tb_codes(format).is_some()
+    tb_codes(format).is_some()
 }
 
-/// The `bits` argument of the CPU trellis GEMV for one part of a trellis record: the step bits of formats 2 / 3 / 5 / 6
-/// (2, 3, 4, 6), or the fmt2 part's bits per segment (192..768); None for the other formats.
+/// The `bits` argument of the CPU trellis GEMV for one part of a trellis record: the fmt2 part's bits per segment
+/// (192..1024); None for the other formats.
 pub fn part_bits(format: i32, down: bool) -> Option<usize> {
-    match tb_codes(format) {
-        Some((g, d)) => Some(TB_BITS[if down { d } else { g }]),
-        None => trellis_bits(format),
-    }
+    tb_codes(format).map(|(g, d)| TB_BITS[if down { d } else { g }])
 }
 
 /// Bits per weight of one part of a trellis record (for the CPU cost model).
 pub fn part_bpw(format: i32, down: bool) -> Option<f64> {
-    match tb_codes(format) {
-        Some((g, d)) => Some(TB_BITS[if down { d } else { g }] as f64 / 128.0),
-        None => trellis_bits(format).map(|k| k as f64),
-    }
-}
-
-/// Bytes of the values of one trellis projection: rows x segments x words per segment (a 16-bit first state and 127
-/// k-bit symbols), u32.
-fn trellis_values(k: usize, rows: usize, cols: usize) -> usize {
-    rows * (cols / 128) * ((127 * k + 16 + 31) / 32) * 4
+    tb_codes(format).map(|(g, d)| TB_BITS[if down { d } else { g }] as f64 / 128.0)
 }
 
 /// Byte offsets of one record (gate_up [1024][2048], down [2048][512]): gate_up values, gate_up scales, down values,
@@ -262,18 +237,7 @@ pub fn record_layout(format: i32) -> Option<[usize; 5]> {
         let dns = dnv + 2048 * 4 * TB_BITS[d] / 8;
         return Some([0, gus, dnv, dns, dns + 2048 * 4 + 512]);
     }
-    match format {
-        0 => Some([0, 4194304, 4194304, 6291456, 6291456]),
-        1 => Some([0, 2097152, 2129920, 3178496, 3194880]),
-        4 => Some([0, 1048576, 1179648, 1703936, 1769472]),
-        _ => {
-            let k = trellis_bits(format)?;
-            let gus = trellis_values(k, 1024, 2048);
-            let dnv = gus + 1024 * 4 + 2048;
-            let dns = dnv + trellis_values(k, 2048, 512);
-            Some([0, gus, dnv, dns, dns + 2048 * 4 + 512])
-        }
-    }
+    (format == 0).then_some([0, 4194304, 4194304, 6291456, 6291456])
 }
 
 /// Bytes of one record and the byte offset of the gate_up input signs (trellis formats).
@@ -287,33 +251,20 @@ pub fn trellis_sign_offset(format: i32) -> Option<u64> {
     record_layout(format).map(|l| (l[1] + 4096) as u64)
 }
 
-/// Log line of the record count per format (formats absent from the store left out after the first five; fmt2
-/// records as "fmt2 <gate_up bpw>/<down bpw>", "fmt2 3inst ..." for 192..255).
+/// Log line of the record count per format (fmt2 records as "fmt2 <gate_up bpw>/<down bpw>", "fmt2 ext ..." for 256+).
 pub fn format_counts(c: &[usize; NCODES]) -> String {
-    let mut s =
-        format!("expert records: fp16 {} int8 {} trellis4 {} trellis6 {} int4 {}", c[0], c[1], c[2], c[3], c[4]);
-    for (f, name) in [(5, "trellis3"), (6, "trellis2")] {
-        if c[f] > 0 {
-            s += &format!(" {name} {}", c[f]);
-        }
-    }
-    for f in (64..128).chain(192..NCODES) {
+    let mut s = format!("expert records: fp16 {}", c[0]);
+    for f in (64..128).chain(EXT_FIRST as usize..NCODES) {
         if c[f] > 0 {
             let Some((g, d)) = tb_codes(f as i32) else { continue };
-            let cb = if f >= EXT_FIRST as usize {
-                " ext"
-            } else if f >= INST_FIRST as usize {
-                " 3inst"
-            } else {
-                ""
-            };
+            let cb = if f >= EXT_FIRST as usize { " ext" } else { "" };
             s += &format!(" fmt2{cb} {}/{} {}", TB_BITS[g] as f64 / 128.0, TB_BITS[d] as f64 / 128.0, c[f]);
         }
     }
     s
 }
 
-/// Slot classes of the records (Offload pools): formats 0..6 are classes 0..6; fmt2 records (formats 64..127, some
+/// Slot classes of the records (Offload pools): format 0 is class 0; fmt2 records (formats 64..127 and 256+, some
 /// 20 sizes) share classes 7.., neighbouring sizes in one class of the largest of them: a layer's pools are backed
 /// in 2 MiB chunks, so each class costs ~1 MiB of rounding per layer, while a merged record wastes the size
 /// difference in its slot. Dynamic programming over the sorted sizes minimizes
@@ -332,11 +283,9 @@ pub fn classes(formats: impl Iterator<Item = i32>) -> Result<([i32; NCODES], [us
     let mut cls = [-1i32; NCODES];
     let mut bytes = [0usize; NFMT];
     let mut fmt = [-1i32; NFMT];
-    for f in 0..7 {
-        cls[f] = f as i32;
-        bytes[f] = record_bytes(f as i32).unwrap();
-        fmt[f] = f as i32;
-    }
+    cls[0] = 0;
+    bytes[0] = record_bytes(0).unwrap();
+    fmt[0] = 0;
     let newer: Vec<usize> = (7..NCODES).filter(|&f| count[f] > 0 && record_bytes(f as i32).is_some()).collect();
     // distinct sizes with their record counts, ascending
     let mut sizes: Vec<(usize, usize)> = Vec::new();
@@ -412,20 +361,9 @@ impl LayerExperts {
     }
 }
 
-/// Store metadata check: `store.json` must describe the expert store format with rows4 trellis words.
+/// Store metadata check: `store.json` must be there.
 pub fn check_store(dir: &Path) -> Result<()> {
-    let js = std::fs::read_to_string(dir.join("store.json"))
-        .map_err(|e| Error(format!("{}/store.json: {e}", dir.display())))?;
-    if ["\"2\"", "\"3\"", "\"5\"", "\"6\""].iter().any(|f| js.contains(f)) {
-        let rows4 = js.contains("\"trellis_layout\": \"rows4\"") || js.contains("\"trellis_layout\":\"rows4\"");
-        let has_trellis = js.contains("\"trellis\"");
-        if has_trellis && !rows4 {
-            return Err(Error("expert store: trellis records are not in rows4 word order".into()));
-        }
-    }
-    if js.contains("\"int4_layout\"") && !js.contains("plain-asym") {
-        return Err(Error("expert store: INT4 records must use the plain-asym layout".into()));
-    }
+    std::fs::read_to_string(dir.join("store.json")).map_err(|e| Error(format!("{}/store.json: {e}", dir.display())))?;
     Ok(())
 }
 
@@ -503,12 +441,12 @@ mod tests {
         let c5 = [936_265_119u32, 888_060_807, 0x8FFF_9FFF, 0x30E5_2248];
         let mtp = Inst3 { max_code: 7, consts: [c5; 10] };
         // a mul1 main store (64..127) and a C5 head store: the head's table serves both
-        let m = merge_inst3(&Inst3::QTIP, &[73, 82], &mtp, &[237, 201]).unwrap();
+        let m = merge_inst3(&Inst3::QTIP, &[73, 82], &mtp, &[341, 273]).unwrap();
         assert_eq!((m.max_code, m.consts[5], m.consts[1]), (7, c5, c5));
-        // record 237 (codes 5 / 5): mul1 under a max-4 table, 3INST under the head's: no single table
-        assert!(merge_inst3(&Inst3::QTIP, &[237], &mtp, &[237]).is_none());
+        // record 341 (codes 5 / 5): mul1 under a max-4 table, 3INST under the head's: no single table
+        assert!(merge_inst3(&Inst3::QTIP, &[341], &mtp, &[341]).is_none());
         // same table both sides: unchanged
-        assert_eq!(merge_inst3(&mtp, &[237], &mtp, &[201]), Some(mtp));
+        assert_eq!(merge_inst3(&mtp, &[341], &mtp, &[273]), Some(mtp));
     }
 
     #[test]
@@ -543,41 +481,36 @@ mod tests {
 
     #[test]
     fn record_layouts() {
-        // the kernels' rec_layout constants
-        assert_eq!(record_layout(2), Some([0, 1114112, 1120256, 1677312, 1686016]));
-        assert_eq!(record_layout(3), Some([0, 1638400, 1644544, 2463744, 2472448]));
-        assert_eq!(record_layout(5), Some([0, 851968, 858112, 1284096, 1292800]));
-        assert_eq!(record_layout(6), Some([0, 589824, 595968, 890880, 899584]));
-        assert_eq!(record_bytes(1), Some(2097152 + 32768 + 1048576 + 16384));
-        assert_eq!(record_bytes(4), Some(1048576 + 131072 + 524288 + 65536));
-        assert_eq!(trellis_sign_offset(3), Some(1638400 + 4096));
-        assert_eq!(trellis_sign_offset(6), Some(589824 + 4096));
-        assert_eq!(trellis_sign_offset(1), None);
-        assert_eq!(record_bytes(7), None);
+        assert_eq!(record_layout(0), Some([0, 4194304, 4194304, 6291456, 6291456]));
+        // the removed formats (INT8, trellis 4 / 6 / 3 / 2 bits, INT4) and the 3INST ids 192..255 are unknown
+        for f in [1, 2, 3, 4, 5, 6, 7, 128, 150, 192, 201, 255] {
+            assert_eq!(record_bytes(f), None, "format {f}");
+        }
+        assert_eq!(trellis_sign_offset(0), None);
         // fmt2 (the format's example records)
         assert_eq!(record_bytes(73), Some(801_280));
         assert_eq!(record_bytes(91), Some(1_194_496));
         assert_eq!(record_bytes(109), Some(1_587_712));
         assert_eq!(record_bytes(127), Some(2_374_144));
         assert_eq!(record_bytes(64), Some(604_672));
-        assert_eq!(record_bytes(128), None);
         assert_eq!(trellis_sign_offset(73), Some(524_288 + 4096));
         assert_eq!(part_bits(67, false), Some(192));
         assert_eq!(part_bits(67, true), Some(384));
-        // 3INST ids: the layout of id - 128, 3INST on parts of rate code <= 4 only
-        assert_eq!(record_bytes(201), record_bytes(73));
-        assert_eq!(record_bytes(254), record_bytes(126));
-        assert_eq!(record_bytes(150), None);
-        assert!(part_inst(229, false) && !part_inst(229, true) && !part_inst(238, false) && !part_inst(101, false));
+        // extended ids: the layout of the 64..127 record with the same codes, 3INST on parts of rate code <= 4 only
+        assert_eq!(record_bytes(256 + 16 + 1), record_bytes(73));
+        assert_eq!(record_bytes(256 + 16 * 7 + 6), record_bytes(126));
+        assert_eq!(record_bytes(256 + 16 * 10), None);
+        let (e45, e56) = (256 + 16 * 4 + 5, 256 + 16 * 5 + 6);
+        assert!(part_inst(e45, false) && !part_inst(e45, true) && !part_inst(e56, false) && !part_inst(101, false));
         assert_eq!((cb_3inst(0), cb_3inst(0xFFFF)), (crate::util::f16_to_f32(0x3A25), crate::util::f16_to_f32(0xB110)));
-        // a few records: one class of the largest size (75 and 81 have the same size); formats 0..6 keep theirs
-        let (cls, bytes, fmt) = classes([2, 6, 73, 91, 75, 81, 73].into_iter()).unwrap();
+        // a few records: one class of the largest size (75 and 81 have the same size); format 0 keeps its class
+        let (cls, bytes, fmt) = classes([0, 73, 91, 75, 81, 73].into_iter()).unwrap();
         assert_eq!(record_bytes(75), record_bytes(81));
-        assert_eq!((cls[2], cls[6], cls[73], cls[75], cls[81], cls[91]), (2, 6, 7, 7, 7, 7));
+        assert_eq!((cls[0], cls[73], cls[75], cls[81], cls[91]), (0, 7, 7, 7, 7));
         assert_eq!((bytes[7], fmt[7]), (1_194_496, 91));
         // thousands of records 65 KB apart: classes of a few neighbouring sizes, each sized by its largest record
         // (with a format of that size)
-        let many: Vec<i32> = (64..128).flat_map(|f| std::iter::repeat(f).take(500)).collect();
+        let many: Vec<i32> = (64..128).flat_map(|f| std::iter::repeat_n(f, 500)).collect();
         let (cls, bytes, fmt) = classes(many.iter().copied()).unwrap();
         let k: std::collections::BTreeSet<i32> = (64..128).map(|f| cls[f]).collect();
         let sizes: std::collections::BTreeSet<usize> = (64..128).map(|f| record_bytes(f).unwrap()).collect();

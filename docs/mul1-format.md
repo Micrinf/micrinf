@@ -19,8 +19,8 @@ RMS(mul1) = 1.000312; the decoder only uses the stored scale.
 | `inst3.consts` | absent when `max_rate_code` is -1; else the per-code constants (MULT, ADD, MASK, XOR) |
 | `trellis.fmt2.rate_bits` | `[192, 256, 320, 384, 448, 512, 640, 768, 896, 1024]` |
 
-Extended record ids `256 + 16 c_gu + c_dn` (rate codes 0..9; codes 8 / 9 are 7 / 8-bit segments) and ids 192..255 are
-read with the rule above. The MTP store has its own `store.json`; the two tables are merged (`store::merge_inst3`), and
+Records 64..127 (`64 + 8 c_gu + c_dn`) are always mul1. Extended record ids `256 + 16 c_gu + c_dn` (rate codes 0..9;
+codes 8 / 9 are 7 / 8-bit segments) are read with the rule above. The MTP store has its own `store.json`; the two tables are merged (`store::merge_inst3`), and
 both being -1 is allowed.
 
 ## Dense tensors (`dense-remote.safetensors`, `fmt2_c8` header)
@@ -36,7 +36,7 @@ engine loads one), MTP dense.
 
 `ngram-c8b/` (132-byte records, 4096-byte blocks of 31 records, `format.json` with `"codebook": "mul1"`) and
 `ngram-c8b-tiers/` (resident rows); `embed-c8b/` (2.5-bit: the embedding rows on the SSD, 2048-byte rows after a 4096-byte
-header, `"codebook": "mul1"`). Detection: `ngram-c8b/format.json` first, else `ngram-trellis/`, else `ngram-fp8/`.
+header, `"codebook": "mul1"`). A model folder without `ngram-c8b/format.json` is refused.
 
 ## Known cost
 

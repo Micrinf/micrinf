@@ -23,9 +23,7 @@
 //   DOUT    RMSNormGated(o, z) of the DeltaNet heads -> as INJECT                                 (DeltaNet out_proj)
 //   ADDE    x (direct)                               -> y[N] = fp16(y) + e[N]   (MTP fc_hidden + the tiled embedding)
 // R input rows share every weight load (multi-row verify / MTP): row r reads x + r xrs and writes y + r yrs (and the
-// per-row side inputs); its arithmetic is exactly that of R = 1. With eidx (MTP experts) block y handles routed pair
-// pair = blockIdx.y: expert eidx[pair] (weights offset by its index times ew bytes / es scale entries), input row
-// pair / xdiv, output row pair (R = 1).
+// per-row side inputs); its arithmetic is exactly that of R = 1.
 // Rows of W are processed in groups of 4 (one group per LANES lanes; SPLIT warps share a group and split K).
 enum
 {
@@ -60,12 +58,8 @@ struct QmvP
     int N;
     int zoff;
     float eps;
-    const int* eidx;    // routed experts (null: none)
-    long long ew;       // bytes of one expert's weights
-    int es;             // scale / bias entries of one expert
     int xrs;            // input row stride (elements; DOUT: of xf, z rows use zrs)
     int yrs;            // output row stride (elements; INJECT / DOUT: bus rows)
-    int xdiv;           // routed pair -> input row
     int zrs;            // DOUT: qkvz row stride
     int ers;            // ADDE: e row stride (0: one e for all rows)
     // trellis-coded weights (qmvt, dense_tr.cuh): w the words (rows4), s the F32 row scales, b the I8 column signs
@@ -236,15 +230,6 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
     constexpr int RGB = SPLIT > 1 ? 8 / SPLIT : 8 * G;
     constexpr bool DX = MODE == M_DIRECT || MODE == M_INJECT_D || MODE == M_ADDE || MODE == M_PRE;
     QmvP p = p0;
-    if (p.eidx != nullptr)
-    {
-        const int pair = blockIdx.y, e = p.eidx[pair];
-        p.w += (size_t)e * p.ew;
-        p.s += (size_t)e * p.es;
-        p.b += (size_t)e * p.es;
-        p.x += (size_t)(pair / p.xdiv) * p.xrs;
-        p.y += (size_t)pair * p.yrs;
-    }
     float* xs = reinterpret_cast<float*>(smem4);      // [R][K]
     float* xsum = xs + R * p.K;                         // [R][K / 16]
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -409,6 +394,19 @@ __device__ __forceinline__ void qmv8(const QmvP& p0)
     {                                                                                                                  \
         qmv8<MODE, LANES, SPLIT, R, true>(p);                                                                          \
     }
+// FP16-weight variants only (`name_h`)
+#define QMV8H(name, MODE, LANES, SPLIT, R)                                                                             \
+    KERNEL void __launch_bounds__(256) name##_h(QmvP p)                                                                \
+    {                                                                                                                  \
+        qmv8<MODE, LANES, SPLIT, R, true>(p);                                                                          \
+    }
+#define QMV8HR(name, MODE, LANES, SPLIT)                                                                               \
+    QMV8H(name, MODE, LANES, SPLIT, 1)                                                                                 \
+    QMV8H(name##_r2, MODE, LANES, SPLIT, 2)                                                                            \
+    QMV8H(name##_r3, MODE, LANES, SPLIT, 3)                                                                            \
+    QMV8H(name##_r4, MODE, LANES, SPLIT, 4)                                                                            \
+    QMV8H(name##_r8, MODE, LANES, SPLIT, 8)                                                                            \
+    QMV8H(name##_r16, MODE, LANES, SPLIT, 16)
 #define QMV8R(name, MODE, LANES, SPLIT)                                                                                \
     QMV8(name, MODE, LANES, SPLIT, 1)                                                                                  \
     QMV8(name##_r2, MODE, LANES, SPLIT, 2)                                                                             \
@@ -432,7 +430,7 @@ QMV8(qmv8_swiglu_l16_s1, M_SWIGLU, 16, 1, 1)
 QMV8R(qmv8_hup_l16_s1, M_HUP, 16, 1)
 QMV8R(qmv8_dout_l32_s2, M_DOUT, 32, 2)
 QMV8(qmv8_dout_l32_s4, M_DOUT, 32, 4, 1)
-QMV8R(qmv8_adde_l32_s2, M_ADDE, 32, 2)
+QMV8HR(qmv8_adde_l32_s2, M_ADDE, 32, 2)
 QMV8R(qmv8_pre_l32_s2, M_PRE, 32, 2)
 #include "dense_tr.cuh"
 
@@ -1723,29 +1721,6 @@ KERNEL void __launch_bounds__(32) sig_col(SigColP p)
         p.y[(size_t)r * p.ys + p.col] = hsig(p.y[(size_t)r * p.ys + p.col]);
 }
 
-// batched decode: the 4-bit lm_head copy as fp16 (w = fp16(s q + b)) for the GEMM of large passes; one warp per group
-struct Lm4DeqP
-{
-    const uint16_t* q4;
-    const half* s4;
-    const half* b4;
-    half* out;
-    int groups;
-};
-KERNEL void __launch_bounds__(256) lm4_deq_f16(Lm4DeqP p)
-{
-    PDL_START();
-    const int lane = threadIdx.x & 31;
-    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (g >= p.groups)
-        return;
-    const float s = __half2float(p.s4[g]), b = __half2float(p.b4[g]);
-    const unsigned q = p.q4[(size_t)g * 32 + lane];
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        p.out[(size_t)g * 128 + lane * 4 + i] = __float2half(s * float((q >> (4 * i)) & 15u) + b);
-}
-
 // ---- batched decode (engine_batch.rs): the attention kernels for the rows of different sequences in one launch, row r
 // = the last grid dimension, each with its own parameters (prm + 8 r), table entry (tab + r ts: [kc, vc, ik, kg]) and
 // scratch rows; a row uses the QSA selection iff it has more than 512 complete groups (prm[3] > 512), as the
@@ -2009,7 +1984,7 @@ KERNEL void __launch_bounds__(256) had_in(HadP p0)
     *reinterpret_cast<uint4*>(p.xr + t * 8) = result;
 }
 
-// Record layout of one expert (gate_up [1024][2048], down [2048][512]) per store format: byte offsets of
+// Record layout of one expert (gate_up [1024][2048], down [2048][512]) per store format (FP16 or fmt2): byte offsets of
 // gate_up values / scales and down values / scales (trellis: f32 row scales, then the int8 input signs).
 struct RecLayout
 {
@@ -2024,16 +1999,7 @@ __device__ __forceinline__ RecLayout rec_layout(int f)
         const int64_t gus = 1024 * 16 * gw * 4, dnv = gus + 1024 * 4 + 2048, dns = dnv + 2048 * 4 * dw * 4;
         return {0, gus, dnv, dns, dns + 2048 * 4 + 512};
     }
-    switch (f)
-    {
-    case tr::kFP16: return {0, 4194304, 4194304, 6291456, 6291456};
-    case tr::kINT8: return {0, 2097152, 2129920, 3178496, 3194880};
-    case tr::kINT4: return {0, 1048576, 1179648, 1703936, 1769472};
-    case tr::kTRELLIS: return {0, 1114112, 1120256, 1677312, 1686016};
-    case tr::kTRELLIS3: return {0, 851968, 858112, 1284096, 1292800};
-    case tr::kTRELLIS2: return {0, 589824, 595968, 890880, 899584};
-    default: return {0, 1638400, 1644544, 2463744, 2472448}; // kTRELLIS6
-    }
+    return {0, 4194304, 4194304, 6291456, 6291456}; // kFP16
 }
 
 // routed experts, gate + up: gu[k][1024] (float) for the 8 selected experts of one token. Grid (32, 8): 32 rows per
@@ -2135,28 +2101,15 @@ __device__ __forceinline__ void exp_rows(int f, const uint8_t* v, const void* sc
     // f: the part format (tr::partFormat)
     if (tr::isTB(f))
         exp_rows_tb<NR, SEG>(tr::tbCode(f), tr::isInstPart(f), v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
-    else if (f == tr::kTRELLIS)
-        tr::trellisRowsDotFixed<SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
-    else if (f == tr::kTRELLIS6)
-        tr::trellisRowsDotKFixed<6, SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
-    else if (f == tr::kTRELLIS3)
-        tr::trellisRowsDotKFixed<3, SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
-    else if (f == tr::kTRELLIS2)
-        tr::trellisRowsDotKFixed<2, SEG, NR>(v, reinterpret_cast<const float*>(sc), row0, reinterpret_cast<const half2*>(xs), xstr, lane, acc);
     else
     {
-        // plain formats are bandwidth-bound: the rows one after another (the weights come from L1 / L2 again)
+        // FP16 rows are bandwidth-bound: the rows one after another (the weights come from L1 / L2 again)
 #pragma unroll 1
         for (int n = 0; n < NR; ++n)
         {
             float a1[1][4] = {};
             const float* x = reinterpret_cast<const float*>(xs) + n * xstr;
-            if (f == tr::kINT8)
-                tr::rowsDot<tr::kINT8>(v, reinterpret_cast<const half*>(sc), row0, cols, x, 0, lane, a1);
-            else if (f == tr::kINT4)
-                tr::rowsDot<tr::kINT4>(v, reinterpret_cast<const half*>(sc), row0, cols, x, 0, lane, a1);
-            else
-                tr::rowsDot<tr::kFP16>(v, nullptr, row0, cols, x, 0, lane, a1);
+            tr::rowsDot<tr::kFP16>(v, nullptr, row0, cols, x, 0, lane, a1);
 #pragma unroll
             for (int r = 0; r < 4; ++r)
                 acc[n][r] = a1[0][r];
@@ -2445,132 +2398,6 @@ KERNEL void __launch_bounds__(256) moe_combine(CombineP p0)
 }
 
 // ====================================================================================================== lm_head
-// stage 1: approximate logits from the 4-bit copy (MLX affine 4-bit g128: w u32 [N][256], s / b fp16 [N][16]), x fp16
-// [2048]. 4 rows per warp, 32 rows per block; fp16 pair accumulation over 8 values, float across.
-struct Qmv4P
-{
-    const uint32_t* w;
-    const half* s;
-    const half* b;
-    const half* x;
-    half* y;
-    int N;
-};
-template <int R>
-__device__ __forceinline__ void qmv4_lm_r(const Qmv4P& p)
-{
-    PDL_START();
-    constexpr int K = 2048;
-    __shared__ half2 xp[R][K / 2];
-    __shared__ float xsum[R][K / 32]; // sums of the 32-value chunks
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    // pairs (x[8j + i], x[8j + i + 4]) for word j, i < 4
-#pragma unroll
-    for (int m = 0; m < R; ++m)
-    {
-        const half* x = p.x + m * K;
-        for (int q = tid; q < K / 2; q += 256)
-        {
-            int j = q >> 2, i = q & 3;
-            xp[m][q] = __halves2half2(x[8 * j + i], x[8 * j + i + 4]);
-        }
-        if (tid < K / 32)
-        {
-            float s = 0.0f;
-            for (int i = 0; i < 32; ++i)
-                s += __half2float(x[tid * 32 + i]);
-            xsum[m][tid] = s;
-        }
-    }
-    __syncthreads();
-    const int row0 = (blockIdx.x * 8 + warp) * 4;
-    if (row0 >= p.N)
-        return;
-    int rows[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r)
-        rows[r] = min(row0 + r, p.N - 1);
-    float acc[R][4];
-#pragma unroll
-    for (int m = 0; m < R; ++m)
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-            acc[m][r] = 0.0f;
-    const half2 k1024 = __float2half2_rn(1024.0f);
-#pragma unroll
-    for (int cc = 0; cc < 2; ++cc)
-    {
-        const int c = lane + 32 * cc; // uint4 chunk = 32 values
-        uint4 wv[4];
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-            wv[r] = __ldg(reinterpret_cast<const uint4*>(p.w + (size_t)rows[r] * (K / 8)) + c);
-        const int g = c >> 2;
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-        {
-            const uint32_t* wd = reinterpret_cast<const uint32_t*>(&wv[r]);
-            const float sc = __half2float(p.s[(size_t)rows[r] * 16 + g]), bb = __half2float(p.b[(size_t)rows[r] * 16 + g]);
-#pragma unroll
-            for (int m = 0; m < R; ++m)
-            {
-                float d = 0.0f;
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi)
-                {
-                    half2 a2 = __float2half2_rn(0.0f);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        uint32_t bits = ((wd[wi] >> (4 * i)) & 0x000f000fu) | 0x64006400u;
-                        half2 q = __hsub2(*reinterpret_cast<half2*>(&bits), k1024);
-                        a2 = __hfma2(q, xp[m][(4 * c + wi) * 4 + i], a2);
-                    }
-                    float2 f = __half22float2(a2);
-                    d += f.x + f.y;
-                }
-                acc[m][r] += sc * d + bb * xsum[m][c];
-            }
-        }
-    }
-#pragma unroll
-    for (int m = 0; m < R; ++m)
-    {
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-            acc[m][r] = warp_sum(acc[m][r]);
-        if (lane < 4 && row0 + lane < p.N)
-        {
-            float v = acc[m][0];
-#pragma unroll
-            for (int r = 1; r < 4; ++r)
-                v = lane == r ? acc[m][r] : v;
-            p.y[(size_t)m * p.N + row0 + lane] = __float2half(v);
-        }
-    }
-}
-// R input rows (x rows of 2048, y rows of N)
-KERNEL void __launch_bounds__(256) qmv4_lm(Qmv4P p)
-{
-    qmv4_lm_r<1>(p);
-}
-KERNEL void __launch_bounds__(256) qmv4_lm_r2(Qmv4P p)
-{
-    qmv4_lm_r<2>(p);
-}
-KERNEL void __launch_bounds__(256) qmv4_lm_r3(Qmv4P p)
-{
-    qmv4_lm_r<3>(p);
-}
-KERNEL void __launch_bounds__(256) qmv4_lm_r4(Qmv4P p)
-{
-    qmv4_lm_r<4>(p);
-}
-KERNEL void __launch_bounds__(256) qmv4_lm_r8(Qmv4P p)
-{
-    qmv4_lm_r<8>(p);
-}
-
 // presence penalty, stage 1: per vocabulary block of 2048, the indices of the 64 largest penalized approximate logits
 // (fp16 order key << 16 | 0xFFFF - i, 4-pass radix select). P = pen[0] (float bits); entry i penalized when bit i of
 // pen[8 ...] is set (or i == pen[1 + e], e < row m: verify drafts). Script-switch penalty (micrinf-engine
@@ -2738,8 +2565,8 @@ KERNEL void __launch_bounds__(256) pen_topk(PenTopkP p)
     }
 }
 
-// stage 2: exact INT8 rows (MLX affine 8-bit g128 lm_head) of the M candidates written into the logits; one warp per
-// candidate, 8 per block.
+// stage 2: exact rows (FP16 weights: the lm_head rescoring rows decoded from trellis at load) of the M candidates
+// written into the logits; one warp per candidate, 8 per block.
 struct Q8RowsP
 {
     const half* x;
@@ -2750,50 +2577,6 @@ struct Q8RowsP
     half* logits;
     int M;
 };
-KERNEL void __launch_bounds__(256) q8_rows_scatter(Q8RowsP p)
-{
-    PDL_START();
-    constexpr int K = 2048;
-    __shared__ float xs[K];
-    __shared__ float xsum[K / 16]; // sums of the 16-value chunks
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    for (int i = tid; i < K; i += 256)
-        xs[i] = __half2float(p.x[i]);
-    __syncthreads();
-    if (tid < K / 16)
-    {
-        float s = 0.0f;
-        for (int j = 0; j < 16; ++j)
-            s += xs[tid * 16 + ((j + tid) & 15)];
-        xsum[tid] = s;
-    }
-    __syncthreads();
-    const int r = blockIdx.x * 8 + warp;
-    if (r >= p.M)
-        return;
-    const int row = p.idx[r];
-    float acc = 0.0f;
-#pragma unroll
-    for (int cc = 0; cc < 4; ++cc)
-    {
-        const int c = lane + 32 * cc;
-        uint4 wv = __ldg(reinterpret_cast<const uint4*>(p.w + (size_t)row * K) + c);
-        const uint32_t* wd = reinterpret_cast<const uint32_t*>(&wv);
-        float d = 0.0f;
-#pragma unroll
-        for (int wi = 0; wi < 4; ++wi)
-#pragma unroll
-            for (int b = 0; b < 4; ++b)
-                d = fmaf(u8f(wd[wi], b), xs[c * 16 + wi * 4 + b], d);
-        const int g = c >> 3;
-        acc += __half2float(p.s[(size_t)row * 16 + g]) * d + __half2float(p.b[(size_t)row * 16 + g]) * xsum[c];
-    }
-    acc = warp_sum(acc);
-    if (lane == 0)
-        p.logits[row] = __float2half(acc);
-}
-
-// q8_rows_scatter for FP16 rows (evaluation: the lm_head rescoring rows decoded from trellis at load)
 KERNEL void __launch_bounds__(256) h_rows_scatter(Q8RowsP p)
 {
     PDL_START();
@@ -2945,63 +2728,6 @@ KERNEL void __launch_bounds__(1024) pen_argmax(PenArgmaxP p)
             p.out[2 * m + 1] = p.vmap[ix];
         }
     }
-}
-
-// lm4 = MLX quantize(dequantize(lm_head 8-bit), 128, 4): one warp per group of 128 (lane = 4 values).
-struct Lm4P
-{
-    const uint8_t* w8;
-    const half* s8;
-    const half* b8;
-    uint16_t* q4;
-    half* s4;
-    half* b4;
-    int groups;
-};
-KERNEL void __launch_bounds__(256) lm4_build(Lm4P p)
-{
-    PDL_START();
-    const int lane = threadIdx.x & 31;
-    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (g >= p.groups)
-        return;
-    const half s = p.s8[g], b = p.b8[g];
-    float w[4];
-    float wmin = 65504.0f, wmax = -65504.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-    {
-        uint8_t d = p.w8[(size_t)g * 128 + lane * 4 + i];
-        half t = __hmul(s, __float2half(float(d)));
-        w[i] = __half2float(__hadd(t, b));
-        wmin = fminf(wmin, w[i]);
-        wmax = fmaxf(wmax, w[i]);
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1)
-    {
-        wmin = fminf(wmin, __shfl_xor_sync(0xffffffffu, wmin, o));
-        wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
-    }
-    const float n_bins = 15.0f, eps = 1e-7f;
-    float scale = fmaxf((wmax - wmin) / n_bins, eps);
-    bool side = fabsf(wmin) > fabsf(wmax);
-    scale = side ? scale : -scale;
-    float edge = side ? wmin : wmax;
-    float q0 = roundf(edge / scale);
-    bool at_zero = q0 == 0.0f;
-    scale = at_zero ? scale : edge / q0;
-    float bias = at_zero ? 0.0f : edge;
-    if (lane == 0)
-    {
-        p.s4[g] = __float2half(scale);
-        p.b4[g] = __float2half(bias);
-    }
-    unsigned q[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        q[i] = (unsigned)fminf(roundf((w[i] - bias) / scale), n_bins);
-    p.q4[(size_t)g * 32 + lane] = (uint16_t)(q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
 }
 
 // ====================================================================================================== prefill

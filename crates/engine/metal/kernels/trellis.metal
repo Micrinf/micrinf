@@ -267,66 +267,10 @@ struct XinDev2 {
   const device uint4* x1;
   uint4 blk(uint m, uint b) const { return m == 0 ? x0[b] : x1[b]; }
 };
-// seg_canon for MW weight rows (W[r]: row r's segment, word stride S) and ONE input vector (accessor x, vector 0):
-// the input's values converted to fp32 once per step for all rows; each row's arithmetic is seg_canon's (bit for bit)
-template <typename C, uint S, uint MW, typename P, typename X>
-inline void seg_canon_w(const thread P* W, X x, thread float* acc) {
-  constexpr uint NW = C::NW;
-  uint wv[MW][NW + 1];
-  _Pragma("clang loop unroll(full)")
-  for (uint r = 0; r < MW; ++r) {
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < NW; ++i) wv[r][i] = W[r][i * S];
-    wv[r][NW] = wv[r][0];
-    acc[r] = 0.0f;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (uint t = 0; t < 4; ++t) {
-    float2 xf[4][4];
-    _Pragma("clang loop unroll(full)")
-    for (uint q = 0; q < 4; ++q) {
-      const uint4 b = x.blk(0, 4 * q + t);
-      xf[q][0] = float2(as_type<half2>(b.x));
-      xf[q][1] = float2(as_type<half2>(b.y));
-      xf[q][2] = float2(as_type<half2>(b.z));
-      xf[q][3] = float2(as_type<half2>(b.w));
-    }
-    _Pragma("clang loop unroll(full)")
-    for (uint r = 0; r < MW; ++r) {
-      half2 v[4][4];
-      _Pragma("clang loop unroll(full)")
-      for (uint q = 0; q < 4; ++q)
-        _Pragma("clang loop unroll(full)")
-        for (uint c = 0; c < 4; ++c) {
-          const uint i = 32 * q + 8 * t + 2 * c;
-          v[q][c] = trellis_pair<C>(trellis_win(wv[r], trellis_off<C>(i)), trellis_win(wv[r], trellis_off<C>(i + 1)));
-        }
-      float a = acc[r];
-      _Pragma("clang loop unroll(full)")
-      for (uint h = 0; h < 2; ++h)
-        _Pragma("clang loop unroll(full)")
-        for (uint jj = 0; jj < 2; ++jj)
-          _Pragma("clang loop unroll(full)")
-          for (uint qq = 0; qq < 2; ++qq) {
-            const uint c = 2 * h + qq;
-            const half2 wa = v[jj][c], wb = v[jj + 2][c];
-            const float2 xa = xf[jj][c], xc = xf[jj + 2][c];
-            const float pa = fma(float(wa.y), xa.y, float(wa.x) * xa.x);
-            const float pb = fma(float(wb.y), xc.y, float(wb.x) * xc.x);
-            a = a + (pa + pb);
-          }
-      acc[r] = a;
-    }
-  }
-}
-// The routed experts' segment dot of NM input vectors (accessor x): with A1_EXPERTS 1 (store::a1_experts,
-// MICRINF_A1_EXPERTS=1) the A1 canonical order (seg_canon, twin of kXCanA / kXCanB), else the half2 order of the pre-A1
-// engine (seg_half, the default): per block of 8 values an fp16 fma chain from 0 per vector, then added into f32 in block
-// order. One decode for all vectors either way, and every expert kernel takes the same order at every row count. The
-// trellis dense tensors (c8_segn) always take seg_canon.
-#ifndef A1_EXPERTS
-#define A1_EXPERTS 1
-#endif
+// The routed experts' segment dot of NM input vectors (accessor x): the half2 order of the pre-A1 engine (seg_half):
+// per block of 8 values an fp16 fma chain from 0 per vector, then added into f32 in block order. One decode for all
+// vectors, and every expert kernel takes the same order at every row count. The trellis dense tensors (c8_segn) take
+// seg_canon.
 template <typename C, uint S, uint NM, typename P, typename X>
 inline void seg_half(P W, X x, thread float* acc) {
   constexpr uint GB = C::GB, WPG = C::WPG;
@@ -360,18 +304,7 @@ inline void seg_half(P W, X x, thread float* acc) {
 }
 template <typename C, uint S, uint NM, typename P, typename X>
 inline void seg_exp(P W, X x, thread float* acc) {
-  if (A1_EXPERTS) seg_canon<C, S, NM>(W, x, acc);
-  else seg_half<C, S, NM>(W, x, acc);
-}
-// seg_canon_w (MW rows, one input vector: kExpAW / kExpBW) in the routed experts' order
-template <typename C, uint S, uint MW, typename P, typename X>
-inline void seg_exp_w(const thread P* W, X x, thread float* acc) {
-  if (A1_EXPERTS) {
-    seg_canon_w<C, S, MW>(W, x, acc);
-    return;
-  }
-  _Pragma("clang loop unroll(full)")
-  for (uint r = 0; r < MW; ++r) seg_half<C, S, 1>(W[r], x, acc + r);
+  seg_half<C, S, NM>(W, x, acc);
 }
 // dot of one 128-value segment of codec C (word stride S) with xs (64 half2), in the routed experts' order (seg_exp)
 template <typename C, uint S, typename P>   // P: device or constant pointer (MLX puts tiny inputs in constant)
@@ -591,45 +524,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
       h[k * I + rp] = tr ? half(float(sl) * float(u)) : half(0.0h);
     }
   }
-// ===== kExpAW
-  // kExpA with MW gate/up rows per lane at once (lane = segment of MW consecutive rows): the input segment's values
-  // converted once per step for all MW rows (seg_canon_w; each row's sum is seg_canon's, bit for bit). Grid
-  // ((512 / (8 MW)) * 256, K, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512;
-  uint k = threadgroup_position_in_grid.y;
-  int e = idx[k];
-  const uint XO = (k / XDIV) * 2048;
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-  const uint rp0 = threadgroup_position_in_grid.x * (8 * MW) + sg * MW;
-  float vg[MW], vu[MW];
-  for (uint q = 0; q < MW; ++q) vg[q] = vu[q] = 0.0f;
-  if (tr) {
-    uint s = lane % 16, which = lane / 16;
-    float acc[MW];
-    TRELLIS_SWITCH(te.f, {
-      const device uint* wr[MW];
-      for (uint q = 0; q < MW; ++q) wr[q] = trellis_row<NW, 16>(gv, te, 1024, which * I + rp0 + q) + s;
-      const device uint4* xv = (const device uint4*)(xh + XO) + s * 16;
-      seg_exp_w<TC, 64, MW>(wr, XinDev2{xv, xv}, acc);
-      for (uint q = 0; q < MW; ++q) acc[q] *= gs[size_t(te.slot) * 1024 + which * I + rp0 + q];
-    })
-    for (uint q = 0; q < MW; ++q) {
-      float a = acc[q];
-      for (uint o = 8; o > 0; o >>= 1) a += simd_shuffle_xor(a, o);
-      vg[q] = simd_shuffle(a, 0);
-      vu[q] = simd_shuffle(a, 16);
-    }
-  }
-  if (lane == 0) {
-    for (uint q = 0; q < MW; ++q) {
-      half g = half(vg[q]), u = half(vu[q]);
-      half sgm = half(1.0f / (1.0f + exp(-float(g))));
-      half sl = half(float(g) * float(sgm));
-      h[k * I + rp0 + q] = tr ? half(float(sl) * float(u)) : half(0.0h);
-    }
-  }
 // ===== kExpB
 
   constexpr uint I = 512, H = 2048;
@@ -658,39 +552,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
     acc += simd_shuffle_xor(acc, 1);
     float scl = ds[size_t(te.slot) * H + r];
     if (s == 0) y[k * H + r] = half(acc * scl);
-  }
-// ===== kExpBW
-  // kExpB with MW down rows per thread (thread = segment s of rows MW (g / 4) .. + MW - 1): the input segment's values
-  // converted once per step for all MW rows (seg_canon_w; each row's sum is seg_canon's, bit for bit). Grid
-  // ((2048 * 4 / (256 MW)) * 256, K, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512, H = 2048;
-  constexpr uint SEG = 65;
-  uint k = threadgroup_position_in_grid.y;
-  int e = idx[k];
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  if (!tr) {
-    for (uint j = tid; j < 64 * MW; j += 256) y[k * H + threadgroup_position_in_grid.x * 64 * MW + j] = half(0.0h);
-    return;
-  }
-  threadgroup half2 hs[4 * SEG];
-  if (sg == 0) had512_sg(h + k * I, sdn, hs, lane);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint g = threadgroup_position_in_grid.x * 256 + tid;
-  const uint r0 = (g / 4) * MW, s = g % 4;
-  float acc[MW];
-  TRELLIS_SWITCH(te.f, {
-    const device uint* wr[MW];
-    for (uint q = 0; q < MW; ++q) wr[q] = trellis_row<NW, 4>(dv, te, H, r0 + q) + s;
-    seg_exp_w<TC, 16, MW>(wr, XinTg{hs + s * SEG, 0}, acc);
-  })
-  for (uint q = 0; q < MW; ++q) {
-    float a = acc[q];
-    a += simd_shuffle_xor(a, 2);
-    a += simd_shuffle_xor(a, 1);
-    float scl = ds[size_t(te.slot) * H + r0 + q];
-    if (s == 0) y[k * H + r0 + q] = half(a * scl);
   }
 // ===== kVExpA
   // Verify pass of 2 rows, routed experts gate/up + swiglu for the 16 (row, expert) pairs p = row * 8 + k: the
@@ -794,98 +655,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
       if (two) y[uint(p1) * H + r] = half(a1 * scl);
     }
   }
-// ===== kVExpAN
-  // Merged decode / verify pass of R rows (R <= 4), routed experts gate/up + swiglu for the 8 R (row, expert) pairs
-  // p = row * 8 + k: the threadgroups of the first row that picked an expert decode its weights once for every row
-  // that picked it (seg_dotn; the later rows' pairs exit). Per row bit-identical with kExpA (trellis experts; other
-  // experts give h = 0 as in kExpA). Input row r = xh[r * 2048 ...].
-  // Grid ((512 / (8 RP)) * 256, 8 R, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512;
-  constexpr uint SEG = 65;
-  const uint p = threadgroup_position_in_grid.y;
-  const uint row = p / 8;
-  const int e = idx[p];
-  for (uint q = 0; q < row * 8; ++q) if (idx[q] == e) return;
-  uint pm[4] = {p, 0, 0, 0};
-  uint nm = 1;
-  for (uint r2 = row + 1; r2 < uint(R); ++r2)
-    for (uint k = 0; k < 8; ++k) if (idx[r2 * 8 + k] == e) pm[nm++] = r2 * 8 + k;
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  uint rp0 = threadgroup_position_in_grid.x * (8 * RP) + sg * RP;
-  threadgroup half2 xs[4 * 16 * SEG];
-  if (tr) {
-    for (uint m = 0; m < nm; ++m) {
-      const uint XO = (pm[m] / 8) * 2048;
-      for (uint i = tid; i < 1024; i += 256) xs[m * 16 * SEG + (i / 64) * SEG + i % 64] = half2(xh[XO + 2 * i], xh[XO + 2 * i + 1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  for (uint q = 0; q < RP; ++q) {
-    uint rp = rp0 + q;
-    float4 vg = 0.0f, vu = 0.0f;
-    if (tr) {
-      uint s = lane % 16, which = lane / 16;
-      uint row_w = which * I + rp;
-      float4 acc;
-      float scl;
-      TRELLIS_SWITCH(te.f, acc = seg_dotn<TC, 64>(trellis_row<NW, 16>(gv, te, 1024, row_w) + s, xs + s * SEG, 16 * SEG, nm);)
-      scl = gs[size_t(te.slot) * 1024 + row_w];
-      float4 a = acc * scl;
-      for (uint o = 8; o > 0; o >>= 1) a += simd_shuffle_xor(a, o);
-      vg = simd_shuffle(a, 0);
-      vu = simd_shuffle(a, 16);
-    }
-    if (lane == 0) {
-      for (uint m = 0; m < nm; ++m) {
-        half g = half(vg[m]), u = half(vu[m]);
-        half sgm = half(1.0f / (1.0f + exp(-float(g))));
-        half sl = half(float(g) * float(sgm));
-        h[pm[m] * I + rp] = tr ? half(float(sl) * float(u)) : half(0.0h);
-      }
-    }
-  }
-// ===== kVExpBN
-  // Merged decode / verify pass of R rows, routed experts down for the 8 R pairs, one weight decode per distinct expert
-  // for every row that picked it (see kVExpAN). Per row bit-identical with kExpB (trellis experts; others give y = 0).
-  // Grid ((2048 * 4 / (256 * RB)) * 256, 8 R, 1), threadgroup (256, 1, 1).
-  constexpr uint I = 512, H = 2048;
-  constexpr uint SEG = 65;
-  const uint p = threadgroup_position_in_grid.y;
-  const uint row = p / 8;
-  const int e = idx[p];
-  for (uint q = 0; q < row * 8; ++q) if (idx[q] == e) return;
-  uint pm[4] = {p, 0, 0, 0};
-  uint nm = 1;
-  for (uint r2 = row + 1; r2 < uint(R); ++r2)
-    for (uint k = 0; k < 8; ++k) if (idx[r2 * 8 + k] == e) pm[nm++] = r2 * 8 + k;
-  const TrellisExpert te = trellis_expert(emap, e);
-  const bool tr = te.f >= 0;
-  uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
-  if (!tr) {
-    for (uint pass = 0; pass < RB * 8; ++pass) {
-      uint r = (threadgroup_position_in_grid.x * RB * 8 + pass) * 8 + sg;
-      if (lane == 0) for (uint m = 0; m < nm; ++m) y[pm[m] * H + r] = half(0.0h);
-    }
-    return;
-  }
-  threadgroup half2 hs[4 * 4 * SEG];
-  if (sg < nm) had512_sg(h + pm[sg] * I, sdn, hs + sg * 4 * SEG, lane);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint pass = 0; pass < RB; ++pass) {
-    uint g = (threadgroup_position_in_grid.x * RB + pass) * 256 + tid;
-    uint r = g / 4, s = g % 4;
-    float4 acc;
-    TRELLIS_SWITCH(te.f, acc = seg_dotn<TC, 16>(trellis_row<NW, 4>(dv, te, H, r) + s, hs + s * SEG, 4 * SEG, nm);)
-    float scl = ds[size_t(te.slot) * H + r];
-    float4 a = acc;
-    a += simd_shuffle_xor(a, 2);
-    a += simd_shuffle_xor(a, 1);
-    if (s == 0) {
-      for (uint m = 0; m < nm; ++m) y[pm[m] * H + r] = half(a[m] * scl);
-    }
-  }
 // ===== kVExpAG
   // Verify pass of R rows (R <= 16), routed experts gate/up + swiglu for the 8 R (row, expert) pairs p = row * 8 + k,
   // grouped by expert: the pairs that picked an expert (in pair order) are taken 8 at a time by the threadgroups of
@@ -957,11 +726,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
   uint k = pre.x;
   for (uint q = 0; q < NP && k < pre.x + n; ++q)
     if (idx[q] == int(e)) gp[k++] = q;
-// ===== kXGather
-  // Rows of the grouped picks gp as a dense matrix: out[g * W ...] = x[(gp[g] / DIV) * W ...] (W fp16 values a row;
-  // gate/up: the input rows, DIV 8; down: kVHad's rows, DIV 1). Grid (W / 8, 8 R, 1), threadgroup (W / 8, 1, 1).
-  const uint g = threadgroup_position_in_grid.y, i = thread_position_in_threadgroup.x;
-  ((device uint4*)(out + size_t(g) * W))[i] = ((const device uint4*)(x + size_t(gp[g] / DIV) * W))[i];
 // ===== kXColA
   // Column tiles of a grouped verify pass (kXGroup: experts with fewer than SMIN rows): gate/up + swiglu of tile
   // t = threadgroup y as kVExpAG (vexp_a_rows: per row bit-identical with kExpA). Grid ((512 / (8 RP)) * 256, 8 R, 1),
@@ -1286,80 +1050,6 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
     float sum = 0.0f;
     for (uint k = 0; k < K; ++k) sum += topv[k];
     for (uint k = 0; k < K; ++k) { idx[k] = topi[k]; w[k] = static_cast<OutT>(topv[k] / sum); }
-  }
-// ===== kXCanA
-  // A1 expert tiles on the neural accelerators (exact): gate/up + swiglu of kXGroup's staged tiles (expert, rows
-  // n <= 16, first grouped row), per row bit-identical with kExpA: every segment's sum in the A1 canonical order
-  // (xcan_seg = seg_canon on the matrix units), times the row scale, the butterfly over the 16 segments, kExpA's swiglu.
-  // Threadgroup = 16 simdgroups (simdgroup s = segment s) x 8 output columns c0 ..: fragment rows fm = gate rows
-  // c0 + fm, fragment rows fm + 8 = up rows I + c0 + fm. Grid ((I / 8) * 512, tiles, 1), threadgroup (512, 1, 1).
-  constexpr uint C = 2048, R = 1024, I = 512, S = C / 128;
-  const uint tile = threadgroup_position_in_grid.y;
-  if (tile >= cnt[0]) return;
-  const uint4 st4 = ((const device uint4*)stiles)[tile];
-  const TrellisExpert te = trellis_expert(emap, int(st4.x));
-  const uint row0 = st4.z, nr = st4.y;
-  const uint c0 = threadgroup_position_in_grid.x * 8, tid = thread_position_in_threadgroup.x;
-  if (te.f < 0) {
-    for (uint e = tid; e < nr * 8; e += 512) h[size_t(gp[row0 + e / 8]) * I + c0 + e % 8] = half(0.0h);
-    return;
-  }
-  const uint lane = thread_index_in_simdgroup, s = simdgroup_index_in_threadgroup;
-  const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
-  threadgroup float part[S * 16 * 16];
-  const device half* xr0 = gx + size_t(row0 + min(fm, nr - 1)) * C + s * 128 + 32 * j;
-  const device half* xr1 = gx + size_t(row0 + min(fm + 8, nr - 1)) * C + s * 128 + 32 * j;
-  TRELLIS_SWITCH(te.f, xcan_seg<TC, 64>(trellis_row<NW, 16>(gv, te, R, c0 + fm) + s,
-                                         trellis_row<NW, 16>(gv, te, R, I + c0 + fm) + s, j, xr0, xr1,
-                                         part + s * 256, fm, 4 * j);)
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 8 * nr) {
-    const uint c = tid % 8, t = tid / 8;
-    const float sg = gs[size_t(te.slot) * R + c0 + c], su = gs[size_t(te.slot) * R + I + c0 + c];
-    float vg[S], vu[S];
-    for (uint q = 0; q < S; ++q) {
-      vg[q] = part[(q * 16 + c) * 16 + t] * sg;
-      vu[q] = part[(q * 16 + c + 8) * 16 + t] * su;
-    }
-    xcan_butterfly<S>(vg);
-    xcan_butterfly<S>(vu);
-    const half g = half(vg[0]), u = half(vu[0]);
-    const half sgm = half(1.0f / (1.0f + exp(-float(g))));
-    const half sl = half(float(g) * float(sgm));
-    h[size_t(gp[row0 + t]) * I + c0 + c] = half(float(sl) * float(u));
-  }
-// ===== kXCanB
-  // A1 expert tiles on the neural accelerators (exact): the down projection of kXGroup's staged tiles from the grouped
-  // kVHad rows ghs, per row bit-identical with kExpB (segments in the A1 canonical order, butterfly over the 4
-  // segments, row scale). Threadgroup = 16 simdgroups: 4 blocks of 16 output rows x 4 segments (simdgroup = block 4 +
-  // segment); 64 output rows c0 .. per threadgroup. Grid ((H / 64) * 512, tiles, 1), threadgroup (512, 1, 1).
-  constexpr uint C = 512, H = 2048, S = C / 128;
-  const uint tile = threadgroup_position_in_grid.y;
-  if (tile >= cnt[0]) return;
-  const uint4 st4 = ((const device uint4*)stiles)[tile];
-  const TrellisExpert te = trellis_expert(emap, int(st4.x));
-  const uint row0 = st4.z, nr = st4.y;
-  const uint c0 = threadgroup_position_in_grid.x * 64, tid = thread_position_in_threadgroup.x;
-  if (te.f < 0) {
-    for (uint e = tid; e < nr * 64; e += 512) y[size_t(gp[row0 + e / 64]) * H + c0 + e % 64] = half(0.0h);
-    return;
-  }
-  const uint lane = thread_index_in_simdgroup, sgi = simdgroup_index_in_threadgroup, s = sgi % S, blk = sgi / S;
-  const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
-  threadgroup float part[16 * 16 * 16];
-  const device half* xr0 = ghs + size_t(row0 + min(fm, nr - 1)) * C + s * 128 + 32 * j;
-  const device half* xr1 = ghs + size_t(row0 + min(fm + 8, nr - 1)) * C + s * 128 + 32 * j;
-  const uint r0 = c0 + 16 * blk;
-  TRELLIS_SWITCH(te.f, xcan_seg<TC, 16>(trellis_row<NW, 4>(dv, te, H, r0 + fm) + s,
-                                         trellis_row<NW, 4>(dv, te, H, r0 + fm + 8) + s, j, xr0, xr1,
-                                         part + sgi * 256, fm, 4 * j);)
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < 64 * nr; e += 512) {
-    const uint rr = e % 64, t = e / 64, b = rr / 16, fr = rr % 16;
-    float v[S];
-    for (uint q = 0; q < S; ++q) v[q] = part[((b * S + q) * 16 + fr) * 16 + t];
-    xcan_butterfly<S>(v);
-    y[size_t(gp[row0 + t]) * H + c0 + rr] = half(v[0] * ds[size_t(te.slot) * H + c0 + rr]);
   }
 // ===== kCanLib
 // A1 canonical order on the neural accelerators (kXCanA / kXCanB; needs the MPP header): the twin of seg_canon.

@@ -120,8 +120,8 @@ pub struct Prof {
 
 pub struct DraftModel {
     pub cfg: DraftConfig,
-    /// neural-accelerator kernels: bit 1 the linears (kDfLinearN: fp16 operands), bit 2 the lm_head candidate stage
-    /// of 2+ rows (kDfLm4N); MICRINF_DF_NAX (default [`DF_NAX`]), [`DraftModel::set_nax`]
+    /// neural-accelerator kernels: bit 1 the linears (kDfLinearN: fp16 operands; bit 2 is not used any more);
+    /// MICRINF_DF_NAX (default [`DF_NAX`]), [`DraftModel::set_nax`]
     nax: u32,
     /// time per stage since load
     pub prof: Prof,
@@ -427,13 +427,7 @@ impl DraftModel {
                 let nb = v.div_ceil(LM_BLOCK);
                 let mpr = nb * LM_TOPK;
                 let r = (cfg.block - 1) * seqs.max(1);
-                insts.push(sp("kMtpQmv").instance(&lm4_targs(v)));
-                insts.push(sp("kDfLm4W").instance(&lm4m_targs(v)));
-                insts.push(sp("kDfLm4N").instance(&lm4n_targs(v)));
                 insts.push(sp("kBlockTopkR").instance(&[("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))]));
-                for rows in 1..cfg.block {
-                    insts.push(sp("kQ8Rows").instance(&q8_targs(mpr, rows)));
-                }
                 Some(LmBufs {
                     vocab_a: v,
                     mpr,
@@ -842,43 +836,14 @@ impl DraftModel {
 
     fn enc_candidates(&self, enc: &Encoder, head: &LmHead) -> Result<()> {
         let lm = self.lm.as_ref().ok_or_else(|| Error("draft: lm_head stage not built".into()))?;
-        let (v, mpr) = (lm.vocab_a, lm.mpr);
-        if head.vocab_a != v {
+        if head.vocab_a != lm.vocab_a {
             return Err(Error("draft: lm_head vocabulary".into()));
         }
-        // (the second stage has kernels for the rows of one block)
-        let step = self.cfg.block - 1;
-        let chunks = |r: usize| (0..r).step_by(step).map(move |c| (c, step.min(r - c)));
-        let half = |b, c: usize, w: usize| Arg { buf: b, offset: c * w * 2 };
         let all = self.rows().1;
         if all == 0 {
             return Ok(());
         }
-        if head.s1.is_some() || head.c8.is_some() {
-            return self.enc_candidates_c8(enc, head, lm, all);
-        }
-        for (c, r) in chunks(all) {
-            let (x, y) = (half(&self.hh, c, H), half(&lm.logits, c, v));
-            let args = [head.w4, head.s4, head.b4, x, self.nr(r), y];
-            if self.nax & 2 != 0 && r > LM4_ROWS {
-                self.dispatch(enc, "kDfLm4N", &lm4n_targs(v), &args, [128, v.div_ceil(64), 1], [128, 1, 1])?;
-            } else if r > LM4_ROWS {
-                // one weight pass for 2..8 rows on the matrix units
-                let grid = [32, 2 * v.div_ceil(16 * LM4_NT), 1];
-                self.dispatch(enc, "kDfLm4W", &lm4m_targs(v), &args, grid, [32, 2, 1])?;
-            } else {
-                let args = [head.w4, head.s4, head.b4, x, x, x, self.nr(r), y];
-                self.dispatch(enc, "kMtpQmv", &lm4_targs(v), &args, [32, v / 4, r.div_ceil(4)], [32, 2, 1])?;
-            }
-        }
-        self.enc_topk(enc, lm, all)?;
-        for (c, r) in chunks(all) {
-            let (cand, exact) = (Arg { buf: &lm.cand, offset: c * mpr * 4 }, half(&lm.exact, c, mpr));
-            let args = [half(&self.hh, c, H), head.w8, head.s8, head.b8, cand, exact];
-            let grid = [(r * mpr).div_ceil(8) * 256, 1, 1];
-            self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, r), &args, grid, [256, 1, 1])?;
-        }
-        Ok(())
+        self.enc_candidates_c8(enc, head, lm, all)
     }
 
     /// The best ids of every block of the first stage's scores of `r` rows.
@@ -889,9 +854,9 @@ impl DraftModel {
         self.dispatch(enc, "kBlockTopkR", &tb, &args, [nb * 256, r, 1], [256, 1, 1])
     }
 
-    /// [`Self::enc_candidates`] with a trellis target lm_head: x' of the `r` rows of hh (kC8Rot, per stage signs),
-    /// stage 1 (`s1`: kC8MvN in dispatches of up to c8_chunk rows, else the 4-bit copy), the block top-k, stage 2
-    /// (`c8`: kC8RowsM, else kQ8Rows). The same kernels and per-row arithmetic as the target's verify passes.
+    /// The candidates of the target's trellis lm_head: x' of the `r` rows of hh (kC8Rot, per stage signs), stage 1
+    /// (`s1`: kC8MvN in dispatches of up to c8_chunk rows), the block top-k, stage 2 (`c8`: kC8RowsM).
+    /// The same kernels and per-row arithmetic as the target's verify passes.
     fn enc_candidates_c8(&self, enc: &Encoder, head: &LmHead, lm: &LmBufs, r: usize) -> Result<()> {
         let (k8, xr) = lm.c8.as_ref().ok_or_else(|| Error("draft: trellis lm_head stage not built".into()))?;
         let (v, mpr) = (lm.vocab_a, lm.mpr);
@@ -903,32 +868,23 @@ impl DraftModel {
             enc.dispatch(k8.get(src, t)?, args, g, [256, 1, 1])
         };
         let rot = t_c8rot(H, 1, 0);
-        if let Some(s1) = head.s1 {
-            d("kC8Rot", &rot, &[x, s1[2], x, a(xr), x], [256, r, 1])?;
+        let s1 = head.s1;
+        d("kC8Rot", &rot, &[x, s1[2], x, a(xr), x], [256, r, 1])?;
+        if !head.share {
+            d("kC8Rot", &rot, &[x, head.c8[2], x, x2, x], [256, r, 1])?;
         }
-        if let (Some(c8), false) = (head.c8, head.s1.is_some() && head.share) {
-            d("kC8Rot", &rot, &[x, c8[2], x, x2, x], [256, r, 1])?;
+        // (on the matrix units from the rows and in the order of sums of the target's own head)
+        let nax = c8_nax_fits(H, v, r);
+        if nax {
+            let (t, g, tg) = t_c8can(H, v, v, head.s1_bits, 0, r);
+            let args = [s1[0], s1[1], a(xr), self.nr(r), a(xr), a(xr), a(&lm.logits)];
+            enc.dispatch(k8.get("kC8Can", &t)?, &args, g, tg)?;
         }
-        match head.s1 {
-            Some(s1) => {
-                // (on the matrix units from the rows and in the order of sums of the target's own head)
-                let nax = c8_nax_fits(H, v, r);
-                if nax {
-                    let (t, g, tg) = t_c8can(H, v, v, head.s1_bits, 0, r);
-                    let args = [s1[0], s1[1], a(xr), self.nr(r), a(xr), a(xr), a(&lm.logits)];
-                    enc.dispatch(k8.get("kC8Can", &t)?, &args, g, tg)?;
-                }
-                for (c0, rows) in c8_chunks(r).filter(|_| !nax) {
-                    let (t, g) = c8_mvn_args(H, v, v, rows, head.s1_bits);
-                    let xo = Arg { buf: xr, offset: c0 * H * 2 };
-                    let yo = Arg { buf: &lm.logits, offset: c0 * v * 2 };
-                    d("kC8MvN", &t, &[s1[0], s1[1], xo, yo], g)?;
-                }
-            }
-            None => {
-                let args = [head.w4, head.s4, head.b4, x, x, x, self.nr(r), a(&lm.logits)];
-                self.dispatch(enc, "kMtpQmv", &lm4_targs(v), &args, [32, v / 4, r.div_ceil(4)], [32, 2, 1])?;
-            }
+        for (c0, rows) in c8_chunks(r).filter(|_| !nax) {
+            let (t, g) = c8_mvn_args(H, v, v, rows, head.s1_bits);
+            let xo = Arg { buf: xr, offset: c0 * H * 2 };
+            let yo = Arg { buf: &lm.logits, offset: c0 * v * 2 };
+            d("kC8MvN", &t, &[s1[0], s1[1], xo, yo], g)?;
         }
         self.enc_topk(enc, lm, r)?;
         let step = self.cfg.block - 1;
@@ -936,18 +892,10 @@ impl DraftModel {
             let n = step.min(r - c);
             let half = |b, o: usize, w: usize| Arg { buf: b, offset: (o + c * w) * 2 };
             let (cand, exact) = (Arg { buf: &lm.cand, offset: c * mpr * 4 }, half(&lm.exact, 0, mpr));
-            match head.c8 {
-                Some(c8) => {
-                    let x2 = half(xr, if head.s1.is_some() && head.share { 0 } else { rmax * H }, H);
-                    let (t, g) = t_c8rows_m(n * mpr, mpr, H, head.rescore_bits);
-                    d("kC8RowsM", &t, &[c8[0], c8[1], x2, cand, exact], g)?;
-                }
-                None => {
-                    let args = [half(&self.hh, 0, H), head.w8, head.s8, head.b8, cand, exact];
-                    let grid = [(n * mpr).div_ceil(8) * 256, 1, 1];
-                    self.dispatch(enc, "kQ8Rows", &q8_targs(mpr, n), &args, grid, [256, 1, 1])?;
-                }
-            }
+            let c8 = head.c8;
+            let x2 = half(xr, if head.share { 0 } else { rmax * H }, H);
+            let (t, g) = t_c8rows_m(n * mpr, mpr, H, head.rescore_bits);
+            d("kC8RowsM", &t, &[c8[0], c8[1], x2, cand, exact], g)?;
         }
         Ok(())
     }
@@ -1168,27 +1116,4 @@ fn t_ctx_attn(win: usize) -> [(&'static str, crate::mlx_kernel::TArg); 5] {
 
 fn t_attn() -> [(&'static str, crate::mlx_kernel::TArg); 4] {
     [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD)), ("SEG", i(ATTN_PARTS))]
-}
-
-fn lm4n_targs(v: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
-    vec![("K", i(H)), ("N", i(v)), ("MB", i(1)), ("ORD", i(0))]
-}
-
-/// Rows of the draft's lm_head stage on kMtpQmv (1.25 ms for one row); more rows take kDfLm4W (one weight pass of up
-/// to 8 rows on the matrix units, LM4_NT tiles per simdgroup: 1.73 ms flat vs kMtpQmv 1.78 / 2.37 / 3.15 / 5.5 ms at
-/// 2 / 3 / 4 / 7 rows, M5 Air).
-const LM4_ROWS: usize = 1;
-const LM4_NT: usize = 4;
-
-fn lm4m_targs(v: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
-    vec![("K", i(H)), ("N", i(v)), ("NT", i(LM4_NT))]
-}
-
-/// kMtpQmv of the 4-bit lm_head (4 rows per weight pass, as the engine's)
-fn lm4_targs(v: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
-    vec![("K", i(H)), ("N", i(v)), ("BITS", i(4)), ("MR", i(4)), ("XM", i(0)), ("EPI", i(0))]
-}
-
-fn q8_targs(mpr: usize, rows: usize) -> Vec<(&'static str, crate::mlx_kernel::TArg)> {
-    vec![("K", i(H)), ("M", i(rows * mpr)), ("MPR", i(mpr)), ("OutT", t(Dtype::F16))]
 }

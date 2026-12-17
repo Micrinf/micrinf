@@ -8,7 +8,6 @@
 //!   micrinf-cuda-gen --model <dir> --ids 1,2,3 --profile [--n 32]   per-kernel GPU time of eager decode steps
 //!   micrinf-cuda-gen --model <dir> --ids-file ids --gather idx.i32 --out lp.f32   teacher-forced log-probs at given indices
 //!   micrinf-cuda-gen --model <dir> --ids-file ids --compare-prefill   chunked prefill vs decode steps
-//!   micrinf-cuda-gen --model <dir> --write-lm4 <dir>/lm_head-q4.bin   write the 4-bit lm_head copy
 //! Options: --kv f16|int8, --prefill (prompt through the chunked prefill), --capacity N, --no-graph, --from N (write logits from position N on), --hidden out.f32
 //! --script-penalty B (the script-switch penalty, micrinf-engine engine/script.rs; token texts from --tokenizer, default
 //!   <model>/tokenizer/tokenizer.json): with --gather the whole document is the response (fresh text state before its
@@ -78,21 +77,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--script-penalty",
         "--slot-cap",
         "--tokenizer",
-        "--write-lm4",
     ];
     if let Some(a) = args.iter().find(|a| a.starts_with("--") && !KNOWN.contains(&a.as_str())) {
         return Err(format!("unknown option {a} (known: {})", KNOWN.join(" ")).into());
     }
     let model = get("--model").or_else(|| std::env::var("MICRINF_MODEL").ok()).ok_or("--model <dir> required")?;
-    if let Some(p) = get("--write-lm4") {
-        let mut o = EngineOpts::new(&model);
-        o.capacity = 2048;
-        o.prefill_rows = 0;
-        let e = Engine::new(&o)?;
-        e.write_lm4_file(std::path::Path::new(&p))?;
-        eprintln!("wrote {p}");
-        return Ok(());
-    }
     let read_ids = |f: &str| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         Ok(std::fs::read_to_string(f)?
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -230,8 +219,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let eos = [e.cfg.eos as u32, 248046];
         let (mut pf_s, mut dec_s, mut dec_n) = (0.0f64, 0.0f64, 0usize);
         let mut spec_stats = micrinf_engine_cuda::spec::SpecStats::default();
-        let mut pf_n = 0usize;
-        for f in &files {
+        for (pf_n, f) in files.iter().enumerate() {
             e.reset();
             if pen_on {
                 e.penalty_reset(presence, script.unwrap_or(0.0));
@@ -252,7 +240,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let l = e.logits();
                 std::fs::write(format!("{d}.{}", pf_n), micrinf_engine_cuda::util::as_bytes(&l))?;
             }
-            pf_n += 1;
             let mut tok = st.unwrap().token;
             let mut out = vec![tok];
             let t1 = std::time::Instant::now();
@@ -732,7 +719,7 @@ fn batch_run(
         for (r, (a, s)) in active.iter().zip(&st).enumerate() {
             let (i, sid, _) = *a;
             // --batch-ref: at a sequence's first token differing from the reference, the logit gap between the two
-            // (this pass's candidates: exact INT8 lm_head logits, penalties applied)
+            // (this pass's candidates: exact lm_head logits, penalties applied)
             let j = outs[i].len();
             let diverged = REF.with(|rf| {
                 rf.borrow().as_ref().map(|rf| (0..j).any(|k| rf[i].get(k) != Some(&outs[i][k]))).unwrap_or(true)

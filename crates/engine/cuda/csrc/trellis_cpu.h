@@ -8,7 +8,7 @@ namespace micrinf
 namespace trellis_cpu
 {
 
-//! CPU GEMVs over trellis expert records (record formats 2 / 3: rows4 layout, mul1 codebook). The approach follows ExLlamaV3's CPU MoE kernel for mul1 (exllamav3_ext/cpu/moe_mul1.cpp, MIT License,
+//! CPU GEMVs over trellis expert records (fmt2 records: rows4 layout, mul1 or 3INST codebook). The approach follows ExLlamaV3's CPU MoE kernel for mul1 (exllamav3_ext/cpu/moe_mul1.cpp, MIT License,
 //! Copyright (c) 2025 Turboderp): the mul1 value of a state s is affine in the byte sum of s * 0x83DCD12D, so with
 //! int8 activations x8 (one scale q per row) a dot product is
 //!   sum_k w_k x_k = q * (kInv * sum_k bytesum_k * x8_k + c0 * sum_k x8_k),
@@ -21,7 +21,7 @@ namespace trellis_cpu
 constexpr int32_t kSEGMENT = 128;
 constexpr int32_t kMAX_SLOTS = 8;              //!< activation rows of one GEMV call: up to 4 tokens, 1 or 2 rows each
 constexpr int32_t kSLOT_WORDS = kSEGMENT * 8; //!< int32 words of one prepared activation row
-//! gemv `bits` of an fmt2 part with the 3INST codebook (records 192..255 at rate codes up to the store's highest):
+//! gemv `bits` of an fmt2 part with the 3INST codebook (records 256..511 at rate codes up to the store's highest):
 //! kINST + segment bits; the constants per rate code in gInst3 (micrinf_trellis_set_inst3)
 constexpr int32_t kINST = 0x1000;
 
@@ -53,8 +53,8 @@ int32_t prepareRow(float const* x, int32_t cols, int32_t outRow, int32_t* storag
 
 //! out[slot.row * outStride + r] += dot product of row r of one projection with each slot, for rows [rowBegin,
 //! rowEnd) (multiples of 4). values / scales are the projection's parts of a record (scales FP32, including
-//! 1 / sqrt(cols)); bits is 2, 3, 4 or 6 (step bits), 192..768 (an fmt2 tail-biting segment of that many bits,
-//! mul1), or kINST + 192..768 (the 3INST codebook, gInst3's constants of that rate code).
+//! 1 / sqrt(cols)); bits is 192..1024 (an fmt2 tail-biting segment of that many bits, mul1), or kINST + 192..768 (the
+//! 3INST codebook, gInst3's constants of that rate code).
 void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t cols, Prepared const& prepared,
     int32_t rowBegin, int32_t rowEnd, float* out, int32_t outStride);
 

@@ -170,7 +170,6 @@ fn run_mtp(
         max_rows: e.spec_chunk(),
         vocab_a: e.vocab_a,
         kv: e.kv,
-        lm_c8: e.has_trellis_lm(),
         lm_s1_bits: e.lm_s1_bits(),
     };
     let mut head = MtpHead::new(&gpu, &o.weights_dir().join("mtp/mtp-int8.safetensors"), hopts, e.cfg.rope_theta)?;

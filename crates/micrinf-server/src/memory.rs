@@ -136,12 +136,8 @@ impl Files {
             lm4: if heads.is_some_and(|h| h.trellis) { 0 } else { size("lm_head-q4.bin", d.lm4) },
             // (an MTP expert store mtp/experts/ replaces the file's INT8 experts: both counted)
             mtp: size("mtp/mtp-int8.safetensors", d.mtp) + size("mtp/experts/experts.bin", 0),
-            ngram_resident: micrinf_models::c8_ngram_resident(model_dir).unwrap_or_else(|| {
-                // the trellis n-gram store when the model has one (CUDA engine), else the FP8 tiers
-                let t =
-                    if model_dir.join("ngram-trellis/format.json").exists() { "ngram-trellis" } else { "ngram-tiers" };
-                size(&format!("{t}/resident.bin"), 400_000_000) + size(&format!("{t}/resident-ids.npy"), 12_500_128)
-            }),
+            // (the C8 table's resident tier; without a readable ngram-c8b/format.json, the published size)
+            ngram_resident: micrinf_models::c8_ngram_resident(model_dir).unwrap_or(412_500_128),
             draft: 0,
         }
     }

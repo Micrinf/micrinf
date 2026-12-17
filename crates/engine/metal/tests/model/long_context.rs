@@ -1,15 +1,19 @@
+//! Beyond-RAM sequences and the ring of the indexer keys.
+//!
 //! Beyond-RAM sequences (engine/longseq.rs) against the normal path, on one engine:
 //! - the long prefill (K / V streamed through the window and the SSD file) gives the same logits as the normal
 //!   prefill, bit for bit, and with every page resident the relaxed decode gives the same greedy tokens and logits;
 //! - with a pool smaller than the context the decode runs (relaxed) and the file is deleted at the end;
 //! - a live conversation moved to the SSD (`long_begin_from_live`) continues exactly (pool large enough);
 //! - save / resume continues exactly.
+//!
+//! The raw indexer keys live in a per-sequence ring of `kv::IK_RING` (8192) rows: a light checkpoint taken in the
+//! middle of an indexer group, restored after the ring has wrapped over that group's rows (the live KV reused, as the
+//! server's prefix cache does), continues exactly like a fresh run of the same prefix.
+use crate::prompt;
 use micrinf_engine_metal::engine::longseq::LongOpts;
 use micrinf_engine_metal::engine::{Engine, EngineOpts};
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
+use micrinf_engine_metal::kv::IK_RING;
 
 fn bits(e: &Engine) -> Vec<u32> {
     e.logits().iter().map(|x| x.to_bits()).collect()
@@ -179,4 +183,48 @@ fn long_sequence_beside_other_sequences() {
     assert_eq!((p.long, p.free_rows), (None, p.capacity), "pool not free after the long sequence");
     e.select(1).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Logits steps that differ (bitwise) between two decodes.
+fn diff(a: &[Vec<u32>], b: &[Vec<u32>]) -> Vec<usize> {
+    a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect()
+}
+
+#[test]
+fn checkpoint_restored_after_the_ring_wrapped() {
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
+    o.capacity = 20480;
+    o.mtp = 0;
+    let mut e = Engine::new(&o).unwrap();
+    // p = 2 mod 4: the checkpoint's last group is incomplete (its 2 raw keys must survive the wrap)
+    let p = 9002;
+    let ids = prompt(p + IK_RING + 16, 0);
+    // reference: never leaving the state; then checkpoint at p, `extra` more tokens, restore, decode: 0 (control),
+    // 100 (inside the ring), 8192 + 16 (the ring wraps over the checkpoint's incomplete group). All bit-identical.
+    let mut runs = Vec::new();
+    let f0 = e.prefill(&ids[..p], &mut |_, _| {}).unwrap().step.token;
+    runs.push((usize::MAX, decode(&mut e, f0, 24)));
+    let mut first = Some(f0);
+    for extra in [0, 100, IK_RING + 16] {
+        e.reset();
+        let f = e.prefill(&ids[..p], &mut |_, _| {}).unwrap().step.token;
+        assert_eq!(*first.get_or_insert(f), f);
+        let cp = e.snapshot_state();
+        if extra > 0 {
+            e.prefill(&ids[p..p + extra], &mut |_, _| {}).unwrap();
+        }
+        e.restore_state(&cp, None).unwrap();
+        runs.push((extra, decode(&mut e, f, 24)));
+    }
+    let want = &runs[0].1;
+    let mut bad = Vec::new();
+    for (extra, got) in &runs[1..] {
+        let d = diff(&got.1, &want.1);
+        eprintln!("extra {extra}: tokens equal {}; logits differ at steps {d:?}", got.0 == want.0);
+        if got.0 != want.0 || !d.is_empty() {
+            bad.push(*extra);
+        }
+    }
+    assert!(bad.is_empty(), "restores that differ from the uninterrupted run: extra {bad:?}");
 }

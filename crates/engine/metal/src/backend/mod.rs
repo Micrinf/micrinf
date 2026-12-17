@@ -557,7 +557,6 @@ impl Mtp {
             max_rows: e.spec_chunk(),
             vocab_a: e.vocab_a,
             kv: e.kv,
-            lm_c8: e.has_trellis_lm(),
             lm_s1_bits: e.lm_s1_bits(),
         };
         let head = match e.take_mtp_weights() {
@@ -634,10 +633,8 @@ impl Dfl {
         }
         let gpu = e.gpu.share();
         let mut model = DraftModel::load(&gpu, &o.dir, e.seqs(), 256, Some(e.vocab_a))?;
-        if e.has_trellis_lm() {
-            // the draft's candidates read the target's trellis lm_head (no 4-bit / INT8 copy exists)
-            model.set_trellis_lm(&gpu, e.lm_s1_bits())?;
-        }
+        // the draft's candidates read the target's trellis lm_head (no copy of it exists)
+        model.set_trellis_lm(&gpu, e.lm_s1_bits())?;
         let max = cfg.block - 1;
         let k = o.drafts.min(max);
         let mut rev = vec![-1i32; e.cfg.vocab];

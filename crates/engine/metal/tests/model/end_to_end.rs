@@ -1,25 +1,19 @@
-//! End to end with trellis dense tensors: a model whose dense file carries trellis tensors (e.g. a synthetic one from
-//! `examples/c8_synth.rs` over an INT8 model, same experts) against an INT8 model: best the trellis file's reference
-//! (`c8_synth --requant`: every trellis tensor decoded on the CPU and stored as INT8 again, so both compute the same
-//! weights up to INT8 rounding), or the INT8 model it was made from. Runs only with
-//! `MICRINF_TEST_MODEL=<INT8 model dir>` and `MICRINF_TEST_C8_MODEL=<trellis model dir>` (under the GPU lock; the
-//! engines load one after the other):
-//! * the INT8 model generates N greedy tokens after a prompt (decode steps); the trellis model, teacher-forced on the
-//!   same tokens, predicts the same next token at most positions (agreement printed and >= MIN_AGREE) and its
-//!   logits stay close (relative RMS of the logit difference printed);
-//! * the trellis model's own paths agree: chunked prefill of the prompt + steps teacher-forced on the decode tokens
-//!   vs decode steps only (same token wherever the decode top-2 margin exceeds PF_MARGIN, logits relative RMS below
-//!   PF_REL), and a 2-row verify pass (spec_verify) gives the decode steps' tokens.
+//! End to end with a model whose dense file carries trellis tensors (the published models do):
+//! * `trellis_model_end_to_end`:
+//!   - with `int8_model/` in `MICRINF_TEST_DATA` (a model with the same experts and INT8 dense tensors, `c8_synth
+//!     --requant` of the tested one: every trellis tensor decoded on the CPU and stored as INT8 again, so both compute
+//!     the same weights up to INT8 rounding) the INT8 model generates N greedy tokens after a prompt (decode steps);
+//!     the trellis model, teacher-forced on the same tokens, predicts the same next token at most positions
+//!     (agreement printed and >= MIN_AGREE) and its logits stay close (relative RMS of the logit difference printed);
+//!   - always: the trellis model's own paths agree: chunked prefill of the prompt + steps teacher-forced on the decode
+//!     tokens vs decode steps only (same token wherever the decode top-2 margin exceeds PF_MARGIN, logits relative
+//!     RMS below PF_REL), and a 2-row verify pass (spec_verify) gives the decode steps' tokens;
+//! * `trellis_mtp_greedy_exact`, `trellis_dflash2_greedy_exact`: greedy replies with MTP or DFlash2 equal the replies
+//!   without speculation.
 //!
-//!
-//! `MICRINF_TEST_PROMPT=<file of comma-separated ids>` replaces the synthetic prompt; `MICRINF_TEST_MIN_AGREE` the
-//! agreement bound; `MICRINF_TEST_REF_FA` / `MICRINF_TEST_FA` the trellis accumulation variant of the reference / the
-//! tested engine (engine::set_c8_fa).
-//!
-//! Run:  MICRINF_TEST_MODEL=... MICRINF_TEST_C8_MODEL=... cargo test --release -p micrinf-engine-metal \
-//! --test c8_model -- --nocapture --test-threads=1
-mod common;
+//! `prompt.txt` (comma-separated token ids) in `MICRINF_TEST_DATA` replaces the synthetic prompt.
 
+use crate::common;
 use micrinf_engine_metal::engine::{Engine, EngineOpts};
 
 const N: usize = 48;
@@ -29,6 +23,14 @@ const MIN_AGREE: f64 = 0.8;
 const PF_N: usize = 16;
 const PF_MARGIN: f32 = 1.0;
 const PF_REL: f64 = 0.25;
+/// The default prompt of [`trellis_model_end_to_end`], a chat turn in English ("Explain why the sky is blue ..."): on
+/// random token ids rounding moves the logits several times as far (0.28 against 0.05 relative RMS).
+#[rustfmt::skip]
+const CHAT: [u32; 47] = [
+    248045, 846, 198, 814, 20139, 3069, 279, 12515, 369, 6105, 2261, 279, 1834, 321, 2438, 506, 41564, 13,
+    82210, 12870, 60845, 69377, 11, 279, 1752, 2984, 314, 279, 3000, 11, 321, 1092, 1000, 2222, 383, 264,
+    11247, 440, 264, 56797, 16078, 13, 248046, 198, 248045, 74455, 198,
+];
 
 fn opts(dir: &str, prefill: bool) -> EngineOpts {
     let mut o = EngineOpts::new(dir);
@@ -39,11 +41,11 @@ fn opts(dir: &str, prefill: bool) -> EngineOpts {
     o
 }
 
-/// 40 synthetic token ids, or the comma-separated ids of the file `MICRINF_TEST_PROMPT` (e.g. a chat prompt)
+/// 40 synthetic token ids, or the comma-separated ids of `prompt.txt` in `MICRINF_TEST_DATA` (e.g. a chat prompt)
 fn prompt() -> Vec<u32> {
-    match std::env::var("MICRINF_TEST_PROMPT") {
-        Ok(f) => std::fs::read_to_string(f).unwrap().trim().split(',').map(|v| v.trim().parse().unwrap()).collect(),
-        Err(_) => (0..40u32).map(|i| 1000 + (i * 7919) % 20000).collect(),
+    match common::data_quiet("prompt.txt") {
+        Some(f) => std::fs::read_to_string(f).unwrap().trim().split(',').map(|v| v.trim().parse().unwrap()).collect(),
+        None => (0..40u32).map(|i| 1000 + (i * 7919) % 20000).collect(),
     }
 }
 
@@ -82,57 +84,46 @@ fn top2(l: &[f32]) -> (usize, usize) {
 
 #[test]
 fn trellis_model_end_to_end() {
-    let (Some(r), Some(c)) = (std::env::var("MICRINF_TEST_MODEL").ok(), std::env::var("MICRINF_TEST_C8_MODEL").ok())
-    else {
-        eprintln!("skipped: MICRINF_TEST_MODEL / MICRINF_TEST_C8_MODEL not set");
-        return;
-    };
-    if common::gpu().is_none() {
-        return;
-    }
-    micrinf_engine_metal::mlock::configure(micrinf_engine_metal::mlock::Mode::Off);
-    let p = prompt();
-    // accumulation variants of the two engines (e.g. the same trellis model with FA 1 as the reference, FA 0 tested)
-    let fa = |v: &str| {
-        if let Some(x) = std::env::var(v).ok().and_then(|s| s.parse().ok()) {
-            micrinf_engine_metal::engine::set_c8_fa(x);
-        }
-    };
-    fa("MICRINF_TEST_REF_FA");
-    let (want, want_lg) = {
-        let mut e = Engine::new(&opts(&r, false)).unwrap();
+    let Some(model) = crate::model() else { return };
+    let c = model.dir.to_str().unwrap();
+    let p = common::data_quiet("prompt.txt").map_or_else(|| CHAT.to_vec(), |_| prompt());
+    // the INT8 model generates the tokens the trellis model is teacher-forced on
+    let want = common::data_quiet("int8_model").map(|r| {
+        let mut e = Engine::new(&opts(r.to_str().unwrap(), false)).unwrap();
         generate(&mut e, &p, N)
-    };
-    fa("MICRINF_TEST_FA");
-    let mut e = Engine::new(&opts(&c, true)).unwrap();
-    // teacher-forced on the INT8 model's tokens
-    e.reserve(p.len() + N + 4).unwrap();
-    let mut got = Vec::new();
-    let (mut d2, mut n2) = (0f64, 0f64);
-    let mut t = 0;
-    for &x in &p {
-        t = e.step(x).unwrap().token;
+    });
+    if want.is_none() {
+        eprintln!("skipped: the comparison with the INT8 model (MICRINF_TEST_DATA/int8_model not found)");
     }
-    for j in 0..N {
-        got.push(t);
-        let lg = e.logits();
-        for (a, b) in lg.iter().zip(&want_lg[j]) {
-            d2 += ((a - b) as f64).powi(2);
-            n2 += (*b as f64).powi(2);
+    let mut e = Engine::new(&opts(c, true)).unwrap();
+    if let Some((want, want_lg)) = want {
+        // teacher-forced on the INT8 model's tokens
+        e.reserve(p.len() + N + 4).unwrap();
+        let mut got = Vec::new();
+        let (mut d2, mut n2) = (0f64, 0f64);
+        let mut t = 0;
+        for &x in &p {
+            t = e.step(x).unwrap().token;
         }
-        t = e.step(want[j]).unwrap().token;
+        for j in 0..N {
+            got.push(t);
+            let lg = e.logits();
+            for (a, b) in lg.iter().zip(&want_lg[j]) {
+                d2 += ((a - b) as f64).powi(2);
+                n2 += (*b as f64).powi(2);
+            }
+            t = e.step(want[j]).unwrap().token;
+        }
+        e.release();
+        let agree = got.iter().zip(&want).filter(|(a, b)| a == b).count() as f64 / N as f64;
+        eprintln!(
+            "trellis vs INT8: next-token agreement {agree:.3} over {N}, logits relative RMS diff {:.4}",
+            (d2 / n2).sqrt()
+        );
+        eprintln!("INT8:    {want:?}");
+        eprintln!("trellis: {got:?}");
+        assert!(agree >= MIN_AGREE, "agreement {agree}");
     }
-    e.release();
-    let agree = got.iter().zip(&want).filter(|(a, b)| a == b).count() as f64 / N as f64;
-    eprintln!(
-        "trellis vs INT8: next-token agreement {agree:.3} over {N}, logits relative RMS diff {:.4}",
-        (d2 / n2).sqrt()
-    );
-    eprintln!("INT8:    {want:?}");
-    eprintln!("trellis: {got:?}");
-    // (another model than the trellis file's own reference, e.g. other experts: MICRINF_TEST_MIN_AGREE=0)
-    let min: f64 = std::env::var("MICRINF_TEST_MIN_AGREE").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_AGREE);
-    assert!(agree >= min, "agreement {agree}");
 
     // the trellis model's own paths: decode steps vs prefill + teacher-forced steps vs a 2-row verify. Prefill runs
     // other kernels than decode (GEMMs, an fp16 copy or native tiles of the trellis weights), so its logits differ
@@ -298,27 +289,22 @@ fn backend_greedy_with(
     (out, acc, t0.elapsed().as_secs_f64())
 }
 
-/// The MTP head with trellis projections and / or a trellis base lm_head (`MICRINF_TEST_C8_MODEL`): greedy replies
+/// The MTP head with trellis projections and / or a trellis base lm_head: greedy replies
 /// with MTP 1 and 2 (single sequence; MTP 1 also in merged passes of two sequences) equal the replies without MTP
-/// (the drafts only change what verify checks). Prints the acceptance; with `MICRINF_TEST_MTP_REF=<model dir>` (the
+/// (the drafts only change what verify checks). Prints the acceptance; with `int8_mtp_model/` in `MICRINF_TEST_DATA` (the
 /// same base files, an INT8 MTP head, e.g. `c8_synth --requant` of the trellis one) the same for that model.
 #[test]
 fn trellis_mtp_greedy_exact() {
-    let Some(c) = std::env::var("MICRINF_TEST_C8_MODEL").ok() else {
-        eprintln!("skipped: MICRINF_TEST_C8_MODEL not set");
-        return;
-    };
-    if common::gpu().is_none() {
-        return;
-    }
-    micrinf_engine_metal::mlock::configure(micrinf_engine_metal::mlock::Mode::Off);
+    let Some(model) = crate::model() else { return };
+    let c = model.dir.to_str().unwrap().to_string();
     // a short prompt (decode steps) and a 600-token one (prefill chunk: the MTP cache prefill)
     let prompts = vec![prompt(), (0..600u32).map(|i| 1000 + (i * 104729 + 17) % 20000).collect::<Vec<u32>>()];
     let n = 64;
     let (want, _, t) = backend_greedy(&c, 0, &prompts, n, false);
     eprintln!("MTP off: {:.1} s", t);
     let mut runs = vec![(c.clone(), 1, false), (c.clone(), 2, false), (c.clone(), 1, true)];
-    if let Ok(r) = std::env::var("MICRINF_TEST_MTP_REF") {
+    if let Some(r) = common::data_quiet("int8_mtp_model") {
+        let r = r.to_str().unwrap().to_string();
         runs.extend([(r.clone(), 1, false), (r, 2, false)]);
     }
     for (dir, k, merged) in runs {
@@ -330,24 +316,17 @@ fn trellis_mtp_greedy_exact() {
     }
 }
 
-/// DFlash2 on a model with trellis dense tensors and a trellis lm_head (`MICRINF_TEST_C8_MODEL`; the draft from
-/// `MICRINF_TEST_DRAFT=<dir>`): greedy replies with a chain of drafts and with trees of up to 16 rows equal the replies
+/// DFlash2 on a model with trellis dense tensors and a trellis lm_head (the draft from `dflash2/` of the model
+/// folder): greedy replies with a chain of drafts and with trees of up to 16 rows equal the replies
 /// without speculation (the draft reads the target's trellis embedding rows and lm_head). Prompts: a short synthetic
-/// one, a 600-token one (prefill chunk + feature capture) and, with `MICRINF_TEST_PROMPT=<file of comma-separated
-/// ids>`, a real chat prompt (drafts accepted: trees of several rows). Prints (drafts, accepted).
+/// one, a 600-token one (prefill chunk + feature capture) and, with `prompt.txt` in `MICRINF_TEST_DATA`, a real chat prompt (drafts accepted: trees of several rows). Prints (drafts, accepted).
 #[test]
 fn trellis_dflash2_greedy_exact() {
-    let (Some(c), Some(d)) = (std::env::var("MICRINF_TEST_C8_MODEL").ok(), std::env::var_os("MICRINF_TEST_DRAFT"))
-    else {
-        eprintln!("skipped: MICRINF_TEST_C8_MODEL / MICRINF_TEST_DRAFT not set");
-        return;
-    };
-    if common::gpu().is_none() {
-        return;
-    }
-    micrinf_engine_metal::mlock::configure(micrinf_engine_metal::mlock::Mode::Off);
+    let Some(model) = crate::model() else { return };
+    let Some(d) = model.file("dflash2") else { return };
+    let c = model.dir.to_str().unwrap().to_string();
     let mut prompts = vec![prompt(), (0..600u32).map(|i| 1000 + (i * 104729 + 17) % 20000).collect::<Vec<u32>>()];
-    if let Ok(f) = std::env::var("MICRINF_TEST_PROMPT") {
+    if let Some(f) = common::data_quiet("prompt.txt") {
         let ids = std::fs::read_to_string(f).unwrap();
         prompts.push(ids.trim().split(',').map(|x| x.trim().parse().unwrap()).collect());
     }
@@ -355,7 +334,7 @@ fn trellis_dflash2_greedy_exact() {
     let (want, _, t) = backend_greedy(&c, 0, &prompts, n, false);
     eprintln!("plain: {:.1} s", t);
     for tree in [0, 16] {
-        let o = micrinf_engine_metal::engine::DraftOpts { dir: d.clone().into(), drafts: 0, tree };
+        let o = micrinf_engine_metal::engine::DraftOpts { dir: d.clone(), drafts: 0, tree };
         let (got, acc, t) = backend_greedy_with(&c, 0, Some(o), &prompts, n, false);
         eprintln!("DFlash2 tree {tree}: (drafts, accepted) {acc:?}, {t:.1} s");
         for (s, (g, w)) in got.iter().zip(&want).enumerate() {

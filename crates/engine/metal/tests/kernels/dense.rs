@@ -1,5 +1,7 @@
+//! Dense projections: the trellis tensors, then the INT8 linears.
+//!
 //! Trellis dense tensor kernels (kernels/c8.metal) on random tensors of the model's shapes against the CPU reference
-//! (src/c8.rs; bit-exact with the reference encoder's vectors, tests/fmt2_vectors.rs):
+//! (src/c8.rs; bit-exact with the reference encoder's vectors, formats/reference_vectors.rs):
 //! * kC8Rot: x' = H (signs * x) bit for bit with c8::rotate (fp16 x', every row and tensor);
 //! * kC8MvN: one-hot x' read every weight of chosen columns back bit for bit (C8 and the stage-1 codec); R = 2..16 rows
 //!   bit-identical per row with R = 1; random x' within rounding of an f64 reference;
@@ -10,33 +12,16 @@
 //!   (NAX GEMM on x', fused pairs, row counts not a multiple of the tile) within fp16 output rounding of an f64
 //!   reference.
 //!
-//! Run:  cargo test --release -p micrinf-engine-metal --test c8_tensors -- --nocapture
-mod common;
-
-use micrinf_engine_metal::{
-    c8::{self, Layout, TTensor, Tag},
-    codec::{Codebook, Codec, Inst3Consts, RATE_BITS},
-    gpu::{Arg, Buffer, Gpu, Pipeline},
-    npy::{f16_to_f32, f32_to_f16},
-    specs::{self, b, i, spec, Instance},
-};
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn f(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    fn h(&mut self, n: usize, amp: f32) -> Vec<u16> {
-        (0..n).map(|_| f32_to_f16((self.f() * 2.0 - 1.0) * amp)).collect()
-    }
-}
+//! A1 INT8 linears: kA1Q8 (neural accelerators, MB blocks of 16 rows, group-partials order ORD 1) at every row count
+//! and its ALU twin kA1Q8A at 1 / 2 rows give every (row, output) the same bits; plain inputs also against a CPU
+//! emulation of the canonical order (seg_canon's order per 128-group, group partials added in order from 0).
+use crate::common;
+use crate::common::Rng;
+use micrinf_engine_metal::c8::{self, Layout, TTensor, Tag};
+use micrinf_engine_metal::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
+use micrinf_engine_metal::gpu::{Arg, Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::npy::{f16_to_f32, f32_to_f16};
+use micrinf_engine_metal::specs::{self, b, i, spec, Instance};
 
 /// A random trellis tensor (rows4): words, scales, signs (+ its rows1 words).
 #[derive(Clone)]
@@ -95,6 +80,7 @@ struct Bufs {
     sc: Buffer,
     sg: Buffer,
 }
+
 fn bufs(gpu: &Gpu, t: &Tensor) -> Bufs {
     Bufs {
         w: gpu.buffer_from(&t.words).unwrap(),
@@ -112,13 +98,16 @@ fn run(gpu: &Gpu, p: &Pipeline, args: &[Arg], grid: [usize; 3]) {
 }
 
 const RP: usize = 4;
+
 thread_local! {
     /// the accumulation variant under test (template FA: 0 fp16 blocks of 8, 1 f32, 2 canonical)
     static FA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
 fn fa() -> usize {
     FA.with(|f| f.get())
 }
+
 /// runs `f` for every accumulation variant (2: the A1 canonical order)
 fn both(f: impl Fn()) {
     for v in [0, 1, 2] {
@@ -127,6 +116,7 @@ fn both(f: impl Fn()) {
         f();
     }
 }
+
 /// rows per threadgroup of the GEMVs (8 RP simdgroup passes of 32 / L rows)
 fn rt(k: usize) -> usize {
     8 * RP * (32 / (k / 128).min(32))
@@ -135,6 +125,7 @@ fn rt(k: usize) -> usize {
 fn rot_inst(k: usize, nt: usize, xf: usize) -> Instance {
     spec("kC8Rot").instance(&[("K", i(k as i64)), ("NT", i(nt as i64)), ("XF", i(xf as i64))], &[])
 }
+
 fn mvn_inst(k: usize, n: usize, n0: usize, r: usize, ck: usize) -> Instance {
     let t =
         [("K", k), ("N", n), ("N0", n0), ("R", r), ("RP", RP), ("CK", ck), ("FA", fa())].map(|(a, v)| (a, i(v as i64)));
@@ -173,6 +164,7 @@ fn c8_rotation_and_gemv() {
     let Some(gpu) = common::gpu() else { return };
     both(|| rotation_and_gemv(&gpu));
 }
+
 fn rotation_and_gemv(gpu: &Gpu) {
     let mut r = Rng(8);
     for (k, n, n0, tag) in [
@@ -267,6 +259,7 @@ fn c8_fused_decode_kernels() {
     let Some(gpu) = common::gpu() else { return };
     both(|| fused_decode_kernels(&gpu));
 }
+
 fn fused_decode_kernels(gpu: &Gpu) {
     let mut r = Rng(88);
     let (h, ns) = (2048usize, 4usize);
@@ -406,6 +399,7 @@ fn c8_rescoring_rows() {
     let Some(gpu) = common::gpu() else { return };
     both(|| rescoring_rows(&gpu));
 }
+
 fn rescoring_rows(gpu: &Gpu) {
     let mut r = Rng(5);
     let (k, n, m) = (2048, 4096, 300);
@@ -468,18 +462,18 @@ fn c8_dequant_rows() {
     }
 }
 
-/// kPfC8Rot bit-exact with c8::rotate (in kC8Nax's column order); kC8Nax (tile configurations below, or
-/// C8_NAX_VARIANTS="BM-BN-NSG,...") within half an fp16 ulp (+ 1e-4 |y|max) of an f64 reference on x', also with one
+/// kPfC8Rot bit-exact with c8::rotate (in kC8Nax's column order); kC8Nax (tile configurations `NAX_VARIANTS`) within half an fp16 ulp (+ 1e-4 |y|max) of an f64 reference on x', also with one
 /// x' for both tensors of a pair (shared signs).
+/// The tile configurations BM-BN-NSG of kC8Nax that are tested.
+const NAX_VARIANTS: &str = "64-64-4,128-64-8,64-64-2";
+
 #[test]
 fn c8_prefill_nax() {
     use micrinf_engine_metal::prefill::kernels::{build as pf_build, PF_C8_NAX, PF_C8_ROT};
     let Some(gpu) = common::gpu() else { return };
-    let variants: Vec<Vec<usize>> = std::env::var("C8_NAX_VARIANTS")
-        .unwrap_or("64-64-4,128-64-8,64-64-2".into())
-        .split(',')
-        .map(|v| v.split('-').map(|x| x.parse().unwrap()).collect())
-        .collect();
+    // tile configurations BM-BN-NSG
+    let variants: Vec<Vec<usize>> =
+        NAX_VARIANTS.split(',').map(|v| v.split('-').map(|x| x.parse().unwrap()).collect()).collect();
     let mut r = Rng(23);
     // (K, first tensor's rows, second tensor's rows (0: one tensor), chunk rows, pair with shared signs)
     for (k, n0, n1, s, shared) in [
@@ -806,4 +800,159 @@ fn c8_three_bit_and_mixed_rate_pairs() {
         }
         eprintln!("{name}: kC8MvN, kC8Mv, kC8Can, kC8Deq = the single tensors");
     }
+}
+
+/// CPU canonical order: y[m][n] for weights q (u8 [N][K]), s / b (fp16 [N][K / 128]), x (fp16 [R][K]); with `wh`
+/// (fp16 [N][K]) the weights are wh's values instead
+fn cpu(q: &[u8], s: &[u16], b: &[u16], wh: Option<&[u16]>, x: &[u16], k: usize, m: usize, row: usize) -> u16 {
+    let g = k / 128;
+    let mut total = 0.0f32;
+    for gi in 0..g {
+        let sc = f16_to_f32(s[row * g + gi]);
+        let bi = f16_to_f32(b[row * g + gi]);
+        let w = |e: usize| match wh {
+            Some(h) => f16_to_f32(h[row * k + 128 * gi + e]),
+            None => f16_to_f32(f32_to_f16((q[row * k + 128 * gi + e] as f32).mul_add(sc, bi))),
+        };
+        let xv = |e: usize| f16_to_f32(x[m * k + 128 * gi + e]);
+        let mut acc = 0.0f32;
+        for t in 0..4 {
+            for h in 0..2 {
+                for jj in 0..2 {
+                    for qq in 0..2 {
+                        let c = 2 * h + qq;
+                        let e0 = 32 * jj + 8 * t + 2 * c;
+                        let e1 = 32 * (jj + 2) + 8 * t + 2 * c;
+                        let pa = w(e0 + 1).mul_add(xv(e0 + 1), w(e0) * xv(e0));
+                        let pb = w(e1 + 1).mul_add(xv(e1 + 1), w(e1) * xv(e1));
+                        acc += pa + pb;
+                    }
+                }
+            }
+        }
+        total += acc;
+    }
+    f32_to_f16(total)
+}
+
+fn same(a: u16, b: u16) -> bool {
+    a == b || (a | b) & 0x7FFF == 0
+}
+
+fn check(gpu: &Gpu, k: usize, n: usize, xm: i64, epi: i64, w16: bool) {
+    let mut r = Rng(k as u64 * 31 + n as u64 + xm as u64 * 7 + epi as u64 + w16 as u64);
+    let rmax = 40usize;
+    let g = k / 128;
+    let q: Vec<u8> = (0..n * k).map(|_| (r.next() & 255) as u8).collect();
+    let s: Vec<u16> = (0..n * g).map(|_| f32_to_f16(0.002 + 0.01 * r.sym().abs())).collect();
+    let b: Vec<u16> = (0..n * g).map(|_| f32_to_f16(-0.3 * r.sym().abs())).collect();
+    let xs = if xm == 1 { 2 * k } else { k };
+    let x: Vec<u16> = (0..rmax * xs).map(|_| f32_to_f16(r.sym() * 2.0)).collect();
+    let a0: Vec<u16> = (0..rmax * 4 * n).map(|_| f32_to_f16(r.sym())).collect();
+    let a1: Vec<u16> = (0..rmax * 4).map(|_| f32_to_f16(r.sym())).collect();
+    let wh: Vec<u16> = (0..n * k).map(|_| f32_to_f16(r.sym() * 0.2)).collect();
+    let (wb, sb, bb, xb) = (
+        if w16 { gpu.buffer_from(&wh).unwrap() } else { gpu.buffer_from(&q).unwrap() },
+        gpu.buffer_from(&s).unwrap(),
+        gpu.buffer_from(&b).unwrap(),
+        gpu.buffer_from(&x).unwrap(),
+    );
+    let a1b = gpu.buffer_from(&a1).unwrap();
+    let ysz = if epi == 1 { 4 * n } else { n };
+    let t = |mb: i64| {
+        vec![
+            ("K", i(k as i64)),
+            ("N", i(n as i64)),
+            ("XM", i(xm)),
+            ("EPI", i(epi)),
+            ("MB", i(mb)),
+            ("SPLIT", i(1)),
+            ("ORD", i(1)),
+            ("W16", specs::b(w16)),
+        ]
+    };
+    let ta = |nr: i64| {
+        vec![
+            ("K", i(k as i64)),
+            ("N", i(n as i64)),
+            ("XM", i(xm)),
+            ("EPI", i(epi)),
+            ("NR", i(nr)),
+            ("W16", specs::b(w16)),
+        ]
+    };
+    let insts = vec![
+        spec("kA1Q8").instance(&t(1), &[]),
+        spec("kA1Q8").instance(&t(2), &[]),
+        spec("kA1Q8").instance(&t(4), &[]),
+        spec("kA1Q8A").instance(&ta(1), &[]),
+        spec("kA1Q8A").instance(&ta(2), &[]),
+    ];
+    let ps = specs::build(gpu, &insts).unwrap();
+    // y rows of a run over R rows (EPI 1: y = a0 updated in place)
+    let run = |p: usize, rows: usize| -> Vec<u16> {
+        let y: Buffer = if epi == 1 { gpu.buffer_from(&a0).unwrap() } else { gpu.buffer(rmax * ysz * 2).unwrap() };
+        let a0b = gpu.buffer_from(&a0).unwrap();
+        let nrb = gpu.buffer_from(&[rows as i32]).unwrap();
+        let a0arg = if epi == 1 { Arg::from(&y) } else { Arg::from(&a0b) };
+        let args = [
+            Arg::from(&wb),
+            Arg::from(&sb),
+            Arg::from(&bb),
+            Arg::from(&xb),
+            a0arg,
+            Arg::from(&a1b),
+            Arg::from(&nrb),
+            Arg::from(&y),
+        ];
+        let (grid, tg) = if p >= 3 {
+            let rs = 32 / g.min(32);
+            ([128, n.div_ceil(4 * rs), 1], [128, 1, 1])
+        } else {
+            let mb = [1, 2, 4][p];
+            ([128, n.div_ceil(64), rows.div_ceil(16 * mb)], [128, 1, 1])
+        };
+        gpu.run(|enc| enc.dispatch(&ps[p], &args, grid, tg)).unwrap();
+        y.to_vec::<u16>()[..rows * ysz].to_vec()
+    };
+    let refy = run(0, rmax);
+    let name = format!("K {k} N {n} XM {xm} EPI {epi} W16 {w16}");
+    if xm == 0 && epi == 0 {
+        for m in [0usize, 7, 17, rmax - 1] {
+            for row in (0..n).step_by(37) {
+                let c = cpu(&q, &s, &b, w16.then_some(&wh[..]), &x, k, m, row);
+                assert!(
+                    same(c, refy[m * n + row]),
+                    "{name}: CPU row {m} out {row}: {c:#x} vs {:#x}",
+                    refy[m * n + row]
+                );
+            }
+        }
+    }
+    for (p, rows) in [(0usize, 1usize), (0, 3), (0, 16), (1, 17), (1, 32), (2, 33), (2, rmax), (3, 1), (4, 2)] {
+        let y = run(p, rows);
+        for (e, (&a, &b)) in y.iter().zip(&refy).enumerate() {
+            assert!(same(a, b), "{name}: kernel {p} R {rows}: row {} out {}: {a:#x} vs {b:#x}", e / ysz, e % ysz);
+        }
+    }
+    eprintln!("{name}: ok");
+}
+
+#[test]
+fn a1_dense_rows_identical() {
+    let Some(gpu) = common::gpu() else { return };
+    check(&gpu, 2048, 1024, 0, 0, false);
+    check(&gpu, 512, 2048, 1, 0, false);
+    check(&gpu, 4096, 512, 0, 1, false);
+    check(&gpu, 8192, 256, 0, 0, false);
+}
+
+/// the fp16 linears (W16): kA1Q8 at every row count == kA1Q8A at 1 / 2 rows == the CPU order
+#[test]
+fn a1_dense_f16_rows_identical() {
+    let Some(gpu) = common::gpu() else { return };
+    check(&gpu, 2048, 1024, 0, 0, true);
+    check(&gpu, 2048, 64, 0, 0, true);
+    check(&gpu, 2048, 640, 0, 0, true);
+    check(&gpu, 8192, 256, 0, 0, true);
 }

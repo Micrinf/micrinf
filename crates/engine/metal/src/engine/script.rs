@@ -59,6 +59,7 @@ impl Script {
     }
 
     /// The flag of a row that follows the texts `drafts` (all of them): as the last of [`Script::row_flags`].
+    #[allow(dead_code)] // the CUDA engine includes this file and does not call it
     pub(crate) fn flag_after<'a>(&self, drafts: impl IntoIterator<Item = &'a [u8]>) -> bool {
         let mut s = self.clone();
         drafts.into_iter().for_each(|b| s.push(b));

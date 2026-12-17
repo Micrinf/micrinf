@@ -19,15 +19,13 @@ Ported from MLX kernels, keeping MLX's arithmetic order so that results are bit-
 MLX copyright and license notice below):
   crates/engine/metal/kernels/deltanet.metal       Gated DeltaNet decode step (gated_delta_update semantics,
                                                      utils.h log1p)
-  crates/engine/metal/kernels/lmhead.metal         INT8 rows in qmv_fast arithmetic order (quantized.h)
   crates/engine/metal/kernels/engine_header.metal      unary functors (unary_ops.h), qmv_fast pieces (quantized.h),
                                                      Hadamard radix (hadamard.h), GEMV tiles (gemv.h GEMVKernel:
                                                      q4_gemv and its threadgroup reduction), rms_single_row
-  crates/engine/metal/kernels/qmv.metal            affine quantized matrix-vector product (quantized.h qmv_fast)
   crates/engine/metal/kernels/gemv.metal           fp16 GEMV (gemv.h GEMVKernel), dot product order
   crates/engine/metal/kernels/attn.metal           Hadamard transform (hadamard.h), RoPE (rope.metal)
   crates/engine/metal/kernels/norm.metal           RMSNorm (rms_norm.metal), RoPE (rope.metal)
-  crates/engine/metal/kernels/misc.metal           affine quantize / dequantize (quantized.h), argmax order
+  crates/engine/metal/kernels/misc.metal           argmax order
   crates/engine/metal/kernels/prefill_header.metal      NAX quantized matmul loop (quantized_nax.h
                                                      qmm_t_nax_staged_impl), log1p (utils.h), steel attention NAX ops
   crates/engine/metal/kernels/prefill_gemm.metal        INT8 GEMM on the NAX tiles (affine_qmm_t_nax)
@@ -97,7 +95,7 @@ with the constants given there or Micrinf's own. No code from those projects is 
 ExLlamaV3 (MIT License)
 --------------------------------------------------------------------------------------------------------------------
 
-The mul1 trellis codebook used by every mul1 trellis decoder (the Metal and CUDA kernels and tools/ngram-trellis) is
+The mul1 trellis codebook used by every mul1 trellis decoder (the Metal and CUDA kernels) is
 ExLlamaV3's (https://github.com/turboderp-org/exllamav3, MIT License, Copyright (c) 2025 Turboderp): the value of a
 state is an affine function of the byte sum of the state times a constant. No ExLlamaV3 code is included.
 

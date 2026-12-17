@@ -26,14 +26,9 @@ pub struct QmvP {
     pub n: i32,
     pub zoff: i32,
     pub eps: f32,
-    /// routed experts (0: none): block y = pair, weights offset by eidx[pair] * ew bytes / es scale entries
-    pub eidx: P,
-    pub ew: i64,
-    pub es: i32,
-    /// row strides (elements) of R-row variants: input, output; routed pair -> input row divisor; DOUT z rows; ADDE e rows
+    /// row strides (elements) of R-row variants: input, output; DOUT z rows; ADDE e rows
     pub xrs: i32,
     pub yrs: i32,
-    pub xdiv: i32,
     pub zrs: i32,
     pub ers: i32,
     /// trellis-coded weights (qmvt): bits per segment, the projection's mode, lanes per 4-row group
@@ -300,17 +295,6 @@ pub struct CombineP {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Qmv4P {
-    pub w: P,
-    pub s: P,
-    pub b: P,
-    pub x: P,
-    pub y: P,
-    pub n: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
 pub struct PenTopkP {
     pub approx: P,
     pub pen: P,
@@ -350,18 +334,6 @@ pub struct PenArgmaxP {
     pub prs: i32,
     pub srs: i32,
     pub grs: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Lm4P {
-    pub w8: P,
-    pub s8: P,
-    pub b8: P,
-    pub q4: P,
-    pub s4: P,
-    pub b4: P,
-    pub groups: i32,
 }
 
 // ------------------------------------------------------------------------------------------------- prefill
@@ -758,16 +730,6 @@ pub struct SigColP {
     pub ys: i32,
     pub col: i32,
     pub rows: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Lm4DeqP {
-    pub q4: P,
-    pub s4: P,
-    pub b4: P,
-    pub out: P,
-    pub groups: i32,
 }
 
 // ---- paged KV pool (kernels/pages.cuh)

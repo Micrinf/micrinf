@@ -10,6 +10,7 @@
 //!   afterwards (its MTP drafts restart);
 //! - a cancel inside a prefill ends the generation, the sequence serves the next one;
 //! - speed: one sequence alone (MTP) and merged passes of 4 and 8 sequences (printed).
+//!
 //! Loads the model, so it runs only with `MICRINF_TEST_MODEL=<model dir>` (under the GPU lock):
 //!   MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda --test sequences -- --nocapture
 #![cfg(target_os = "linux")]

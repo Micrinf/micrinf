@@ -648,7 +648,7 @@ impl Engine {
             let t_ = p + 1;
             let ng = t_ / 4;
             let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_ % 4 == 0 { (t_ / 4) as i32 - 1 } else { -1 };
+            let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
             // (paged pool: the row's pages mapped / made private, its table in prm[6..7])
             self.kv_rows(p, p + 1)?;
             let pt = self.kv_prm_pt();
