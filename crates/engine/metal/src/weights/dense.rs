@@ -455,7 +455,7 @@ pub(crate) struct Act {
     pub(crate) qk: Buffer,
     pub(crate) q: Buffer,
     pub(crate) og: Buffer,
-    /// the parts of the attention sums (kAttnKeys)
+    /// the parts of the attention sums (attention_keys_nax)
     pub(crate) part: Buffer,
     pub(crate) iq: Buffer,
     pub(crate) sc: Buffer,
@@ -484,7 +484,7 @@ pub(crate) struct Act {
     pub(crate) logits: Buffer,
     /// x' of the final hidden state for a trellis lm_head (stage 1, then stage 2 when its signs differ) [2][H]
     pub(crate) xlm: Buffer,
-    /// x' of a trellis hyper down (kC8HyperX) [8192] fp16
+    /// x' of a trellis hyper down (hyper_down_rotate) [8192] fp16
     pub(crate) c8h: Buffer,
     pub(crate) cand: Buffer,
     pub(crate) out: Buffer,
@@ -497,9 +497,9 @@ pub(crate) struct Act {
     /// per layer [special expert id or -1, 0]
     pub(crate) spprm: Buffer,
     pub(crate) dh: Buffer,
-    /// the row count 1 (kA1Q8's nr in decode steps)
+    /// the row count 1 (dense_int8_matvec_rows_nax's nr in decode steps)
     pub(crate) one: Buffer,
-    /// 0 ..= SCORE_ROWS (the row counts of kIdxScores)
+    /// 0 ..= SCORE_ROWS (the row counts of attention_indexer_scores_nax)
     pub(crate) counts: Buffer,
     pub(crate) vmap: Buffer,
 }
@@ -533,8 +533,8 @@ pub(crate) fn check_vocab_a(vocab_a: usize, lm_rows: usize) -> Result<()> {
             "output vocabulary of {vocab_a} rows: must be a positive multiple of 4 (lm_head GEMV)"
         )));
     }
-    // the stage-1 top-k (kBlockTopkR / kPenTopk) takes TOPK candidates per block of BLOCK rows: a last block with
-    // fewer real rows would rank its padding among them
+    // the stage-1 top-k (head_block_topk / head_penalty_topk) takes TOPK candidates per block of BLOCK rows: a last
+    // block with fewer real rows would rank its padding among them
     let tail = vocab_a % BLOCK;
     if tail != 0 && tail < TOPK {
         return Err(Error(format!(

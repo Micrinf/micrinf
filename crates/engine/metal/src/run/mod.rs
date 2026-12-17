@@ -49,7 +49,9 @@ pub(crate) use crate::weights::npy::f32_to_f16;
 pub(crate) use crate::weights::store::{plan_layer_bank, read_index, Format, IndexEntry, Kind, LayerBank};
 pub(crate) use config::Config;
 pub(crate) use micrinf_engine_common::format::safetensors::SafeTensors;
-pub(crate) use micrinf_engine_common::model::{BLOCK, H, HC, KG, TOPK};
+pub(crate) use micrinf_engine_common::model::{
+    BLOCK, CONV, DK, DV, EXPERTS, H, HC, HD, HL, ID, IH, INTER, KG, NH, NK, NKV, NS, NV, PER_TOKEN, RATIO, RD, TOPK,
+};
 pub(crate) use ngram::NGram;
 pub(crate) use weights::Arena;
 
@@ -376,8 +378,8 @@ impl Engine {
         let a = &self.act;
         self.d(
             enc,
-            "kEmbed",
-            &[("H", i(H as i64)), ("NS", i(4))],
+            "hyper_embed",
+            &[("H", i(H as i64)), ("NS", i(NS as i64))],
             &[Arg::from(&a.emb_row), Arg::from(&a.hx)],
             [H, 1, 1],
             [256, 1, 1],
@@ -455,9 +457,9 @@ impl Engine {
             weights::read_embedding(&self.st, token as usize, H, self.act.emb_row.as_mut_slice::<u16>())?;
         }
         let t_ = pos + 1;
-        let ng = t_ / 4;
-        let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-        let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+        let ng = t_ / RATIO;
+        let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+        let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
         let prm: [i32; 8] = [pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0];
         // SAFETY: as above (prm)
         unsafe { self.act.prm.as_mut_slice::<i32>() }.copy_from_slice(&prm);
@@ -465,7 +467,7 @@ impl Engine {
             slot: self.slot,
             par: self.par,
             sparse: ng > KG,
-            group_done: t_.is_multiple_of(4),
+            group_done: t_.is_multiple_of(RATIO),
             tier: tier && ng > KG,
         };
         if !self.icbs.contains_key(&v) {

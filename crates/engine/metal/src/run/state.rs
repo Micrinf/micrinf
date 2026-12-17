@@ -67,7 +67,7 @@ impl Engine {
                     bufs.push(seq::gather_rows(vc, h, cap, row, pt, p, 0, pos));
                 }
                 bufs.push(ik_tail(ik, self.ik_offset(), pos));
-                bufs.push(seq::gather_rows(kg, 0, cap / 4, 256, pt, p / 4, 0, pos / 4));
+                bufs.push(seq::gather_rows(kg, 0, cap / RATIO, ID_BYTES, pt, p / RATIO, 0, pos / RATIO));
             }
         }
         bufs.push(bytes(&self.act.ple[self.par], self.act.ple[self.par].len()));
@@ -126,7 +126,7 @@ impl Engine {
         if let Some(i) = (0..want.len()).find(|&i| cp.bufs[i].len() != want[i]) {
             return bad(format!("buffer {i}: {} bytes, {} expected", cp.bufs[i].len(), want[i]));
         }
-        if cp.bufs[want.len()..].iter().any(|t| t.len() > 3 * 256) {
+        if cp.bufs[want.len()..].iter().any(|t| t.len() > (RATIO - 1) * ID_BYTES) {
             return bad("indexer key tail".into());
         }
         Ok(())
@@ -179,7 +179,16 @@ impl Engine {
                     seq::scatter_rows(vc, h, cap, row, pt, p, 0, &it.next().unwrap()[..pos * row]);
                 }
                 it.next(); // raw indexer keys: from the checkpoint itself (below)
-                seq::scatter_rows(kg, 0, cap / 4, 256, pt, p / 4, 0, &it.next().unwrap()[..pos / 4 * 256]);
+                seq::scatter_rows(
+                    kg,
+                    0,
+                    cap / RATIO,
+                    ID_BYTES,
+                    pt,
+                    p / RATIO,
+                    0,
+                    &it.next().unwrap()[..pos / RATIO * ID_BYTES],
+                );
             }
         }
         self.par = 0;
@@ -226,7 +235,7 @@ impl Engine {
                     seq::scatter_rows(vc, h, cap, row, pt, p, 0, it.next().unwrap());
                 }
                 put_ik_tail(ik, oi, s.pos, it.next().unwrap());
-                seq::scatter_rows(kg, 0, cap / 4, 256, pt, p / 4, 0, it.next().unwrap());
+                seq::scatter_rows(kg, 0, cap / RATIO, ID_BYTES, pt, p / RATIO, 0, it.next().unwrap());
             }
         }
         put(&self.act.ple[0], 0, it.next().unwrap());
@@ -269,17 +278,17 @@ fn bytes(b: &Buffer, n: usize) -> Vec<u8> {
 /// The raw indexer keys of the incomplete group at `pos` (rows pos / 4 * 4 .. pos of the ring at byte offset `oi`).
 fn ik_tail(ik: &Buffer, oi: usize, pos: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    for t in pos / 4 * 4..pos {
-        out.extend(bytes_at(ik, oi + (t % crate::context::IK_RING) * 256, 256));
+    for t in pos / RATIO * RATIO..pos {
+        out.extend(bytes_at(ik, oi + (t % crate::context::IK_RING) * ID_BYTES, ID_BYTES));
     }
     out
 }
 
 /// Writes [`ik_tail`] rows back into the ring.
 fn put_ik_tail(ik: &Buffer, oi: usize, pos: usize, tail: &[u8]) {
-    for (k, t) in (pos / 4 * 4..pos).enumerate() {
-        if let Some(r) = tail.get(k * 256..(k + 1) * 256) {
-            put(ik, oi + (t % crate::context::IK_RING) * 256, r);
+    for (k, t) in (pos / RATIO * RATIO..pos).enumerate() {
+        if let Some(r) = tail.get(k * ID_BYTES..(k + 1) * ID_BYTES) {
+            put(ik, oi + (t % crate::context::IK_RING) * ID_BYTES, r);
         }
     }
 }

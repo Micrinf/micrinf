@@ -1,5 +1,5 @@
 //! Model backends behind one trait: the in-process native engine (`NativeEngine`: `MetalEngine` on macOS,
-//! micrinf-engine; `CudaEngine` on Linux, micrinf-cuda) and the in-process fake (`crate::fake::FakeBackend`, tests
+//! micrinf-engine; `CudaEngine` on Linux, micrinf-cuda) and the in-process fake (`crate::scheduler::fake::FakeBackend`, tests
 //! and UI trials).
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -76,8 +76,8 @@ pub struct End {
     pub decode_s: f64,
     /// tokens in live after the call
     pub context: usize,
-    /// the server's speed figures (set by the worker, `crate::timing`; None from a backend)
-    pub timing: Option<crate::timing::Timing>,
+    /// the server's speed figures (set by the worker, `crate::scheduler::timing`; None from a backend)
+    pub timing: Option<crate::scheduler::timing::Timing>,
 }
 
 /// Result of `Backend::resize`.
@@ -160,7 +160,7 @@ impl PoolStatus {
 ///
 /// Several sequences (`sequences() > 1`, each with its own live / snap) and stepwise generation (`start` + `run`
 /// in work units: a prefill chunk, a decode step or an MTP cycle) let the worker interleave requests
-/// (crate::engine). The other calls act on the sequence chosen with `select`.
+/// (crate::scheduler). The other calls act on the sequence chosen with `select`.
 pub trait Backend: Send {
     /// Append `ids` to live (after restoring snap if `from == Snap`), prefill, then generate up to `max_new` tokens,
     /// reporting each through `on_event`. After the call live has consumed ids + every generated id but the last.

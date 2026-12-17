@@ -68,7 +68,7 @@ impl Tok {
     /// `<tool_response>`, the FIM, vision and audio tokens, ...) except EOS; `<tool_call>` / `</tool_call>` are allowed
     /// when the request declares `tools`; `</think>` is allowed once when the response starts in the reasoning
     /// (`in_thinking`), never in the answer.
-    pub fn chat_ban(&self, tools: bool, in_thinking: bool) -> crate::backend::Ban {
+    pub fn chat_ban(&self, tools: bool, in_thinking: bool) -> crate::scheduler::backend::Ban {
         let calls = [self.token_id("<tool_call>"), self.token_id("</tool_call>")];
         let think_end = self.token_id("</think>");
         let mut ids: Vec<u32> = self
@@ -79,7 +79,7 @@ impl Tok {
             .filter(|&t| !is_eos(t) && !(tools && calls.contains(&Some(t))) && !(in_thinking && Some(t) == think_end))
             .collect();
         ids.sort_unstable();
-        crate::backend::Ban { ids, once: think_end.filter(|_| in_thinking) }
+        crate::scheduler::backend::Ban { ids, once: think_end.filter(|_| in_thinking) }
     }
 
     /// The added tokens (`<|im_start|>`, `<think>`, ...): the tokenizer matches them in text as a whole.

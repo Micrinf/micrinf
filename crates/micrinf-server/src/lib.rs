@@ -15,13 +15,3 @@ pub mod cache;
 pub mod run;
 pub mod scheduler;
 pub mod text;
-// the modules of `api` keep their old paths
-pub use api::{client, completions, engine_api, mapping, openai, server};
-// the scheduler and its backends keep their old paths
-pub use scheduler as engine;
-pub use scheduler::{backend, fake, timing};
-// the modules of `run` keep their old paths
-pub use run::{brand, daemon, memory, model, serve, stats};
-// the modules of `text` keep their old paths
-use text::{answer_guard, think_hint};
-pub use text::{parser, pyjson, reasoning, sampling, structured, template, tokenizer};

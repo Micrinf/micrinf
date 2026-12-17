@@ -3,38 +3,27 @@
 //! rows gives, through a random page table over a pool holding the same rows at permuted pages, bit for bit what it
 //! gives on the contiguous rows (the raw indexer keys stay in their ring, never paged) (decode: attn_prep, idx_group_key, idx_score, sdpa_part dense / sparse, the batched
 //! variants with one contiguous and one paged row; prefill: pf_attn_prep, pf_group_key, pf_attn SIMT / tensor-core
-//! 1, 2 and 4 rows; MTP uses the same kernels). Plus the page copy and the group-key gather, and the time of the
-//! indirection (printed). Skipped without a CUDA device.
+//! 1, 2 and 4 rows; MTP uses the same kernels). Plus the page copy and the group-key gather. Skipped without a CUDA
+//! device.
 //! Run: cargo test --release -p micrinf-engine-cuda --test kernels pages:: -- --test-threads 1 --nocapture
-use crate::common::cuda;
-use micrinf_engine_cuda::cuda::{launch, Cuda, DevBuf, Event};
+use crate::{common::cuda, run, Rng};
+use micrinf_engine_cuda::cuda::{Cuda, DevBuf};
 use micrinf_engine_cuda::params::*;
 use micrinf_engine_cuda::util::{as_bytes, f32_to_f16};
 
 const CAP: usize = 8192;
 const PAGE: usize = 16;
 
-struct Rng(u64);
-impl Rng {
-    fn u(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn f(&mut self) -> f32 {
-        ((self.u() >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
-    }
+/// Random fp16 values in [-s, s).
+trait RandomHalves {
+    fn h(&mut self, n: usize, s: f32) -> Vec<u16>;
+}
+impl RandomHalves for Rng {
     fn h(&mut self, n: usize, s: f32) -> Vec<u16> {
-        (0..n).map(|_| f32_to_f16(self.f() * s)).collect()
+        (0..n).map(|_| f32_to_f16((self.f() * 2.0 - 1.0) * s)).collect()
     }
 }
 
-fn run<T: Copy>(c: &Cuda, name: &'static str, grid: [u32; 3], block: [u32; 3], smem: u32, p: &T) {
-    launch(c.func(name).unwrap(), grid, block, smem, &c.stream, p).unwrap();
-    c.stream.sync().unwrap();
-}
 fn bytes(b: &DevBuf) -> Vec<u8> {
     b.to_vec::<u8>().unwrap()
 }
@@ -84,7 +73,7 @@ fn kv_rows(r: &mut Rng, q8: bool, n: usize) -> Vec<u8> {
                 *x = (r.u() % 255) as u8 ^ 0x80;
             }
             for k in 0..8 {
-                let s = f32_to_f16(0.002 + 0.01 * (r.f() + 1.0)).to_le_bytes();
+                let s = f32_to_f16(0.002 + 0.02 * r.f()).to_le_bytes();
                 row[256 + 2 * k..258 + 2 * k].copy_from_slice(&s);
             }
         } else {
@@ -190,7 +179,7 @@ fn decode_kernels_paged_equal_contiguous() {
         same_rows(name, &kc0, &kcp, 2, CAP, row, pos + 1, &f);
         same_rows(name, &vc0, &vcp, 2, CAP, row, pos + 1, &f);
         assert_eq!(bytes(&ik0), bytes(&ikp), "{name}: indexer key ring");
-        // group key of a group straddling... every group of 4 lies in one page; pick one in a later page
+        // every group of 4 rows lies in one page; take a group in a later page
         let g = 700usize;
         let ig = |prm: &DevBuf, ik: &DevBuf, kg: &DevBuf| IdxGroupP {
             ik: ik.ptr,
@@ -420,9 +409,12 @@ fn prefill_kernels_paged_equal_contiguous() {
             ["pf_attn_f16", "pf_attn_tc_f16", "pf_attn_tc2_f16", "pf_attn_tc4_f16"]
         };
         for name in names {
-            if name.contains("tc2_") && c.max_smem < 160 * 1024 {
-                continue;
-            }
+            // the 2-row kernel has a smaller variant for GPUs with less shared memory (what the engine picks there)
+            let name: &'static str = match (name, c.max_smem < 160 * 1024) {
+                ("pf_attn_tc2_q8", true) => "pf_attn_tc2s_q8",
+                ("pf_attn_tc2_f16", true) => "pf_attn_tc2s_f16",
+                _ => name,
+            };
             let (o0, op) = (DevBuf::zeroed(s * 8192).unwrap(), DevBuf::zeroed(s * 8192).unwrap());
             let pa = |kc: &DevBuf, vc: &DevBuf, og: &DevBuf, pt: u64| PfAttnP {
                 q: q.ptr,
@@ -484,145 +476,4 @@ fn page_copy() {
     }
     assert!(bytes(&k) == kw, "kv_page_copy: K");
     assert!(bytes(&g) == gw, "kv_page_copy: group keys");
-}
-
-/// Time of the indirection: decode attention / indexer scores at a long context and a prefill attention chunk,
-/// contiguous (pt null), identity table, scrambled table (printed; no assertion).
-#[test]
-fn paged_timing() {
-    let Some(c) = cuda() else { return };
-    let cap = 131072usize;
-    let np = cap / PAGE;
-    let row = 272usize;
-    let mut r = Rng(9);
-    let ident: Vec<i32> = (0..np as i32).collect();
-    let mut scr = ident.clone();
-    for i in (1..np).rev() {
-        scr.swap(i, (r.u() % (i as u64 + 1)) as usize);
-    }
-    let tb = tables(&c, &[&ident, &scr]);
-    let (ti, ts) = (tb.ptr, tb.ptr + (np * 4) as u64);
-    let kc = DevBuf::new(2 * cap * row).unwrap();
-    let vc = DevBuf::new(2 * cap * row).unwrap();
-    c.stream.memset(kc.ptr, 1, kc.len).unwrap();
-    c.stream.memset(vc.ptr, 1, vc.len).unwrap();
-    let kg = dev(&r.h(cap / 4 * 128, 1.0));
-    let iq = dev(&r.h(512, 1.0));
-    let sc = DevBuf::zeroed(cap).unwrap();
-    let q = dev(&r.h(4096, 1.0));
-    let part = DevBuf::zeroed(16 * SDPA_SPLITS * 258 * 4).unwrap();
-    let (e0, e1) = (Event::new().unwrap(), Event::new().unwrap());
-    let time = |f: &dyn Fn()| -> f64 {
-        f();
-        c.stream.sync().unwrap();
-        e0.record(&c.stream).unwrap();
-        for _ in 0..50 {
-            f();
-        }
-        e1.record(&c.stream).unwrap();
-        c.stream.sync().unwrap();
-        e0.elapsed_ms(&e1).unwrap() as f64 * 1000.0 / 50.0
-    };
-    let t = cap - 64;
-    let ng = t / 4;
-    // sparse selection: 512 random groups + tail (as decode past 2051 tokens)
-    let mut sel: Vec<i32> = Vec::new();
-    for _ in 0..512 {
-        let g = (r.u() % ng as u64) as i32;
-        sel.extend((0..4).map(|j| g * 4 + j));
-    }
-    let toks = dev(&sel);
-    for (what, sq, _pt) in [("contiguous", 0, 0u64), ("identity table", 1, ti), ("scrambled table", 2, ts)] {
-        let pm = prm([t as i32 - 1, sel.len() as i32, 0, ng as i32, t as i32, 0], sq);
-        let us_sd = time(&|| {
-            let p = SdpaP {
-                q: q.ptr,
-                kc: kc.ptr,
-                vc: vc.ptr,
-                toks: toks.ptr,
-                prm: pm.ptr,
-                part: part.ptr,
-                scale: 1.0 / 16.0,
-                cap: cap as i32,
-                tab: 0,
-            };
-            launch(c.func("sdpa_part_q8_sparse").unwrap(), [16, SDPA_SPLITS as u32, 1], [256, 1, 1], 0, &c.stream, &p)
-                .unwrap();
-        });
-        let pmd = prm([2047, 2048, 0, 512, 2048, 0], sq);
-        let us_dense = time(&|| {
-            let p = SdpaP {
-                q: q.ptr,
-                kc: kc.ptr,
-                vc: vc.ptr,
-                toks: toks.ptr,
-                prm: pmd.ptr,
-                part: part.ptr,
-                scale: 1.0 / 16.0,
-                cap: cap as i32,
-                tab: 0,
-            };
-            launch(c.func("sdpa_part_q8").unwrap(), [16, SDPA_SPLITS as u32, 1], [256, 1, 1], 0, &c.stream, &p)
-                .unwrap();
-        });
-        let us_sc = time(&|| {
-            let p = IdxScoreP { iq: iq.ptr, kg: kg.ptr, prm: pm.ptr, sc: sc.ptr, isq: 11.3, tab: 0 };
-            launch(c.func("idx_score").unwrap(), [ng.div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &c.stream, &p).unwrap();
-        });
-        eprintln!(
-            "{what:>16}: sdpa sparse (2048 keys at {t}) {us_sd:.1} us, sdpa dense (2048 keys) {us_dense:.1} us, idx_score ({ng} groups) {us_sc:.1} us"
-        );
-    }
-    // prefill: a 2048-row chunk at 16K (QSA rows) through the 2-row tensor-core kernel
-    let (p0, s) = (16384usize, 2048usize);
-    let qp = dev(&r.h(s * 4096, 1.0));
-    let qg = dev(&r.h(s * 8192, 1.0));
-    let og = DevBuf::zeroed(s * 8192).unwrap();
-    let mut tk = vec![0i32; s * 2052];
-    for rr in 0..s {
-        let tq = p0 + rr + 1;
-        let ng = tq / 4;
-        for i in 0..512 {
-            let g = (r.u() % ng as u64) as i32;
-            for j in 0..4 {
-                tk[rr * 2052 + i * 4 + j] = g * 4 + j as i32;
-            }
-        }
-        for j in 0..tq - ng * 4 {
-            tk[rr * 2052 + 2048 + j] = (ng * 4 + j) as i32;
-        }
-    }
-    let tkd = dev(&tk);
-    let small = c.max_smem < 160 * 1024;
-    let name: &'static str = if small { "pf_attn_tc2s_q8" } else { "pf_attn_tc2_q8" };
-    let tkk = if small { 32 } else { 64 };
-    let rr = 2;
-    let gw = (cap / 4).div_ceil(32);
-    let ta = 8 * rr * 264 * 2
-        + 2 * tkk * 264 * 2
-        + 8 * rr * tkk * 4
-        + 8 * rr * (tkk + 8) * 2
-        + 8 * rr * 256 * 4
-        + 3 * 8 * rr * 4;
-    let smem = (ta + rr * gw * 4 + (512 * 4 + 4) * 4) as u32;
-    for (what, pt) in [("contiguous", 0u64), ("identity table", ti), ("scrambled table", ts)] {
-        let us = time(&|| {
-            let p = PfAttnP {
-                q: qp.ptr,
-                kc: kc.ptr,
-                vc: vc.ptr,
-                toks: tkd.ptr,
-                qg: qg.ptr,
-                og: og.ptr,
-                scale: 1.0 / 16.0,
-                cap: cap as i32,
-                p0: p0 as i32,
-                s: s as i32,
-                pt,
-                ctx: 0,
-            };
-            launch(c.func(name).unwrap(), [2, (s / 2) as u32, 1], [128, 1, 1], smem, &c.stream, &p).unwrap();
-        });
-        eprintln!("{what:>16}: {name} ({s} rows at {p0}) {:.2} ms", us / 1000.0);
-    }
 }

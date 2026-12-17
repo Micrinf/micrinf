@@ -12,12 +12,12 @@ use crate::chat::prefs::{self, ThinkingMode};
 use crate::chat::session::{done_line, AttachInfo, ModeInfo, Reload, Session, SessionConfig, SessionEvent, EFFORTS};
 use crate::tui::{self, App, LogBuffer, TuiOptions};
 use micrinf_models::LangMode;
-use micrinf_server::brand;
-use micrinf_server::client::RemoteEngine;
-use micrinf_server::daemon;
-use micrinf_server::model::{self, ModelPaths};
-use micrinf_server::template::ChatTemplate;
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::api::client::RemoteEngine;
+use micrinf_server::run::brand;
+use micrinf_server::run::daemon;
+use micrinf_server::run::model::{self, ModelPaths};
+use micrinf_server::text::template::ChatTemplate;
+use micrinf_server::text::tokenizer::Tok;
 
 #[derive(Args, Debug, Clone)]
 pub struct ChatArgs {
@@ -75,13 +75,13 @@ pub struct ChatArgs {
     #[arg(long)]
     pub top_k: Option<u32>,
     /// Presence penalty, 0..2 [default: 0 for every effort]
-    #[arg(long, value_parser = micrinf_server::serve::parse_presence)]
+    #[arg(long, value_parser = micrinf_server::run::serve::parse_presence)]
     pub presence_penalty: Option<f32>,
     /// Script-switch penalty, 0..10 (0 = off): against English words inserted into Korean text
-    #[arg(long, default_value_t = micrinf_server::sampling::SCRIPT_PENALTY, value_parser = micrinf_server::serve::parse_script)]
+    #[arg(long, default_value_t = micrinf_server::text::sampling::SCRIPT_PENALTY, value_parser = micrinf_server::run::serve::parse_script)]
     pub script_penalty: f32,
     #[command(flatten)]
-    pub repeat: micrinf_server::serve::RepeatArgs,
+    pub repeat: micrinf_server::run::serve::RepeatArgs,
     /// System prompt
     #[arg(long)]
     pub system: Option<String>,
@@ -191,7 +191,7 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
         model_id: a.model_id.clone(),
         effort: a.effort.clone().unwrap_or_else(|| "off".into()),
         system: a.system.clone().filter(|s| !s.is_empty()),
-        sampling: micrinf_server::sampling::Overrides {
+        sampling: micrinf_server::text::sampling::Overrides {
             temperature: a.temp,
             top_p: a.top_p,
             top_k: a.top_k,
@@ -394,7 +394,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
     if m == Mode::Auto {
         if let Some(url) = &a.server {
             let url = url.trim_end_matches('/').to_string();
-            let st = micrinf_server::client::probe(&url, None, Duration::from_secs(5))
+            let st = micrinf_server::api::client::probe(&url, None, Duration::from_secs(5))
                 .with_context(|| format!("no {} server answers at {url}", brand::SERVER_ID))?;
             return attach(a, &url, None, &st, false, &state_dir);
         }
@@ -442,7 +442,9 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
     );
     let cfg = session_config(a, max_context);
     let mut s = match m {
-        Mode::Fake => Session::spawn_fake(tok, tpl, micrinf_server::fake::FakeConfig::from_env(), cfg, a.slots),
+        Mode::Fake => {
+            Session::spawn_fake(tok, tpl, micrinf_server::scheduler::fake::FakeConfig::from_env(), cfg, a.slots)
+        }
         _ => {
             if !a.skip_checks {
                 model::check_all(&paths.model_dir)?;

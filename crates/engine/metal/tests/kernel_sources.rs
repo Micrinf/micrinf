@@ -1,5 +1,5 @@
 //! The Metal source handed to the compiler for every kernel, one file per kernel instance (decode, MTP and prefill
-//! specs), for `tools/check.sh --kernels-equal`: with `MICRINF_KERNEL_SOURCES=<dir>` the files are written there, so
+//! specs), for `tools/test/check.sh --kernels-equal`: with `MICRINF_KERNEL_SOURCES=<dir>` the files are written there, so
 //! two revisions can be compared (a change that only moves code leaves every file as it was). Needs no GPU and no
 //! model. Run:  MICRINF_KERNEL_SOURCES=/tmp/k cargo test --release -p micrinf-engine-metal --test kernel_sources
 use std::collections::BTreeMap;
@@ -49,54 +49,54 @@ fn kernel_sources() -> BTreeMap<String, String> {
         add("mtp", inst.host_name.clone(), mtp_specs::source(&[inst]));
     }
     let pf: Vec<&'static K::PfSpec> = vec![
-        &*K::PF_GROUPED_INT8,
-        &K::PF_ROWS_INT8,
-        &K::PF_C8_DEQ,
-        &K::PF_C8_ROT,
-        &K::PF_C8_NAX,
-        &K::PF_F16_GEMM,
-        &K::PF_GDN_PREP,
-        &K::PF_GDN_CHUNK,
-        &K::PF_GDN_PRE,
-        &K::PF_GDN_SCAN,
-        &K::PF_GDN_OUT,
-        &K::PF_ATTN_PREP,
-        &K::PF_ATTN,
-        &K::PF_KV_COPY,
-        &K::PF_ATTN_TILE,
-        &K::PF_KEY_COPY,
-        &K::PF_SCORES,
-        &K::PF_LIMITS,
-        &K::PF_BLOCK_GROUPS,
-        &K::PF_QUERY_ROWS,
-        &K::PF_ATTN_GROUPS,
-        &K::PF_IDX_Q,
-        &K::PF_IDX_GROUP_KEYS,
-        &K::PF_HYPER_ACT,
-        &K::PF_HYPER_MIX,
-        &K::PF_PLE_GATE,
-        &K::PF_PLE_CONV,
-        &K::PF_ROUTER,
-        &K::PF_MOE_TILES,
-        &K::PF_MOE_HAD,
-        &K::PF_MOE_ACT,
-        &K::PF_SWIGLU,
-        &K::PF_MOE_COMBINE,
-        &K::PF_INJECT_RMS,
-        &K::PF_MOE_COMBINE_RMS,
-        &K::PF_ROW_COPY,
-        &K::PF_MM,
-        &K::PF_MM_DOWN,
-        &K::PF_MM_MIX,
-        &K::PF_THIN_GEMM,
-        &K::PF_RMS,
-        &K::PF_GEMV,
-        &K::PF_GROUPED_NAX2,
-        &K::PF_COL_A,
-        &K::PF_COL_B,
-        &K::PF_LC_SCORE_NAX,
-        &K::PF_LC_SELECT_LIST,
-        &K::PF_LC_GATHER_ATTN,
+        &*K::EXPERTS_GROUPED_INT8_PREFILL_NAX,
+        &K::EXPERTS_ROWS_INT8_PREFILL,
+        &K::DENSE_TRELLIS_DECODE_PREFILL,
+        &K::DENSE_TRELLIS_ROTATE_PREFILL,
+        &K::DENSE_TRELLIS_MATMUL_PREFILL_NAX,
+        &K::DENSE_MATMUL_STAGED_PREFILL_NAX,
+        &K::DELTANET_PREP_PREFILL,
+        &K::DELTANET_CHUNK_PREFILL_NAX,
+        &K::DELTANET_SCAN_PREP_PREFILL_NAX,
+        &K::DELTANET_SCAN_PREFILL_NAX,
+        &K::DELTANET_OUT_PREFILL,
+        &K::ATTENTION_PREP_PREFILL,
+        &K::ATTENTION_SPLIT_DIM_PREFILL_NAX,
+        &K::ATTENTION_KV_COPY_PREFILL,
+        &K::ATTENTION_TILE_PREFILL_NAX,
+        &K::ATTENTION_KEY_COPY_PREFILL,
+        &K::ATTENTION_INDEXER_SCORES_PREFILL_NAX,
+        &K::ATTENTION_SELECT_LIMITS_PREFILL,
+        &K::ATTENTION_BLOCK_GROUPS_PREFILL,
+        &K::ATTENTION_QUERY_ROWS_PREFILL,
+        &K::ATTENTION_BLOCKED_SPARSE_PREFILL_NAX,
+        &K::ATTENTION_INDEXER_QUERY_PREFILL,
+        &K::ATTENTION_INDEXER_GROUP_KEYS_PREFILL,
+        &K::HYPER_ACT_PREFILL,
+        &K::HYPER_MIX_PREFILL,
+        &K::HYPER_PLE_GATE_PREFILL,
+        &K::HYPER_PLE_CONV_PREFILL,
+        &K::EXPERTS_ROUTER_PREFILL,
+        &K::EXPERTS_TILES_PREFILL,
+        &K::EXPERTS_HADAMARD_PREFILL,
+        &K::EXPERTS_SWIGLU_HADAMARD_PREFILL,
+        &K::EXPERTS_SWIGLU_PREFILL,
+        &K::EXPERTS_COMBINE_PREFILL,
+        &K::HYPER_INJECT_RMS_PREFILL,
+        &K::EXPERTS_COMBINE_RMS_PREFILL,
+        &K::HYPER_ROW_COPY_PREFILL,
+        &K::DENSE_MATMUL_PREFILL_NAX,
+        &K::DENSE_MATMUL_DOWN_PREFILL_NAX,
+        &K::DENSE_MATMUL_MIX_PREFILL_NAX,
+        &K::DENSE_MATMUL_THIN_PREFILL_NAX,
+        &K::HYPER_RMS_PREFILL,
+        &K::DENSE_FP16_MATVEC_PREFILL,
+        &K::EXPERTS_GROUPED_PREFILL_NAX,
+        &K::EXPERTS_UP_TILES_PREFILL,
+        &K::EXPERTS_DOWN_TILES_PREFILL,
+        &K::ATTENTION_INDEXER_SCORES_PER_QUERY_PREFILL_NAX,
+        &K::ATTENTION_SELECT_PER_QUERY_PREFILL,
+        &K::ATTENTION_PER_QUERY_GATHER_PREFILL,
     ];
     for s in pf {
         let inst = s.instance(&vec![64; s.tparams.len()]);
@@ -105,7 +105,7 @@ fn kernel_sources() -> BTreeMap<String, String> {
     all
 }
 
-/// Every prefill spec is in the list above (a new `pub static PF_...` must be added to it).
+/// Every prefill spec is in the list above (a new `pub static ...: PfSpec` must be added to it).
 fn count_pf_specs(dir: &std::path::Path) -> usize {
     let mut n = 0;
     for e in std::fs::read_dir(dir).unwrap() {
@@ -113,7 +113,11 @@ fn count_pf_specs(dir: &std::path::Path) -> usize {
         if p.is_dir() {
             n += count_pf_specs(&p);
         } else if p.extension().is_some_and(|x| x == "rs") {
-            n += std::fs::read_to_string(&p).unwrap().matches("pub static PF_").count();
+            n += std::fs::read_to_string(&p)
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("pub static ") && l.contains("PfSpec"))
+                .count();
         }
     }
     n
@@ -138,4 +142,84 @@ fn kernel_sources_are_written() {
             std::fs::write(dir.join(name), src).unwrap();
         }
     }
+}
+
+/// Matrix-unit words: a kernel whose code (comments left out) has one of them needs the matrix units.
+const NAX_MARKERS: &[&str] = &["matmul2d", "cooperative", "mpp::", "BaseNAX", "NAXFrag", "NAXTile", "tensor_inline"];
+/// Helper functions of the shared texts that use the matrix units: a kernel that calls one needs them too.
+const NAX_HELPERS: &[&str] =
+    &["a1q8_partm", "mma", "mman", "pf_mm_t_nax_staged", "tile_matmad_nax", "xcan_row_sums", "xcan_seg", "xcan_segr"];
+
+/// The sections of a kernel file: (name, body) for every `// ===== name` marker.
+fn sections(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("// ===== ") {
+            out.push((name.trim().to_string(), String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    out
+}
+
+/// The code of a body: every line without its `//` comment.
+fn code_of(body: &str) -> String {
+    body.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether `word` occurs in `code` as a whole identifier.
+fn uses_word(code: &str, word: &str) -> bool {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    code.match_indices(word)
+        .any(|(i, _)| (i == 0 || !is_ident(b[i - 1])) && (i + word.len() >= b.len() || !is_ident(b[i + word.len()])))
+}
+
+/// Every section name is `operation_what[_step][_nax]`: it starts with the operation of its file (the file name without
+/// `_prefill`), is unique, uses only [a-z0-9_], and ends in `_nax` exactly when its own code needs the matrix units.
+/// Shared texts (`_lib`, `_header`) are not kernels and carry no `_nax`.
+#[test]
+fn kernel_names_follow_the_rule() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "metal"))
+        .collect();
+    files.sort();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    for path in files {
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let op = stem.strip_suffix("_prefill").unwrap_or(&stem).to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (name, body) in sections(&text) {
+            checked += 1;
+            if !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+                problems.push(format!("{name}: only [a-z0-9_] allowed"));
+            }
+            if !name.starts_with(&format!("{op}_")) {
+                problems.push(format!("{name}: does not start with the operation {op} of {stem}.metal"));
+            }
+            if !seen.insert(name.clone()) {
+                problems.push(format!("{name}: not unique"));
+            }
+            if name.ends_with("_lib") || name.ends_with("_header") {
+                continue;
+            }
+            let code = code_of(&body);
+            let needs = NAX_MARKERS.iter().any(|m| code.contains(m)) || NAX_HELPERS.iter().any(|h| uses_word(&code, h));
+            if name.ends_with("_nax") != needs {
+                problems.push(format!(
+                    "{name}: ends in _nax is {}, its code needs the matrix units is {needs}",
+                    name.ends_with("_nax")
+                ));
+            }
+        }
+    }
+    assert!(checked > 100, "only {checked} sections found");
+    assert!(problems.is_empty(), "kernel names that break the rule:\n{}", problems.join("\n"));
 }

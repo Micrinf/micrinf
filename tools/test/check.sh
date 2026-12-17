@@ -1,10 +1,13 @@
 #!/bin/bash
 # What a change must pass on the Mac before a pull request.
 #
-#   tools/check.sh                      fmt, clippy (as in CI), the Linux check of the CUDA crate, all tests; with
-#                                       MICRINF_TEST_MODEL=<model folder> also the engine's model tests (and with
-#                                       MICRINF_TEST_DATA=<folder> the tests of the reference files)
-#   tools/check.sh --kernels-equal REV  only: is the Metal source handed to the compiler, kernel by kernel, the same
+#   tools/test/check.sh                  every pull request: fmt, clippy (as in CI, and for Linux), the syntax of the CUDA
+#                                        kernels, all tests that need no model
+#   tools/test/check.sh --engine MODEL   the engine or a kernel changed: also the main model tests and the answers of
+#                                        the model folder MODEL
+#   tools/test/check.sh --release MODEL  before a release: also all model tests and the answers of each speculation
+#                                        (MICRINF_TEST_DATA=<folder>: the tests of the reference files too)
+#   tools/test/check.sh --kernels-equal REV  only: is the Metal source handed to the compiler, kernel by kernel, the same
 #                                       as at git revision REV? (a change that only moves code must say yes)
 #                                       It compares the kernel texts, each instantiated with stand-in template
 #                                       values; it does not prove that the engine asks for the same template values,
@@ -13,7 +16,7 @@
 # Every step runs even if an earlier one failed; the summary at the end lists them all and the exit status is not
 # zero when any failed. The kernel tests need an Apple M5 or later GPU (they skip themselves on other Macs).
 set -u
-cd "$(dirname "$0")/.." || exit 2
+cd "$(dirname "$0")/../.." || exit 2
 root=$PWD
 work=$(mktemp -d "${TMPDIR:-/tmp}/micrinf-check.XXXXXX") || exit 2
 rev_tree=
@@ -30,7 +33,11 @@ sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else s
 kernel_hashes() { # tree out-file: one line per kernel: hash, name
     local tree=$1 out=$2 dir=$work/src-$(basename "$1")
     rm -rf "$dir"
-    (cd "$tree" && MICRINF_KERNEL_SOURCES=$dir cargo test --release -p micrinf-engine-metal --test kernel_sources) \
+    # (a build folder of its own for the other revision: in a shared one cargo mixes the libraries of both trees)
+    local target=${CARGO_TARGET_DIR:-$root/target}
+    [ "$tree" = "$root" ] || target=$work/target
+    (cd "$tree" && MICRINF_KERNEL_SOURCES=$dir CARGO_TARGET_DIR=$target \
+        cargo test --release -p micrinf-engine-metal --test kernel_sources) \
         >"$out.log" 2>&1 || { tail -n 30 "$out.log"; return 1; }
     (cd "$dir" && sha256 ./*.metal | sed 's| \./| |' | sort -k2) >"$out"
 }
@@ -62,11 +69,22 @@ kernels_equal() {
 }
 
 if [ "${1:-}" = "--kernels-equal" ]; then
-    [ $# -eq 2 ] || { echo "usage: tools/check.sh --kernels-equal <git revision>"; exit 2; }
+    [ $# -eq 2 ] || { echo "usage: tools/test/check.sh --kernels-equal <git revision>"; exit 2; }
     kernels_equal "$2"
     exit $?
 fi
-[ $# -eq 0 ] || { echo "usage: tools/check.sh [--kernels-equal <git revision>]"; exit 2; }
+usage="usage: tools/test/check.sh [--engine <model folder> | --release <model folder> | --kernels-equal <git revision>]"
+level=
+model=
+case "${1:-}" in
+    "") [ $# -eq 0 ] || { echo "$usage"; exit 2; } ;;
+    --engine | --release)
+        level=${1#--}
+        [ $# -eq 2 ] && [ -f "$2/cpp-meta.txt" ] || { echo "$usage"; echo "no model in ${2:-(no folder)}"; exit 2; }
+        model=$(cd "$2" && pwd)
+        ;;
+    *) echo "$usage"; exit 2 ;;
+esac
 
 # ------------------------------------------------------------------------------------------------ the checks
 names=() results=() times=() counts=()
@@ -134,18 +152,29 @@ lint_for_linux() { # cargo subcommand, then the arguments after --
 step "format" cargo fmt --all --check
 step "clippy" cargo clippy --workspace --exclude micrinf-engine-cuda --all-targets -- -D warnings
 step "clippy for Linux" lint_for_linux clippy -- -D warnings
-step "CUDA kernels: syntax" tools/check-cuda-syntax.sh
-# MICRINF_TEST_MODEL and MICRINF_TEST_DATA, when set, make the tests that need them run here too
-step "tests" cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
-names+=("model tests")
-if [ -n "${MICRINF_TEST_MODEL:-}" ]; then
-    results+=("in tests")
-    counts+=("MICRINF_TEST_MODEL is set")
-else
-    results+=("not run")
-    counts+=("MICRINF_TEST_MODEL is not set")
-fi
-times+=("")
+step "CUDA kernels: syntax" tools/test/check-cuda-syntax.sh
+# the model variable is taken away: only the model steps load the model
+step "tests" env -u MICRINF_TEST_MODEL cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
+# one step at a time: each loads the model
+model_tests() { MICRINF_TEST_MODEL=$model cargo test --release -p micrinf-engine-metal "$@"; }
+# multi-row kernels, merged passes, KV pages, and the whole engine with the draft
+main_model_tests=(block_verify_commits_like_decode_steps merged_passes_match_decode_steps
+    swapped_out_sequence_continues_exactly trellis_model_end_to_end trellis_speculation_greedy_exact)
+case "$level" in
+    engine)
+        step "main model tests" model_tests --test model -- --test-threads=1 "${main_model_tests[@]}"
+        step "answers" tools/test/answers.py "$model"
+        ;;
+    release)
+        step "model tests" model_tests --no-fail-fast --test formats --test kernels --test model -- --test-threads=1
+        for speculate in dflash2 mtp off; do
+            step "answers, $speculate" tools/test/answers.py "$model" --speculate $speculate --alone
+        done
+        ;;
+    *)
+        names+=("model tests and answers") results+=("not run") times+=("") counts+=("--engine or --release <model folder>")
+        ;;
+esac
 
 # ------------------------------------------------------------------------------------------------ summary
 echo

@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 
-use micrinf_server::{brand, daemon};
+use micrinf_server::{run::brand, run::daemon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum App {
@@ -97,7 +97,7 @@ pub fn run(a: ConnectArgs) -> Result<()> {
     let running = match &a.url {
         Some(u) => {
             let key = a.api_key.clone().or_else(|| std::env::var("MICRINF_API_KEY").ok());
-            micrinf_server::client::probe(u.trim_end_matches('/'), key.as_deref(), Duration::from_secs(3))
+            micrinf_server::api::client::probe(u.trim_end_matches('/'), key.as_deref(), Duration::from_secs(3))
                 .map(|s| (u.clone(), key, s))
         }
         None => daemon::find_running(&dir).map(|r| (r.file.url.clone(), r.file.api_key.clone(), r.status)),

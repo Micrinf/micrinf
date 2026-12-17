@@ -13,6 +13,7 @@ use std::time::Instant;
 use crate::device::cuda::{Cuda, DevBuf, HostBuf};
 use crate::util::{Error, Result};
 use micrinf_engine_common::format::trellis::Inst3Consts;
+use micrinf_engine_common::model::{EXPERTS, H, INTER};
 
 pub use micrinf_engine_common::format::trellis::IndexEntry;
 
@@ -199,16 +200,16 @@ pub fn part_bpw(format: i32, down: bool) -> Option<f64> {
     tb_codes(format).map(|(g, d)| TB_BITS[if down { d } else { g }] as f64 / 128.0)
 }
 
-/// Byte offsets of one record (gate_up [1024][2048], down [2048][512]): gate_up values, gate_up scales, down values,
+/// Byte offsets of one record (gate_up [2 INTER][H], down [H][INTER]): gate_up values, gate_up scales, down values,
 /// down scales, end — the same layouts as `rec_layout` in experts.cuh. Trellis scales are f32 row scales followed by
 /// the projection's int8 input signs.
 pub fn record_layout(format: i32) -> Option<[usize; 5]> {
     if let Some((g, d)) = tb_codes(format) {
         // fmt2: n / 32 words per segment, no first state, no padding
-        let gus = 1024 * 16 * TB_BITS[g] / 8;
-        let dnv = gus + 1024 * 4 + 2048;
-        let dns = dnv + 2048 * 4 * TB_BITS[d] / 8;
-        return Some([0, gus, dnv, dns, dns + 2048 * 4 + 512]);
+        let gus = 2 * INTER * (H / 128) * TB_BITS[g] / 8;
+        let dnv = gus + 2 * INTER * 4 + H;
+        let dns = dnv + H * (INTER / 128) * TB_BITS[d] / 8;
+        return Some([0, gus, dnv, dns, dns + H * 4 + INTER]);
     }
     (format == 0).then_some([0, 4194304, 4194304, 6291456, 6291456])
 }
@@ -221,7 +222,7 @@ pub fn trellis_sign_offset(format: i32) -> Option<u64> {
     if !is_trellis(format) {
         return None;
     }
-    record_layout(format).map(|l| (l[1] + 4096) as u64)
+    record_layout(format).map(|l| (l[1] + 2 * INTER * 4) as u64)
 }
 
 /// Log line of the record count per format (fmt2 records as "fmt2 <gate_up bpw>/<down bpw>", "fmt2 ext ..." for 256+).
@@ -318,9 +319,9 @@ pub fn classes(formats: impl Iterator<Item = i32>) -> Result<([i32; NCODES], [us
 /// The routed experts of one layer on the device.
 pub struct LayerExperts {
     pub buf: DevBuf,
-    /// u64 [256] record addresses, then i32 [256] formats
+    /// u64 [EXPERTS] record addresses, then i32 [EXPERTS] formats
     pub table: DevBuf,
-    /// int8 [2048]: gate_up input signs of the layer's trellis records (all equal; zeros without trellis records)
+    /// int8 [H]: gate_up input signs of the layer's trellis records (all equal; zeros without trellis records)
     pub sign: DevBuf,
     pub counts: [usize; NCODES],
 }
@@ -330,7 +331,7 @@ impl LayerExperts {
         self.table.ptr
     }
     pub fn fmt_ptr(&self) -> u64 {
-        self.table.ptr + 256 * 8
+        self.table.ptr + (EXPERTS * 8) as u64
     }
 }
 
@@ -379,7 +380,7 @@ pub fn plan_layer(
         ptrs[i] = buf.at(offs[i]);
         fmts[i] = e.format;
         if let Some(so) = trellis_sign_offset(e.format) {
-            let mut s = vec![0u8; 2048];
+            let mut s = vec![0u8; H];
             file.read_exact_at(&mut s, e.offset + so)?;
             match &sign {
                 None => sign = Some(s),
@@ -401,7 +402,7 @@ pub fn plan_layer(
         tb.extend_from_slice(&f.to_le_bytes());
     }
     let table = DevBuf::from_slice(&tb)?;
-    let sign = DevBuf::from_slice(&sign.unwrap_or_else(|| vec![0u8; 2048]))?;
+    let sign = DevBuf::from_slice(&sign.unwrap_or_else(|| vec![0u8; H]))?;
     Ok(LayerExperts { buf, table, sign, counts })
 }
 

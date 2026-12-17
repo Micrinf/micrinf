@@ -21,7 +21,7 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 use micrinf_engine::engine::{Engine, EngineOpts};
 #[cfg(target_os = "macos")]
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::text::tokenizer::Tok;
 
 #[cfg(target_os = "macos")]
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -47,7 +47,7 @@ fn usage() -> String {
 #[cfg(target_os = "macos")]
 fn run() -> Res<()> {
     let mut model: Option<PathBuf> =
-        std::env::var_os(micrinf_server::model::MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+        std::env::var_os(micrinf_server::run::model::MODEL_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
     let (mut ids_s, mut prompt, mut max_tokens) = (String::new(), None::<String>, 64usize);
     let (mut capacity, mut chunk, mut text) = (131072usize, 2048usize, false);
     let mut mtp: Vec<usize> = Vec::new();
@@ -98,19 +98,20 @@ fn run() -> Res<()> {
     o.kv_cache = kv_cache;
     o.lm_head = lm_head;
     eprintln!("KV cache {kv_cache}");
-    if micrinf_server::stats::enabled_by_env() {
+    if micrinf_server::run::stats::enabled_by_env() {
         micrinf_engine::stats::enable();
     }
     let r = gen(&o, tok.as_ref(), text, &ids, max_tokens, &mtp);
     if micrinf_engine::stats::on() {
         let d = micrinf_engine::stats::take();
-        let mut a = micrinf_server::stats::Aggregate::default();
+        let mut a = micrinf_server::run::stats::Aggregate::default();
         a.add(&d);
-        a.since_unix = micrinf_server::daemon::now_unix();
+        a.since_unix = micrinf_server::run::daemon::now_unix();
         a.updated_unix = a.since_unix;
-        a.summary = micrinf_server::stats::summarize(&a, &micrinf_server::stats::merge_rows(Vec::new(), d.rows));
-        let rep = micrinf_server::stats::Report::new(true, std::path::Path::new("(this run, not saved)"), &a);
-        eprintln!("{}", micrinf_server::stats::human(&rep));
+        a.summary =
+            micrinf_server::run::stats::summarize(&a, &micrinf_server::run::stats::merge_rows(Vec::new(), d.rows));
+        let rep = micrinf_server::run::stats::Report::new(true, std::path::Path::new("(this run, not saved)"), &a);
+        eprintln!("{}", micrinf_server::run::stats::human(&rep));
     }
     r
 }

@@ -4,7 +4,7 @@
 //! them or without a CUDA device): every segment size 512 / 640 / 768 / 896 / 1024 bits, 256 / 2048 / 4096 columns, rows4
 //! and rows1, 1 .. 8 input rows.
 //! Run: MICRINF_TEST_DATA=<folder> cargo test --release -p micrinf-engine-cuda --test kernels dense_tr:: -- --test-threads 1
-use crate::common::cuda;
+use crate::{common::cuda, f32s, r16, u32s};
 use micrinf_engine_cuda::cuda::{launch, Cuda, DevBuf};
 use micrinf_engine_cuda::params::*;
 use micrinf_engine_cuda::util::{f16_to_f32, f32_to_f16};
@@ -14,15 +14,6 @@ fn dir() -> Option<std::path::PathBuf> {
 }
 fn raw(d: &std::path::Path, tag: &str, k: &str) -> Vec<u8> {
     std::fs::read(d.join(format!("{tag}_{k}.raw"))).unwrap_or_else(|e| panic!("{tag}_{k}: {e}"))
-}
-fn f32s(b: Vec<u8>) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-fn u32s(b: Vec<u8>) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-fn r16(x: f32) -> f32 {
-    f16_to_f32(f32_to_f16(x))
 }
 fn run<T: Copy>(c: &Cuda, name: &'static str, grid: [u32; 3], smem: u32, p: &T) {
     launch(c.func(name).unwrap(), grid, [256, 1, 1], smem, &c.stream, p).unwrap();
@@ -160,7 +151,6 @@ fn lm_head_stages_match_reference() {
     let (Some(d), Some(c)) = (dir(), cuda()) else { return };
     // stage 1: s1 tensor (rows4, 512 bits, K = 2048)
     let t = load(&d, 512, 2048);
-    let sg: Vec<i8> = t.sg.to_vec().unwrap();
     for q in [1usize, 2, 3, 4, 8] {
         let xh: Vec<u16> =
             (0..q).flat_map(|i| t.x[(i % 4) * 2048..(i % 4 + 1) * 2048].iter().map(|&v| f32_to_f16(v))).collect();
@@ -180,9 +170,8 @@ fn lm_head_stages_match_reference() {
                 assert!(e < 4e-3, "lm1t rows {q} row {i} r {r}: {} vs {}", f16_to_f32(got[i * ROWS + r]), want[r]);
             }
         }
-        let _ = &sg;
     }
-    // stage 2: rows1 words, 768 / 1024 bits; candidates 3, 0, 15, 7 of the 16 rows
+    // stage 2: rows1 words, 512 .. 1024 bits; candidates 3, 0, 15, 7 of the 16 rows
     for n in [768usize, 896, 1024, 640, 512] {
         let t = load(&d, n, 2048);
         let x = DevBuf::from_slice(&t.x[..2048].iter().map(|&v| f32_to_f16(v)).collect::<Vec<u16>>()).unwrap();

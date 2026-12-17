@@ -125,7 +125,7 @@ pub fn ensure(dir: &Path, no_flag: bool) -> Option<PathBuf> {
     match launch(&app, dir) {
         Ok(()) => Some(app),
         Err(e) => {
-            eprintln!("{}: could not open {} for the menu bar: {e}", micrinf_server::brand::CLI, app.display());
+            eprintln!("{}: could not open {} for the menu bar: {e}", micrinf_server::run::brand::CLI, app.display());
             None
         }
     }

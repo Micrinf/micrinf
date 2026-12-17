@@ -3,6 +3,8 @@
 //! (device pointers as u64). Each kernel takes one of them by value.
 #![allow(clippy::too_many_arguments)]
 
+use micrinf_engine_common::model::{KG, RATIO};
+
 pub type P = u64;
 
 #[repr(C)]
@@ -721,7 +723,7 @@ pub struct SdpaBP {
     pub ts: i32,
 }
 /// ints of a batched row's selected tokens (attention.cuh B_TOKS)
-pub const B_TOKS: usize = 512 * 4 + 4;
+pub const B_TOKS: usize = KG * RATIO + 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

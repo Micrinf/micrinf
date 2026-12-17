@@ -8,14 +8,11 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+use crate::common::prompt;
 use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, Quota, RunOut, Sampling};
 use micrinf_engine_cuda::engine::EngineOpts;
 
 const CAP: usize = 8192;
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
 
 fn sampling(t: f32) -> Sampling {
     Sampling {

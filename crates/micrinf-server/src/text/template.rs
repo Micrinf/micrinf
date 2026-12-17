@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use minijinja::value::Value;
 use minijinja::{Environment, Error, ErrorKind};
 
-use crate::pyjson;
+use crate::text::pyjson;
 
 pub struct ChatTemplate {
     env: Environment<'static>,

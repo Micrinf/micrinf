@@ -7,13 +7,13 @@
 // and widened exactly to float); activations are float32 end to end (the draft's residual stream and its attention / MLP outputs exceed the fp16 range). No bit-exactness
 // with any other implementation is intended: the draft only proposes tokens, the target verifies them.
 //
-// ===== kDfHeader
+// ===== draft_dflash2_header
 // DFlash2 draft helpers.
 inline float df_bf(uint16_t v) {  // BF16 -> float (exact)
   return as_type<float>(uint(v) << 16);
 }
 constant constexpr float DF_EPS = 1e-6f;
-// ===== kDfLinear
+// ===== draft_dflash2_linear
   // y[m N + n] = sum_k W[n K + k] x[m K + k] for the rows m < nr[0], W INT8 affine with groups of 128 along K
   // (W = s[n][g] q + b[n][g], q uint8 [N, K], s / b float [N, K / 128]), x float or half, y float. One simdgroup
   // computes 4 outputs for up to 8 rows (the weights are read once per 8 rows). Grid (32, N / 4, ceil(R / 8)),
@@ -51,11 +51,11 @@ constant constexpr float DF_EPS = 1e-6f;
       if (lane == 0 && m < nm) y[size_t(m0 + m) * N + n0 + r] = v;
     }
   }
-// ===== kDfLinearW
-  // kDfLinear on the matrix units with the weights as the left operand (C^T = W X^T, as kDfLm4W): per 64 inputs a lane
-  // loads its weight row's 64 bytes and one scale / bias and takes bytes fn, fn + 1 of each 8; the rows' inputs (float)
-  // (float or half) are the right operand, shared by the simdgroup's NT tiles of 8 outputs. Rows m < nr[0] <= 8.
-  // Grid (32, 2 ceil(N / (16 NT)), 1), threadgroup (32, 2, 1); K % 128 == 0, N % 8 == 0.
+// ===== draft_dflash2_linear_weights_left
+  // draft_dflash2_linear in 8 x 8 simdgroup matrices with the weights as the left operand (C^T = W X^T, as kDfLm4W): per 64
+  // inputs a lane loads its weight row's 64 bytes and one scale / bias and takes bytes fn, fn + 1 of each 8; the rows'
+  // inputs (float) (float or half) are the right operand, shared by the simdgroup's NT tiles of 8 outputs. Rows m <
+  // nr[0] <= 8. Grid (32, 2 ceil(N / (16 NT)), 1), threadgroup (32, 2, 1); K % 128 == 0, N % 8 == 0.
   uint lane = thread_index_in_simdgroup;
   const uint tile0 = (threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup) * NT;
   if (tile0 * 8 >= uint(N)) return;
@@ -100,14 +100,14 @@ constant constexpr float DF_EPS = 1e-6f;
     if (in0) y[size_t(fn) * N + n] = acc[t].thread_elements()[0];
     if (in1) y[size_t(fn + 1) * N + n] = acc[t].thread_elements()[1];
   }
-// ===== kDfLinearN
-  // kDfLinear on the neural accelerators (MPP matmul2d 16 x 16 x 32, the weights as the left operand): simdgroup = 16
-  // outputs, lane (fm, j) holds outputs fm, fm + 8; per 128 inputs it loads 32 consecutive bytes of each of its two
-  // weight rows (k = 128 g + 32 j ..) and their scale / bias, then 4 steps of 8 values (step t: k + 8 t ..); the rows'
-  // inputs are the right operand (rows fm, fm + 8; rows past nr[0] read row 0, their outputs are not stored), read in
-  // the same k order. Operands of type OT (W dequantized in float, then converted; x converted), float accumulation;
-  // not kDfLinear's order (the draft only proposes). Rows m0 + m < nr[0], m < 16, m0 = 16 threadgroup z.
-  // Grid (128, ceil(N / 64), ceil(R / 16)), threadgroup (128, 1, 1); K % 128 == 0.
+// ===== draft_dflash2_linear_nax
+  // draft_dflash2_linear on the neural accelerators (MPP matmul2d 16 x 16 x 32, the weights as the left operand):
+  // simdgroup = 16 outputs, lane (fm, j) holds outputs fm, fm + 8; per 128 inputs it loads 32 consecutive bytes of each
+  // of its two weight rows (k = 128 g + 32 j ..) and their scale / bias, then 4 steps of 8 values (step t: k + 8 t ..);
+  // the rows' inputs are the right operand (rows fm, fm + 8; rows past nr[0] read row 0, their outputs are not stored),
+  // read in the same k order. Operands of type OT (W dequantized in float, then converted; x converted), float
+  // accumulation; not draft_dflash2_linear's order (the draft only proposes). Rows m0 + m < nr[0], m < 16, m0 = 16
+  // threadgroup z. Grid (128, ceil(N / 64), ceil(R / 16)), threadgroup (128, 1, 1); K % 128 == 0.
   const uint lane = thread_index_in_simdgroup;
   const uint qid = lane >> 2, fm = (qid & 4) | ((lane >> 1) & 3), j = (qid & 2) | (lane & 1);
   const uint n0 = (threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup) * 16;
@@ -161,7 +161,7 @@ constant constexpr float DF_EPS = 1e-6f;
       if (m < nm) y[size_t(m0 + m) * N + n] = cc[i * 4 + t];
     }
   }
-// ===== kDfRms
+// ===== draft_dflash2_rms
   // RMSNorm of row r = threadgroup x: y = x / sqrt(mean(x^2) + 1e-6) * w (w BF16 [H]; plain weight, not 1 + w).
   // Rows at x[r XS ...], y[r YS ...]. Grid (256 R, 1, 1), threadgroup (256, 1, 1).
   threadgroup float part[8];
@@ -177,7 +177,7 @@ constant constexpr float DF_EPS = 1e-6f;
   for (uint i = 0; i < 8; i++) tot += part[i];
   float inv = metal::precise::rsqrt(tot / float(H) + DF_EPS);
   for (uint i = tid; i < uint(H); i += 256) y[size_t(r) * YS + i] = xr[i] * inv * df_bf(w[i]);
-// ===== kDfConv
+// ===== draft_dflash2_conv
   // DFlash2 two-tap dynamic grouped convolution over the T rows of one block (row t = block position t), side SIDE
   // (0: sublayer input, 1: sublayer output): y[t, c] = (b[SIDE, 0, c] + k[t, SIDE, 0, c / 16]) x[t, c]
   //   + (t >= 1 ? (b[SIDE, 1, c] + k[t, SIDE, 1, c / 16]) x[t - 1, c] : 0) (+ res[t, c] when RES; y may alias res).
@@ -190,7 +190,7 @@ constant constexpr float DF_EPS = 1e-6f;
   if (t >= 1) v += (df_bf(base[SIDE * 2 * H + H + c]) + kt[NG + g]) * x[size_t(t - 1) * H + c];
   if (RES) v += res[size_t(t) * H + c];
   y[size_t(t) * H + c] = v;
-// ===== kDfQkRope
+// ===== draft_dflash2_qk_rope
   // Per row t = threadgroup y and head h = threadgroup x of the fused projection qkv [T][NH D + 2 NKV D] (q, k, v):
   // q / k heads: RMSNorm over D (weights qn / kn BF16 [D]), then neox RoPE with rope[t][D / 2][cos, sin]; q -> q
   // [T][NH][D], k -> kb [T][NKV][D]; v heads copied to vb [T][NKV][D]. Grid (D (NH + 2 NKV), T, 1),
@@ -219,7 +219,7 @@ constant constexpr float DF_EPS = 1e-6f;
   float o = i < D / 2 ? n * co - nv[i + D / 2] * si : n * co + nv[i - D / 2] * si;
   if (h < NH) q[(size_t(t) * NH + h) * D + i] = o;
   else kb[(size_t(t) * NKV + (h - NH)) * D + i] = o;
-// ===== kDfCtxKv
+// ===== draft_dflash2_context_kv
   // Context K / V of R rows into the draft's ring: kv [R][2 NKV D] (k_proj | v_proj of the projected target features),
   // k: RMSNorm (kn BF16 [D]) + neox RoPE (rope[r][D / 2][cos, sin]); row r goes to ring slot slot[r]:
   // kc / vc [slots][NKV][D] fp16. Grid (D 2 NKV, R, 1), threadgroup (D, 1, 1), D = 128.
@@ -245,14 +245,14 @@ constant constexpr float DF_EPS = 1e-6f;
   uint f = i % (D / 2);
   float co = rt[2 * f], si = rt[2 * f + 1];
   kc[dst] = half(i < D / 2 ? n * co - nv[i + D / 2] * si : n * co + nv[i - D / 2] * si);
-// ===== kDfCtxAttn
+// ===== draft_dflash2_context_attention_nax
   // The context part of the block attention for 4 query rows x the 8 heads of a KV head at once, on the matrix units:
   // threadgroup (a, kh, b) adds up the ring slots of the steps a, a + SEG, .. (128 slots a step) for the rows t = 4 b + j.
   // Row t sees the slots whose position (tag) is in (p0 + t - WIN, p0). Per step every simdgroup scores 32 slots, the
   // weights follow under the common maximum, then every simdgroup adds 32 channels of all 128 values. The keys and
   // values are read from the ring in place, whatever their order.
   // q [T][NH][D], kc / vc ring [WIN][NKV][D] fp16, tags int [WIN], prm int [p0], nr [T]; part[b][kh][a] = per query row
-  // (t, h) maximum, sum of weights, weighted values (32 + 32 + 32 D f32), for kDfAttn.
+  // (t, h) maximum, sum of weights, weighted values (32 + 32 + 32 D f32), for draft_dflash2_attention.
   // Grid (128 SEG, NKV, ceil(T / 4)), threadgroup (128, 1, 1).
   using E2 = metal::dextents<int32_t, 2>;
   using S2 = metal::array<int32_t, 2>;
@@ -365,10 +365,10 @@ constant constexpr float DF_EPS = 1e-6f;
   _Pragma("clang loop unroll(full)")
   for (int i = 0; i < 32; i++)
     out[64 + (16 * (i >> 4) + 8 * ((i >> 2) & 1) + fr) * D + sg * 32 + 16 * ((i >> 3) & 1) + fc + (i & 3)] = o[i];
-// ===== kDfAttn
+// ===== draft_dflash2_attention
   // Block attention of query row t = threadgroup y, head h = threadgroup x (GQA: kv head h / (NH / NKV)), D = 128: the
-  // block rows 0..t (causal) as keys, then the SEG context parts of kDfCtxAttn; softmax(q k / sqrt(D)) v in float.
-  // q [T][NH][D], kb / vb [T][NKV][D]; o [T][NH D]. Grid (32 NH, T, 1), threadgroup (32, 1, 1).
+  // block rows 0..t (causal) as keys, then the SEG context parts of draft_dflash2_context_attention_nax; softmax(q k /
+  // sqrt(D)) v in float. q [T][NH][D], kb / vb [T][NKV][D]; o [T][NH D]. Grid (32 NH, T, 1), threadgroup (32, 1, 1).
   const uint h = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
   const uint kh = h / (NH / NKV);
   const float4 qv = ((const device float4*)(q + (size_t(t) * NH + h) * D))[lane] * (1.0f / metal::sqrt(float(D)));
@@ -390,16 +390,16 @@ constant constexpr float DF_EPS = 1e-6f;
     if (p[32 + r] > 0.0f) add(p[r], p[32 + r], ((const device float4*)(p + 64 + r * D))[lane]);
   }
   ((device float4*)(o + (size_t(t) * NH + h) * D))[lane] = acc / w;
-// ===== kDfSwiglu
+// ===== draft_dflash2_swiglu
   // act[t, i] = silu(gu[t, i]) * gu[t, I + i] (gate | up fused). Grid (I, T, 1).
   uint i = thread_position_in_grid.x, t = thread_position_in_grid.y;
   float g = gu[size_t(t) * 2 * I + i], u = gu[size_t(t) * 2 * I + I + i];
   act[size_t(t) * I + i] = g / (1.0f + metal::exp(-g)) * u;
-// ===== kDfHalf
+// ===== draft_dflash2_to_fp16
   // y = fp16(x) (clamped to the fp16 range) for the target lm_head's input rows. Grid (N, 1, 1).
   uint i = thread_position_in_grid.x;
   y[i] = half(metal::clamp(x[i], -65504.0f, 65504.0f));
-// ===== kDfCapture
+// ===== draft_dflash2_capture
   // Target feature capture: rows r < R of src [R][H] (a hyper-connection's mixed output, fp16) into
   // dst[r STRIDE + i] (the slot of one target layer in the [rows][5][H] feature buffer). Grid (H, R, 1).
   uint i = thread_position_in_grid.x, r = thread_position_in_grid.y;

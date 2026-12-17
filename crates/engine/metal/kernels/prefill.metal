@@ -31,7 +31,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kPfHeader
+// ===== prefill_mlx_header
 // MLX utils.h log1p with the precise log: MLX's own metallib (binary / unary ops) evaluates exp / log precisely,
 // unlike runtime-compiled custom kernels (Fast functions), so ops replacing MLX built-ins use metal::precise.
 inline float pf_log1p(float x) {
@@ -257,7 +257,7 @@ struct PfExpSubOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) { return fast::exp2(x - y); }
 };
-// ===== kPfGlueHeader
+// ===== prefill_hadamard_header
 // MLX hadamard_n (hadamard.h) on a threadgroup buffer already loaded with the N values of one row: log2(N) / 4 radix-16
 // stages then the final radix, float butterflies, rounding to half after every stage. i = thread index (N / 16 threads).
 template <short N>
@@ -346,7 +346,7 @@ inline void pf_hadamard_sg(thread float* v, ushort lane) {
   }
 }
 
-// ===== kPfGdnOps
+// ===== prefill_deltanet_ops_lib
 // From MLX 0.32.5 mlx/backend/metal/kernels/gated_delta_nax_ops.h (the macros and MMA helpers that
 // gated_delta_fused_nax uses), verbatim.
 #define AT_NAX(TILE, IDX) TILE.elems()[IDX]

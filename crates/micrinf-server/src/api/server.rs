@@ -1,6 +1,6 @@
 //! HTTP API over axum: Anthropic Messages (/v1/messages SSE + JSON, /v1/messages/count_tokens), OpenAI chat
-//! completions (`crate::openai`) and text completions (`crate::completions`), /v1/models (both shapes in one), and
-//! the engine endpoints the chat client attaches through (`crate::engine_api`).
+//! completions (`crate::api::openai`) and text completions (`crate::api::completions`), /v1/models (both shapes in one), and
+//! the engine endpoints the chat client attaches through (`crate::api::engine_api`).
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -20,14 +20,14 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::backend::{End, EndReason, Sampling, TokenMask};
-use crate::engine::{CancelHandle, Engine, Job, Priority, ThinkBudget, WorkerEvent};
-use crate::mapping::{map_request, Mapped};
-use crate::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
-use crate::reasoning::ReasoningCache;
-use crate::structured::{requested_schema, Grammars};
-use crate::template::ChatTemplate;
-use crate::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::api::mapping::{map_request, Mapped};
+use crate::scheduler::backend::{End, EndReason, Sampling, TokenMask};
+use crate::scheduler::{CancelHandle, Engine, Job, Priority, ThinkBudget, WorkerEvent};
+use crate::text::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
+use crate::text::reasoning::ReasoningCache;
+use crate::text::structured::{requested_schema, Grammars};
+use crate::text::template::ChatTemplate;
+use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -41,17 +41,17 @@ pub struct Config {
     /// effort of every /v1/messages request (`--anthropic-effort`; None = the request's)
     pub anthropic_effort: Option<String>,
     /// sampling values set on the command line (others: the mode default of each request's effort, see
-    /// `crate::sampling`)
-    pub sampling: crate::sampling::Overrides,
+    /// `crate::text::sampling`)
+    pub sampling: crate::text::sampling::Overrides,
     /// ignore the request's temperature / top_p / top_k / presence_penalty
     pub force_sampling: bool,
     /// script-switch penalty of chat requests (`--script-penalty`; no request field)
     pub script_penalty: f32,
     /// repetition guard of chat requests (`--dry-multiplier` etc.; no request field)
-    pub repeat: crate::backend::Repeat,
+    pub repeat: crate::scheduler::backend::Repeat,
     /// thinking budget per effort (`--think-budget`; a request's `thinking.budget_tokens` / `thinking_budget` wins)
-    pub think_budgets: crate::sampling::ThinkBudgets,
-    /// system messages added to chat requests (`crate::template::SYSTEM_HINTS` / `GLOBAL_HINTS` by mode; empty:
+    pub think_budgets: crate::text::sampling::ThinkBudgets,
+    /// system messages added to chat requests (`crate::text::template::SYSTEM_HINTS` / `GLOBAL_HINTS` by mode; empty:
     /// `--no-system-hint`)
     pub system_hint: &'static [&'static str],
     /// KV capacity of the runner at start (`--max-context`); the current one is `AppState::max_context` (it changes
@@ -72,9 +72,9 @@ pub struct ServerInfo {
     pub model_dir: Option<PathBuf>,
     /// prefix-cache slots
     pub slots: usize,
-    /// memory estimate of the engine (bytes; metal only, `crate::memory`)
+    /// memory estimate of the engine (bytes; metal only, `crate::run::memory`)
     pub memory_estimate: Option<u64>,
-    /// usage statistics files (`crate::stats`)
+    /// usage statistics files (`crate::run::stats`)
     pub stats_dir: PathBuf,
     /// KV cache format and MTP (the memory estimate of a context size)
     pub kv_cache: micrinf_engine::kv::KvCache,
@@ -107,9 +107,9 @@ pub struct AppState {
     pub jobs: Mutex<HashMap<u64, CancelHandle>>,
     /// notified by /engine/v1/shutdown
     pub shutdown: tokio::sync::Notify,
-    /// reasoning of the replies generated, for clients that do not send it back (`crate::reasoning`)
+    /// reasoning of the replies generated, for clients that do not send it back (`crate::text::reasoning`)
     pub reasoning: Mutex<ReasoningCache>,
-    /// structured outputs (`crate::structured`), built on first use
+    /// structured outputs (`crate::text::structured`), built on first use
     grammars: OnceLock<Result<Arc<Grammars>, String>>,
 }
 
@@ -140,14 +140,14 @@ impl AppState {
         self.max_context.store(tokens, Ordering::Relaxed);
     }
 
-    /// Remembers the reasoning of a generated reply (text + tool calls), see `crate::reasoning`.
+    /// Remembers the reasoning of a generated reply (text + tool calls), see `crate::text::reasoning`.
     pub fn remember_reasoning<'a>(
         &self,
         text: &str,
         calls: impl IntoIterator<Item = (&'a str, &'a Value)>,
         reasoning: &str,
     ) {
-        self.reasoning.lock().unwrap().put(crate::reasoning::key(text, calls), reasoning);
+        self.reasoning.lock().unwrap().put(crate::text::reasoning::key(text, calls), reasoning);
     }
 }
 
@@ -235,19 +235,19 @@ pub fn router(state: Arc<AppState>, bound: Bound) -> Router {
         .route("/api/hello", get(hello).head(hello))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/chat/completions", post(crate::openai::chat_completions))
-        .route("/v1/completions", post(crate::completions::completions))
-        .route("/v1/embeddings", post(crate::completions::embeddings))
+        .route("/v1/chat/completions", post(crate::api::openai::chat_completions))
+        .route("/v1/completions", post(crate::api::completions::completions))
+        .route("/v1/embeddings", post(crate::api::completions::embeddings))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model))
-        .route("/engine/v1/status", get(crate::engine_api::status))
-        .route("/engine/v1/generate", post(crate::engine_api::generate))
-        .route("/engine/v1/cancel", post(crate::engine_api::cancel))
-        .route("/engine/v1/shutdown", post(crate::engine_api::shutdown))
-        .route("/engine/v1/context", post(crate::engine_api::context))
-        .route("/engine/v1/context/plan", get(crate::engine_api::context_plan))
-        .route("/engine/v1/stats", get(crate::engine_api::stats))
-        .route("/engine/v1/stats/reset", post(crate::engine_api::stats_reset))
+        .route("/engine/v1/status", get(crate::api::engine_api::status))
+        .route("/engine/v1/generate", post(crate::api::engine_api::generate))
+        .route("/engine/v1/cancel", post(crate::api::engine_api::cancel))
+        .route("/engine/v1/shutdown", post(crate::api::engine_api::shutdown))
+        .route("/engine/v1/context", post(crate::api::engine_api::context))
+        .route("/engine/v1/context/plan", get(crate::api::engine_api::context_plan))
+        .route("/engine/v1/stats", get(crate::api::engine_api::stats))
+        .route("/engine/v1/stats/reset", post(crate::api::engine_api::stats_reset))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(Arc::new(bound), local_only))
@@ -280,15 +280,15 @@ impl Drop for JobGuard {
 
 /// Sampling of a request: its temperature / top_p / top_k fields and `presence_penalty` (OpenAI only: the
 /// Anthropic API has no such field) over the server's command-line values over `defaults` (the mode defaults of the
-/// effort, `crate::sampling`); `force_sampling` ignores the request's values.
+/// effort, `crate::text::sampling`); `force_sampling` ignores the request's values.
 pub fn sampling_from(
     cfg: &Config,
     v: &Value,
-    defaults: crate::sampling::Params,
+    defaults: crate::text::sampling::Params,
     presence_penalty: Option<f32>,
 ) -> Sampling {
     let f = |k: &str| if cfg.force_sampling { None } else { v.get(k).and_then(|x| x.as_f64()) };
-    let req = crate::sampling::Overrides {
+    let req = crate::text::sampling::Overrides {
         temperature: f("temperature").map(|x| x as f32),
         top_p: f("top_p").map(|x| x as f32),
         top_k: f("top_k").map(|x| x as u32),
@@ -385,7 +385,11 @@ pub struct Prepared {
 
 /// The priority of a request: the `x-micrinf-priority` header, else `guess` (from the endpoint and the request).
 pub fn request_priority(headers: &HeaderMap, guess: Priority) -> Priority {
-    headers.get(crate::engine::PRIORITY_HEADER).and_then(|h| h.to_str().ok()).and_then(Priority::parse).unwrap_or(guess)
+    headers
+        .get(crate::scheduler::PRIORITY_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .and_then(Priority::parse)
+        .unwrap_or(guess)
 }
 
 /// The client of a request, from its User-Agent: `app` (the Mac app), `claude-code`, `zed`. It names the job
@@ -407,8 +411,8 @@ pub fn client_name(headers: &HeaderMap) -> Option<&'static str> {
 /// through `ANTHROPIC_CUSTOM_HEADERS`.
 pub const EFFORT_HEADER: &str = "x-micrinf-effort";
 
-/// The efforts (thinking budget, `crate::sampling::ThinkBudgets`), most first; `off` = no thinking, `max` = xhigh
-/// without a thinking budget (the template's effort is xhigh: `crate::template::ChatTemplate::render`).
+/// The efforts (thinking budget, `crate::text::sampling::ThinkBudgets`), most first; `off` = no thinking, `max` = xhigh
+/// without a thinking budget (the template's effort is xhigh: `crate::text::template::ChatTemplate::render`).
 pub const EFFORTS: [&str; 5] = ["max", "xhigh", "high", "low", "off"];
 
 /// An effort name of the API (`off`/`none`/`disabled`, `low`, `medium`/`high`, `xhigh`, `max`) -> effort.
@@ -468,7 +472,7 @@ pub(crate) fn answer_guard(
     p: &Prepared,
     masked: bool,
     stops: bool,
-) -> Option<Box<crate::answer_guard::AnswerGuard>> {
+) -> Option<Box<crate::text::answer_guard::AnswerGuard>> {
     if masked || stops || !p.mapped.tools.is_empty() || !recovery_enabled(st, "MICRINF_ANSWER_GUARD") {
         return None;
     }
@@ -508,11 +512,11 @@ pub(crate) fn answer_guard(
     {
         return None;
     }
-    crate::answer_guard::AnswerGuard::new(st.tok.clone(), p.in_thinking)
+    crate::text::answer_guard::AnswerGuard::new(st.tok.clone(), p.in_thinking)
 }
 
 /// The thinking budget of a chat request ([`ThinkBudget`]): the request's (`thinking.budget_tokens`,
-/// `thinking_budget`), else its effort's (`--think-budget`), within max_new (`crate::sampling::think_budget`). An
+/// `thinking_budget`), else its effort's (`--think-budget`), within max_new (`crate::text::sampling::think_budget`). An
 /// effort the server pinned in place of the request's (`pin_effort`) brings its own budget: the request's thinking
 /// settings are replaced as a whole. None: unlimited, no reasoning, or structured outputs (`masked`).
 pub fn think_of(
@@ -522,25 +526,25 @@ pub fn think_of(
     max_new: u32,
     masked: bool,
 ) -> Result<Option<ThinkBudget>, String> {
-    let requested = crate::sampling::requested_think_budget(v)?.filter(|_| p.mapped.requested_effort.is_none());
+    let requested = crate::text::sampling::requested_think_budget(v)?.filter(|_| p.mapped.requested_effort.is_none());
     if !p.in_thinking || masked {
         return Ok(None);
     }
     let effort = &p.mapped.effort;
-    let b = crate::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
+    let b = crate::text::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
     let mut think = b.and_then(|b| ThinkBudget::new(&st.tok, b, effort));
     if let Some(t) = &mut think {
         if recovery_enabled(st, "MICRINF_THINK_HINT")
             && v.get("tools").is_none_or(|x| x.as_array().is_some_and(Vec::is_empty))
         {
-            t.hint = Some(crate::think_hint::Source(st.tok.clone()));
+            t.hint = Some(crate::text::think_hint::Source(st.tok.clone()));
         }
     }
     Ok(think)
 }
 
 /// `</think>` when the response starts in the reasoning (`Job::reasoning_end`: it times the thinking).
-pub fn reasoning_end(tok: &crate::tokenizer::Tok, in_thinking: bool) -> Option<u32> {
+pub fn reasoning_end(tok: &crate::text::tokenizer::Tok, in_thinking: bool) -> Option<u32> {
     in_thinking.then(|| tok.token_id("</think>")).flatten()
 }
 
@@ -549,9 +553,9 @@ pub fn think_label(t: &Option<ThinkBudget>) -> String {
     t.as_ref().map(|t| format!(" think_budget={}", t.budget)).unwrap_or_default()
 }
 
-/// Template inputs (reasoning re-inserted, `crate::reasoning`) -> rendered prompt -> token ids.
+/// Template inputs (reasoning re-inserted, `crate::text::reasoning`) -> rendered prompt -> token ids.
 pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
-    crate::template::add_system_hint(&mut mapped.messages, st.cfg.system_hint);
+    crate::text::template::add_system_hint(&mut mapped.messages, st.cfg.system_hint);
     let n = st.reasoning.lock().unwrap().fill(&mut mapped.messages);
     if n > 0 {
         tracing::debug!("re-inserted the reasoning of {n} assistant message(s)");
@@ -637,7 +641,7 @@ struct Responder {
     stop_sequence: Option<String>,
     finished: bool,
     /// the server's speed figures, once the generation ended (`usage.micrinf`)
-    timing: Option<crate::timing::Timing>,
+    timing: Option<crate::scheduler::timing::Timing>,
 }
 
 impl Responder {
@@ -783,7 +787,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     let max_new = max_tokens.min((max_context - n_prompt) as u64) as u32;
     let sampling = Sampling {
         ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
-        ..sampling_from(cfg, &v, crate::sampling::mode_defaults(&prepared.mapped.effort), None)
+        ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), None)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {
         Ok(m) => m,

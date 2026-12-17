@@ -6,7 +6,7 @@ use crate::run::verify::*;
 use crate::run::*;
 
 pub(crate) fn t_vdelta(nt: usize) -> TA {
-    vec![("NK", i(16)), ("NV", i(32)), ("DK", i(128)), ("DV", i(128)), ("NT", i(nt as i64))]
+    vec![("NK", i(NK as i64)), ("NV", i(NV as i64)), ("DK", i(DK as i64)), ("DV", i(DV as i64)), ("NT", i(nt as i64))]
 }
 
 impl Engine {
@@ -31,7 +31,7 @@ impl Engine {
             Arg::from(st),
             Arg::from(&conv[1 - v.par]),
         ];
-        self.d(enc, "kDeltaStep", &t_delta(), &args, [32 * 1024, 1, 1], [1024, 1, 1])?;
+        self.d(enc, "deltanet_step", &t_delta(), &args, [NV * 1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
         self.qmv_inject(enc, &w.out, Arg::from(&a.hout))?;
         enc.barrier();
@@ -64,7 +64,7 @@ impl Engine {
             Arg::from(&conv[1 - k.par]),
             Arg::from(cscr),
         ];
-        self.vd(enc, "kVDeltaStep", &t_vdelta(s), &args, [32 * 1024, 1, 1], [1024, 1, 1])?;
+        self.vd(enc, "deltanet_step_verify", &t_vdelta(s), &args, [NV * 1024, 1, 1], [1024, 1, 1])?;
         enc.barrier();
         let o = &w.out;
         self.vinject(enc, o, Arg::from(&v.hout), s)?;
@@ -106,7 +106,7 @@ impl Engine {
                 Arg::from(&conv[1 - g.par]),
                 at(cscr, sr * cb),
             ];
-            self.vd(enc, "kVDeltaStep", &t_vdelta(g.n), &args, [32 * 1024, 1, 1], [1024, 1, 1])?;
+            self.vd(enc, "deltanet_step_verify", &t_vdelta(g.n), &args, [NV * 1024, 1, 1], [1024, 1, 1])?;
         }
         enc.barrier();
         self.vinject(enc, &w.out, Arg::from(&v.hout), s)?;
@@ -114,7 +114,7 @@ impl Engine {
         Ok(())
     }
 
-    /// DeltaNet layer `li` of the tree rows (kTDeltaStep)
+    /// DeltaNet layer `li` of the tree rows (deltanet_step_tree)
     pub(crate) fn tlin(&self, enc: &Recorder, li: usize, w: &LinW, gs: &[TreeG], s: usize) -> Result<()> {
         let v = self.vf.as_ref().unwrap();
         let tr = v.tree.as_ref().unwrap();
@@ -143,7 +143,7 @@ impl Engine {
                 at(tape, r0 * c.lin_nv * (c.lin_dk + c.lin_dv + 2) * 4),
                 at(conv_t, r0 * (c.conv_k - 1) * cd * 2),
             ];
-            self.vd(enc, "kTDeltaStep", &t_vdelta(g.n), &args, [32 * 1024, 1, 1], [1024, 1, 1])?;
+            self.vd(enc, "deltanet_step_tree", &t_vdelta(g.n), &args, [NV * 1024, 1, 1], [1024, 1, 1])?;
         }
         enc.barrier();
         self.vinject(enc, &w.out, Arg::from(&v.hout), s)?;
@@ -167,21 +167,21 @@ pub(crate) mod prefill {
             let (nk, nv, dk, dv) = (NK as i64, NV as i64, DK as i64, DV as i64);
             if !self.is_large(s) {
                 enc.dispatch(
-                    self.pipe(&PF_GDN_CHUNK, &[dk, dv, nk, nv, 16]),
+                    self.pipe(&DELTANET_CHUNK_PREFILL_NAX, &[dk, dv, nk, nv, 16]),
                     &[a(&c.q), a(&c.k), a(&c.v), a(&c.g), a(&c.beta), a(state), prm(c, slot::S), a(&c.yd), a(state)],
                     [32, DV / 16, NV],
                     [32, 4, 1],
                 )?;
             } else {
                 enc.dispatch(
-                    self.pipe(&PF_GDN_PRE, &[dk, nk, nv]),
+                    self.pipe(&DELTANET_SCAN_PREP_PREFILL_NAX, &[dk, nk, nv]),
                     &[a(&c.q), a(&c.k), a(&c.g), a(&c.beta), prm(c, slot::S), a(&c.gpre)],
                     [32, s.div_ceil(32), NV],
                     [32, 1, 1],
                 )?;
                 enc.barrier();
                 enc.dispatch(
-                    self.pipe(&PF_GDN_SCAN, &[dk, dv, nk, nv]),
+                    self.pipe(&DELTANET_SCAN_PREFILL_NAX, &[dk, dv, nk, nv]),
                     &[a(&c.q), a(&c.k), a(&c.v), a(&c.gpre), a(state), prm(c, slot::S), a(&c.yd), a(state)],
                     [128 * DV / 32, NV, 1],
                     [128, 1, 1],
@@ -198,7 +198,7 @@ pub(crate) mod prefill {
             enc.barrier();
             let fp = |i: usize| Arg { buf: &c.fprm, offset: i * 4 };
             enc.dispatch(
-                self.pipe(&PF_GDN_PREP, &[nk, nv, dk, dv]),
+                self.pipe(&DELTANET_PREP_PREFILL, &[nk, nv, dk, dv]),
                 &[
                     a(&c.qkvz),
                     a(&c.ba),
@@ -222,7 +222,7 @@ pub(crate) mod prefill {
             self.delta_rule(enc, s, l.state, c)?;
             enc.barrier();
             enc.dispatch(
-                self.pipe(&PF_GDN_OUT, &[nk, nv, dk, dv]),
+                self.pipe(&DELTANET_OUT_PREFILL, &[nk, nv, dk, dv]),
                 &[a(&c.yd), a(&c.qkvz), l.nw, prm(c, slot::S), fp(2), a(&c.hout)],
                 [32, NV, s],
                 [32, 1, 1],

@@ -278,26 +278,49 @@ fn pair_errors(gu_mat: &[f32], dn_mat: &[f32], x: &[f32], gu: &[f32], y: &[f32],
     (err(gu, &gref), err(y, &yref))
 }
 
-#[test]
-fn experts_fmt2_decode() {
-    // fmt2: every rate code in both parts (equal rates), then mixed ones next to FP16 records (format 0)
-    experts_decode(26, [64, 73, 82, 91, 100, 109, 118, 127], micrinf_engine_cuda::store::Inst3::QTIP);
-    experts_decode(27, [67, 84, 101, 126, 120, 0, 0, 71], micrinf_engine_cuda::store::Inst3::QTIP);
-}
-
-#[test]
-fn experts_3inst_decode() {
-    // extended records 256 + 16 c_gu + c_dn: every rate code in both parts (3INST at codes 0..4, mul1 at 5..7), then
-    // mixed with mul1 and FP16 ones
-    experts_decode(46, EXT_EQUAL, micrinf_engine_cuda::store::Inst3::QTIP);
-    experts_decode(47, EXT_MIXED, micrinf_engine_cuda::store::Inst3::QTIP);
-}
-
-/// Extended record ids (256 + 16 c_gu + c_dn) with equal rate codes 0..7 in both parts, and mixed ones with a mul1
-/// record (73) and an FP16 one (0).
+/// Extended record ids (256 + 16 c_gu + c_dn: 3INST at rate codes 0..4 with QTIP's constants, mul1 at 5..7) with equal
+/// rate codes 0..7 in both parts, and mixed ones with a mul1 record (73) and an FP16 one (0).
 const EXT_EQUAL: [i32; 8] = [256, 273, 290, 307, 324, 341, 358, 375];
 
 const EXT_MIXED: [i32; 8] = [259, 292, 325, 342, 374, 73, 0, 273];
+
+/// fmt2 records: every rate code in both parts (equal rates), then mixed ones next to FP16 records (format 0).
+const FMT2_EQUAL: [i32; 8] = [64, 73, 82, 91, 100, 109, 118, 127];
+
+const FMT2_MIXED: [i32; 8] = [67, 84, 101, 126, 120, 0, 0, 71];
+
+/// (seed, record formats, 3INST table) of the cases of `experts_decode_kernels` and `experts_prefill_kernels`: fmt2,
+/// extended records with QTIP's constants, and with the final C5 constants at every rate code (store.json inst3
+/// max_rate_code 7).
+fn expert_cases(first_seed: u64) -> Vec<(u64, [i32; 8], micrinf_engine_cuda::store::Inst3)> {
+    use micrinf_engine_cuda::store::Inst3;
+    let s = first_seed;
+    vec![
+        (s, FMT2_EQUAL, Inst3::QTIP),
+        (s + 1, FMT2_MIXED, Inst3::QTIP),
+        (s + 20, EXT_EQUAL, Inst3::QTIP),
+        (s + 21, EXT_MIXED, Inst3::QTIP),
+        (s + 22, EXT_EQUAL, inst3_c5()),
+        (s + 23, EXT_MIXED, inst3_c5()),
+    ]
+}
+
+#[test]
+fn experts_decode_kernels() {
+    for (seed, fmts, t) in expert_cases(26) {
+        experts_decode(seed, fmts, t);
+    }
+    micrinf_engine_cuda::store::set_inst3(micrinf_engine_cuda::store::Inst3::QTIP);
+}
+
+#[test]
+fn experts_prefill_kernels() {
+    // seeds 36, 37, 56, 57, 58: the mixed records with the C5 table are covered by the decode only
+    for (seed, fmts, t) in expert_cases(36).into_iter().take(5) {
+        experts_prefill(seed, fmts, t);
+    }
+    micrinf_engine_cuda::store::set_inst3(micrinf_engine_cuda::store::Inst3::QTIP);
+}
 
 fn experts_decode(seed: u64, fmts: [i32; 8], t: micrinf_engine_cuda::store::Inst3) {
     let Some(c) = cuda() else { return };
@@ -328,30 +351,9 @@ fn experts_decode(seed: u64, fmts: [i32; 8], t: micrinf_engine_cuda::store::Inst
                 1.0,
             );
             eprintln!("decode rows {rows} pair {k} format {}: gate_up {eg:.2e} down {ed:.2e}", fmts[e]);
-            assert!(eg <= 2e-2 && ed <= 2e-2, "decode format {}: gate_up {eg} down {ed}", fmts[e]);
+            assert!(eg <= 2e-2 && ed <= 2e-2, "seed {seed} decode format {}: gate_up {eg} down {ed}", fmts[e]);
         }
     }
-}
-
-#[test]
-fn experts_fmt2_prefill() {
-    experts_prefill(36, [64, 73, 82, 91, 100, 109, 118, 127], micrinf_engine_cuda::store::Inst3::QTIP);
-    experts_prefill(37, [67, 84, 101, 126, 120, 0, 0, 71], micrinf_engine_cuda::store::Inst3::QTIP);
-}
-
-/// The final 3INST constants (C5) at every rate code (store.json inst3 max_rate_code 7): decode and prefill tiles.
-#[test]
-fn experts_3inst_c5() {
-    experts_decode(48, EXT_EQUAL, inst3_c5());
-    experts_decode(49, EXT_MIXED, inst3_c5());
-    experts_prefill(58, EXT_EQUAL, inst3_c5());
-    micrinf_engine_cuda::store::set_inst3(micrinf_engine_cuda::store::Inst3::QTIP);
-}
-
-#[test]
-fn experts_3inst_prefill() {
-    experts_prefill(56, EXT_EQUAL, micrinf_engine_cuda::store::Inst3::QTIP);
-    experts_prefill(57, EXT_MIXED, micrinf_engine_cuda::store::Inst3::QTIP);
 }
 
 fn experts_prefill(seed: u64, fmts: [i32; 8], t: micrinf_engine_cuda::store::Inst3) {
@@ -385,7 +387,12 @@ fn experts_prefill(seed: u64, fmts: [i32; 8], t: micrinf_engine_cuda::store::Ins
         }
         for e in 0..8 {
             eprintln!("prefill tile {tile} format {}: gate_up {:.2e} down {:.2e}", fmts[e], worst[e].0, worst[e].1);
-            assert!(worst[e].0 <= 2e-2 && worst[e].1 <= 2e-2, "prefill tile {tile} format {}: {:?}", fmts[e], worst[e]);
+            assert!(
+                worst[e].0 <= 2e-2 && worst[e].1 <= 2e-2,
+                "seed {seed} prefill tile {tile} format {}: {:?}",
+                fmts[e],
+                worst[e]
+            );
         }
     }
 }
@@ -398,8 +405,6 @@ fn experts_reference_records() {
     let Some(c) = cuda() else { return };
     let list = std::fs::read_to_string(dir.join("records.txt")).unwrap();
     let rd = |name: &str| std::fs::read(dir.join(name)).unwrap();
-    let f32s =
-        |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
     let gsign: Vec<i8> = rd("gsign.i8").iter().map(|&v| v as i8).collect();
     let mut r = Rng(26);
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
@@ -489,53 +494,122 @@ fn router_and_combine() {
     check("moe_combine (update)", &upd, &want, 1e-2);
 }
 
+/// The decode kernels' rows of a record against the reference rows, exactly: one-hot inputs at the wrapping and middle
+/// columns give each row's CB_RAW[state] x scale x sqrt(cols) (gate_up, f32) and its fp16 (down). `fid` is the record's
+/// format id, `gu_rows` / `dn_rows` the reference values of rows [0, 1, 2, 3, 511, 512, 1023] and [0, 1, 2, 3, 2047].
+fn assert_record_rows(c: &Cuda, bytes: &[u8], fid: i32, gu_rows: &[f32], dn_rows: &[f32], what: &str) {
+    assert_eq!(bytes.len(), micrinf_engine_cuda::store::record_bytes(fid).unwrap(), "{what}: record size");
+    let t = table(&[bytes], &[fid]);
+    let id = DevBuf::from_slice(&[0i32]).unwrap();
+    let (rows_gu, rows_dn) = ([0usize, 1, 2, 3, 511, 512, 1023], [0usize, 1, 2, 3, 2047]);
+    // gate_up: xr one-hot at column j (fp16 1.0)
+    for j in [0usize, 1, 2, 64, 125, 126, 127, 1920, 1921, 2045, 2046, 2047] {
+        let mut x = vec![0f32; 2048];
+        x[j] = 1.0;
+        let (xd, gu) = (dev16(&x), DevBuf::zeroed(1024 * 4).unwrap());
+        let p = ExpAP {
+            rec: t.rec.ptr,
+            fmt: t.fmt.ptr,
+            idx: id.ptr,
+            x: xd.ptr,
+            xr: xd.ptr,
+            gu: gu.ptr,
+            ..Default::default()
+        };
+        run(c, "exp_gate_up", [32, 1, 1], [256, 1, 1], 0, &p);
+        let g = getf(&gu, 1024);
+        for (i, &r) in rows_gu.iter().enumerate() {
+            assert_eq!(g[r], gu_rows[i * 2048 + j] * (2048f32).sqrt(), "{what} gate_up row {r} column {j}");
+        }
+    }
+    // down: act one-hot at column j
+    for j in [0usize, 1, 2, 63, 64, 126, 127, 384, 509, 510, 511] {
+        let mut a = vec![0f32; 512];
+        a[j] = 1.0;
+        let (ad, y) = (DevBuf::from_slice(&a).unwrap(), DevBuf::zeroed(2048 * 2).unwrap());
+        run(
+            c,
+            "exp_down",
+            [64, 1, 1],
+            [256, 1, 1],
+            0,
+            &ExpBP { rec: t.rec.ptr, fmt: t.fmt.ptr, idx: id.ptr, act: ad.ptr, y: y.ptr, ..Default::default() },
+        );
+        let yv = get16(&y, 2048);
+        for (i, &r) in rows_dn.iter().enumerate() {
+            assert_eq!(yv[r], r16(dn_rows[i * 512 + j] * (512f32).sqrt()), "{what} down row {r} column {j}");
+        }
+    }
+    eprintln!("{what}: exact");
+}
+
+/// The 65536 values of the kernels' codebook of rate code `code` (3INST), fp16 bits.
+fn kernel_codebook(c: &Cuda, code: i32) -> Vec<u16> {
+    let out = DevBuf::zeroed(65536 * 2).unwrap();
+    run(c, "tb_codebook", [128, 1, 1], [256, 1, 1], 0, &TbCodebookP { out: out.ptr, inst: 1, code });
+    u16s(out.bytes(0, 65536 * 2).unwrap())
+}
+
+/// Decodes `rows` rows of a C8 / C5 tensor in both layouts (rows4, rows1) with the engine's decoder: [rows4, rows1].
+fn decode_both_layouts(
+    rd: &dyn Fn(&str) -> Vec<u8>,
+    p: &str,
+    n: usize,
+    k: [u32; 4],
+    rows: usize,
+    cols: usize,
+) -> [Vec<f32>; 2] {
+    use micrinf_engine_cuda::c8;
+    let sc = f32s(rd(&format!("{p}_scales.bin")));
+    let sg: Vec<i8> = rd(&format!("{p}_signs.bin")).iter().map(|&b| b as i8).collect();
+    let cb = c8::codebook(k);
+    let mut got = [vec![0f32; rows * cols], vec![0f32; rows * cols]];
+    for (li, (layout, rows4)) in [("rows4", true), ("rows1", false)].into_iter().enumerate() {
+        let w = u32s(rd(&format!("{p}_words_{layout}.bin")));
+        let c = c8::Coded { n, rows4, consts: k, mul1: false };
+        for r in 0..rows {
+            c8::decode_row(&w, sc[r], &sg, r, c, &cb, &mut got[li][r * cols..(r + 1) * cols]);
+        }
+    }
+    got
+}
+
 /// fmt2 test vectors (`fmt2_vectors/` of MICRINF_TEST_DATA: raw files from the format's reference implementation): the segment states
 /// of every rate (this file's reference decode), the 3INST codebook (every state, on the CPU and in a kernel), and exact
 /// weights from the decode kernels for the test records read as mul1 (64..127) and 3INST (the reference's ids 192..255,
-/// run as the extended ids 256 + 16 c_gu + c_dn with the same rate codes and the same bytes): one-hot rotated inputs at
-/// the wrapping and middle columns of the first and last segments give each row's CB_RAW[state] x scale x sqrt(cols)
-/// (gate_up, f32) and its fp16 (down).
+/// run as the extended ids 256 + 16 c_gu + c_dn with the same rate codes and the same bytes), see `assert_record_rows`.
 #[test]
 fn fmt2_test_vectors() {
     let Some(dir) = common::data("fmt2_vectors") else { return };
     let rd = |name: &str| std::fs::read(dir.join(name)).unwrap();
-    let u32s =
-        |b: Vec<u8>| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
-    let f32s =
-        |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let states = |name: String| -> Vec<u32> { u16s(rd(&name)).iter().map(|&x| x as u32).collect() };
     for (c, &n) in micrinf_engine_cuda::store::TB_BITS.iter().enumerate().take(8) {
         let words = u32s(rd(&format!("seg_c{c}.u32")));
-        let want: Vec<u32> =
-            rd(&format!("seg_c{c}.u16")).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect();
+        let want = states(format!("seg_c{c}.u16"));
         for (s, seg) in words.chunks_exact(n / 32).enumerate() {
             assert_eq!(tb_states(seg, n), want[s * 128..(s + 1) * 128], "rate {c} segment {s}");
         }
     }
     // 3INST: every state's value (the kernels' instPair and store::cb_3inst), the 56 picked states (fp16 rounding
     // cases, ties to even) and the values of the random segments
-    let f16s = |b: Vec<u8>| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
-    let cb = f16s(rd("cb_3inst.f16"));
+    let cb = u16s(rd("cb_3inst.f16"));
     for (st, &v) in cb.iter().enumerate() {
         assert_eq!(f32_to_f16(micrinf_engine_cuda::store::cb_3inst(st as u32)), v, "3INST state {st}");
     }
-    let picked = f16s(rd("inst_states.u16"));
-    for (st, &v) in picked.iter().zip(&f16s(rd("inst_values.f16"))) {
+    let picked = u16s(rd("inst_states.u16"));
+    for (st, &v) in picked.iter().zip(&u16s(rd("inst_values.f16"))) {
         assert_eq!(cb[*st as usize], v, "3INST picked state {st}");
     }
     for (c, &n) in micrinf_engine_cuda::store::TB_BITS.iter().enumerate().take(8) {
         let words = u32s(rd(&format!("seg_c{c}.u32")));
-        let want = f16s(rd(&format!("seg_3inst_c{c}.f16")));
+        let want = u16s(rd(&format!("seg_3inst_c{c}.f16")));
         for (s, seg) in words.chunks_exact(n / 32).enumerate() {
             let got: Vec<u16> = tb_states(seg, n).iter().map(|&st| cb[st as usize]).collect();
             assert_eq!(got, want[s * 128..(s + 1) * 128], "3INST rate {c} segment {s}");
         }
     }
     let Some(c) = cuda() else { return };
-    let out = DevBuf::zeroed(65536 * 2).unwrap();
-    run(&c, "tb_codebook", [128, 1, 1], [256, 1, 1], 0, &TbCodebookP { out: out.ptr, inst: 1, code: 0 });
-    let got: Vec<u16> =
-        out.bytes(0, 65536 * 2).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    assert_eq!(got, cb, "3INST codebook (kernel)");
+    assert_eq!(kernel_codebook(&c, 0), cb, "3INST codebook (kernel)");
     let list = |name: &str| -> Vec<i32> {
         std::fs::read_to_string(dir.join(name)).unwrap().lines().filter_map(|l| l.trim().parse().ok()).collect()
     };
@@ -544,59 +618,9 @@ fn fmt2_test_vectors() {
         let bytes = rd(&format!("rec_{f}.bin"));
         // the reference's 3INST ids 192..255 (8 c_gu + c_dn) as the extended ids of the same codes
         let fid = if (192..256).contains(&f) { 256 + 16 * ((f - 192) >> 3) + ((f - 192) & 7) } else { f };
-        assert_eq!(bytes.len(), micrinf_engine_cuda::store::record_bytes(fid).unwrap(), "record {f} size");
         let dot = if tag.is_empty() { String::new() } else { format!(".{tag}") };
         let (gu_rows, dn_rows) = (f32s(rd(&format!("rec_{f}{dot}.gu.f32"))), f32s(rd(&format!("rec_{f}{dot}.dn.f32"))));
-        let t = table(&[&bytes[..]], &[fid]);
-        let id = DevBuf::from_slice(&[0i32]).unwrap();
-        // gate_up: xr one-hot at column j (fp16 1.0)
-        let (rows_gu, rows_dn) = ([0usize, 1, 2, 3, 511, 512, 1023], [0usize, 1, 2, 3, 2047]);
-        for j in [0usize, 1, 2, 64, 125, 126, 127, 1920, 1921, 2045, 2046, 2047] {
-            let mut x = vec![0f32; 2048];
-            x[j] = 1.0;
-            let (xd, gu) = (dev16(&x), DevBuf::zeroed(1024 * 4).unwrap());
-            let p = ExpAP {
-                rec: t.rec.ptr,
-                fmt: t.fmt.ptr,
-                idx: id.ptr,
-                x: xd.ptr,
-                xr: xd.ptr,
-                gu: gu.ptr,
-                ..Default::default()
-            };
-            run(&c, "exp_gate_up", [32, 1, 1], [256, 1, 1], 0, &p);
-            let g = getf(&gu, 1024);
-            for (i, &r) in rows_gu.iter().enumerate() {
-                assert_eq!(
-                    g[r],
-                    gu_rows[i * 2048 + j] * (2048f32).sqrt(),
-                    "format {f}{dot} gate_up row {r} column {j}"
-                );
-            }
-        }
-        // down: act one-hot at column j
-        for j in [0usize, 1, 2, 63, 64, 126, 127, 384, 509, 510, 511] {
-            let mut a = vec![0f32; 512];
-            a[j] = 1.0;
-            let (ad, y) = (DevBuf::from_slice(&a).unwrap(), DevBuf::zeroed(2048 * 2).unwrap());
-            run(
-                &c,
-                "exp_down",
-                [64, 1, 1],
-                [256, 1, 1],
-                0,
-                &ExpBP { rec: t.rec.ptr, fmt: t.fmt.ptr, idx: id.ptr, act: ad.ptr, y: y.ptr, ..Default::default() },
-            );
-            let yv = get16(&y, 2048);
-            for (i, &r) in rows_dn.iter().enumerate() {
-                assert_eq!(
-                    yv[r],
-                    r16(dn_rows[i * 512 + j] * (512f32).sqrt()),
-                    "format {f}{dot} down row {r} column {j}"
-                );
-            }
-        }
-        eprintln!("fmt2 record {f}{dot}: exact");
+        assert_record_rows(&c, &bytes, fid, &gu_rows, &dn_rows, &format!("fmt2 record {f}{dot}"));
     };
     for f in list("list.txt") {
         check_record(f, "");
@@ -604,7 +628,7 @@ fn fmt2_test_vectors() {
     // stores with a 3INST table: QTIP's constants at every rate code, then the final C5 constants (codebook values
     // on the CPU and in the kernel, the picked rounding cases, the random segments, the records' rows)
     if !dir.join("list_c5.txt").exists() {
-        eprintln!("no C5 vectors in {}: skipped", dir.display());
+        eprintln!("skipped: no C5 vectors in {}", dir.display());
         return;
     }
     use_inst3(&c, micrinf_engine_cuda::store::Inst3 { max_code: 7, ..micrinf_engine_cuda::store::Inst3::QTIP });
@@ -616,22 +640,19 @@ fn fmt2_test_vectors() {
         assert_eq!(t5[4 * code..4 * code + 4], INST3_C5, "C5 table code {code}");
     }
     use_inst3(&c, inst3_c5());
-    let cb5 = f16s(rd("cb_c5.f16"));
+    let cb5 = u16s(rd("cb_c5.f16"));
     for (st, &v) in cb5.iter().enumerate() {
         assert_eq!(f32_to_f16(micrinf_engine_cuda::store::cb_3inst_with(st as u32, INST3_C5)), v, "C5 state {st}");
     }
-    for (st, &v) in f16s(rd("c5_states.u16")).iter().zip(&f16s(rd("c5_values.f16"))) {
+    for (st, &v) in u16s(rd("c5_states.u16")).iter().zip(&u16s(rd("c5_values.f16"))) {
         assert_eq!(cb5[*st as usize], v, "C5 picked state {st}");
     }
     for code in [0, 4, 7] {
-        run(&c, "tb_codebook", [128, 1, 1], [256, 1, 1], 0, &TbCodebookP { out: out.ptr, inst: 1, code });
-        let got: Vec<u16> =
-            out.bytes(0, 65536 * 2).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        assert_eq!(got, cb5, "C5 codebook (kernel, rate code {code})");
+        assert_eq!(kernel_codebook(&c, code), cb5, "C5 codebook (kernel, rate code {code})");
     }
     for (code, &n) in micrinf_engine_cuda::store::TB_BITS.iter().enumerate().take(8) {
         let words = u32s(rd(&format!("seg_c{code}.u32")));
-        let want = f16s(rd(&format!("seg_c5_c{code}.f16")));
+        let want = u16s(rd(&format!("seg_c5_c{code}.f16")));
         for (s, seg) in words.chunks_exact(n / 32).enumerate() {
             let got: Vec<u16> = tb_states(seg, n).iter().map(|&st| cb5[st as usize]).collect();
             assert_eq!(got, want[s * 128..(s + 1) * 128], "C5 rate {code} segment {s}");
@@ -640,7 +661,7 @@ fn fmt2_test_vectors() {
     for f in list("list_c5.txt") {
         check_record(f, "c5");
     }
-    // extended records (spec 8.2 draft): rate codes 8 / 9 (7 / 8 bits) with the C8 constants, ids 256 + 16 c_gu + c_dn
+    // extended records (rate codes 8 / 9: 7 / 8 bits) with the C8 constants, ids 256 + 16 c_gu + c_dn
     if dir.join("list_ext.txt").exists() {
         let te = u32s(rd("inst3_ext.u32"));
         let mut t = micrinf_engine_cuda::store::Inst3 { max_code: 9, consts: [[0; 4]; 10] };
@@ -649,22 +670,16 @@ fn fmt2_test_vectors() {
         }
         assert_eq!((t.consts[0], t.consts[8]), (INST3_C5, INST3_C8), "extended table");
         use_inst3(&c, t);
-        let cb8 = f16s(rd("cb_c8.f16"));
+        let cb8 = u16s(rd("cb_c8.f16"));
         for (st, &v) in cb8.iter().enumerate() {
             assert_eq!(f32_to_f16(micrinf_engine_cuda::store::cb_3inst_with(st as u32, INST3_C8)), v, "C8 state {st}");
         }
-        run(&c, "tb_codebook", [128, 1, 1], [256, 1, 1], 0, &TbCodebookP { out: out.ptr, inst: 1, code: 9 });
-        let got: Vec<u16> =
-            out.bytes(0, 65536 * 2).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        assert_eq!(got, cb8, "C8 codebook (kernel, rate code 9)");
+        assert_eq!(kernel_codebook(&c, 9), cb8, "C8 codebook (kernel, rate code 9)");
         for code in [8usize, 9] {
             let n = micrinf_engine_cuda::store::TB_BITS[code];
             let words = u32s(rd(&format!("seg_c{code}.u32")));
-            let states: Vec<u32> = rd(&format!("seg_c{code}.u16"))
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
-                .collect();
-            let want = f16s(rd(&format!("seg_c8_c{code}.f16")));
+            let states = states(format!("seg_c{code}.u16"));
+            let want = u16s(rd(&format!("seg_c8_c{code}.f16")));
             for (s, seg) in words.chunks_exact(n / 32).enumerate() {
                 let st = tb_states(seg, n);
                 assert_eq!(st, states[s * 128..(s + 1) * 128], "rate {code} segment {s} states");
@@ -675,58 +690,21 @@ fn fmt2_test_vectors() {
         for f in list("list_ext.txt") {
             check_record(f, "ext");
         }
-        // C8 tensors (spec 8.2 v2): an 8 x 256 tensor in both layouts against the reference W (f64 transform) and
-        // its row-5 lookup; the two layouts decode alike
+        // C8 (1024 bits), C5 (768) and C8 (896) tensors of 8 x 256 in both layouts against the reference W (f64
+        // transform) and its row-5 lookup; the two layouts decode alike
         let (rows, cols) = (8usize, 256usize);
-        let sc = f32s(rd("t8_scales.bin"));
-        let sg: Vec<i8> = rd("t8_signs.bin").iter().map(|&b| b as i8).collect();
-        let want = f32s(rd("t8_W.bin"));
-        let cb = micrinf_engine_cuda::c8::codebook(micrinf_engine_cuda::c8::C8);
-        let mut got = [vec![0f32; rows * cols], vec![0f32; rows * cols]];
-        for (li, (file, rows4)) in [("t8_words_rows4.bin", true), ("t8_words_rows1.bin", false)].iter().enumerate() {
-            let w = u32s(rd(file));
-            let c = micrinf_engine_cuda::c8::Coded {
-                n: 1024,
-                rows4: *rows4,
-                consts: micrinf_engine_cuda::c8::C8,
-                mul1: false,
-            };
-            for r in 0..rows {
-                micrinf_engine_cuda::c8::decode_row(&w, sc[r], &sg, r, c, &cb, &mut got[li][r * cols..(r + 1) * cols]);
-            }
-        }
-        assert_eq!(got[0], got[1], "C8 tensor: rows4 and rows1 decode alike");
-        let wmax = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        for (i, (&g, &w)) in got[0].iter().zip(&want).enumerate() {
-            assert!((g - w).abs() <= 1e-5 * wmax, "C8 tensor W[{}][{}]: {g} vs {w}", i / cols, i % cols);
-        }
-        // Part B v3: C5 768-bit and C8 896-bit tensors in both layouts, the SSD embedding rows (one H2048-style
-        // transform over the row: here 256 columns)
-        for (p, n, k) in [("t5", 768usize, micrinf_engine_cuda::c8::C5), ("t7", 896, micrinf_engine_cuda::c8::C8)] {
-            if !dir.join(format!("{p}_W.bin")).exists() {
+        for (p, n, k) in [
+            ("t8", 1024usize, micrinf_engine_cuda::c8::C8),
+            ("t5", 768, micrinf_engine_cuda::c8::C5),
+            ("t7", 896, micrinf_engine_cuda::c8::C8),
+        ] {
+            if p != "t8" && !dir.join(format!("{p}_W.bin")).exists() {
+                eprintln!("skipped: {p} tensor vectors not in {}", dir.display());
                 continue;
             }
-            let sc = f32s(rd(&format!("{p}_scales.bin")));
-            let sg: Vec<i8> = rd(&format!("{p}_signs.bin")).iter().map(|&b| b as i8).collect();
-            let want = f32s(rd(&format!("{p}_W.bin")));
-            let cbk = micrinf_engine_cuda::c8::codebook(k);
-            let mut got = [vec![0f32; rows * cols], vec![0f32; rows * cols]];
-            for (li, rows4) in [true, false].iter().enumerate() {
-                let w = u32s(rd(&format!("{p}_words_{}.bin", if *rows4 { "rows4" } else { "rows1" })));
-                let c = micrinf_engine_cuda::c8::Coded { n, rows4: *rows4, consts: k, mul1: false };
-                for r in 0..rows {
-                    micrinf_engine_cuda::c8::decode_row(
-                        &w,
-                        sc[r],
-                        &sg,
-                        r,
-                        c,
-                        &cbk,
-                        &mut got[li][r * cols..(r + 1) * cols],
-                    );
-                }
-            }
+            let got = decode_both_layouts(&rd, p, n, k, rows, cols);
             assert_eq!(got[0], got[1], "{p}: rows4 and rows1 decode alike");
+            let want = f32s(rd(&format!("{p}_W.bin")));
             let wmax = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             for (i, (&g, &w)) in got[0].iter().zip(&want).enumerate() {
                 assert!((g - w).abs() <= 1e-5 * wmax, "{p} W[{}][{}]: {g} vs {w}", i / cols, i % cols);
@@ -737,6 +715,7 @@ fn fmt2_test_vectors() {
             }
         }
         if dir.join("es_file.bin").exists() {
+            // the SSD embedding rows (one H2048-style transform over the row: here 256 columns)
             let es = micrinf_engine_cuda::c8::SsdRows::from_parts(
                 &dir.join("es_file.bin"),
                 4096,
@@ -766,12 +745,13 @@ fn fmt2_test_vectors() {
                 }
             }
         }
-        // C8 n-gram table (Part C): record decode against fmt2_ref.ngram_row, block addresses of local rows
+        // C8 n-gram table: record decode against fmt2_ref.ngram_row, block addresses of local rows
         if dir.join("ng_records.u8").exists() {
             let rec = rd("ng_records.u8");
             let signs: Vec<i8> = rd("ng_signs.i8").iter().map(|&b| b as i8).collect();
             let want = f32s(rd("ng_rows.f32"));
-            let fmt = micrinf_engine_cuda::ngram::RowFmt::C8 { cb: cb.clone(), signs };
+            let cb = micrinf_engine_cuda::c8::codebook(micrinf_engine_cuda::c8::C8);
+            let fmt = micrinf_engine_cuda::ngram::RowFmt::C8 { cb, signs };
             let mut out = vec![0f32; 128];
             for (i, r) in rec.chunks_exact(132).enumerate() {
                 fmt.decode(r, &mut out);
@@ -787,77 +767,23 @@ fn fmt2_test_vectors() {
                 assert_eq!(micrinf_engine_cuda::ngram::c8_offset(r), o as u64, "n-gram local row {r}");
             }
         }
-        let row5 = f32s(rd("t8_row5.bin"));
-        for (j, (&g, &w)) in got[0][5 * cols..6 * cols].iter().zip(&row5).enumerate() {
-            assert!((g - w).abs() <= 1e-5 * wmax, "C8 lookup row 5 column {j}: {g} vs {w}");
-        }
     }
     use_inst3(&c, micrinf_engine_cuda::store::Inst3::QTIP);
 }
 
 /// Extended records (ids 409, 389, 273) with every part mul1 (inst3 max_rate_code -1): the one-hot decode kernels
-/// reproduce the reference rows (fmt2-mul1-testvectors.npz, exported raw to `mul1_vectors/` of MICRINF_TEST_DATA) exactly, as the fmt2_test_vectors check does for the other formats.
+/// reproduce the reference rows (fmt2-mul1-testvectors.npz, exported raw to `mul1_vectors/` of MICRINF_TEST_DATA)
+/// exactly, as `fmt2_test_vectors` does for the other formats.
 #[test]
 fn fmt2_mul1_c_gpu_decode() {
     let Some(dir) = common::data("mul1_vectors") else { return };
     let rd = |name: &str| std::fs::read(dir.join(name)).unwrap();
-    let f32s =
-        |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
     let Some(c) = cuda() else { return };
     use_inst3(&c, micrinf_engine_cuda::store::Inst3 { max_code: -1, ..micrinf_engine_cuda::store::Inst3::QTIP });
-    let (rows_gu, rows_dn) = ([0usize, 1, 2, 3, 511, 512, 1023], [0usize, 1, 2, 3, 2047]);
     for f in [409i32, 389, 273] {
-        let bytes = rd(&format!("m_rec_ext_{f}.u8"));
-        assert_eq!(bytes.len(), micrinf_engine_cuda::store::record_bytes(f).unwrap(), "record {f} size");
         let gu_rows = f32s(rd(&format!("m_rec_ext_{f}_gate_up_rows.f32")));
         let dn_rows = f32s(rd(&format!("m_rec_ext_{f}_down_rows.f32")));
-        let t = table(&[&bytes[..]], &[f]);
-        let id = DevBuf::from_slice(&[0i32]).unwrap();
-        for j in [0usize, 1, 2, 64, 125, 126, 127, 1920, 1921, 2045, 2046, 2047] {
-            let mut x = vec![0f32; 2048];
-            x[j] = 1.0;
-            let (xd, gu) = (dev16(&x), DevBuf::zeroed(1024 * 4).unwrap());
-            let p = ExpAP {
-                rec: t.rec.ptr,
-                fmt: t.fmt.ptr,
-                idx: id.ptr,
-                x: xd.ptr,
-                xr: xd.ptr,
-                gu: gu.ptr,
-                ..Default::default()
-            };
-            run(&c, "exp_gate_up", [32, 1, 1], [256, 1, 1], 0, &p);
-            let g = getf(&gu, 1024);
-            for (i, &r) in rows_gu.iter().enumerate() {
-                assert_eq!(
-                    g[r],
-                    gu_rows[i * 2048 + j] * (2048f32).sqrt(),
-                    "mul1 format {f} gate_up row {r} column {j}"
-                );
-            }
-        }
-        for j in [0usize, 1, 2, 63, 64, 126, 127, 384, 509, 510, 511] {
-            let mut a = vec![0f32; 512];
-            a[j] = 1.0;
-            let (ad, y) = (DevBuf::from_slice(&a).unwrap(), DevBuf::zeroed(2048 * 2).unwrap());
-            run(
-                &c,
-                "exp_down",
-                [64, 1, 1],
-                [256, 1, 1],
-                0,
-                &ExpBP { rec: t.rec.ptr, fmt: t.fmt.ptr, idx: id.ptr, act: ad.ptr, y: y.ptr, ..Default::default() },
-            );
-            let yv = get16(&y, 2048);
-            for (i, &r) in rows_dn.iter().enumerate() {
-                assert_eq!(
-                    yv[r],
-                    r16(dn_rows[i * 512 + j] * (512f32).sqrt()),
-                    "mul1 format {f} down row {r} column {j}"
-                );
-            }
-        }
-        eprintln!("mul1 record {f}: exact");
+        assert_record_rows(&c, &rd(&format!("m_rec_ext_{f}.u8")), f, &gu_rows, &dn_rows, &format!("mul1 format {f}"));
     }
     use_inst3(&c, micrinf_engine_cuda::store::Inst3::QTIP);
 }

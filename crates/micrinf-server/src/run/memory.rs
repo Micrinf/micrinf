@@ -3,8 +3,8 @@
 //! ```text
 //! gpu(cap)   = gpu_fixed + per_token x cap          (every engine buffer is GPU memory, mlocked: micrinf_engine::mlock)
 //! gpu_fixed  = experts.bin + dense-remote.safetensors (excluding the unused head and streamed Metal embeddings) +
-//!              lm_head-q4.bin (none for a trellis lm head) (+ mtp-int8.safetensors and the MTP expert store
-//!              mtp/experts/experts.bin, when the model has one, with MTP) (+ the DFlash2 draft's INT8 weights)
+//!              mtp-int8.safetensors and the MTP expert store mtp/experts/experts.bin, when the model has one, with MTP
+//!              (+ the DFlash2 draft's INT8 weights)
 //!              + fixed Metal trellis prefill buffers (when used) + the raw indexer key rings (micrinf_engine::kv::ik_ring_bytes, 4 sequences: 84 MB)
 //! per_token  = K + V of the 10 attention layers + pooled indexer group keys (+ MTP layer K + V)
 //!              (micrinf_engine::kv::kv_bytes_per_token) + the prefill chunk's long-context score matrix
@@ -62,7 +62,6 @@ pub struct Files {
     pub experts: u64,
     pub mtp_experts: u64,
     pub dense: u64,
-    pub lm4: u64,
     pub mtp: u64,
     pub ngram_resident: u64,
     /// the DFlash2 draft's weights on the GPU (`--speculate dflash2`; [`configure`])
@@ -91,8 +90,6 @@ impl Files {
         experts: 16_549_984_768,
         mtp_experts: 406_845_952,
         dense: 3_630_542_568,
-        // a trellis lm head: no 4-bit copy
-        lm4: 0,
         // mtp-int8.safetensors 52,861,984 + mtp/experts/experts.bin 406,845,952
         mtp: 459_707_936,
         ngram_resident: 412_500_128,
@@ -102,8 +99,7 @@ impl Files {
     pub const PUBLISHED: Files = Files {
         experts: 16_545_430_016,
         mtp_experts: 0,
-        dense: 3_277_197_792,
-        lm4: 161_141_248,
+        dense: 3_438_339_040,
         mtp: 887_341_795,
         ngram_resident: 412_500_128,
         draft: 0,
@@ -119,7 +115,7 @@ impl Files {
     }
 
     /// The weight files of the model in `model_dir` as the engine loads them in language mode `mode` (only that
-    /// mode's lm head; a trellis lm head has no 4-bit copy), without a draft.
+    /// mode's lm head), without a draft.
     pub fn read_mode(model_dir: &Path, mode: micrinf_models::LangMode) -> Files {
         let size = |p: &str, dflt: u64| std::fs::metadata(model_dir.join(p)).map(|m| m.len()).unwrap_or(dflt);
         let d = Files::PUBLISHED;
@@ -133,7 +129,6 @@ impl Files {
                 } else {
                     0
                 },
-            lm4: if heads.is_some_and(|h| h.trellis) { 0 } else { size("lm_head-q4.bin", d.lm4) },
             // (an MTP expert store mtp/experts/ replaces the file's INT8 experts: both counted)
             mtp: size("mtp/mtp-int8.safetensors", d.mtp) + size("mtp/experts/experts.bin", 0),
             // (the C8 table's resident tier; without a readable ngram-c8b/format.json, the published size)
@@ -229,7 +224,6 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
         routed_experts: files.experts + if mtp { files.mtp_experts } else { 0 },
         gpu_fixed: files.experts
             + files.dense
-            + files.lm4
             + CUDA_PREFILL
             + if mtp { files.mtp } else { 0 }
             + files.draft
@@ -403,10 +397,10 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
                 "{}: the GPU part exceeds {}'s GPU working set of {:.1} GB minus {:.1} GB for other apps ({} \
                  would fail with out-of-memory); {hint} (--skip-checks starts anyway)",
                 e.describe(),
-                crate::brand::THIS_MACHINE,
+                crate::run::brand::THIS_MACHINE,
                 lim.working_set as f64 / GB,
                 GPU_MARGIN as f64 / GB,
-                crate::brand::GPU_API
+                crate::run::brand::GPU_API
             ));
         }
     }
@@ -416,9 +410,9 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
              swapping",
             e.total() as f64 / GB,
             RAM_MARGIN as f64 / GB,
-            crate::brand::THIS_MACHINE,
+            crate::run::brand::THIS_MACHINE,
             lim.physical as f64 / GB,
-            crate::brand::OS_NAME
+            crate::run::brand::OS_NAME
         ));
     }
     if lim.free_percent > 0 && lim.physical > 0 {
@@ -449,8 +443,7 @@ mod tests {
     const LARGER: Files = Files {
         experts: 18_274_793_984,
         mtp_experts: 0,
-        dense: 3_277_197_792,
-        lm4: 161_141_248,
+        dense: 3_438_339_040,
         mtp: 887_341_795,
         ngram_resident: 2_475_000_128,
         draft: 0,
@@ -473,8 +466,8 @@ mod tests {
         std::fs::write(d.join("dense-remote.safetensors"), &f).unwrap();
         let n = f.len() as u64 + if cfg!(target_os = "macos") { micrinf_models::TRELLIS_PREFILL_BYTES } else { 0 };
         let (k, g) = (Files::read_mode(&d, LangMode::Korean), Files::read_mode(&d, LangMode::Global));
-        assert_eq!((k.dense, k.lm4), (n - 500, 0));
-        assert_eq!((g.dense, g.lm4), (n - 300, 0));
+        assert_eq!(k.dense, n - 500);
+        assert_eq!(g.dense, n - 300);
         assert_eq!(k.ngram_resident, Files::PUBLISHED.ngram_resident, "no n-gram store: the published tiers");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -548,8 +541,7 @@ mod tests {
     const V02: Files = Files {
         experts: 16_545_430_016,
         mtp_experts: 0,
-        dense: 3_277_197_792,
-        lm4: 161_141_248,
+        dense: 3_438_339_040,
         mtp: 887_341_795,
         ngram_resident: 412_500_128,
         draft: 0,

@@ -6,6 +6,7 @@ use crate::device::gpu::{Arg, Buffer, Error, Gpu, Result};
 use crate::weights::loader::Plan;
 use crate::weights::store::{check_store_json, codecs_of, plan_layer_bank, read_index, BankSigns, Format, LayerBank};
 use micrinf_engine_common::format::safetensors::SafeTensors;
+use micrinf_engine_common::model::{EXPERTS, H, HC, HD, HL, INTER, NH, NKV};
 
 const ALIGN: usize = 256;
 
@@ -41,7 +42,7 @@ pub struct HyperW {
 
 /// The routed experts of the MTP layer ([`MtpExperts`]): a one-layer trellis expert store `mtp/experts/` (store.json,
 /// index.npy, experts.bin; layer 0, experts 0..255; fmt2 spec 6) read into a [`LayerBank`] and run on the routed-expert
-/// kernels (kExpA / kExpB); the file's INT8 expert tensors, if it still has them, are not read.
+/// kernels (experts_up / experts_down); the file's INT8 expert tensors, if it still has them, are not read.
 ///
 /// Dense tensors are trellis-coded (weights/trellis.rs: `<base>.c8_words / c8_scales / c8_signs`, the file's `fmt2_c8` table);
 /// such a tensor's INT8 keys are not read.
@@ -77,7 +78,7 @@ pub struct MtpWeights {
 
 /// The routed experts of the MTP layer.
 pub enum MtpExperts {
-    /// the one-layer trellis store mtp/experts/ (kHadamardSin + kExpA / kExpB)
+    /// the one-layer trellis store mtp/experts/ (experts_hadamard_sin + experts_up / experts_down)
     Store(MtpStore),
 }
 
@@ -107,7 +108,7 @@ impl MtpStore {
         let inst3 = check_store_json(&std::fs::read(dir.join("store.json"))?, &index).map_err(|e| bad(e.0))?;
         let mut experts: Vec<i32> = index.iter().map(|e| e.expert).collect();
         experts.sort();
-        if index.iter().any(|e| e.layer != 0) || experts != (0..256).collect::<Vec<i32>>() {
+        if index.iter().any(|e| e.layer != 0) || experts != (0..EXPERTS as i32).collect::<Vec<i32>>() {
             return Err(bad("expected layer 0 with experts 0..255, one record each".into()));
         }
         if let Some(e) = index.iter().find(|e| Format::of_table(e.format, &inst3).and_then(Format::codecs).is_none()) {
@@ -289,16 +290,16 @@ impl MtpWeights {
                 Ok(())
             }
         };
-        chk("fc_embedding", &w.fc_embedding, 2048, 2048)?;
-        chk("fc_hidden", &w.fc_hidden, 2048, 2048)?;
-        chk("q_proj", &w.q_proj, 8192, 2048)?;
-        chk("kv_proj", &w.kv_proj, 1024, 2048)?;
-        chk("o_proj", &w.o_proj, 2048, 4096)?;
-        chk("shared gate_up", &w.shared_gate_up, 1024, 2048)?;
-        chk("shared down", &w.shared_down, 2048, 512)?;
+        chk("fc_embedding", &w.fc_embedding, H, H)?;
+        chk("fc_hidden", &w.fc_hidden, H, H)?;
+        chk("q_proj", &w.q_proj, NH * 2 * HD, H)?;
+        chk("kv_proj", &w.kv_proj, 2 * NKV * HD, H)?;
+        chk("o_proj", &w.o_proj, H, NH * HD)?;
+        chk("shared gate_up", &w.shared_gate_up, 2 * INTER, H)?;
+        chk("shared down", &w.shared_down, H, INTER)?;
         for h in [&w.attn_hc, &w.mlp_hc, &w.mixer] {
-            chk("hyper down", &h.down, 256, 8192)?;
-            chk("hyper up", &h.up, 8192, 256)?;
+            chk("hyper down", &h.down, HL, HC)?;
+            chk("hyper up", &h.up, HC, HL)?;
         }
         Ok(w)
     }

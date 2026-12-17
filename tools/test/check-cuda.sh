@@ -1,7 +1,7 @@
 #!/bin/bash
 # What a change to the CUDA engine must pass on a Linux machine with an NVIDIA GPU.
 #
-#   tools/check-cuda.sh [--offload]
+#   tools/test/check-cuda.sh [--offload]
 #
 # Builds with nvcc, runs the unit tests and the kernel tests; with MICRINF_TEST_MODEL=<model folder> also the engine
 # tests on the real model (one at a time). --offload adds the Offload test (it needs a GPU that runs the Offload
@@ -9,12 +9,12 @@
 # folders are named in crates/engine/cuda/tests/common/mod.rs). The last lines are one short block to copy into a
 # message; the exit status is not zero when anything failed.
 set -u
-cd "$(dirname "$0")/.." || exit 2
+cd "$(dirname "$0")/../.." || exit 2
 offload=0
 case "${1:-}" in
     "") ;;
     --offload) offload=1 ;;
-    *) echo "usage: tools/check-cuda.sh [--offload]"; exit 2 ;;
+    *) echo "usage: tools/test/check-cuda.sh [--offload]"; exit 2 ;;
 esac
 command -v cargo >/dev/null || { echo "cargo not found"; exit 2; }
 command -v nvidia-smi >/dev/null || { echo "no NVIDIA GPU found (nvidia-smi is missing)"; exit 2; }

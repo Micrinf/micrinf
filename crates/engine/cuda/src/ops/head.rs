@@ -30,7 +30,7 @@ impl Engine {
         let nu = n as u32;
         // rotated rows of the final hidden state for the trellis-coded stages (stage 1: region 0, stage 2: region 1)
         let xr1 = self.lm_xr.ptr;
-        let xr2 = if self.lm_same_signs { xr1 } else { self.lm_xr.at(64 * 2048 * 4) };
+        let xr2 = if self.lm_same_signs { xr1 } else { self.lm_xr.at(64 * H * 4) };
         if n > 64 {
             return Err(Error(format!("lm_head of {n} rows (at most 64)")));
         }
@@ -41,7 +41,7 @@ impl Engine {
                 let p = Lm1tP {
                     w: t.w.ptr,
                     sc: t.sc.ptr,
-                    xr: xr1 + (o * 2048 * 4) as u64,
+                    xr: xr1 + (o * H * 4) as u64,
                     y: a.logits.at(o * v * 2),
                     n: v as i32,
                     ldy: v as i32,
@@ -78,7 +78,7 @@ impl Engine {
             };
             if l8.tn != 0 {
                 let p = Lm2tP {
-                    xr: xr2 + (r * 2048 * 4) as u64,
+                    xr: xr2 + (r * H * 4) as u64,
                     w: l8.w,
                     sc: l8.s,
                     idx,

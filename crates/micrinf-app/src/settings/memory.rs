@@ -37,7 +37,6 @@ pub fn parse_context(text: &str) -> Option<usize> {
 pub struct Files {
     pub(super) experts: u64,
     pub(super) dense: u64,
-    pub(super) lm4: u64,
     pub(super) mtp: u64,
     pub(super) draft: u64,
     pub(super) ngram: u64,
@@ -64,7 +63,7 @@ impl Files {
         f
     }
 
-    /// As the engine loads them in language mode `mode`: only that mode's lm head, no 4-bit copy of a trellis one.
+    /// As the engine loads them in language mode `mode`: only that mode's lm head.
     pub fn read_mode(model: Option<&Path>, mode: micrinf_models::LangMode) -> Files {
         let size =
             |p: &str, dflt: u64| model.and_then(|m| std::fs::metadata(m.join(p)).ok()).map(|m| m.len()).unwrap_or(dflt);
@@ -76,7 +75,6 @@ impl Files {
             dense: size("dense-remote.safetensors", 3_630_542_568).saturating_sub(heads.map_or(0, |h| h.unloaded))
                 + if heads.is_some_and(|h| h.trellis) { micrinf_models::TRELLIS_PREFILL_BYTES } else { 0 },
             draft: 0,
-            lm4: if heads.is_some_and(|h| h.trellis) || model.is_none() { 0 } else { size("lm_head-q4.bin", 0) },
             // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
             mtp: size("mtp/mtp-int8.safetensors", 52_861_984) + size("mtp/experts/experts.bin", 406_845_952),
             ngram: model.and_then(micrinf_models::c8_ngram_resident).unwrap_or(412_500_128),
@@ -95,7 +93,7 @@ impl Files {
         let kv = self.kv_bytes(kv_cache);
         let per_token = kv + 2048 + 1 + if self.mtp > 0 { 8 } else { 0 };
         let cap = context.div_ceil(2048) * 2048;
-        self.experts + self.dense + self.lm4 + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
+        self.experts + self.dense + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
     }
 
     pub fn total(&self, context: usize, kv_cache: &str) -> u64 {

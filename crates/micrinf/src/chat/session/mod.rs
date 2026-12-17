@@ -25,16 +25,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use micrinf_server::backend::{Backend, End, EndReason, Sampling};
+use micrinf_server::api::client::RemoteEngine;
 use micrinf_server::cache::StateCache;
-use micrinf_server::client::RemoteEngine;
-use micrinf_server::engine::{CancelHandle, Engine, Job, WorkerEvent};
-use micrinf_server::parser::{OutputParser, ParseEvent};
-use micrinf_server::template::ChatTemplate;
-use micrinf_server::timing::{Meter, Timing};
-use micrinf_server::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use micrinf_server::scheduler::backend::{Backend, End, EndReason, Sampling};
+use micrinf_server::scheduler::timing::{Meter, Timing};
+use micrinf_server::scheduler::{CancelHandle, Engine, Job, WorkerEvent};
+use micrinf_server::text::parser::{OutputParser, ParseEvent};
+use micrinf_server::text::template::ChatTemplate;
+use micrinf_server::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
 
-pub use micrinf_server::server::EFFORTS;
+pub use micrinf_server::api::server::EFFORTS;
 
 mod events;
 mod message;
@@ -49,7 +49,7 @@ pub use stats::{
 };
 use turn::*;
 
-/// The summary request of `/compact` (starts with `micrinf_server::fake::SUMMARY_MARKER`).
+/// The summary request of `/compact` (starts with `micrinf_server::scheduler::fake::SUMMARY_MARKER`).
 pub const COMPACT_PROMPT: &str = "Summarize the conversation so far, so that it can continue in a new session that \
 has only your summary as context. Include the user's goals and requests, the key facts, decisions, code, file \
 names and results, open questions, and what was being worked on most recently. Be complete but concise. Reply \
@@ -66,14 +66,14 @@ pub struct SessionConfig {
     pub effort: String,
     pub system: Option<String>,
     /// sampling values set explicitly (`--temp`, `/temp`, ...); the others follow the effort's mode defaults
-    /// (`micrinf_server::sampling`: thinking 0.6 / 0.95 / 20 / 0, effort off 0.7 / 0.8 / 20 / presence 0)
-    pub sampling: micrinf_server::sampling::Overrides,
+    /// (`micrinf_server::text::sampling`: thinking 0.6 / 0.95 / 20 / 0, effort off 0.7 / 0.8 / 20 / presence 0)
+    pub sampling: micrinf_server::text::sampling::Overrides,
     /// script-switch penalty (`--script-penalty`)
     pub script_penalty: f32,
     /// repetition guard (`--dry-multiplier` etc.)
-    pub repeat: micrinf_server::backend::Repeat,
+    pub repeat: micrinf_server::scheduler::backend::Repeat,
     /// thinking budget per effort (`--think-budget`)
-    pub think_budgets: micrinf_server::sampling::ThinkBudgets,
+    pub think_budgets: micrinf_server::text::sampling::ThinkBudgets,
     /// max new tokens per turn
     pub max_new: u32,
     /// runner KV capacity (prompt + output)
@@ -89,11 +89,11 @@ impl Default for SessionConfig {
             effort: "off".into(),
             system: None,
             sampling: Default::default(),
-            script_penalty: micrinf_server::sampling::SCRIPT_PENALTY,
-            repeat: micrinf_server::sampling::REPEAT,
-            think_budgets: micrinf_server::sampling::THINK_BUDGETS,
+            script_penalty: micrinf_server::text::sampling::SCRIPT_PENALTY,
+            repeat: micrinf_server::text::sampling::REPEAT,
+            think_budgets: micrinf_server::text::sampling::THINK_BUDGETS,
             max_new: 32768,
-            max_context: micrinf_server::brand::DEFAULT_MAX_CONTEXT,
+            max_context: micrinf_server::run::brand::DEFAULT_MAX_CONTEXT,
             compact_at: 0.9,
         }
     }
@@ -101,7 +101,7 @@ impl Default for SessionConfig {
 
 impl SessionConfig {
     /// Sampling of the next turn (explicit values over the mode defaults of the current effort).
-    pub fn params(&self) -> micrinf_server::sampling::Params {
+    pub fn params(&self) -> micrinf_server::text::sampling::Params {
         self.sampling.resolve(&self.effort)
     }
 
@@ -265,7 +265,7 @@ impl Session {
         Self::with_backend(
             tok,
             tpl,
-            move || Ok(Box::new(micrinf_server::backend::NativeEngine::spawn(opts)?) as Box<dyn Backend>),
+            move || Ok(Box::new(micrinf_server::scheduler::backend::NativeEngine::spawn(opts)?) as Box<dyn Backend>),
             cfg,
             StateCache::new(slots, slot_min_tokens),
         )
@@ -275,7 +275,7 @@ impl Session {
     pub fn spawn_fake(
         tok: Arc<Tok>,
         tpl: Arc<ChatTemplate>,
-        fake: micrinf_server::fake::FakeConfig,
+        fake: micrinf_server::scheduler::fake::FakeConfig,
         cfg: SessionConfig,
         slots: usize,
     ) -> Self {
@@ -283,7 +283,7 @@ impl Session {
         Self::with_backend(
             tok,
             tpl,
-            move || Ok(Box::new(micrinf_server::fake::FakeBackend::new(t2, fake)) as Box<dyn Backend>),
+            move || Ok(Box::new(micrinf_server::scheduler::fake::FakeBackend::new(t2, fake)) as Box<dyn Backend>),
             cfg,
             StateCache::new(slots, 1024),
         )

@@ -6,7 +6,7 @@
 //! whole in one delta, with `arguments` as a JSON string). `finish_reason`: `tool_calls`, `length`, else `stop`.
 //! Usage: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens` (reused
 //! prefix); in streams only with `stream_options.include_usage` (a last chunk with empty `choices`).
-//! `response_format` (json_object / json_schema) constrains the answer (`crate::structured`).
+//! `response_format` (json_object / json_schema) constrains the answer (`crate::text::structured`).
 //! A stream's `x-micrinf-job` header is its job number: `POST /engine/v1/cancel` with it ends the reply with all
 //! the text generated so far (closing the connection instead loses the tokens in flight, which live holds).
 use std::convert::Infallible;
@@ -23,13 +23,13 @@ use axum::Json;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::backend::{End, EndReason};
-use crate::engine::{Job, Priority, WorkerEvent};
-use crate::engine_api::Registered;
-use crate::mapping::map_openai;
-use crate::parser::{random_id, OutputParser, ParseEvent};
-use crate::server::{check_auth, prepare, sampling_from, structured_mask, AppState, JobGuard, Prepared};
-use crate::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::api::engine_api::Registered;
+use crate::api::mapping::map_openai;
+use crate::api::server::{check_auth, prepare, sampling_from, structured_mask, AppState, JobGuard, Prepared};
+use crate::scheduler::backend::{End, EndReason};
+use crate::scheduler::{Job, Priority, WorkerEvent};
+use crate::text::parser::{random_id, OutputParser, ParseEvent};
+use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
 
 fn oa_error(status: StatusCode, kind: &str, message: impl AsRef<str>) -> Response {
     (status, Json(json!({"error": {"message": message.as_ref(), "type": kind, "param": null, "code": null}})))
@@ -56,7 +56,7 @@ struct Oa {
     stopped: bool,
     finished: bool,
     /// the server's speed figures, once the generation ended (`usage.micrinf`)
-    timing: Option<crate::timing::Timing>,
+    timing: Option<crate::scheduler::timing::Timing>,
 }
 
 impl Oa {
@@ -182,14 +182,14 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     if v.get("n").and_then(|n| n.as_u64()).unwrap_or(1) != 1 {
         return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", "n: only 1 is supported");
     }
-    let pinned = match crate::server::effort_override(&st.cfg, &headers, false) {
+    let pinned = match crate::api::server::effort_override(&st.cfg, &headers, false) {
         Ok(p) => p,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
     let (st2, v2) = (st.clone(), v.clone());
     let prepared: Result<Prepared, String> = tokio::task::spawn_blocking(move || {
         let mut mapped = map_openai(&v2, &st2.cfg.default_effort).map_err(|e| e.0)?;
-        crate::server::pin_effort(&mut mapped, pinned);
+        crate::api::server::pin_effort(&mut mapped, pinned);
         prepare(&st2, mapped)
     })
     .await
@@ -221,22 +221,22 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", "max_tokens: must be at least 1");
     }
     let max_new = max_tokens.min((max_context - n_prompt) as u64) as u32;
-    let (presence, ignored) = match crate::sampling::openai_penalties(&v) {
+    let (presence, ignored) = match crate::text::sampling::openai_penalties(&v) {
         Ok(x) => x,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
     for note in ignored {
         tracing::warn!("req#{req_id} [openai] {note}");
     }
-    let sampling = crate::backend::Sampling {
+    let sampling = crate::scheduler::backend::Sampling {
         ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
-        ..sampling_from(cfg, &v, crate::sampling::mode_defaults(&prepared.mapped.effort), presence)
+        ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), presence)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {
         Ok(m) => m,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
-    let think = match crate::server::think_of(&st, &v, &prepared, max_new, mask.is_some()) {
+    let think = match crate::api::server::think_of(&st, &v, &prepared, max_new, mask.is_some()) {
         Ok(t) => t,
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
@@ -253,24 +253,24 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         v.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
         prepared.mapped.messages.len(),
         prepared.mapped.tools.len(),
-        crate::server::effort_label(&prepared.mapped),
+        crate::api::server::effort_label(&prepared.mapped),
         sampling.temperature,
-        crate::server::think_label(&think),
+        crate::api::server::think_label(&think),
     );
     let (tx, rx) = mpsc::unbounded_channel();
     // the app's chat (and other chat clients) are interactive; agents send tools
     let guess = if prepared.mapped.tools.is_empty() { Priority::Interactive } else { Priority::Main };
-    let answer = crate::server::answer_guard(&st, &prepared, mask.is_some(), !stop.is_empty());
+    let answer = crate::api::server::answer_guard(&st, &prepared, mask.is_some(), !stop.is_empty());
     let job = Job {
         req_id,
-        priority: crate::server::request_priority(&headers, guess),
-        label: crate::server::client_name(&headers).unwrap_or("openai").into(),
+        priority: crate::api::server::request_priority(&headers, guess),
+        label: crate::api::server::client_name(&headers).unwrap_or("openai").into(),
         ids: prepared.ids,
         max_new,
         sampling,
         mask,
         think,
-        reasoning_end: crate::server::reasoning_end(&st.tok, prepared.in_thinking),
+        reasoning_end: crate::api::server::reasoning_end(&st.tok, prepared.in_thinking),
         events: tx,
         enqueued: Instant::now(),
     };

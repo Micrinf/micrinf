@@ -18,11 +18,11 @@ use micrinf::chat::session::{done_line, Phase, Session, SessionConfig};
 use micrinf::chat::session::{Role, TurnStats};
 use micrinf::tui::app::DOUBLE_PRESS;
 use micrinf::tui::App;
-use micrinf_server::backend::{Backend, End, From, GenEvent, Sampling};
 use micrinf_server::cache::StateCache;
-use micrinf_server::fake::{FakeBackend, FakeConfig};
-use micrinf_server::template::ChatTemplate;
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::scheduler::backend::{Backend, End, From, GenEvent, Sampling};
+use micrinf_server::scheduler::fake::{FakeBackend, FakeConfig};
+use micrinf_server::text::template::ChatTemplate;
+use micrinf_server::text::tokenizer::Tok;
 
 fn assets() -> (Arc<Tok>, Arc<ChatTemplate>) {
     let tok = Arc::new(Tok::load(&common::tokenizer_json()).unwrap());
@@ -243,19 +243,11 @@ fn ctrl_c_stops_the_reply() {
     dump(&s);
     assert!(s.contains("⏹ interrupted at "), "{s}");
     assert!(s.contains("stopping…"), "{s}");
-    // the backend stops at once (150 words would take > 2 s)
-    let t0 = std::time::Instant::now();
-    while app.session.is_busy() {
-        app.tick();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(
-        t0.elapsed().as_secs_f64() < 0.5 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 }),
-        "{:?}",
-        t0.elapsed()
-    ); // shared CI runners are slow
+    tick_until(&mut app, |a| !a.session.is_busy());
+    // the backend stopped at once: far fewer tokens than the reply has (5 + 150 words)
     let st = app.session.last.clone().unwrap();
     assert_eq!(st.end, "cancelled");
+    assert!(st.gen_tokens < 100, "{st:?}");
     app.tick();
     term.draw(|f| app.draw(f)).unwrap();
     let s = screen(&term);
@@ -758,6 +750,13 @@ impl FakeServer {
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+        // nothing of the user's: home, settings and models folder are in the state folder
+        cmd.env("HOME", &state_dir)
+            .env("MICRINF_HOME", &state_dir)
+            .env("MICRINF_APP_SETTINGS", state_dir.join("app.json"))
+            .env("MICRINF_STATE_DIR", &state_dir)
+            .env("MICRINF_NO_UPDATE_CHECK", "1")
+            .env_remove("MICRINF_MODELS_DIR");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -785,7 +784,7 @@ impl Drop for FakeServer {
 #[test]
 fn queue_works_attached_to_a_server() {
     use micrinf::chat::session::AttachInfo;
-    use micrinf_server::client::RemoteEngine;
+    use micrinf_server::api::client::RemoteEngine;
     let server = FakeServer::start("queue", &[("MICRINF_FAKE_TOKEN_DELAY_MS", "10")]);
     let (tok, tpl) = assets();
     let info = AttachInfo { url: server.base.clone(), pid: server.child.id(), started: false, load_s: None };

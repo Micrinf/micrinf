@@ -5,17 +5,13 @@
 //!   of a full snapshot, continues exactly as the run without a checkpoint (positions inside an indexer group);
 //! - every pass through a pool of one sequence (identity table) gives the contiguous engine's tokens and logits;
 //! - two sequences sharing a long prefix (default 20K tokens; MICRINF_P2_PREFIX) through shared pages (copy-on-write of
-//!   the partial last page) and through copied pages (P2a) give the tokens of separate runs, each continuing after
+//!   the partial last page) and through copied pages give the tokens of separate runs, each continuing after
 //!   the other wrote; the KV bytes in use are reported.
 //!
 //! Loads the model: runs only with `MICRINF_TEST_MODEL=<model dir>` (one model at a time):
 //!   MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda --test model paged:: -- --nocapture
-use crate::common;
+use crate::common::{self, prompt};
 use micrinf_engine_cuda::engine::{Engine, EngineOpts, KvSrc, Step};
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
 
 /// Greedy continuation after the step `st` of the last prompt token: `n` tokens through MTP cycles (k = 1) when
 /// `mtp`, else decode steps. Returns the tokens and the state to continue from (last token, next draft).
@@ -181,7 +177,7 @@ fn checkpoints_and_paged_pool() {
         e.restore_state(&end1, KvSrc::Live).unwrap();
         got1.extend(gen_more(&mut e, from1, m, true).0);
         let pool = e.kv_pool();
-        let mode = if share { "shared pages (P2b)" } else { "copied pages (P2a)" };
+        let mode = if share { "shared pages" } else { "copied pages" };
         assert_eq!(got0, want[0], "sequence 0 (the source), {mode}");
         assert_eq!(got1, want[1], "sequence 1 (the borrower), {mode}");
         let used = pool.used_rows();
@@ -222,8 +218,8 @@ fn checkpoints_and_paged_pool() {
 
     std::env::remove_var("MICRINF_KV_SHARE");
 
-    // ---- over engine sequences (engine_seq.rs): KvSrc::Seq copies the source's region (MICRINF_KV_PAGED=0, P2a)
-    // or shares its pages (the paged pool, P2b)
+    // ---- over engine sequences (engine_seq.rs): KvSrc::Seq copies the source's region (MICRINF_KV_PAGED=0)
+    // or shares its pages (the paged pool)
     for paged in [false, true] {
         std::env::set_var("MICRINF_KV_PAGED", if paged { "1" } else { "0" });
         assert_eq!(e.seq_init(2, 0).unwrap(), 2);

@@ -373,7 +373,7 @@ pub fn flush(dir: &Path) -> Result<Aggregate> {
     }
     let rows_path = dir.join(ROWS);
     let old = read_rows(&rows_path)?;
-    let now = crate::daemon::now_unix();
+    let now = crate::run::daemon::now_unix();
     if a.since_unix == 0 {
         a.since_unix = now;
     }
@@ -424,7 +424,7 @@ fn pct(x: f64) -> String {
 pub fn human(r: &Report) -> String {
     let mut o = Vec::new();
     let s = &r.summary;
-    let now = crate::daemon::now_unix();
+    let now = crate::run::daemon::now_unix();
     o.push(format!(
         "usage statistics in {}{}",
         r.dir.display(),
@@ -436,8 +436,8 @@ pub fn human(r: &Report) -> String {
     }
     o.push(format!(
         "collected over {} (last saved {} ago)",
-        crate::daemon::fmt_duration(now.saturating_sub(r.since_unix) as f64),
-        crate::daemon::fmt_duration(now.saturating_sub(r.updated_unix) as f64)
+        crate::run::daemon::fmt_duration(now.saturating_sub(r.since_unix) as f64),
+        crate::run::daemon::fmt_duration(now.saturating_sub(r.updated_unix) as f64)
     ));
     let n = &s.ngram;
     o.push(String::new());
@@ -504,13 +504,13 @@ pub fn human(r: &Report) -> String {
 /// `micrinf stats [--reset] [--json]`: through the running server (which saves its counters first), else from the
 /// files.
 pub fn cli(state_dir: &Path, reset_all: bool, json: bool) -> Result<String> {
-    let running = crate::daemon::find_running(state_dir);
+    let running = crate::run::daemon::find_running(state_dir);
     let key = running.as_ref().and_then(|r| r.file.api_key.clone());
     let to = Duration::from_secs(120);
     if reset_all {
         match &running {
             Some(r) => {
-                crate::client::post_json(
+                crate::api::client::post_json(
                     &r.file.url,
                     "/engine/v1/stats/reset",
                     key.as_deref(),
@@ -524,7 +524,7 @@ pub fn cli(state_dir: &Path, reset_all: bool, json: bool) -> Result<String> {
     }
     let r: Report = match &running {
         Some(r) => {
-            serde_json::from_value(crate::client::get_json(&r.file.url, "/engine/v1/stats", key.as_deref(), to)?)?
+            serde_json::from_value(crate::api::client::get_json(&r.file.url, "/engine/v1/stats", key.as_deref(), to)?)?
         }
         None => Report::new(false, &dir(state_dir), &load(&dir(state_dir))?),
     };

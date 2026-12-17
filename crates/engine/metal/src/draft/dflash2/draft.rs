@@ -7,18 +7,21 @@ use super::checkpoint::DraftConfig;
 use super::checkpoint::{Checkpoint, Dt};
 use super::propose::{top_k, Candidates, Codebooks};
 use super::{H, HD, NF, NH, NKV, RANK, TOPK};
+// the TARGET model's sizes (the draft's own are in the module above)
+use crate::device::choose::matrix_units;
 use crate::device::gpu::{Arg, Buffer, Encoder, Error, Gpu, Result};
 use crate::draft::mtp::head::C8Kernels;
 use crate::draft::mtp::{Embeddings, LmHead};
 use crate::run::{c8_can_fits, c8_chunk, c8_chunks, c8_mvn_args, t_c8can, t_c8rot, t_c8rows_m};
 use crate::specs::mlx_kernel::Dtype;
 use crate::specs::mtp::{self as ms, i, t, Instance, Kernels};
+use micrinf_engine_common::model::{BLOCK as TARGET_BLOCK, H as TARGET_H, TOPK as TARGET_TOPK};
 
 /// Width of a target feature row: the five captured layers' mixed outputs, concatenated (fp16).
-pub const FEAT: usize = NF * H;
+pub const FEAT: usize = NF * TARGET_H;
 /// lm_head stage-1 block / candidates per block (as the engine's two-stage head).
-const LM_BLOCK: usize = 2048;
-const LM_TOPK: usize = 64;
+const LM_BLOCK: usize = TARGET_BLOCK;
+const LM_TOPK: usize = TARGET_TOPK;
 
 /// An INT8 matrix in the arena (MLX affine 8-bit, groups of 128 along K; see [`quantize_q8`]): byte offsets of its
 /// weights (u8 [n][k]), scales and biases (float [n][k / 128]).
@@ -120,9 +123,11 @@ pub struct Prof {
 
 pub struct DraftModel {
     pub cfg: DraftConfig,
-    /// neural-accelerator kernels: bit 1 the linears (kDfLinearN: fp16 operands; bit 2 is not used any more);
-    /// MICRINF_DF_NAX (default [`DF_NAX`]), [`DraftModel::set_nax`]
+    /// neural-accelerator kernels: bit 1 the linears (draft_dflash2_linear_nax: fp16 operands; bit 2 is not used any
+    /// more); MICRINF_DF_NAX (default [`DF_NAX`]), [`DraftModel::set_nax`]
     nax: u32,
+    /// the GPU has the matrix units (crate::device::choose::matrix_units)
+    units: bool,
     /// time per stage since load
     pub prof: Prof,
     k: Kernels,
@@ -152,7 +157,7 @@ pub struct DraftModel {
     kb: Buffer,
     vb: Buffer,
     o: Buffer,
-    /// the context parts of the block attention (kDfCtxAttn)
+    /// the context parts of the block attention (draft_dflash2_context_attention_nax)
     part: Buffer,
     att: Buffer,
     gu: Buffer,
@@ -388,38 +393,42 @@ impl DraftModel {
             (H, RANK),
         ];
         let mut insts: Vec<Instance> = vec![
-            sp("kDfLinearH").instance(&t_lin(FEAT, H)),
-            sp("kDfLinear").instance(&t_lin(H, 2 * NKV * HD)),
-            sp("kDfLinear").instance(&t_lin(H, 4 * H / 16)),
-            sp("kDfLinear").instance(&t_lin(H, (NH + 2 * NKV) * HD)),
-            sp("kDfLinear").instance(&t_lin(NH * HD, H)),
-            sp("kDfLinear").instance(&t_lin(H, 2 * inter)),
-            sp("kDfLinear").instance(&t_lin(inter, H)),
-            sp("kDfLinear").instance(&t_lin(H, RANK)),
-            sp("kDfRms").instance(&[("H", i(H)), ("XS", i(H)), ("YS", i(H))]),
-            sp("kDfQkRope").instance(&[("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD))]),
-            sp("kDfCtxKv").instance(&[("NKV", i(NKV)), ("D", i(HD))]),
-            sp("kDfCtxAttn").instance(&t_ctx_attn(w)),
-            sp("kDfAttn").instance(&t_attn()),
-            sp("kDfSwiglu").instance(&[("I", i(inter))]),
-            sp("kDfHalf").instance(&[]),
+            sp("draft_dflash2_linear_half").instance(&t_lin(FEAT, H)),
+            sp("draft_dflash2_linear").instance(&t_lin(H, 2 * NKV * HD)),
+            sp("draft_dflash2_linear").instance(&t_lin(H, 4 * H / 16)),
+            sp("draft_dflash2_linear").instance(&t_lin(H, (NH + 2 * NKV) * HD)),
+            sp("draft_dflash2_linear").instance(&t_lin(NH * HD, H)),
+            sp("draft_dflash2_linear").instance(&t_lin(H, 2 * inter)),
+            sp("draft_dflash2_linear").instance(&t_lin(inter, H)),
+            sp("draft_dflash2_linear").instance(&t_lin(H, RANK)),
+            sp("draft_dflash2_rms").instance(&[("H", i(H)), ("XS", i(H)), ("YS", i(H))]),
+            sp("draft_dflash2_qk_rope").instance(&[("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD))]),
+            sp("draft_dflash2_context_kv").instance(&[("NKV", i(NKV)), ("D", i(HD))]),
+            sp("draft_dflash2_context_attention_nax").instance(&t_ctx_attn(w)),
+            sp("draft_dflash2_attention").instance(&t_attn()),
+            sp("draft_dflash2_swiglu").instance(&[("I", i(inter))]),
+            sp("draft_dflash2_to_fp16").instance(&[]),
         ];
-        let nax = std::env::var("MICRINF_DF_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(DF_NAX);
+        let units = matrix_units(gpu);
+        let nax =
+            if units { std::env::var("MICRINF_DF_NAX").ok().and_then(|v| v.parse().ok()).unwrap_or(DF_NAX) } else { 0 };
         for &(k, n) in &lin_shapes {
             if lin_tiles(k, n) {
-                insts.push(sp("kDfLinearW").instance(&t_lin_t(k, n)));
+                insts.push(sp("draft_dflash2_linear_weights_left").instance(&t_lin_t(k, n)));
             }
-            if k.is_multiple_of(128) {
-                insts.push(sp("kDfLinearN").instance(&t_lin_n(k, n)));
+            if units && k.is_multiple_of(128) {
+                insts.push(sp("draft_dflash2_linear_nax").instance(&t_lin_n(k, n)));
             }
         }
-        insts.push(sp("kDfLinearNH").instance(&t_lin_n(FEAT, H)));
+        if units {
+            insts.push(sp("draft_dflash2_linear_half_nax").instance(&t_lin_n(FEAT, H)));
+        }
         if lin_tiles(FEAT, H) {
-            insts.push(sp("kDfLinearWH").instance(&t_lin_t(FEAT, H)));
+            insts.push(sp("draft_dflash2_linear_weights_left_half").instance(&t_lin_t(FEAT, H)));
         }
         for side in 0..2 {
             for res in [false, true] {
-                insts.push(sp("kDfConv").instance(&[("H", i(H)), ("SIDE", i(side)), ("RES", ms::b(res))]));
+                insts.push(sp("draft_dflash2_conv").instance(&[("H", i(H)), ("SIDE", i(side)), ("RES", ms::b(res))]));
             }
         }
         let lm = match vocab_a {
@@ -427,7 +436,11 @@ impl DraftModel {
                 let nb = v.div_ceil(LM_BLOCK);
                 let mpr = nb * LM_TOPK;
                 let r = (cfg.block - 1) * seqs.max(1);
-                insts.push(sp("kBlockTopkR").instance(&[("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))]));
+                insts.push(sp("head_block_topk").instance(&[
+                    ("V", i(v)),
+                    ("BLOCK", i(LM_BLOCK)),
+                    ("TOPK", i(LM_TOPK)),
+                ]));
                 Some(LmBufs {
                     vocab_a: v,
                     mpr,
@@ -456,6 +469,7 @@ impl DraftModel {
         let ntab: Vec<i32> = (0..=app.max(tb) as i32).collect();
         Ok(DraftModel {
             nax,
+            units,
             k,
             arena,
             layers,
@@ -510,8 +524,8 @@ impl DraftModel {
     }
 
     /// Builds the candidate stage for a trellis target lm_head (LmHead `s1` stage 1 and / or `c8` stage-2 rows:
-    /// kC8Rot, kC8MvN, kC8RowsM of kernels/dense.metal, the target's own kernels and tensors; no copy of the head).
-    /// Needs the lm_head stage of [`Self::load`] (`vocab_a`).
+    /// dense_trellis_rotate, dense_trellis_matvec_rows, head_rescore_rows of kernels/dense.metal, the target's own
+    /// kernels and tensors; no copy of the head). Needs the lm_head stage of [`Self::load`] (`vocab_a`).
     pub fn set_trellis_lm(&mut self, gpu: &Gpu, s1_bits: usize) -> Result<()> {
         let lm = self.lm.as_mut().ok_or_else(|| Error("draft: lm_head stage not built".into()))?;
         if lm.c8.is_some() {
@@ -520,17 +534,17 @@ impl DraftModel {
         let (v, mpr) = (lm.vocab_a, lm.mpr);
         let r = lm.logits.len() / (v * 2);
         let sp = crate::specs::spec;
-        let mut insts = vec![sp("kC8Rot").instance(&t_c8rot(H, 1, 0), &[])];
-        insts.push(sp("kC8Can").instance(&t_c8can(H, v, v, s1_bits, 0, 1).0, &[]));
+        let mut insts = vec![sp("dense_trellis_rotate").instance(&t_c8rot(TARGET_H, 1, 0), &[])];
+        insts.push(sp("dense_trellis_matvec_rows_nax").instance(&t_c8can(TARGET_H, v, v, s1_bits, 0, 1).0, &[]));
         for rows in 1..=c8_chunk().min(r) {
-            insts.push(sp("kC8MvN").instance(&c8_mvn_args(H, v, v, rows, s1_bits).0, &[]));
+            insts.push(sp("dense_trellis_matvec_rows").instance(&c8_mvn_args(TARGET_H, v, v, rows, s1_bits).0, &[]));
         }
         for rows in 1..self.cfg.block {
             for bits in 4..=8 {
-                insts.push(sp("kC8RowsM").instance(&t_c8rows_m(rows * mpr, mpr, H, bits).0, &[]));
+                insts.push(sp("head_rescore_rows").instance(&t_c8rows_m(rows * mpr, mpr, TARGET_H, bits).0, &[]));
             }
         }
-        lm.c8 = Some((C8Kernels::build(gpu, insts)?, gpu.buffer(2 * r * H * 2)?));
+        lm.c8 = Some((C8Kernels::build(gpu, insts)?, gpu.buffer(2 * r * TARGET_H * 2)?));
         Ok(())
     }
 
@@ -554,27 +568,27 @@ impl DraftModel {
     fn linear(&self, enc: &Encoder, m: &QMat, x: Arg, y: Arg, rows: usize, half: bool) -> Result<()> {
         let args = [self.wa(m.w), self.wa(m.s), self.wa(m.b), x, self.nr(rows), y];
         if self.nax & 1 != 0 && m.k.is_multiple_of(128) {
-            let src = if half { "kDfLinearNH" } else { "kDfLinearN" };
+            let src = if half { "draft_dflash2_linear_half_nax" } else { "draft_dflash2_linear_nax" };
             let grid = [128, m.n.div_ceil(64), rows.div_ceil(16)];
             return self.dispatch(enc, src, &t_lin_n(m.k, m.n), &args, grid, [128, 1, 1]);
         }
         if rows <= 8 && lin_tiles(m.k, m.n) {
-            let src = if half { "kDfLinearWH" } else { "kDfLinearW" };
+            let src = if half { "draft_dflash2_linear_weights_left_half" } else { "draft_dflash2_linear_weights_left" };
             let grid = [32, 2 * m.n.div_ceil(16 * LIN_NT), 1];
             return self.dispatch(enc, src, &t_lin_t(m.k, m.n), &args, grid, [32, 2, 1]);
         }
-        let src = if half { "kDfLinearH" } else { "kDfLinear" };
+        let src = if half { "draft_dflash2_linear_half" } else { "draft_dflash2_linear" };
         self.dispatch(enc, src, &t_lin(m.k, m.n), &args, [32, m.n / 4, rows.div_ceil(8)], [32, 2, 1])
     }
 
     fn rms(&self, enc: &Encoder, x: Arg, w: usize, y: Arg, rows: usize) -> Result<()> {
         let ta = [("H", i(H)), ("XS", i(H)), ("YS", i(H))];
-        self.dispatch(enc, "kDfRms", &ta, &[x, self.wa(w), y], [256 * rows, 1, 1], [256, 1, 1])
+        self.dispatch(enc, "draft_dflash2_rms", &ta, &[x, self.wa(w), y], [256 * rows, 1, 1], [256, 1, 1])
     }
 
     /// Selects the neural-accelerator kernels ([`DraftModel`] `nax` bits; 0: simdgroup matrices / ALU as before).
     pub fn set_nax(&mut self, bits: u32) {
-        self.nax = bits;
+        self.nax = if self.units { bits } else { 0 };
     }
 
     /// Clears sequence `slot`'s context (a new conversation, a restored state).
@@ -692,7 +706,7 @@ impl DraftModel {
                     Arg { buf: &ring.vc, offset: l * lsz },
                 ];
                 let ta = [("NKV", i(NKV)), ("D", i(HD))];
-                self.dispatch(enc, "kDfCtxKv", &ta, &args, [HD * 2 * NKV, n, 1], [HD, 1, 1])?;
+                self.dispatch(enc, "draft_dflash2_context_kv", &ta, &args, [HD * 2 * NKV, n, 1], [HD, 1, 1])?;
             }
         }
         Ok(())
@@ -750,7 +764,7 @@ impl DraftModel {
             for b in &self.blocks {
                 let [x, xr, y] = [x, &self.x, y].map(|v| row_at(v, b.r0, H));
                 let args = [x, row_at(&self.coef, b.r0, 4 * H / 16), self.wa(base), xr, y];
-                self.dispatch(enc, "kDfConv", &ta, &args, [H, b.n, 1], [256, 1, 1])?;
+                self.dispatch(enc, "draft_dflash2_conv", &ta, &args, [H, b.n, 1], [256, 1, 1])?;
             }
             Ok(())
         };
@@ -763,7 +777,7 @@ impl DraftModel {
             let ta = [("NH", i(NH)), ("NKV", i(NKV)), ("D", i(HD))];
             let args =
                 [a(&self.qkv), self.wa(lw.qn), self.wa(lw.kn), a(&self.rope_b), a(&self.q), a(&self.kb), a(&self.vb)];
-            self.dispatch(enc, "kDfQkRope", &ta, &args, [HD * (NH + 2 * NKV), tb, 1], [HD, 1, 1])?;
+            self.dispatch(enc, "draft_dflash2_qk_rope", &ta, &args, [HD * (NH + 2 * NKV), tb, 1], [HD, 1, 1])?;
             for (g, b) in self.blocks.iter().enumerate() {
                 let ring = &self.rings[b.slot];
                 let q = row_at(&self.q, b.r0, NH * HD);
@@ -778,10 +792,10 @@ impl DraftModel {
                     part,
                 ];
                 let grid = [128 * ATTN_PARTS, NKV, b.n.div_ceil(4)];
-                self.dispatch(enc, "kDfCtxAttn", &t_ctx_attn(w), &args, grid, [128, 1, 1])?;
+                self.dispatch(enc, "draft_dflash2_context_attention_nax", &t_ctx_attn(w), &args, grid, [128, 1, 1])?;
                 let [kb, vb] = [&self.kb, &self.vb].map(|v| row_at(v, b.r0, NKV * HD));
                 let args = [q, kb, vb, part, row_at(&self.o, b.r0, NH * HD)];
-                self.dispatch(enc, "kDfAttn", &t_attn(), &args, [32 * NH, b.n, 1], [32, 1, 1])?;
+                self.dispatch(enc, "draft_dflash2_attention", &t_attn(), &args, [32 * NH, b.n, 1], [32, 1, 1])?;
             }
             self.linear(enc, &lw.o, a(&self.o), a(&self.att), tb, false)?;
             conv(&self.att, lw.abase, 1, true, &self.x)?;
@@ -792,7 +806,7 @@ impl DraftModel {
             self.linear(enc, &lw.gu, a(&self.a2), a(&self.gu), tb, false)?;
             let inter = self.cfg.inter;
             let ta = [("I", i(inter))];
-            self.dispatch(enc, "kDfSwiglu", &ta, &[a(&self.gu), a(&self.act)], [inter, tb, 1], [256, 1, 1])?;
+            self.dispatch(enc, "draft_dflash2_swiglu", &ta, &[a(&self.gu), a(&self.act)], [inter, tb, 1], [256, 1, 1])?;
             self.linear(enc, &lw.down, a(&self.act), a(&self.att), tb, false)?;
             conv(&self.att, lw.mbase, 1, true, &self.x)?;
         }
@@ -803,7 +817,7 @@ impl DraftModel {
             let (h1, n) = (row_at(&self.hn, b.r0 + 1, H), b.n - 1);
             self.linear(enc, &self.hproj, h1, row_at(&self.proj, to, RANK), n, false)?;
             let hh = Arg { buf: &self.hh, offset: to * H * 2 };
-            self.dispatch(enc, "kDfHalf", &[], &[h1, hh], [n * H, 1, 1], [256, 1, 1])?;
+            self.dispatch(enc, "draft_dflash2_to_fp16", &[], &[h1, hh], [n * H, 1, 1], [256, 1, 1])?;
             to += n;
         }
         Ok(())
@@ -853,40 +867,40 @@ impl DraftModel {
         let (v, nb) = (lm.vocab_a, lm.vocab_a.div_ceil(LM_BLOCK));
         let tb = [("V", i(v)), ("BLOCK", i(LM_BLOCK)), ("TOPK", i(LM_TOPK))];
         let args = [Arg::from(&lm.logits), Arg::from(&lm.cand)];
-        self.dispatch(enc, "kBlockTopkR", &tb, &args, [nb * 256, r, 1], [256, 1, 1])
+        self.dispatch(enc, "head_block_topk", &tb, &args, [nb * 256, r, 1], [256, 1, 1])
     }
 
-    /// The candidates of the target's trellis lm_head: x' of the `r` rows of hh (kC8Rot, per stage signs), stage 1
-    /// (`s1`: kC8MvN in dispatches of up to c8_chunk rows), the block top-k, stage 2 (`c8`: kC8RowsM).
-    /// The same kernels and per-row arithmetic as the target's verify passes.
+    /// The candidates of the target's trellis lm_head: x' of the `r` rows of hh (dense_trellis_rotate, per stage
+    /// signs), stage 1 (`s1`: dense_trellis_matvec_rows in dispatches of up to c8_chunk rows), the block top-k, stage 2
+    /// (`c8`: head_rescore_rows). The same kernels and per-row arithmetic as the target's verify passes.
     fn enc_candidates_c8(&self, enc: &Encoder, head: &LmHead, lm: &LmBufs, r: usize) -> Result<()> {
         let (k8, xr) = lm.c8.as_ref().ok_or_else(|| Error("draft: trellis lm_head stage not built".into()))?;
         let (v, mpr) = (lm.vocab_a, lm.mpr);
         let a = Arg::from;
         let rmax = lm.logits.len() / (v * 2);
         let x = a(&self.hh);
-        let x2 = Arg { buf: xr, offset: rmax * H * 2 };
+        let x2 = Arg { buf: xr, offset: rmax * TARGET_H * 2 };
         let d = |src: &str, t: &[(&'static str, crate::specs::mlx_kernel::TArg)], args: &[Arg], g: [usize; 3]| {
             enc.dispatch(k8.get(src, t)?, args, g, [256, 1, 1])
         };
-        let rot = t_c8rot(H, 1, 0);
+        let rot = t_c8rot(TARGET_H, 1, 0);
         let s1 = head.s1;
-        d("kC8Rot", &rot, &[x, s1[2], x, a(xr), x], [256, r, 1])?;
+        d("dense_trellis_rotate", &rot, &[x, s1[2], x, a(xr), x], [256, r, 1])?;
         if !head.share {
-            d("kC8Rot", &rot, &[x, head.c8[2], x, x2, x], [256, r, 1])?;
+            d("dense_trellis_rotate", &rot, &[x, head.c8[2], x, x2, x], [256, r, 1])?;
         }
         // (on the matrix units from the rows and in the order of sums of the target's own head)
-        let nax = c8_can_fits(H, v, r);
+        let nax = c8_can_fits(TARGET_H, v, r);
         if nax {
-            let (t, g, tg) = t_c8can(H, v, v, head.s1_bits, 0, r);
+            let (t, g, tg) = t_c8can(TARGET_H, v, v, head.s1_bits, 0, r);
             let args = [s1[0], s1[1], a(xr), self.nr(r), a(xr), a(xr), a(&lm.logits)];
-            enc.dispatch(k8.get("kC8Can", &t)?, &args, g, tg)?;
+            enc.dispatch(k8.get("dense_trellis_matvec_rows_nax", &t)?, &args, g, tg)?;
         }
         for (c0, rows) in c8_chunks(r).filter(|_| !nax) {
-            let (t, g) = c8_mvn_args(H, v, v, rows, head.s1_bits);
-            let xo = Arg { buf: xr, offset: c0 * H * 2 };
+            let (t, g) = c8_mvn_args(TARGET_H, v, v, rows, head.s1_bits);
+            let xo = Arg { buf: xr, offset: c0 * TARGET_H * 2 };
             let yo = Arg { buf: &lm.logits, offset: c0 * v * 2 };
-            d("kC8MvN", &t, &[s1[0], s1[1], xo, yo], g)?;
+            d("dense_trellis_matvec_rows", &t, &[s1[0], s1[1], xo, yo], g)?;
         }
         self.enc_topk(enc, lm, r)?;
         let step = self.cfg.block - 1;
@@ -895,9 +909,9 @@ impl DraftModel {
             let half = |b, o: usize, w: usize| Arg { buf: b, offset: (o + c * w) * 2 };
             let (cand, exact) = (Arg { buf: &lm.cand, offset: c * mpr * 4 }, half(&lm.exact, 0, mpr));
             let c8 = head.c8;
-            let x2 = half(xr, if head.share { 0 } else { rmax * H }, H);
-            let (t, g) = t_c8rows_m(n * mpr, mpr, H, head.rescore_bits);
-            d("kC8RowsM", &t, &[c8[0], c8[1], x2, cand, exact], g)?;
+            let x2 = half(xr, if head.share { 0 } else { rmax * TARGET_H }, TARGET_H);
+            let (t, g) = t_c8rows_m(n * mpr, mpr, TARGET_H, head.rescore_bits);
+            d("head_rescore_rows", &t, &[c8[0], c8[1], x2, cand, exact], g)?;
         }
         Ok(())
     }
@@ -1022,7 +1036,7 @@ impl DraftModel {
             at.push((a.slot, n, a.pos0 + a.f.rows));
         }
         if !at.is_empty() {
-            let mut rows = vec![0u16; ids.len() * H];
+            let mut rows = vec![0u16; ids.len() * TARGET_H];
             emb.embed_rows(&ids, &mut rows)?;
             let x: Vec<f32> = rows.iter().map(|&h| crate::weights::npy::f16_to_f32(h)).collect();
             self.forward_inputs(&x, &at)?;
@@ -1085,11 +1099,12 @@ pub fn rope_rows(theta: f64, p0: usize, n: usize, out: &mut [f32]) {
     }
 }
 
-/// Tiles of 8 outputs per simdgroup of kDfLinearW (the draft's linears of up to 8 rows on the matrix units: 0.48 vs
-/// 1.0 ms per layer at 8 rows, 0.46 vs 0.93 at 4, M5 Air; a threadgroup-staged variant gave 0.71).
+/// Tiles of 8 outputs per simdgroup of draft_dflash2_linear_weights_left (the draft's linears of up to 8 rows on the
+/// matrix units: 0.48 vs 1.0 ms per layer at 8 rows, 0.46 vs 0.93 at 4, M5 Air; a threadgroup-staged variant gave
+/// 0.71).
 const LIN_NT: usize = 1;
 
-/// Whether kDfLinearW takes the shape (K groups of 128, N whole tiles).
+/// Whether draft_dflash2_linear_weights_left takes the shape (K groups of 128, N whole tiles).
 fn lin_tiles(k: usize, n: usize) -> bool {
     k.is_multiple_of(128) && n.is_multiple_of(8)
 }
@@ -1107,7 +1122,8 @@ fn t_lin_n(k: usize, n: usize) -> Vec<(&'static str, crate::specs::mlx_kernel::T
     vec![("K", i(k)), ("N", i(n)), ("OT", t(Dtype::F16))]
 }
 
-/// Parts of the ring in the block attention (kDfCtxAttn, one threadgroup each per KV head and 4 query rows)
+/// Parts of the ring in the block attention (draft_dflash2_context_attention_nax, one threadgroup each per KV head and
+/// 4 query rows)
 const ATTN_PARTS: usize = 8;
 /// Floats of the context parts of 4 query rows
 const ATTN_PART_ROW: usize = NKV * ATTN_PARTS * 32 * (HD + 2);

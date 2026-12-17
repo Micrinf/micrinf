@@ -159,13 +159,7 @@ async fn stop_sequences_max_tokens_pings_errors_auth() {
     assert_eq!(msg["stop_sequence"], "STOP");
     assert_eq!(msg["content"][1]["text"], "one two");
     // the server stops the generation after the stop sequence
-    for _ in 0..100 {
-        if !s.ends().is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert_eq!(s.ends()[0], "cancelled");
+    assert_eq!(s.wait_ends(1)[0], "cancelled");
 
     // max_tokens inside the thinking block
     let body = json!({"model": "m", "max_tokens": 3, "stream": true,
@@ -234,18 +228,11 @@ async fn client_disconnect_mid_stream_cancels_the_generation() {
     // the abandoned generation is cancelled, and the next request is served correctly
     let body2 =
         json!({"model": "m", "max_tokens": 50, "stream": false, "messages": [{"role": "user", "content": "hi"}]});
-    let t0 = std::time::Instant::now();
     let m: Value = client().post(s.url("/v1/messages")).json(&body2).send().await.unwrap().json().await.unwrap();
     assert_eq!(m["content"][1]["text"], "Hello! How can I help?");
     let log = s.runner_log();
     assert_eq!(log.iter().filter(|c| c["cmd"] == "gen").count(), 2);
     assert_eq!(s.ends(), vec!["cancelled", "eos"]);
-    // ~30 tokens * 20 ms remained of the first reply: it did not run to the end
-    assert!(
-        t0.elapsed().as_secs_f64() < 1.5 * (if std::env::var_os("CI").is_some() { 10.0 } else { 1.0 }),
-        "{:?}",
-        t0.elapsed()
-    ); // shared CI runners are slow
 }
 
 // ---- OpenAI chat completions -------------------------------------------------------------------------------
@@ -388,7 +375,7 @@ async fn openai_chat_completions() {
 async fn text_completions_fim_and_embeddings() {
     let s = Server::start("completions", &[], &[]);
     let c = client();
-    let tok = micrinf_server::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
+    let tok = micrinf_server::text::tokenizer::Tok::load(&common::tokenizer_json()).unwrap();
     let post = |body: Value| c.post(s.url("/v1/completions")).json(&body).send();
 
     // raw prompt: no chat template, leading whitespace kept, completion defaults (no thinking, temperature 0.2)

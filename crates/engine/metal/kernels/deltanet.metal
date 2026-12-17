@@ -2,15 +2,15 @@
 //
 // Gated DeltaNet: the decode step, the multi-row verify and tree forms, and the prefill kernels (chunked delta rule).
 //
-// kDeltaStep: fused Gated DeltaNet decode step (S == 1): conv1d (K = 4) + silu, conv-state shift, l2norm(q, k),
+// deltanet_step: fused Gated DeltaNet decode step (S == 1): conv1d (K = 4) + silu, conv-state shift, l2norm(q, k),
 // beta = sigmoid(b), g = exp(-exp(A_log) softplus(a + dt_bias)), gated delta rule on the f32 state, RMSNormGated.
 //
-// Prefill Gated DeltaNet (reference Model::deltanet for S > 1 tokens): kPfGdnPrep (conv1d + silu + q/k l2norm + gates),
-// kPfGdnChunk (chunked delta rule = MLX gated_delta_fused_nax), kPfGdnOut (RMSNormGated). MLX-style bodies wrapped
-// by src/prefill/kernels.rs; kPfGdnOps is an extra header (only in libraries that hold kPfGdnChunk: it defines
-// macros and mlx::steel::mma / mman overloads).
+// Prefill Gated DeltaNet (reference Model::deltanet for S > 1 tokens): deltanet_prep_prefill (conv1d + silu + q/k
+// l2norm + gates), deltanet_chunk_prefill_nax (chunked delta rule = MLX gated_delta_fused_nax), deltanet_out_prefill
+// (RMSNormGated). MLX-style bodies wrapped by src/prefill/kernels.rs; prefill_deltanet_ops_lib is an extra header (only
+// in libraries that hold deltanet_chunk_prefill_nax: it defines macros and mlx::steel::mma / mman overloads).
 //
-// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: the Gated DeltaNet step (mx::fast::gated_delta_update semantics), utils.h (log1p), gated_delta_nax_ops.h, the gated_delta_fused_nax kernel; quantized.h (qmv_fast), gemv.h (kVDeltaStep))
+// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: the Gated DeltaNet step (mx::fast::gated_delta_update semantics), utils.h (log1p), gated_delta_nax_ops.h, the gated_delta_fused_nax kernel; quantized.h (qmv_fast), gemv.h (deltanet_step_verify))
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
 //
 // MIT License
@@ -35,7 +35,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kDeltaStep
+// ===== deltanet_step
 
   constexpr uint KD = NK * DK, CD = 2 * KD + NV * DV, REP = NV / NK;
   uint h = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
@@ -107,13 +107,13 @@
     float z = float(qkvz[CD + h * DV + tid]);
     hout[h * DV + tid] = half(float(hn) * (1.0f / (1.0f + metal::exp(-z))));
   }
-// ===== kVDeltaStep
-  // NT consecutive tokens of kernels/deltanet.metal kDeltaStep in one dispatch (speculative verify pass): token t takes
-  // qkvz[t (CD + NV DV) ...], ba[t 2 NV ...], the conv window [cst rows 0..2, x_0 .. x_{t-1}][t .. t + 2] and the
+// ===== deltanet_step_verify
+  // NT consecutive tokens of kernels/deltanet.metal deltanet_step in one dispatch (speculative verify pass): token t
+  // takes qkvz[t (CD + NV DV) ...], ba[t 2 NV ...], the conv window [cst rows 0..2, x_0 .. x_{t-1}][t .. t + 2] and the
   // recurrent state after token t - 1 (kept in registers: read once), and writes its output to hout[t NV DV ...],
   // its state to nst0 (t = NT - 1, may alias st: each element is read and written by the same thread) or slot t of
-  // nsts, its conv state to ncst0 (t = 0) or slot t - 1 of ncsts. Per token the arithmetic is kDeltaStep's, operation
-  // for operation, so every output is bit-identical to NT sequential kDeltaStep dispatches.
+  // nsts, its conv state to ncst0 (t = 0) or slot t - 1 of ncsts. Per token the arithmetic is deltanet_step's,
+  // operation for operation, so every output is bit-identical to NT sequential deltanet_step dispatches.
   // Grid (NV * 1024, 1, 1), threadgroup (1024, 1, 1).
   constexpr uint KD = NK * DK, CD = 2 * KD + NV * DV, REP = NV / NK;
   constexpr uint QS = CD + NV * DV;
@@ -208,11 +208,11 @@
     // the next token rewrites qs / ks / vs / os / scal
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-// ===== kTDeltaStep
-  // kVDeltaStep (kernels/verify.metal) over the NT rows of a tree, in row order: row t takes qkvz[t ...], ba[t ...],
-  // the conv window of its path (prm[12..15) of row t: a qkvz row, or -1 - w for committed conv row w of cst) and
+// ===== deltanet_step_tree
+  // deltanet_step_verify (kernels/verify.metal) over the NT rows of a tree, in row order: row t takes qkvz[t ...], ba[t
+  // ...], the conv window of its path (prm[12..15) of row t: a qkvz row, or -1 - w for committed conv row w of cst) and
   // the recurrent state after its parent. Per (row, head) the normalized k, v and beta, g ("tape") stay in
-  // threadgroup memory and go to tape[t][h] (device, for the commit's kTDeltaFold); no per-row state is written.
+  // threadgroup memory and go to tape[t][h] (device, for the commit's deltanet_fold_tree); no per-row state is written.
   // A row whose parent is the previous row continues the state in registers; otherwise every thread reloads its
   // elements of the committed state st and folds the tape rows of the row's ancestors (root .. parent) with exactly
   // the update arithmetic they had, so every row's state and output are bit-identical to decode steps along its
@@ -346,10 +346,10 @@
     // the next row rewrites qs / os / scal (and, past TT rows, reads this row's device tape)
     threadgroup_barrier(NT <= TT ? mem_flags::mem_threadgroup : mem_flags::mem_threadgroup | mem_flags::mem_device);
   }
-// ===== kTDeltaFold
+// ===== deltanet_fold_tree
   // Commit of a tree verify pass: the state after the accepted path = the committed state st with the tape rows
-  // pr[1 .. 1 + pr[0]) (root first) folded in, with kTDeltaStep's update arithmetic and thread layout (bit-identical
-  // to the decode steps of the path). st is read and written in place (each element by the same thread).
+  // pr[1 .. 1 + pr[0]) (root first) folded in, with deltanet_step_tree's update arithmetic and thread layout
+  // (bit-identical to the decode steps of the path). st is read and written in place (each element by the same thread).
   // Grid (NV * 1024, 1, 1), threadgroup (1024, 1, 1).
   constexpr uint TW = DK + DV + 2;
   uint h = threadgroup_position_in_grid.x;
@@ -380,7 +380,7 @@
     size_t o = (size_t(h) * DV + r) * DK + lane * 4;
     *((device float4*)(st + o)) = sreg[i];
   }
-// ===== kPfGdnPrep
+// ===== deltanet_prep_prefill
   // Everything between in_proj and the delta rule for S = prm[0] tokens (reference Model::deltanet, S > 1 path), one
   // threadgroup of 1024 threads per token t:
   //   co = silu(conv1d([cst; qkv], cw)) over the CD = 2 KD + NV DV channels (depthwise, K = 4, float accumulation of
@@ -437,7 +437,7 @@
     o[3] = half(v3 * rr) * scl;
   }
 
-// ===== kPfGdnChunk
+// ===== deltanet_chunk_prefill_nax
   // Chunked gated delta rule over T = prm[0] tokens, chunks of C = 16, MLX's gated_delta_fused_nax
   // (gated_delta_update_nax.h, 0.32.5) verbatim minus the training-only state/chunk caches (save_state_cache false):
   // q, k half [T, Hk, Dk]; v half [T, Hv, Dv]; g, beta float [T, Hv] (g = decay in linear space); st float
@@ -579,7 +579,7 @@
   }
   S_tile.store(o_state, Dk);
 
-// ===== kPfGdnOut
+// ===== deltanet_out_prefill
   // RMSNormGated after the delta rule (reference Model::deltanet): h = fp16(rms_norm(float(y), eps = prmf[0])) (MLX
   // rms_single_row, 32 lanes x 4), h = nw * h (fp16), out = fp16(float(h) * sigmoid(float(z))) with z =
   // qkvz[t, CD + head * DV ...]. y half [S, NV, DV], qkvz half [S, QZ], nw half [DV], prm int [1] = S; hout half
@@ -600,7 +600,7 @@
     o[i] = half(float(hn) * pf_sigmoid(float(zr[i])));
   }
 
-// ===== kPfGdnPre
+// ===== deltanet_scan_prep_prefill_nax
   // The delta rule over T = prm[0] tokens in steps of 32 on the simple tiles, part 1: what does not depend on the state.
   // Per (step c, v head h), with gamma_i = the sum of log g up to token i of the step: T'_ij = exp(gamma_i - gamma_j) X_ij,
   // X = (I + tril(beta K K^T, -1))^-1 by forward substitution (lane = column), and M_ij = exp(gamma_i - gamma_j)
@@ -667,8 +667,8 @@
     X[i / 4][i % 4] = x;
     out[i * 32 + l] = i < l ? 0.0h : half(x * metal::fast::exp(gm[i] - mine));
   }
-// ===== kPfGdnScan
-  // Part 2 (kPfGdnPre): threadgroup (w, h) walks the steps of v head h for its value columns 32 w ..; simdgroup sg holds
+// ===== deltanet_scan_prefill_nax
+  // Part 2 (deltanet_scan_prep_prefill_nax): threadgroup (w, h) walks the steps of v head h for its value columns 32 w ..; simdgroup sg holds
   // the state's key columns 32 sg .. [32][32] in registers (f32, the result of its running product). Per step:
   // D = T' (beta (V - exp(gamma) K S^T)), y = exp(gamma) Q S^T + M D, S = exp(gamma_31) S + (exp(gamma_31 - gamma) D)^T
   // K, with the state rounded to fp16 where it is an operand. v, y fp16 [T][Hv][Dv]; st -> nst float [Hv][Dv][Dk] (may alias).

@@ -27,7 +27,7 @@ pub struct TurnStats {
     /// eos | length | error
     pub end: String,
     pub wall_s: f64,
-    /// the speed figures shown (`micrinf_server::timing`): the server's, else measured here
+    /// the speed figures shown (`micrinf_server::scheduler::timing`): the server's, else measured here
     pub timing: Timing,
     /// `timing` came from the server
     pub server_timing: bool,
@@ -58,13 +58,13 @@ pub fn phase_tps(tokens: usize, secs: f64, has_first: bool) -> Option<f64> {
 
 /// `9.3s`, `2m05s`
 pub fn fmt_secs(s: f64) -> String {
-    micrinf_server::timing::fmt_secs(s)
+    micrinf_server::scheduler::timing::fmt_secs(s)
 }
 
-/// The persistent line under a finished reply (`micrinf_server::timing::done_line`):
+/// The persistent line under a finished reply (`micrinf_server::scheduler::timing::done_line`):
 /// `15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/ 2048 cached) | Gen 34.6(~44.3) T/s (240 toks)`.
 pub fn done_line(s: &TurnStats) -> String {
-    micrinf_server::timing::done_line(&s.timing)
+    micrinf_server::scheduler::timing::done_line(&s.timing)
 }
 
 /// `⏹ interrupted at 4.2s · 120 tok`
@@ -126,13 +126,13 @@ impl LiveTurn {
 }
 
 /// The live line under the reply being generated: the finished line's fields as they become known
-/// (`micrinf_server::timing::live_line`), e.g. `1.2s | Prefill …`, `10.5s | Thinking 9.3 s | Prefill 412.8(~500.2)
+/// (`micrinf_server::scheduler::timing::live_line`), e.g. `1.2s | Prefill …`, `10.5s | Thinking 9.3 s | Prefill 412.8(~500.2)
 /// T/s (980 toks/ 2048 cached) | Gen 34.1(~40.8) T/s (318 toks)`; `⏹ interrupted at 4.2s · 120 tok`.
 pub fn live_line(l: &LiveTurn) -> String {
     if l.interrupted {
         return interrupted_line(l.interrupted_at);
     }
-    micrinf_server::timing::live_line(&l.timing, l.elapsed)
+    micrinf_server::scheduler::timing::live_line(&l.timing, l.elapsed)
 }
 
 /// One /stats row: the reply's line, then the cache: `15.5s | Thinking 9.3 s | Prefill 412.8(~500.2) T/s (980 toks/
@@ -152,9 +152,9 @@ pub fn stats_line(s: &TurnStats) -> String {
     format!("{} | ctx {}", turn_breakdown(s), s.context)
 }
 
-/// The conversation's totals (`micrinf_server::timing::totals_line`): `12 turns | 3m05s | Thinking 1m10s | Prefill
+/// The conversation's totals (`micrinf_server::scheduler::timing::totals_line`): `12 turns | 3m05s | Thinking 1m10s | Prefill
 /// 980.2(~1290.5) T/s (24.1K toks/ 120.0K cached) | Gen 36.0(~45.2) T/s (5.2K toks)`.
 pub fn totals_line(turns: &[TurnStats]) -> String {
     let t: Vec<Timing> = turns.iter().map(|x| x.timing.clone()).collect();
-    micrinf_server::timing::totals_line(&t)
+    micrinf_server::scheduler::timing::totals_line(&t)
 }

@@ -198,15 +198,15 @@ impl Engine {
             }
             let p = pos + r;
             let t_ = p + 1;
-            let ng = t_ / 4;
-            let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+            let ng = t_ / RATIO;
+            let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+            let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
             let prm: [i32; 8] = [p as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, pt];
             self.inp_h.slice::<i32>(r * 32, 8).copy_from_slice(&prm);
             if ng > KG && sparse_from == n {
                 sparse_from = r;
             }
-            group |= t_.is_multiple_of(4);
+            group |= t_.is_multiple_of(RATIO);
         }
         if ple && n > 1 {
             // the n-gram rows of a multi-row pass together (the rows missing from RAM read by a pool of threads, the

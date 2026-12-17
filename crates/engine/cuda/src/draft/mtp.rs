@@ -185,7 +185,7 @@ impl MtpLoad {
                 let ep = sd.join("experts.bin");
                 let file = std::fs::File::open(&ep).map_err(|e| Error(format!("{}: {e}", ep.display())))?;
                 let fi = plan.open(&ep)?;
-                crate::weights::store::plan_layer(&index, &file, plan, fi, 0, 256)?
+                crate::weights::store::plan_layer(&index, &file, plan, fi, 0, EXPERTS)?
             }
             None => {
                 return Err(Error(format!(
@@ -243,9 +243,13 @@ impl Mtp {
             })
         };
         let p = "layers.0.";
-        let rb = DevBuf::zeroed(260 * H * 2)?;
-        crate::device::cuda::copy_d2d(rb.ptr, off(&format!("{p}mlp.gate.weight"))?, 256 * H * 2)?;
-        crate::device::cuda::copy_d2d(rb.at(256 * H * 2), off(&format!("{p}mlp.shared_expert_gate.weight"))?, H * 2)?;
+        let rb = DevBuf::zeroed(ROUTER_ROWS * H * 2)?;
+        crate::device::cuda::copy_d2d(rb.ptr, off(&format!("{p}mlp.gate.weight"))?, EXPERTS * H * 2)?;
+        crate::device::cuda::copy_d2d(
+            rb.at(EXPERTS * H * 2),
+            off(&format!("{p}mlp.shared_expert_gate.weight"))?,
+            H * 2,
+        )?;
         let w = MtpW {
             fc_e: q("fc_embedding")?,
             fc_h: q("fc_hidden")?,
@@ -259,12 +263,12 @@ impl Mtp {
             o: q(&format!("{p}self_attn.o_proj"))?,
             qn: off(&format!("{p}self_attn.q_norm.weight"))?,
             kn: off(&format!("{p}self_attn.k_norm.weight"))?,
-            router: HLin { w: rb.ptr, n: 257, k: H },
+            router: HLin { w: rb.ptr, n: EXPERTS + 1, k: H },
             sgu: q2(&format!("{p}mlp.shared_expert.gate_proj"), &format!("{p}mlp.shared_expert.up_proj"))?,
             sdown: q(&format!("{p}mlp.shared_expert.down_proj"))?,
             experts: MtpExperts::Store(store),
         };
-        if w.kv.n != 1024 || w.q.n != 8192 {
+        if w.kv.n != KV_DIM || w.q.n != QG_DIM {
             return Err(Error("unexpected MTP weight shapes".into()));
         }
         let f16b = |n: usize| DevBuf::zeroed(n * 2);
@@ -281,7 +285,7 @@ impl Mtp {
             hb: f16b(RM * HC)?,
             bus: f16b(RM * HC)?,
             pend: f16b(HC)?,
-            ye: f16b(8 * H)?,
+            ye: f16b(PER_TOKEN * H)?,
             graphs: HashMap::new(),
             last_rows: 0,
             vocab: std::env::var("MICRINF_MTP_VOCAB")
@@ -350,7 +354,7 @@ impl Engine {
         self.qmv(
             "plain",
             &w.kv,
-            QmvP { x: a.mixed.ptr, y: a.kv.ptr, xrs: H as i32, yrs: 1024, ..Default::default() },
+            QmvP { x: a.mixed.ptr, y: a.kv.ptr, xrs: H as i32, yrs: KV_DIM as i32, ..Default::default() },
             n,
         )?;
         self.qmv("plain", &w.q, QmvP { x: a.mixed.at(last * H * 2), y: a.qg.ptr, ..Default::default() }, 1)?;
@@ -361,7 +365,7 @@ impl Engine {
         for r in 0..n {
             let p = AttnPrepP {
                 qg: a.qg.ptr,
-                kv: a.kv.at(r * 1024 * 2),
+                kv: a.kv.at(r * KV_DIM * 2),
                 qk: 0,
                 qn: w.qn,
                 kn: w.kn,
@@ -382,7 +386,7 @@ impl Engine {
         self.qmv("inject", &w.o, p, 1)?;
         // MoE of the last row
         self.hyper(&w.mlp_hc, lbus, 1)?;
-        self.gemv(&w.router, a.mixed.ptr, a.rl.ptr, Some(256), 1, H, 260)?;
+        self.gemv(&w.router, a.mixed.ptr, a.rl.ptr, Some(EXPERTS), 1, H, ROUTER_ROWS)?;
         self.k("router_topk", [1, 1, 1], [256, 1, 1], 0, &RouterP { logits: a.rl.ptr, idx: a.idx.ptr, w: a.w.ptr })?;
         match &w.experts {
             MtpExperts::Store(ex) => {
@@ -399,11 +403,11 @@ impl Engine {
                     gu: a.gu.ptr,
                     ..Default::default()
                 };
-                self.k("exp_gate_up", [32, 8, 1], [256, 1, 1], 0, &p)?;
+                self.k("exp_gate_up", [32, PER_TOKEN as u32, 1], [256, 1, 1], 0, &p)?;
                 let p = ExpActP { rec, fmt, idx: a.idx.ptr, gu: a.gu.ptr, act: a.act.ptr, ..Default::default() };
-                self.k("exp_act", [8, 1, 1], [256, 1, 1], 0, &p)?;
+                self.k("exp_act", [PER_TOKEN as u32, 1, 1], [256, 1, 1], 0, &p)?;
                 let p = ExpBP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, y: m.ye.ptr, ..Default::default() };
-                self.k("exp_down", [64, 8, 1], [256, 1, 1], 0, &p)?;
+                self.k("exp_down", [64, PER_TOKEN as u32, 1], [256, 1, 1], 0, &p)?;
             }
         }
         self.qmv("plain", &w.sgu, QmvP { x: a.mixed.ptr, y: a.sgu.ptr, ..Default::default() }, 1)?;
@@ -412,7 +416,7 @@ impl Engine {
             y: m.ye.ptr,
             w: a.w.ptr,
             sh: a.sh.ptr,
-            sg: a.rl.at(256 * 2),
+            sg: a.rl.at(EXPERTS * 2),
             inj: a.inj.ptr,
             hx: lbus,
             ..Default::default()

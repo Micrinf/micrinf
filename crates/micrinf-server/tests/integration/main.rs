@@ -63,7 +63,10 @@ impl Server {
                 s2.lock().unwrap().push(l);
             }
         });
-        Server { child, base, log_path, state_dir, stderr }
+        let s = Server { child, base, log_path, state_dir, stderr };
+        // (after `s` exists: a panic here stops the server)
+        common::wait_ready(&s.base, common::api_key(extra));
+        s
     }
 
     fn url(&self, p: &str) -> String {
@@ -117,6 +120,31 @@ impl Server {
             .filter(|c| c["cmd"] == "end")
             .map(|c| c["reason"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// The end reasons once at least `n` generations have ended (the server writes them just after it answers).
+    fn wait_ends(&self, n: usize) -> Vec<String> {
+        let t0 = Instant::now();
+        loop {
+            let e = self.ends();
+            if e.len() >= n {
+                return e;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "fewer than {n} generations ended: {e:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the process to exit (after a shutdown request) and returns its status.
+    fn wait_exit(&mut self) -> std::process::ExitStatus {
+        let t0 = Instant::now();
+        loop {
+            if let Some(st) = self.child.try_wait().unwrap() {
+                return st;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "server did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn last_gen(&self) -> Value {

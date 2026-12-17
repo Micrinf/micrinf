@@ -16,7 +16,12 @@ impl Engine {
         let gpu = Gpu::new()?;
         let wd = o.weights_dir();
         let cfg = Config::load(&wd.join("cpp-meta.txt"))?;
-        if cfg.hidden != H || cfg.hc != 4 || cfg.head_dim != 256 || cfg.n_heads != 16 || cfg.n_kv != 2 || cfg.top_k != 8
+        if cfg.hidden != H
+            || cfg.hc != NS
+            || cfg.head_dim != HD
+            || cfg.n_heads != NH
+            || cfg.n_kv != NKV
+            || cfg.top_k != PER_TOKEN
         {
             return Err(Error("unsupported model shape (engine is specialized for Qwen4-35B-A3B)".into()));
         }
@@ -175,12 +180,12 @@ impl Engine {
                     if Format::of(rec.format).map(|f| f.kind) != Some(Kind::F16) {
                         return Err(Error(format!("L{li} E{e}: expert format {} not supported", rec.format)));
                     }
-                    let gu = gpu.buffer_prio(2 * 512 * H * 2, crate::device::mlock::Prio::Experts)?;
-                    let dn = gpu.buffer_prio(H * 512 * 2, crate::device::mlock::Prio::Experts)?;
+                    let gu = gpu.buffer_prio(2 * INTER * H * 2, crate::device::mlock::Prio::Experts)?;
+                    let dn = gpu.buffer_prio(H * INTER * 2, crate::device::mlock::Prio::Experts)?;
                     // SAFETY: fresh buffers, not used before the plan ran
                     unsafe {
                         plan.add(ebin, rec.offset, gu.raw_ptr(), gu.len())?;
-                        plan.add(ebin, rec.offset + (2 * 512 * H * 2) as u64, dn.raw_ptr(), dn.len())?;
+                        plan.add(ebin, rec.offset + (2 * INTER * H * 2) as u64, dn.raw_ptr(), dn.len())?;
                     }
                     Some(SpecialExpert { e: *e, gu, dn })
                 }
@@ -257,23 +262,23 @@ impl Engine {
         let mut reg = Reg::default();
         let add_hl = |reg: &mut Reg, l: &HLin, gate: bool| {
             if !gate && a1f16_fits(l.k, l.n) {
-                reg.add("kA1Q8", t_a1q8_kn(l.k, l.n, 0, 0, 1, true), &[]);
+                reg.add("dense_int8_matvec_rows_nax", t_a1q8_kn(l.k, l.n, 0, 0, 1), &[]);
                 if a1f16_alu(1) {
-                    reg.add("kA1Q8A", t_a1q8a_kn(l.k, l.n, 0, 0, 1, true), &[]);
+                    reg.add("dense_int8_matvec_rows", t_a1q8a_kn(l.k, l.n, 0, 0, 1), &[]);
                 }
             } else {
-                reg.add("kGemvF16", t_gemv(l.n, l.k, gate), &[]);
+                reg.add("dense_fp16_matvec", t_gemv(l.n, l.k, gate), &[]);
             }
         };
         let hyper_regs = |reg: &mut Reg, h: &HyperW| {
             reg.add_hyper(h);
             if let Some(inj) = &h.inject {
-                reg.add("kGemvHn", t_gemv_hn(inj.n, inj.k, false), &[]);
-                reg.add("kGemvHn", t_gemv_hn(inj.n, inj.k, true), &[]);
+                reg.add("hyper_inject_matvec", t_gemv_hn(inj.n, inj.k, false), &[]);
+                reg.add("hyper_inject_matvec", t_gemv_hn(inj.n, inj.k, true), &[]);
             }
         };
-        reg.add("kRms", t_rms(H, H, H, 4), &[]);
-        reg.add("kEmbed", vec![("H", i(H as i64)), ("NS", i(4))], &[]);
+        reg.add("hyper_rms", t_rms(H, H, H, NS), &[]);
+        reg.add("hyper_embed", vec![("H", i(H as i64)), ("NS", i(NS as i64))], &[]);
         for l in &layers {
             hyper_regs(&mut reg, &l.attn_hc);
             hyper_regs(&mut reg, &l.mlp_hc);
@@ -295,55 +300,63 @@ impl Engine {
                 }
             }
             add_hl(&mut reg, &l.moe.router, false);
-            reg.add("kGemvF16", t_gemv_rz(l.moe.router.n, l.moe.router.k), &[]);
+            reg.add("dense_fp16_matvec", t_gemv_rz(l.moe.router.n, l.moe.router.k), &[]);
             reg.add_ql(&l.moe.sgu);
             reg.add_swiglu(&l.moe.sdown);
             if let Some(_sp) = &l.moe.special {
-                reg.add("kGemvF16", t_gemv(1024, H, true), &[]);
-                reg.add("kGemvF16", t_gemv(H, 512, true), &[]);
+                reg.add("dense_fp16_matvec", t_gemv(2 * INTER, H, true), &[]);
+                reg.add("dense_fp16_matvec", t_gemv(H, INTER, true), &[]);
             }
         }
         hyper_regs(&mut reg, &mixer);
         reg.add_lm(&lm_s1, &lm8, vocab_a.div_ceil(BLOCK) * TOPK);
-        reg.add("kDot", t_dot(0), &[]);
-        reg.add("kHadamardSin", vec![("RZ", b(false))], &[]);
-        reg.add("kHadamardSin", vec![("RZ", b(true))], &[]);
-        reg.add("kDot", t_dot(8), &[]);
-        reg.add("kRouterTopK", t_router(), &[]);
-        reg.add("kExpA", t_exp_a(), &[]);
-        reg.add("kExpB", t_exp_b(), &[]);
-        reg.add("kVExpA", vec![("RP", i(EXP_RP as i64))], &[]);
-        reg.add("kVExpB", vec![("RB", i(EXP_RB as i64))], &[]);
+        reg.add("experts_shared_gate_dot", t_dot(0), &[]);
+        reg.add("experts_hadamard_sin", vec![("RZ", b(false))], &[]);
+        reg.add("experts_hadamard_sin", vec![("RZ", b(true))], &[]);
+        reg.add("experts_shared_gate_dot", t_dot(8), &[]);
+        reg.add("experts_router_topk", t_router(), &[]);
+        reg.add("experts_up", t_exp_a(), &[]);
+        reg.add("experts_down", t_exp_b(), &[]);
+        reg.add("experts_up_verify", vec![("RP", i(EXP_RP as i64))], &[]);
+        reg.add("experts_down_verify", vec![("RB", i(EXP_RB as i64))], &[]);
         // verify passes of 2.. rows grouped by expert (from XTILE_MIN rows: expert tiles)
         for r in 2..XTILE_MIN as i64 {
-            reg.add("kVExpAG", t_exp_ag(r as usize), &[]);
-            reg.add("kVExpBG", t_exp_bg(r as usize), &[]);
+            reg.add("experts_up_grouped_verify", t_exp_ag(r as usize), &[]);
+            reg.add("experts_down_grouped_verify", t_exp_bg(r as usize), &[]);
         }
-        reg.add("kVHad", vec![], &[]);
+        reg.add("experts_down_input_verify", vec![], &[]);
         // expert tiles of grouped verify passes (column tiles)
-        reg.add("kXColA", vec![("RP", i(EXP_RP as i64))], &[]);
-        reg.add("kXColB", vec![("RB", i(EXP_RB as i64))], &[]);
+        reg.add("experts_up_tiles_verify", vec![("RP", i(EXP_RP as i64))], &[]);
+        reg.add("experts_down_tiles_verify", vec![("RB", i(EXP_RB as i64))], &[]);
         for r in GROUPED_MIN..=verify::TMAX {
             if let Some(c) = xcfg(r) {
-                reg.add("kXGroup", t_xgroup(r, c), &[]);
+                reg.add("experts_tiles_verify", t_xgroup(r, c), &[]);
             }
         }
-        reg.add("kSwiglu", vec![("I", i(512))], &[]);
-        reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(false))], &[]);
-        reg.add("kMoeCombine", vec![("H", i(H as i64)), ("NS", i(4)), ("KE", i(8)), ("SP", b(true))], &[]);
-        reg.add("kDeltaStep", t_delta(), &["prm"]);
+        reg.add("experts_swiglu_fp16", vec![("I", i(INTER as i64))], &[]);
+        reg.add(
+            "experts_combine",
+            vec![("H", i(H as i64)), ("NS", i(NS as i64)), ("KE", i(PER_TOKEN as i64)), ("SP", b(false))],
+            &[],
+        );
+        reg.add(
+            "experts_combine",
+            vec![("H", i(H as i64)), ("NS", i(NS as i64)), ("KE", i(PER_TOKEN as i64)), ("SP", b(true))],
+            &[],
+        );
+        reg.add("deltanet_step", t_delta(), &["prm"]);
         for (src, targs) in cap_kernels(cap, o.kv_cache) {
             reg.add(src, targs, &[]);
         }
-        reg.add("kIdxGroupKey", t_group_key(), &[]);
-        reg.add("kIdxQ", vec![("ID", i(128)), ("RD", i(64))], &[]);
-        reg.add("kAttnJoin", t_attn_join(), &[]);
-        reg.add("kIdxSel", t_idx_sel(false), &[]);
-        reg.add("kIdxSel", t_idx_sel(true), &[]);
-        reg.add("kPleGate", vec![("H", i(H as i64)), ("NS", i(4))], &[]);
-        reg.add("kPleConv", vec![("HC", i(HC as i64))], &[]);
+        reg.add("attention_indexer_group_key", t_group_key(), &[]);
+        reg.add("attention_indexer_query", vec![("ID", i(ID as i64)), ("RD", i(RD as i64))], &[]);
+        reg.add("attention_join_gate", t_attn_join(), &[]);
+        reg.add("attention_indexer_select", t_idx_sel(false), &[]);
+        reg.add("attention_indexer_select", t_idx_sel(true), &[]);
+        reg.add("hyper_ple_gate", vec![("H", i(H as i64)), ("NS", i(NS as i64))], &[]);
+        reg.add("hyper_ple_conv", vec![("HC", i(HC as i64))], &[]);
         reg.add(
-            "kBlockTopkR",
+            "head_block_topk",
             vec![("V", i(vocab_a as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))],
             &[],
         );
@@ -372,8 +385,12 @@ impl Engine {
         hyper_multi(&mut reg, &mixer);
         reg.add_multi(&lm_s1, 0, false);
         reg.add_multi_lm(&lm_s1, &lm8, verify::TMAX, nb * TOPK, H);
-        reg.add("kPenTopk", vec![("V", i(vocab_a as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))], &[]);
-        reg.add("kPenArgmax", vec![("V", i(vocab_a as i64)), ("VP", i(vocab_a as i64))], &[]);
+        reg.add(
+            "head_penalty_topk",
+            vec![("V", i(vocab_a as i64)), ("BLOCK", i(BLOCK as i64)), ("TOPK", i(TOPK as i64))],
+            &[],
+        );
+        reg.add("head_penalty_argmax", vec![("V", i(vocab_a as i64)), ("VP", i(vocab_a as i64))], &[]);
         let t2 = Instant::now();
         gpu.icb_pipelines.set(true);
         let pipes = specs::build_for(&gpu, &reg.insts, &codecs)?;
@@ -401,10 +418,10 @@ impl Engine {
                     vc: Some(gpu.buffer_prio(2 * cap * o.kv_cache.row_bytes(), crate::device::mlock::Prio::State)?),
                     // raw indexer keys: a ring of IK_RING rows per sequence (crate::context::IK_RING)
                     ik: Some(gpu.buffer_prio(
-                        o.seqs.max(1) * crate::context::IK_RING * 128 * 2,
+                        o.seqs.max(1) * crate::context::IK_RING * ID * 2,
                         crate::device::mlock::Prio::State,
                     )?),
-                    kg: Some(gpu.buffer_prio(cap / 4 * 128 * 2, crate::device::mlock::Prio::State)?),
+                    kg: Some(gpu.buffer_prio(cap / RATIO * ID * 2, crate::device::mlock::Prio::State)?),
                 });
             }
         }
@@ -422,35 +439,35 @@ impl Engine {
         let act = Act {
             hx: f16b(HC)?,
             inv: gpu.buffer(16)?,
-            dn: f16b(256)?,
+            dn: f16b(HL)?,
             bi: f16b(8)?,
             mixed: f16b(H)?,
             xlm: f16b(2 * H)?,
             c8h: gpu.buffer(2 * HC)?,
             inj: f16b(8)?,
-            qkvz: f16b(12288)?,
-            ba: f16b(64)?,
-            hout: f16b(4096)?,
-            qg: f16b(8192)?,
-            kv: f16b(1024)?,
-            qk: f16b(640)?,
-            q: f16b(4096)?,
-            og: f16b(4096)?,
+            qkvz: f16b(QZ)?,
+            ba: f16b(2 * NV)?,
+            hout: f16b(NV * DV)?,
+            qg: f16b(QG_ROW)?,
+            kv: f16b(KV_ROW)?,
+            qk: f16b(QK_ROW)?,
+            q: f16b(Q_ROW)?,
+            og: f16b(Q_ROW)?,
             part: gpu.buffer(ATTN_PART_BYTES)?,
-            iq: f16b(SCORE_ROWS * 512)?,
-            sc: gpu.buffer(cap / 4 * 4)?,
-            toks: gpu.buffer((KG * 4 + 4) * 4)?,
-            rl: f16b(256)?,
-            idx: gpu.buffer(8 * 4 * if crate::stats::on() { cfg.layers } else { 1 })?,
-            w: f16b(8)?,
+            iq: f16b(SCORE_ROWS * IQ_ROW)?,
+            sc: gpu.buffer(cap / RATIO * 4)?,
+            toks: gpu.buffer(RATIO * (KG + 1) * 4)?,
+            rl: f16b(EXPERTS)?,
+            idx: gpu.buffer(PER_TOKEN * 4 * if crate::stats::on() { cfg.layers } else { 1 })?,
+            w: f16b(PER_TOKEN)?,
             xh: f16b(H)?,
-            h: f16b(8 * 512)?,
-            y: f16b(8 * H)?,
-            sgu: f16b(1024)?,
+            h: f16b(PER_TOKEN * INTER)?,
+            y: f16b(PER_TOKEN * H)?,
+            sgu: f16b(2 * INTER)?,
             sh: f16b(H)?,
             sg: f16b(8)?,
-            spgu: f16b(1024)?,
-            spa: f16b(512)?,
+            spgu: f16b(2 * INTER)?,
+            spa: f16b(INTER)?,
             spy: f16b(H)?,
             emb: f16b(H)?,
             emb_row: f16b(H)?,
@@ -460,7 +477,7 @@ impl Engine {
             val: f16b(H)?,
             gv: f16b(HC)?,
             gvn: f16b(HC)?,
-            ple: [f16b(9 * HC)?, f16b(9 * HC)?],
+            ple: [f16b(PLE_STATE_ROWS * HC)?, f16b(PLE_STATE_ROWS * HC)?],
             logits: f16b(nb * BLOCK)?,
             cand: gpu.buffer(nb * TOPK * 4)?,
             out: gpu.buffer(16)?,
@@ -510,7 +527,7 @@ impl Engine {
             pending_copy: std::cell::RefCell::new(Vec::new()),
             mtp_w,
             pen,
-            idx_stride: if crate::stats::on() { 8 * 4 } else { 0 },
+            idx_stride: if crate::stats::on() { PER_TOKEN * 4 } else { 0 },
             slot: 0,
             parked: (0..o.seqs.max(1)).map(|_| None).collect(),
             kvp,

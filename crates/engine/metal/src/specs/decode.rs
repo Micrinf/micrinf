@@ -9,7 +9,9 @@ use crate::device::gpu::{Gpu, Pipeline, Result};
 use crate::kernels;
 use crate::specs::mlx_kernel::{library_source, Dtype, MlxKernel, TArg};
 use crate::weights::codec::Codec;
-use micrinf_engine_common::model::KG;
+use micrinf_engine_common::model::{
+    DK, DV, EXPERTS, H, HD, ID, IH, INTER, KG, NH, NK, NKV, NV, PER_TOKEN, PLE_CONV, RATIO, RD,
+};
 
 use Dtype::{F16, F32, I32, I8, U32};
 use Out::T as O;
@@ -36,11 +38,11 @@ pub enum TKind {
 pub enum Header {
     None,
     /// the trellis format table, codecs and bank layout (`store::metal_header` for the library's codec set), then
-    /// kernels/trellis.metal `kLib` (seg_dot)
+    /// kernels/trellis.metal `trellis_lib` (seg_dot)
     Lib,
     /// the engine's own helpers (kernels/engine.metal)
     Engine,
-    /// [`Header::Engine`] with the top-k selection (kernels/attention.metal `kLcHeader`)
+    /// [`Header::Engine`] with the top-k selection (kernels/attention.metal `attention_header`)
     Select,
     /// [`Header::Engine`] after the MLX steel NAX header (kernels/nax.metal)
     EngineNax,
@@ -48,11 +50,12 @@ pub enum Header {
     LibNax,
     /// the MTP helpers (kernels/draft_mtp.metal) and the MLX steel NAX header
     MtpNax,
-    /// [`Header::MtpNax`] and the A1 helpers (kernels/dense.metal kA1Lib)
+    /// [`Header::MtpNax`] and the A1 helpers (kernels/dense.metal dense_int8_matvec_lib)
     MtpNaxA1,
-    /// the trellis dense tensors (weights/trellis.rs `header`): Lib, Engine, the C8 / stage-1 codec types and kC8Header
+    /// the trellis dense tensors (weights/trellis.rs `header`): Lib, Engine, the C8 / stage-1 codec types and
+    /// trellis_fwht_header
     C8,
-    /// [`Header::C8`] after the MLX steel NAX header, with the A1 NAX helpers (kCanLib)
+    /// [`Header::C8`] after the MLX steel NAX header, with the A1 NAX helpers (trellis_canonical_lib)
     C8Nax,
 }
 
@@ -61,36 +64,40 @@ impl Header {
     pub fn parts(self, codecs: &[Codec]) -> Vec<&'static str> {
         match self {
             Header::None => vec![],
-            Header::Lib => vec![crate::weights::store::metal_header(codecs), kernels::kLib],
+            Header::Lib => vec![crate::weights::store::metal_header(codecs), kernels::trellis_lib],
             Header::Engine => vec![crate::kernels::kEngineHeader],
-            Header::EngineNax => vec![crate::kernels::kNaxHeader, crate::kernels::kEngineHeader],
-            Header::Select => vec![crate::kernels::kEngineHeader, crate::kernels::kLcHeader],
-            Header::MtpNax => vec![crate::kernels::kMtpHeader, crate::kernels::kNaxHeader],
+            Header::EngineNax => vec![crate::kernels::nax_header, crate::kernels::kEngineHeader],
+            Header::Select => vec![crate::kernels::kEngineHeader, crate::kernels::attention_header],
+            Header::MtpNax => vec![crate::kernels::draft_mtp_header, crate::kernels::nax_header],
             Header::MtpNaxA1 => {
-                vec![crate::kernels::kMtpHeader, crate::kernels::kNaxHeader, crate::kernels::kA1Lib]
+                vec![
+                    crate::kernels::draft_mtp_header,
+                    crate::kernels::nax_header,
+                    crate::kernels::dense_int8_matvec_lib,
+                ]
             }
             Header::LibNax => {
                 vec![
-                    crate::kernels::kNaxHeader,
+                    crate::kernels::nax_header,
                     crate::weights::store::metal_header(codecs),
-                    kernels::kLib,
-                    kernels::kCanLib,
+                    kernels::trellis_lib,
+                    kernels::trellis_canonical_lib,
                 ]
             }
             Header::C8 => {
                 vec![
                     crate::weights::store::metal_header(codecs),
-                    kernels::kLib,
+                    kernels::trellis_lib,
                     crate::kernels::kEngineHeader,
                     crate::weights::trellis::header(),
                 ]
             }
             Header::C8Nax => {
                 vec![
-                    crate::kernels::kNaxHeader,
+                    crate::kernels::nax_header,
                     crate::weights::store::metal_header(codecs),
-                    kernels::kLib,
-                    kernels::kCanLib,
+                    kernels::trellis_lib,
+                    kernels::trellis_canonical_lib,
                     crate::kernels::kEngineHeader,
                     crate::weights::trellis::header(),
                 ]
@@ -101,9 +108,7 @@ impl Header {
 
 #[derive(Debug)]
 pub struct KernelSpec {
-    /// identifier of the body (`kExpA`)
-    pub source: &'static str,
-    /// MLX kernel name (first argument of `metal_kernel`)
+    /// the kernel's name: its section in kernels/, the constant of its body and its name on the GPU
     pub name: &'static str,
     /// what it computes in the engine
     pub call_site: &'static str,
@@ -129,252 +134,229 @@ const C8_W: [(&str, Dtype); 3] = [("w", U32), ("sc", F32), ("sg_", I8)];
 pub static SPECS: &[KernelSpec] = &[
     // ------------------------------------------------------------------ kernels/dense.metal (trellis dense tensors)
     KernelSpec {
-        source: "kC8Mv",
-        name: "c8_mv",
+        name: "dense_trellis_matvec",
         call_site: "trellis dense Linear, decode (rotation per threadgroup; XF 1: shared expert swiglu input)",
         inputs: &[C8_W[0], C8_W[1], C8_W[2], ("x", F16)],
         outputs: &[("y", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("N", N), ("N0", N), ("XF", N), ("RP", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8Mv,
+        body: kernels::dense_trellis_matvec,
         launch: "grid (ceil(N / (8 RP 32 / L)) * 256, 1, 1) tg (256, 1, 1), L = min(K / 128, 32)",
     },
     KernelSpec {
-        source: "kC8MvInject",
-        name: "c8_mv_inject",
+        name: "dense_trellis_matvec_inject",
         call_site: "trellis dense out_proj / o_proj + hyper inject, decode",
         inputs: &[C8_W[0], C8_W[1], C8_W[2], ("x", F16), ("h0", F16), ("inj", F16)],
         outputs: &[("hx", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("N", N), ("NS", N), ("RP", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8MvInject,
-        launch: "as kC8Mv",
+        body: kernels::dense_trellis_matvec_inject,
+        launch: "as dense_trellis_matvec",
     },
     KernelSpec {
-        source: "kC8HyperX",
-        name: "c8_hyper_x",
+        name: "hyper_down_rotate",
         call_site: "trellis dense hyper-connection down: rms + x' of R rows (decode, verify / merged passes)",
         inputs: &[C8_W[2], ("hx", F16), ("nw", F16)],
         outputs: &[("xr", O(F16)), ("inv_out", O(F32))],
         header: Header::C8,
         tparams: &[],
-        body: kernels::kC8HyperX,
+        body: kernels::hyper_down_rotate,
         launch: "grid (4 * 256, R, 1) tg (256, 1, 1)",
     },
     KernelSpec {
-        source: "kC8HyperUp",
-        name: "c8_hyper_up",
+        name: "hyper_up_mix",
         call_site: "trellis dense hyper-connection up + mix (+ inj), decode",
         inputs: &[C8_W[0], C8_W[1], C8_W[2], ("dn", F16), ("hx", F16), ("nw", F16), ("inv", F32), ("bi", F16)],
         outputs: &[("mixed", O(F16)), ("inj", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("H", N), ("NS", N), ("COMB", B), ("RP", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8HyperUp,
+        body: kernels::hyper_up_mix,
         launch: "grid (ceil(H / (8 RP 32 / (L NS))) * 256, 1, 1) tg (256, 1, 1)",
     },
     KernelSpec {
-        source: "kC8Rot",
-        name: "c8_rot",
+        name: "dense_trellis_rotate",
         call_site: "trellis dense input rotation of R rows (multi-row passes, lm_head, prefill)",
         inputs: &[("x", F16), ("sg_", I8), ("nw", F16)],
         outputs: &[("xr", O(F16)), ("inv_out", O(F32))],
         header: Header::C8,
         tparams: &[("K", N), ("NT", N), ("XF", N)],
-        body: kernels::kC8Rot,
+        body: kernels::dense_trellis_rotate,
         launch: "grid (NT * 256, R, 1) tg (256, 1, 1)",
     },
     KernelSpec {
-        source: "kC8MvN",
-        name: "c8_mv_n",
+        name: "dense_trellis_matvec_rows",
         call_site: "trellis dense Linear of R rows of x' (verify / merged passes, lm_head stage 1)",
         inputs: &[C8_W[0], C8_W[1], ("xr", F16)],
         outputs: &[("y", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("N", N), ("N0", N), ("R", N), ("RP", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8MvN,
-        launch: "as kC8Mv",
+        body: kernels::dense_trellis_matvec_rows,
+        launch: "as dense_trellis_matvec",
     },
     KernelSpec {
-        source: "kC8MvNInject",
-        name: "c8_mv_n_inject",
+        name: "dense_trellis_matvec_rows_inject",
         call_site: "trellis dense out_proj / o_proj + inject of R rows of x' (verify / merged passes)",
         inputs: &[C8_W[0], C8_W[1], ("xr", F16), ("h0", F16), ("inj", F16)],
         outputs: &[("hx", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("N", N), ("NS", N), ("R", N), ("RP", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8MvNInject,
-        launch: "as kC8Mv",
+        body: kernels::dense_trellis_matvec_rows_inject,
+        launch: "as dense_trellis_matvec",
     },
     KernelSpec {
-        source: "kC8Can",
-        name: "c8_can",
+        name: "dense_trellis_matvec_rows_nax",
         call_site: "A1: trellis dense Linear (+ inject) of R rows of x' on the neural accelerators (verify / merged passes)",
         inputs: &[C8_W[0], C8_W[1], ("xr", F16), ("nr", I32), ("h0", F16), ("inj", F16)],
         outputs: &[("y", O(F16))],
         header: Header::C8Nax,
         tparams: &[("K", N), ("N", N), ("N0", N), ("CK", N), ("EPI", N), ("NS", N)],
-        body: kernels::kC8Can,
+        body: kernels::dense_trellis_matvec_rows_nax,
         launch: "grid (32 NSG, ceil(N / 16), ceil(R / 16)) tg (32 NSG, 1, 1)",
     },
     KernelSpec {
-        source: "kC8HyperMix",
-        name: "c8_hyper_mix",
+        name: "hyper_mix_rows",
         call_site: "trellis dense hyper-connection mix of R rows (verify / merged passes)",
         inputs: &[("up", F16), ("hx", F16), ("nw", F16), ("inv", F32), ("bi", F16)],
         outputs: &[("mixed", O(F16)), ("inj", O(F16))],
         header: Header::C8,
         tparams: &[("H", N), ("NS", N), ("COMB", B)],
-        body: kernels::kC8HyperMix,
+        body: kernels::hyper_mix_rows,
         launch: "grid (H, R, 1) tg (256, 1, 1)",
     },
     KernelSpec {
-        source: "kC8RowsM",
-        name: "c8_rows_m",
+        name: "head_rescore_rows",
         call_site: "trellis lm_head stage 2 of R rows (verify / merged passes)",
         inputs: &[C8_W[0], C8_W[1], ("xr", F16), ("idx", I32)],
         outputs: &[("exact", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("M", N), ("MPR", N), ("XS", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8RowsM,
+        body: kernels::head_rescore_rows,
         launch: "grid (ceil(M / (8 32 / L)) * 256, 1, 1) tg (256, 1, 1)",
     },
     KernelSpec {
-        source: "kC8Rows",
-        name: "c8_rows",
+        name: "head_rescore",
         call_site: "trellis lm_head stage 2 (rows1 rescoring rows)",
         inputs: &[C8_W[0], C8_W[1], ("xr", F16), ("idx", I32)],
         outputs: &[("logits", O(F16))],
         header: Header::C8,
         tparams: &[("K", N), ("M", N), ("CK", N), ("FA", N)],
-        body: kernels::kC8Rows,
+        body: kernels::head_rescore,
         launch: "grid (ceil(M / (8 32 / L)) * 256, 1, 1) tg (256, 1, 1)",
     },
     // ------------------------------------------------------------------ kernels/experts.metal
     KernelSpec {
-        source: "kExpA",
-        name: "experts_a",
+        name: "experts_up",
         call_site: "routed experts, decode (gate/up + swiglu)",
         inputs: EXP_A_IN,
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RP", N), ("XDIV", N)],
-        body: kernels::kExpA,
+        body: kernels::experts_up,
         launch:
             "grid ((512/(8*RP))*256, K, 1) tg (256,1,1), RP 4, XDIV K (decode: pair k reads input row k / XDIV = 0)",
     },
     KernelSpec {
-        source: "kExpB",
-        name: "experts_b",
+        name: "experts_down",
         call_site: "routed experts, decode (down)",
         inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
-        body: kernels::kExpB,
+        body: kernels::experts_down,
         launch: "grid ((2048*4/(256*RB))*256, K, 1) tg (256,1,1), RB 4",
     },
     KernelSpec {
-        source: "kVExpA",
-        name: "v_experts_a",
+        name: "experts_up_verify",
         call_site: "routed experts, verify (gate/up + swiglu, one decode per distinct expert)",
         inputs: EXP_A_IN,
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RP", N)],
-        body: kernels::kVExpA,
+        body: kernels::experts_up_verify,
         launch: "grid ((512/(8*RP))*256, 16, 1) tg (256,1,1), 2 rows",
     },
     KernelSpec {
-        source: "kVExpB",
-        name: "v_experts_b",
+        name: "experts_down_verify",
         call_site: "routed experts, verify (down, one decode per distinct expert)",
         inputs: EXP_B_IN,
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
-        body: kernels::kVExpB,
+        body: kernels::experts_down_verify,
         launch: "grid ((2048*4/(256*RB))*256, 16, 1) tg (256,1,1), 2 rows",
     },
     KernelSpec {
-        source: "kVExpAG",
-        name: "v_experts_ag",
+        name: "experts_up_grouped_verify",
         call_site: "routed experts, verify pass of R rows (gate/up + swiglu, grouped by expert)",
         inputs: EXP_A_IN,
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RP", N), ("R", N)],
-        body: kernels::kVExpAG,
+        body: kernels::experts_up_grouped_verify,
         launch: "grid ((512/(8*RP))*256, 8 R, 1) tg (256,1,1), R <= 16 rows, <= 8 rows per decode",
     },
     KernelSpec {
-        source: "kVHad",
-        name: "v_experts_had",
+        name: "experts_down_input_verify",
         call_site: "routed experts, verify pass: down-projection inputs (signs + Hadamard)",
         inputs: &[("h", F16), ("sdn", F16)],
         outputs: &[("hs", Out::T(F16))],
         header: Header::Lib,
         tparams: &[],
-        body: kernels::kVHad,
+        body: kernels::experts_down_input_verify,
         launch: "grid (256, pairs/8, 1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kVExpBG",
-        name: "v_experts_bg",
+        name: "experts_down_grouped_verify",
         call_site: "routed experts, verify pass of R rows (down, grouped by expert)",
         inputs: &[("hs", F16), ("idx", I32), ("emap", I32), ("dv", U32), ("ds", F32)],
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N), ("R", N)],
-        body: kernels::kVExpBG,
+        body: kernels::experts_down_grouped_verify,
         launch: "grid ((2048*4/(256*RB))*256, 8 R, 1) tg (256,1,1), R <= 16 rows, <= 8 rows per decode",
     },
     KernelSpec {
-        source: "kXGroup",
-        name: "x_group",
+        name: "experts_tiles_verify",
         call_site: "routed experts, grouped verify pass: the picks grouped into expert tiles",
         inputs: &[("idx", I32)],
         outputs: &[("gp", Out::T(U32)), ("stiles", Out::T(U32)), ("ctiles", Out::T(U32)), ("cnt", Out::T(U32))],
         header: Header::None,
         tparams: &[("R", N), ("SMIN", N), ("CAP", N)],
-        body: kernels::kXGroup,
+        body: kernels::experts_tiles_verify,
         launch: "grid (256,1,1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kXColA",
-        name: "x_col_a",
+        name: "experts_up_tiles_verify",
         call_site: "routed experts, grouped verify pass: column tiles (gate/up + swiglu, exact)",
         inputs: &[("xh", F16), ("gp", U32), ("ctiles", U32), ("cnt", U32), ("emap", I32), ("gv", U32), ("gs", F32)],
         outputs: &[("h", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RP", N)],
-        body: kernels::kXColA,
+        body: kernels::experts_up_tiles_verify,
         launch: "grid ((512/(8*RP))*256, tiles, 1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kXColB",
-        name: "x_col_b",
+        name: "experts_down_tiles_verify",
         call_site: "routed experts, grouped verify pass: column tiles (down, exact)",
         inputs: &[("hs", F16), ("gp", U32), ("ctiles", U32), ("cnt", U32), ("emap", I32), ("dv", U32), ("ds", F32)],
         outputs: &[("y", Out::T(F16))],
         header: Header::Lib,
         tparams: &[("RB", N)],
-        body: kernels::kXColB,
+        body: kernels::experts_down_tiles_verify,
         launch: "grid ((2048*4/(256*RB))*256, tiles, 1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kRouterTopK",
-        name: "router_topk",
+        name: "experts_router_topk",
         call_site: "router softmax + top-k",
         inputs: &[("logits", F16)],
         outputs: &[("idx", Out::T(I32)), ("w", Out::Param("OutT"))],
         header: Header::None,
         tparams: &[("E", N), ("K", N), ("OutT", T)],
-        body: kernels::kRouterTopK,
+        body: kernels::experts_router_topk,
         launch: "grid (E,1,1) tg (E,1,1)",
     },
     // ------------------------------------------------------------------ kernels/deltanet.metal
     KernelSpec {
-        source: "kDeltaStep",
         name: "deltanet_step",
         call_site: "Gated DeltaNet decode step",
         inputs: &[
@@ -391,80 +373,73 @@ pub static SPECS: &[KernelSpec] = &[
         outputs: &[("hout", Out::T(F16)), ("nst", Out::T(F32)), ("ncst", Out::T(F16))],
         header: Header::None,
         tparams: &[("NK", N), ("NV", N), ("DK", N), ("DV", N)],
-        body: kernels::kDeltaStep,
+        body: kernels::deltanet_step,
         launch: "grid (NV*1024,1,1) tg (1024,1,1); prm (3 floats) is `constant`",
     },
     // ------------------------------------------------------------------ kernels/*.metal (bit-exact with the MLX
     // ops they replace, checked against MLX during development)
     KernelSpec {
-        source: "kA1Q8",
-        name: "a1_q8",
+        name: "dense_int8_matvec_rows_nax",
         call_site: "engine (A1): INT8 linears of a decode step on the neural accelerators in the canonical order",
         inputs: &[("w", U32), ("s", F16), ("b", F16), ("x", F16), ("a0", F16), ("a1", F16), ("nr", I32)],
         outputs: &[("y", O(F16))],
         header: Header::MtpNaxA1,
-        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("MB", N), ("SPLIT", N), ("ORD", N), ("W16", B)],
-        body: kernels::kA1Q8,
+        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("MB", N), ("SPLIT", N), ("ORD", N)],
+        body: kernels::dense_int8_matvec_rows_nax,
         launch: "grid (128, ceil(N/64), 1) tg (128,1,1)",
     },
     KernelSpec {
-        source: "kA1Q8A",
-        name: "a1_q8a",
-        call_site: "engine (A1): INT8 linears of a decode step, ALU twin of kA1Q8 (group partials order)",
+        name: "dense_int8_matvec_rows",
+        call_site: "engine (A1): INT8 linears of a decode step, ALU twin of dense_int8_matvec_rows_nax (group partials order)",
         inputs: &[("w", U32), ("s", F16), ("b", F16), ("x", F16), ("a0", F16), ("a1", F16), ("nr", I32)],
         outputs: &[("y", O(F16))],
         header: Header::MtpNaxA1,
-        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("NR", N), ("W16", B)],
-        body: kernels::kA1Q8A,
+        tparams: &[("K", N), ("N", N), ("XM", N), ("EPI", N), ("NR", N)],
+        body: kernels::dense_int8_matvec_rows,
         launch: "grid (128, ceil(N/(4 RS)), 1) tg (128,1,1)",
     },
     KernelSpec {
-        source: "kGemvHn",
-        name: "gemv_hn",
+        name: "hyper_inject_matvec",
         call_site: "engine: hyper-connection rms + block inject",
         inputs: &[("w", F16), ("hx", F16), ("nw", F16)],
         outputs: &[("y", O(F16))],
         header: Header::Engine,
         tparams: &[("K", N), ("N", N), ("BM", N), ("BN", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N), ("RZ", B)],
-        body: kernels::kGemvHn,
+        body: kernels::hyper_inject_matvec,
         launch: "grid (ceil(N/(BM SM TM))*32, BN, BM) tg (32, BN, BM)",
     },
     KernelSpec {
-        source: "kGemvF16",
-        name: "gemv_f16",
+        name: "dense_fp16_matvec",
         call_site: "engine: fp16 Linear (MLX gemv)",
         inputs: &[("w", F16), ("x", F16), ("idx", I32), ("prm", I32)],
         outputs: &[("y", O(F16))],
         header: Header::Engine,
         tparams: &[("K", N), ("N", N), ("BM", N), ("BN", N), ("SM", N), ("SN", N), ("TM", N), ("TN", N), ("GATE", B), ("RZ", B)],
-        body: kernels::kGemvF16,
+        body: kernels::dense_fp16_matvec,
         launch: "grid (ceil(N/(BM SM TM))*32, BN, BM) tg (32, BN, BM)",
     },
     KernelSpec {
-        source: "kDot",
-        name: "dot",
+        name: "experts_shared_gate_dot",
         call_site: "engine: shared_expert_gate (MLX dot_product)",
         inputs: &[("a", F16), ("b", F16)],
         outputs: &[("y", O(F16))],
         header: Header::Engine,
         tparams: &[("K", N), ("OUT_SIG", B), ("YS", N)],
-        body: kernels::kDot,
+        body: kernels::experts_shared_gate_dot,
         launch: "grid (512,1,1) tg (512,1,1)",
     },
     KernelSpec {
-        source: "kRms",
-        name: "rms",
+        name: "hyper_rms",
         call_site: "engine: Model::rms",
         inputs: &[("x", F16), ("w", F16)],
         outputs: &[("y", O(F16))],
         header: Header::Engine,
         tparams: &[("AXIS", N), ("XS", N), ("YS", N), ("WR", N)],
-        body: kernels::kRms,
+        body: kernels::hyper_rms,
         launch: "grid (TG*R,1,1) tg (TG,1,1)",
     },
     KernelSpec {
-        source: "kAttnPrep",
-        name: "attn_prep",
+        name: "attention_prep",
         call_site: "engine: q/k norm + RoPE + KV append",
         inputs: &[
             ("qg", F16),
@@ -479,122 +454,111 @@ pub static SPECS: &[KernelSpec] = &[
         outputs: &[("q", O(F16)), ("kc", O(F16)), ("vc", O(F16)), ("ik", O(F16))],
         header: Header::Engine,
         tparams: &[("NH", N), ("NKV", N), ("HD", N), ("RD", N), ("CAP", N), ("ID", N), ("IH", N), ("KQ", N), ("LP", N), ("WR", B)],
-        body: kernels::kAttnPrep,
+        body: kernels::attention_prep,
         launch: "grid ((NH+NKV)*64,1,1) tg (64,1,1); KQ: KV cache format (0 fp16, 32 / 64 INT8 group size); WR: K/V row prm[5] (tiered)",
     },
     KernelSpec {
-        source: "kAttnKeys",
-        name: "attn_keys",
+        name: "attention_keys_nax",
         call_site: "engine: decode attention of a query row, 8 heads at once over a part of the keys",
         inputs: &[("q", F16), ("kc", F16), ("vc", F16), ("tok", I32), ("prm", I32), ("sc", F32), ("pt", I32)],
         outputs: &[("part", O(F32))],
         header: Header::EngineNax,
         tparams: &[("NH", N), ("NKV", N), ("D", N), ("CAP", N), ("SPARSE", B), ("KQ", N), ("LP", N), ("SEG", N)],
-        body: kernels::kAttnKeys,
+        body: kernels::attention_keys_nax,
         launch: "grid (SEG*256,NKV,1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kAttnJoin",
-        name: "attn_join",
-        call_site: "engine: decode attention, the parts of kAttnKeys together + gate",
+        name: "attention_join_gate",
+        call_site: "engine: decode attention, the parts of attention_keys_nax together + gate",
         inputs: &[("part", F32), ("qg", F16)],
         outputs: &[("og", O(F16))],
         header: Header::Engine,
         tparams: &[("D", N), ("SEG", N)],
-        body: kernels::kAttnJoin,
+        body: kernels::attention_join_gate,
         launch: "grid (NH*D/4,1,1) tg (D/4,1,1)",
     },
     KernelSpec {
-        source: "kHadamardSin",
-        name: "hadamard_sin",
+        name: "experts_hadamard_sin",
         call_site: "engine: xh = H(x * sin) (MLX hadamard_n 2048)",
         inputs: &[("x", F16), ("sgn", F16)],
         outputs: &[("xh", O(F16))],
         header: Header::Engine,
         tparams: &[("RZ", B)],
-        body: kernels::kHadamardSin,
+        body: kernels::experts_hadamard_sin,
         launch: "grid (128,1,1) tg (128,1,1)",
     },
     KernelSpec {
-        source: "kIdxGroupKey",
-        name: "idx_group_key",
+        name: "attention_indexer_group_key",
         call_site: "engine: indexer group key",
         inputs: &[("ik", F16), ("kw", F16), ("prm", I32), ("th", F32), ("pt", I32)],
         outputs: &[("kg", O(F16))],
         header: Header::Engine,
         tparams: &[("ID", N), ("RD", N), ("LP", N)],
-        body: kernels::kIdxGroupKey,
+        body: kernels::attention_indexer_group_key,
         launch: "grid (32,1,1) tg (32,1,1)",
     },
     KernelSpec {
-        source: "kIdxQ",
-        name: "idx_q",
+        name: "attention_indexer_query",
         call_site: "engine: indexer query",
         inputs: &[("qk", F16), ("qw", F16), ("prm", I32), ("rb", F32)],
         outputs: &[("iq", O(F16))],
         header: Header::Engine,
         tparams: &[("ID", N), ("RD", N)],
-        body: kernels::kIdxQ,
+        body: kernels::attention_indexer_query,
         launch: "grid (IH*32,1,1) tg (32,1,1)",
     },
     KernelSpec {
-        source: "kIdxScores",
-        name: "idx_scores",
+        name: "attention_indexer_scores_nax",
         call_site: "engine: indexer scores of the query rows of a pass",
         inputs: &[("iq", F16), ("kg", F16), ("kgt", F16), ("prm", I32), ("nr", I32), ("isq", F32), ("pt", I32)],
         outputs: &[("sc", O(F32))],
         header: Header::EngineNax,
         tparams: &[("ID", N), ("KG", N), ("PS", N), ("SS", N), ("LP", N), ("TREE", B)],
-        body: kernels::kIdxScores,
+        body: kernels::attention_indexer_scores_nax,
         launch: "grid (32*ceil(groups/32),1,1) tg (32,1,1)",
     },
     KernelSpec {
-        source: "kIdxSel",
-        name: "idx_sel",
+        name: "attention_indexer_select",
         call_site: "engine: the keys of a query row (top groups of the indexer + tail)",
         inputs: &[("sc", F32), ("prm", I32), ("pt", I32)],
         outputs: &[("toks", O(I32))],
         header: Header::Select,
         tparams: &[("KG", N), ("LP", N), ("TREE", B)],
-        body: kernels::kIdxSel,
+        body: kernels::attention_indexer_select,
         launch: "grid (1024,1,1) tg (1024,1,1)",
     },
     KernelSpec {
-        source: "kIdxMask",
-        name: "idx_mask",
+        name: "attention_indexer_resident_mask",
         call_site: "kvtier: indexer scores restricted to resident pages (tiered decode, engine/tiered.rs)",
         inputs: &[("raw", F32), ("prm", I32), ("ptab", I32)],
         outputs: &[("sc", O(F32))],
         header: Header::Engine,
         tparams: &[("P", N)],
-        body: kernels::kIdxMask,
+        body: kernels::attention_indexer_resident_mask,
         launch: "grid (groups,1,1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kPageMap",
-        name: "page_map",
+        name: "attention_page_map",
         call_site: "kvtier: selected tokens -> slot pool rows (paged decode)",
         inputs: &[("tok", I32), ("ptab", I32), ("prm", I32)],
         outputs: &[("phys", O(I32))],
         header: Header::Engine,
         tparams: &[("P", N), ("SR", N)],
-        body: kernels::kPageMap,
+        body: kernels::attention_page_map,
         launch: "grid (ceil(n/256)*256,1,1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kEmbed",
-        name: "embed",
+        name: "hyper_embed",
         call_site: "engine: token row -> bus",
         inputs: &[("row", F16)],
         outputs: &[("hx", O(F16))],
         header: Header::Engine,
         tparams: &[("H", N), ("NS", N)],
-        body: kernels::kEmbed,
+        body: kernels::hyper_embed,
         launch: "grid (H,1,1)",
     },
     KernelSpec {
-        source: "kMoeCombine",
-        name: "moe_combine",
+        name: "experts_combine",
         call_site: "engine: MoE sum + shared + inject",
         inputs: &[
             ("y", F16),
@@ -610,80 +574,74 @@ pub static SPECS: &[KernelSpec] = &[
         outputs: &[("hx", O(F16))],
         header: Header::Engine,
         tparams: &[("H", N), ("NS", N), ("KE", N), ("SP", B)],
-        body: kernels::kMoeCombine,
+        body: kernels::experts_combine,
         launch: "grid (H,1,1)",
     },
     KernelSpec {
-        source: "kSwiglu",
-        name: "swiglu",
+        name: "experts_swiglu_fp16",
         call_site: "engine: FP16 expert activation (gated)",
         inputs: &[("gu", F16), ("idx", I32), ("prm", I32)],
         outputs: &[("a", O(F16))],
         header: Header::Engine,
         tparams: &[("I", N)],
-        body: kernels::kSwiglu,
+        body: kernels::experts_swiglu_fp16,
         launch: "grid (I,1,1)",
     },
     KernelSpec {
-        source: "kBlockTopkR",
-        name: "block_topk_r",
+        name: "head_block_topk",
         call_site: "engine: lm_head stage 1 candidates (radix select)",
         inputs: &[("approx", F16)],
         outputs: &[("cand", O(I32))],
         header: Header::Engine,
         tparams: &[("V", N), ("BLOCK", N), ("TOPK", N)],
-        body: kernels::kBlockTopkR,
+        body: kernels::head_block_topk,
         launch: "grid (NB*256, R, 1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kPenTopk",
-        name: "pen_topk",
+        name: "head_penalty_topk",
         call_site: "engine: lm_head stage 1 candidates with the presence penalty",
         inputs: &[("approx", F16), ("pen", U32)],
         outputs: &[("cand", O(I32))],
         header: Header::Engine,
         tparams: &[("V", N), ("BLOCK", N), ("TOPK", N)],
-        body: kernels::kPenTopk,
+        body: kernels::head_penalty_topk,
         launch: "grid (NB*256, R, 1) tg (256,1,1)",
     },
     KernelSpec {
-        source: "kPenArgmax",
-        name: "pen_argmax",
+        name: "head_penalty_argmax",
         call_site: "engine: presence penalty on the final logits + greedy token",
         inputs: &[("vmap", I32), ("pen", U32)],
         outputs: &[("logits", O(F16)), ("out", O(I32))],
         header: Header::Engine,
         tparams: &[("V", N), ("VP", N)],
-        body: kernels::kPenArgmax,
+        body: kernels::head_penalty_argmax,
         launch: "grid (1024, R, 1) tg (1024,1,1)",
     },
     KernelSpec {
-        source: "kPleGate",
-        name: "ple_gate",
+        name: "hyper_ple_gate",
         call_site: "engine: PLE gate",
         inputs: &[("kn", F16), ("qn", F16), ("val", F16), ("sq", F32)],
         outputs: &[("gv", O(F16))],
         header: Header::Engine,
         tparams: &[("H", N), ("NS", N)],
-        body: kernels::kPleGate,
+        body: kernels::hyper_ple_gate,
         launch: "grid (NS*512,1,1) tg (512,1,1)",
     },
     KernelSpec {
-        source: "kPleConv",
-        name: "ple_conv",
+        name: "hyper_ple_conv",
         call_site: "engine: PLE conv + residual",
         inputs: &[("st", F16), ("gvn", F16), ("gv", F16), ("cw", F16), ("h0", F16)],
         outputs: &[("hx", O(F16)), ("nst", O(F16))],
         header: Header::Engine,
         tparams: &[("HC", N)],
-        body: kernels::kPleConv,
+        body: kernels::hyper_ple_conv,
         launch: "grid (HC,1,1)",
     },
 ];
 
-/// Spec by body identifier (`"kExpA"`).
-pub fn spec(source: &str) -> &'static KernelSpec {
-    SPECS.iter().find(|s| s.source == source).unwrap_or_else(|| panic!("no kernel spec {source}"))
+/// The spec of a kernel by name.
+pub fn spec(name: &str) -> &'static KernelSpec {
+    SPECS.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no kernel spec {name}"))
 }
 
 /// One instantiation: template values and which inputs are in the `constant` address space.
@@ -698,17 +656,17 @@ impl KernelSpec {
     /// `targs` must name the template parameters in declaration order; `constant` lists inputs MLX would place in
     /// `constant` memory for this call (fewer than 8 elements).
     pub fn instance(&'static self, targs: &[(&'static str, TArg)], constant: &[&'static str]) -> Instance {
-        assert_eq!(targs.len(), self.tparams.len(), "{}: template arguments", self.source);
+        assert_eq!(targs.len(), self.tparams.len(), "{}: template arguments", self.name);
         for ((n, a), (pn, k)) in targs.iter().zip(self.tparams) {
-            assert_eq!(n, pn, "{}: template parameter order", self.source);
+            assert_eq!(n, pn, "{}: template parameter order", self.name);
             let ok = matches!(
                 (a, k),
                 (TArg::Int(_), TKind::Int) | (TArg::Bool(_), TKind::Bool) | (TArg::Type(_), TKind::Type)
             );
-            assert!(ok, "{}: template parameter {n} kind", self.source);
+            assert!(ok, "{}: template parameter {n} kind", self.name);
         }
         for c in constant {
-            assert!(self.inputs.iter().any(|(n, _)| n == c), "{}: no input {c}", self.source);
+            assert!(self.inputs.iter().any(|(n, _)| n == c), "{}: no input {c}", self.name);
         }
         let outputs: Vec<(&str, Dtype)> = self
             .outputs
@@ -717,16 +675,12 @@ impl KernelSpec {
                 Out::T(t) => (*n, *t),
                 Out::Param(p) => match targs.iter().find(|(tn, _)| tn == p) {
                     Some((_, TArg::Type(t))) => (*n, *t),
-                    _ => panic!("{}: output {n} needs typename {p}", self.source),
+                    _ => panic!("{}: output {n} needs typename {p}", self.name),
                 },
             })
             .collect();
         let k = MlxKernel { name: self.name, inputs: self.inputs, outputs: &outputs, body: self.body, constant };
-        assert!(
-            !k.has_shape_params(),
-            "{}: body uses _shape/_strides (binding by position would be wrong)",
-            self.source
-        );
+        assert!(!k.has_shape_params(), "{}: body uses _shape/_strides (binding by position would be wrong)", self.name);
         Instance { spec: self, host_name: k.host_name(targs), function: k.function(targs) }
     }
 }
@@ -815,8 +769,8 @@ impl Reg {
 }
 
 // template argument lists (shared by registration and dispatch)
-/// kA1Q8 for a K x N matrix, `w16`: fp16 weights (W16)
-pub(crate) fn t_a1q8_kn(k: usize, n: usize, xm: usize, epi: usize, mb: usize, w16: bool) -> TArgs {
+/// dense_int8_matvec_rows_nax for a K x N matrix of fp16 weights
+pub(crate) fn t_a1q8_kn(k: usize, n: usize, xm: usize, epi: usize, mb: usize) -> TArgs {
     let sp = a1q8_split(k, n) as i64;
     let (xm, epi, mb) = (xm as i64, epi as i64, mb as i64);
     let ord = a1q8_alu().0 as i64;
@@ -829,12 +783,11 @@ pub(crate) fn t_a1q8_kn(k: usize, n: usize, xm: usize, epi: usize, mb: usize, w1
         ("MB", i(mb)),
         ("SPLIT", i(sp)),
         ("ORD", i(ord)),
-        ("W16", b(w16)),
     ]
 }
-pub(crate) fn t_a1q8a_kn(k: usize, n: usize, xm: usize, epi: usize, nr: usize, w16: bool) -> TArgs {
+pub(crate) fn t_a1q8a_kn(k: usize, n: usize, xm: usize, epi: usize, nr: usize) -> TArgs {
     let (xm, epi, nr) = (xm as i64, epi as i64, nr as i64);
-    vec![("K", i(k as i64)), ("N", i(n as i64)), ("XM", i(xm)), ("EPI", i(epi)), ("NR", i(nr)), ("W16", b(w16))]
+    vec![("K", i(k as i64)), ("N", i(n as i64)), ("XM", i(xm)), ("EPI", i(epi)), ("NR", i(nr))]
 }
 pub(crate) fn a1q8a_grid_kn(k: usize, n: usize) -> ([usize; 3], [usize; 3]) {
     let g = k / 128;
@@ -847,7 +800,7 @@ pub(crate) fn a1q8_grid_kn(k: usize, n: usize, s: usize, mb: usize) -> ([usize; 
     ([32 * sp * t, n.div_ceil(16 * t), s.div_ceil(16 * mb)], [32 * sp * t, 1, 1])
 }
 /// MLX gemv_axbpy tile choice (non-transposed kernel) for y[N] = W[N, K] x
-pub(crate) fn gemv_cfg(n: usize, k: usize) -> [usize; 6] {
+pub fn gemv_cfg(n: usize, k: usize) -> [usize; 6] {
     let (tn, mut sm, mut sn, mut bn) = (4, 1, 32, 1);
     let mut bm = if n >= 4096 { 8 } else { 4 };
     if k <= 64 {
@@ -876,7 +829,7 @@ pub(crate) fn t_gemv(n: usize, k: usize, gate: bool) -> TArgs {
         ("RZ", b(false)),
     ]
 }
-/// kGemvF16 over the rows of a pass in one dispatch (grid z = BM rows; per row the decode GEMV)
+/// dense_fp16_matvec over the rows of a pass in one dispatch (grid z = BM rows; per row the decode GEMV)
 pub(crate) fn t_gemv_rz(n: usize, k: usize) -> TArgs {
     let mut v = t_gemv(n, k, false);
     v.pop();
@@ -891,67 +844,86 @@ pub(crate) fn t_gemv_hn(n: usize, k: usize, rz: bool) -> TArgs {
     v
 }
 pub(crate) fn t_dot(ys: usize) -> TArgs {
-    vec![("K", i(2048)), ("OUT_SIG", b(true)), ("YS", i(ys as i64))]
+    vec![("K", i(H as i64)), ("OUT_SIG", b(true)), ("YS", i(ys as i64))]
 }
 pub(crate) fn t_rms(axis: usize, xs: usize, ys: usize, wr: usize) -> TArgs {
     vec![("AXIS", i(axis as i64)), ("XS", i(xs as i64)), ("YS", i(ys as i64)), ("WR", i(wr as i64))]
 }
-/// routed experts: row pairs per simdgroup of kExpA and passes per threadgroup of kExpB. One each: the most
+/// routed experts: row pairs per simdgroup of experts_up and passes per threadgroup of experts_down. One each: the most
 /// threadgroups (the trellis decode is ALU-bound and a decode token's 8 experts give few threadgroups otherwise:
 /// RP = RB = 4 left the GPU under-occupied, -15 % expert time at 1)
 pub(crate) const EXP_RP: usize = 1;
 pub(crate) const EXP_RB: usize = 1;
 pub(crate) fn t_exp_a() -> TArgs {
-    vec![("RP", i(EXP_RP as i64)), ("XDIV", i(8))]
+    vec![("RP", i(EXP_RP as i64)), ("XDIV", i(PER_TOKEN as i64))]
 }
 pub(crate) fn t_exp_b() -> TArgs {
     vec![("RB", i(EXP_RB as i64))]
 }
-/// kVExpAG / kVExpBG of a verify pass of `rows` rows (at most 8 rows per weight decode, inputs read from device memory)
+/// experts_up_grouped_verify / experts_down_grouped_verify of a verify pass of `rows` rows (at most 8 rows per weight
+/// decode, inputs read from device memory)
 pub(crate) fn t_exp_ag(rows: usize) -> TArgs {
     vec![("RP", i(EXP_RP as i64)), ("R", i(rows as i64))]
 }
 pub(crate) fn t_exp_bg(rows: usize) -> TArgs {
     vec![("RB", i(EXP_RB as i64)), ("R", i(rows as i64))]
 }
-/// grid of kExpA / kExpB (and the verify pass's kVExpA / kVExpB) for `pairs` (row, expert) pairs
+/// grid of experts_up / experts_down (and the verify pass's experts_up_verify / experts_down_verify) for `pairs` (row,
+/// expert) pairs
 pub(crate) fn exp_a_grid(pairs: usize) -> [usize; 3] {
-    [(512 / (8 * EXP_RP)) * 256, pairs, 1]
+    [(INTER / (8 * EXP_RP)) * 256, pairs, 1]
 }
 pub(crate) fn exp_b_grid(pairs: usize) -> [usize; 3] {
-    [(2048 * 4 / (256 * EXP_RB)) * 256, pairs, 1]
+    [(H * 4 / (256 * EXP_RB)) * 256, pairs, 1]
 }
 pub(crate) fn t_delta() -> TArgs {
-    vec![("NK", i(16)), ("NV", i(32)), ("DK", i(128)), ("DV", i(128))]
+    vec![("NK", i(NK as i64)), ("NV", i(NV as i64)), ("DK", i(DK as i64)), ("DV", i(DV as i64))]
 }
 pub(crate) fn t_router() -> TArgs {
-    vec![("E", i(256)), ("K", i(8)), ("OutT", t(Dtype::F16))]
+    vec![("E", i(EXPERTS as i64)), ("K", i(PER_TOKEN as i64)), ("OutT", t(Dtype::F16))]
 }
 pub(crate) fn t_attn_prep(cap: usize, kv: KvCache) -> TArgs {
     let kq = ("KQ", i(kv.kq() as i64));
     vec![
-        ("NH", i(16)),
-        ("NKV", i(2)),
-        ("HD", i(256)),
-        ("RD", i(64)),
+        ("NH", i(NH as i64)),
+        ("NKV", i(NKV as i64)),
+        ("HD", i(HD as i64)),
+        ("RD", i(RD as i64)),
         ("CAP", i(cap as i64)),
-        ("ID", i(128)),
-        ("IH", i(4)),
+        ("ID", i(ID as i64)),
+        ("IH", i(IH as i64)),
         kq,
         t_lp(),
         ("WR", b(false)),
     ]
 }
-/// Parts of a KV head's keys in the decode attention (kAttnKeys, one threadgroup each)
+/// Widths (fp16 elements) of the rows the layers' activations are made of: the DeltaNet convolution's channels (q, k and
+/// v together) and the fused qkv + z projection; the attention's gate + query, key + value, the indexer's query + key
+/// input, the indexer queries, the queries (and the attention output).
+pub const CD: usize = 2 * NK * DK + NV * DV;
+pub const QZ: usize = CD + NV * DV;
+pub const QG_ROW: usize = NH * 2 * HD;
+pub const KV_ROW: usize = 2 * NKV * HD;
+pub const QK_ROW: usize = (IH + 1) * ID;
+pub const IQ_ROW: usize = IH * ID;
+pub const Q_ROW: usize = NH * HD;
+/// Bytes of an indexer key (a raw key of the ring, a pooled group key).
+pub const ID_BYTES: usize = ID * 2;
+
+/// Rows of HC fp16 values of a layer's per-layer-embedding state (hyper_ple_conv): its taps lie 3 tokens apart (the n-gram size),
+/// so it keeps the last (PLE_CONV - 1) * 3.
+pub(crate) const PLE_STATE_ROWS: usize = (PLE_CONV - 1) * 3;
+
+/// Parts of a KV head's keys in the decode attention (attention_keys_nax, one threadgroup each)
 pub(crate) const ATTN_PARTS: usize = 5;
-/// Bytes of the parts of one query row (kAttnKeys -> kAttnJoin)
-pub(crate) const ATTN_PART_BYTES: usize = 2 * ATTN_PARTS * (16 + 8 * 256) * 4;
+/// Bytes of the parts of one query row (attention_keys_nax -> attention_join_gate)
+pub(crate) const ATTN_PART_BYTES: usize = NKV * ATTN_PARTS * (2 * (NH / NKV) + (NH / NKV) * HD) * 4;
 
 pub(crate) fn t_attn_keys(cap: usize, sparse: bool, kv: KvCache) -> TArgs {
     vec![
-        ("NH", i(16)),
-        ("NKV", i(2)),
-        ("D", i(256)),
+        ("NH", i(NH as i64)),
+        ("NKV", i(NKV as i64)),
+        ("D", i(HD as i64)),
         ("CAP", i(cap as i64)),
         ("SPARSE", b(sparse)),
         ("KQ", i(kv.kq() as i64)),
@@ -959,40 +931,41 @@ pub(crate) fn t_attn_keys(cap: usize, sparse: bool, kv: KvCache) -> TArgs {
         ("SEG", i(ATTN_PARTS as i64)),
     ]
 }
-/// kAttnJoin template arguments
+/// attention_join_gate template arguments
 pub(crate) fn t_attn_join() -> TArgs {
-    vec![("D", i(256)), ("SEG", i(ATTN_PARTS as i64))]
+    vec![("D", i(HD as i64)), ("SEG", i(ATTN_PARTS as i64))]
 }
 
 /// KV page template argument (`LP` = log2 of the page size, crate::context::page_log)
 pub(crate) fn t_lp() -> (&'static str, TArg) {
     ("LP", i(crate::context::page_log() as i64))
 }
-/// kIdxGroupKey template arguments
+/// attention_indexer_group_key template arguments
 pub(crate) fn t_group_key() -> TArgs {
-    vec![("ID", i(128)), ("RD", i(64)), t_lp()]
+    vec![("ID", i(ID as i64)), ("RD", i(RD as i64)), t_lp()]
 }
-/// kIdxSel template arguments (it writes the physical rows of a query row's keys; `tree`: a row of a tree pass)
+/// attention_indexer_select template arguments (it writes the physical rows of a query row's keys; `tree`: a row of a
+/// tree pass)
 pub(crate) fn t_idx_sel(tree: bool) -> TArgs {
     vec![("KG", i(KG as i64)), t_lp(), ("TREE", b(tree))]
 }
-/// kIdxScores template arguments for score rows of `cap` / 4 groups and parameter rows `ps` ints apart (`tree`: rows
-/// of a tree pass)
+/// attention_indexer_scores_nax template arguments for score rows of `cap` / 4 groups and parameter rows `ps` ints
+/// apart (`tree`: rows of a tree pass)
 pub(crate) fn t_idx_scores(cap: usize, ps: usize, tree: bool) -> TArgs {
-    let (ss, ps) = (i(cap as i64 / 4), i(ps as i64));
-    vec![("ID", i(128)), ("KG", i(KG as i64)), ("PS", ps), ("SS", ss), t_lp(), ("TREE", b(tree))]
+    let (ss, ps) = (i((cap / RATIO) as i64), i(ps as i64));
+    vec![("ID", i(ID as i64)), ("KG", i(KG as i64)), ("PS", ps), ("SS", ss), t_lp(), ("TREE", b(tree))]
 }
-/// Query rows of one kIdxScores dispatch.
+/// Query rows of one attention_indexer_scores_nax dispatch.
 pub(crate) const SCORE_ROWS: usize = 8;
 
 /// The decode kernels compiled for a KV capacity (`CAP` template argument; context/seq.rs adds them for a new one)
 pub(crate) fn cap_kernels(cap: usize, kv: KvCache) -> [(&'static str, TArgs); 6] {
     [
-        ("kAttnPrep", t_attn_prep(cap, kv)),
-        ("kAttnKeys", t_attn_keys(cap, false, kv)),
-        ("kAttnKeys", t_attn_keys(cap, true, kv)),
-        ("kIdxScores", t_idx_scores(cap, 8, false)),
-        ("kIdxScores", t_idx_scores(cap, 64, false)),
-        ("kIdxScores", t_idx_scores(cap, 64, true)),
+        ("attention_prep", t_attn_prep(cap, kv)),
+        ("attention_keys_nax", t_attn_keys(cap, false, kv)),
+        ("attention_keys_nax", t_attn_keys(cap, true, kv)),
+        ("attention_indexer_scores_nax", t_idx_scores(cap, 8, false)),
+        ("attention_indexer_scores_nax", t_idx_scores(cap, 64, false)),
+        ("attention_indexer_scores_nax", t_idx_scores(cap, 64, true)),
     ]
 }

@@ -37,11 +37,11 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::backend::{Backend, End, EndReason, From, GenEvent, Quota, Resized, RunOut, Sampling, TokenMask};
 use crate::cache::{Base, Op, Plan, StateCache};
-use crate::timing::{Meter, Timing};
+use crate::scheduler::backend::{Backend, End, EndReason, From, GenEvent, Quota, Resized, RunOut, Sampling, TokenMask};
+use crate::scheduler::timing::{Meter, Timing};
 
-/// Scheduling class of a job (crate::engine scheduler): lower runs first / gets more GPU time.
+/// Scheduling class of a job (crate::scheduler scheduler): lower runs first / gets more GPU time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
@@ -180,7 +180,7 @@ pub struct Job {
     pub mask: Option<Box<dyn TokenMask>>,
     /// thinking budget (None: unlimited)
     pub think: Option<ThinkBudget>,
-    /// `</think>` when the response starts in the reasoning: it ends the thinking time (`crate::timing`)
+    /// `</think>` when the response starts in the reasoning: it ends the thinking time (`crate::scheduler::timing`)
     pub reasoning_end: Option<u32>,
     pub events: mpsc::UnboundedSender<WorkerEvent>,
     pub enqueued: Instant,
@@ -200,7 +200,7 @@ pub const EARLY_STOP: &str =
 /// the mask belongs to the first generation) nor with the plain worker of a non-stepwise backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThinkBudget {
-    pub(crate) hint: Option<crate::think_hint::Source>,
+    pub(crate) hint: Option<crate::text::think_hint::Source>,
     /// reasoning tokens
     pub budget: u32,
     /// `</think>`
@@ -213,7 +213,7 @@ pub struct ThinkBudget {
 
 impl ThinkBudget {
     /// None: `budget` 0 (unlimited) or a tokenizer without `</think>`.
-    pub fn new(tok: &crate::tokenizer::Tok, budget: u32, effort: &str) -> Option<ThinkBudget> {
+    pub fn new(tok: &crate::text::tokenizer::Tok, budget: u32, effort: &str) -> Option<ThinkBudget> {
         if budget == 0 {
             return None;
         }
@@ -226,7 +226,7 @@ impl ThinkBudget {
 /// A job's thinking budget while it runs.
 struct ThinkRun {
     b: ThinkBudget,
-    hint: Option<Box<crate::think_hint::Hint>>,
+    hint: Option<Box<crate::text::think_hint::Hint>>,
     /// tokens of the response checked for `</think>`
     seen: usize,
     /// the reasoning ended (`</think>` generated or forced)
@@ -363,7 +363,7 @@ pub struct SeqStatus {
     pub elapsed_s: f64,
     /// the request's prefill clock (its meter): tokens, seconds, running average and fastest chunk; the seconds stop at
     /// the first token (the figures a live line shows, the same ones the finished reply reports)
-    pub prefill: crate::timing::Timing,
+    pub prefill: crate::scheduler::timing::Timing,
 }
 
 impl SeqStatus {
@@ -398,12 +398,12 @@ pub struct LastJob {
     pub decode_tok_s: f64,
     /// eos | length | cancelled
     pub end: &'static str,
-    /// the Mac's thermal state when it ended (`crate::model::thermal_state`)
+    /// the Mac's thermal state when it ended (`crate::run::model::thermal_state`)
     pub thermal_state: &'static str,
     /// the thinking budget that ended the reasoning ([`ThinkBudget`]; absent: it ended on its own)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think_budget: Option<u32>,
-    /// the speed figures as the clients show them (`crate::timing`)
+    /// the speed figures as the clients show them (`crate::scheduler::timing`)
     pub timing: Timing,
 }
 
@@ -426,7 +426,7 @@ struct Shared {
     one_at_a_time: Mutex<Option<OneAtATime>>,
 }
 
-type Answer = Option<Box<crate::answer_guard::AnswerGuard>>;
+type Answer = Option<Box<crate::text::answer_guard::AnswerGuard>>;
 struct Queued {
     answer: Answer,
     job: Job,

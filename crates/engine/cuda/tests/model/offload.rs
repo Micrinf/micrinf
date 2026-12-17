@@ -21,78 +21,27 @@
 //! Loads the model, so it runs only with `MICRINF_TEST_MODEL=<model dir>` on an Offload GPU (e.g. an RTX 3080):
 //!   MICRINF_OFFLOAD_CPU_EXPERTS=0 MICRINF_TEST_MODEL=<dir> cargo test --release -p micrinf-engine-cuda \
 //!     --test model offload:: -- --nocapture
-use crate::common;
+use crate::common::{self, agree, greedy, interleaved, prompt};
 use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, KvSource, Quota, RunOut, Sampling};
 use micrinf_engine_cuda::engine::EngineOpts;
 
-fn greedy() -> Sampling {
-    Sampling {
-        temperature: 0.0,
-        top_p: 1.0,
-        top_k: 0,
-        presence_penalty: 0.0,
-        script_penalty: 0.0,
-        ban: Default::default(),
-        repeat: Default::default(),
-        seed: None,
-    }
-}
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
-}
-
 fn gen(b: &mut CudaBackend, from: From, ids: &[u32], n: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let e = b
-        .generate(from, ids, n, &greedy(), &mut |ev| {
-            if let GenEvent::Token(t) = ev {
-                out.push(t)
-            }
-        })
-        .unwrap();
-    assert_eq!(e.n_gen, out.len());
-    out
+    common::gen(b, from, ids, n, &greedy()).0
 }
 
-/// Prompts started on sequences 0.., run round robin one unit at a time (`rows`: prefill chunk rows, 0 = whole).
-fn interleaved(b: &mut CudaBackend, jobs: &[(From, Vec<u32>)], n: u32, rows: usize) -> Vec<Vec<u32>> {
-    for (q, (from, ids)) in jobs.iter().enumerate() {
-        b.select(q).unwrap();
-        b.start(*from, ids, n, &greedy(), Vec::new()).unwrap();
-    }
-    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
-    let mut done = vec![false; jobs.len()];
-    let quota = Quota { units: 1, prefill_rows: rows, ..Default::default() };
-    while done.iter().any(|d| !d) {
-        for q in 0..jobs.len() {
-            if done[q] {
-                continue;
-            }
-            let o = &mut outs[q];
-            let r = b
-                .run(q, quota.clone(), &mut |ev| {
-                    if let GenEvent::Token(t) = ev {
-                        o.push(t)
-                    }
-                })
-                .unwrap();
-            if !matches!(r, RunOut::Yield) {
-                done[q] = true;
-            }
-        }
-    }
-    outs
+/// Every expert on the GPU (`MICRINF_OFFLOAD_CPU_EXPERTS=0`): replies are exact.
+fn exact() -> bool {
+    std::env::var("MICRINF_OFFLOAD_CPU_EXPERTS").as_deref() == Ok("0")
 }
 
-fn agree(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+fn jobs(from: From, prompts: impl Iterator<Item = Vec<u32>>) -> Vec<(From, Vec<u32>, Sampling)> {
+    prompts.map(|p| (from, p, greedy())).collect()
 }
 
 #[test]
 fn two_sequences_under_offload() {
     let Some((_held, model)) = common::model() else { return };
-    let exact = std::env::var("MICRINF_OFFLOAD_CPU_EXPERTS").as_deref() == Ok("0");
+    let exact = exact();
     let cap = 16384;
     let mut o = EngineOpts::new(std::path::PathBuf::from(model));
     o.capacity = cap;
@@ -136,13 +85,11 @@ fn two_sequences_under_offload() {
             b.select(q).unwrap();
             b.reset().unwrap();
         }
-        let jobs: Vec<(From, Vec<u32>)> = prompts.iter().map(|p| (From::Live, p.clone())).collect();
-        let out1 = interleaved(&mut b, &jobs, n, rows);
+        let out1 = interleaved(&mut b, &jobs(From::Live, prompts.iter().cloned()), n, rows);
         for q in 0..2 {
             check(&format!("interleaved (prefill rows {rows}) turn 1, sequence {q}"), &out1[q], &ref1[q], rows == 0);
         }
-        let jobs: Vec<(From, Vec<u32>)> = ref2.iter().map(|(t2, _)| (From::Live, t2.clone())).collect();
-        let out2 = interleaved(&mut b, &jobs, n, rows);
+        let out2 = interleaved(&mut b, &jobs(From::Live, ref2.iter().map(|(t2, _)| t2.clone())), n, rows);
         for q in 0..2 {
             check(
                 &format!("interleaved (prefill rows {rows}) turn 2 from live, sequence {q}"),
@@ -185,7 +132,6 @@ fn two_sequences_under_offload() {
 #[test]
 fn offload_replies_do_not_depend_on_history() {
     let Some((_held, model)) = common::model() else { return };
-    let exact = std::env::var("MICRINF_OFFLOAD_CPU_EXPERTS").as_deref() == Ok("0");
     let mut o = EngineOpts::new(std::path::PathBuf::from(model));
     o.capacity = 16384;
     o.seqs = 1;
@@ -205,7 +151,7 @@ fn offload_replies_do_not_depend_on_history() {
     let _ = conv(&mut b, &prompt(700, 2), 11);
     let (b1, b2) = conv(&mut b, &a, 10);
     eprintln!("history: turn 1 equal {} of {n}, turn 2 equal {} of {n}", agree(&a1, &b1), agree(&a2, &b2));
-    if exact {
+    if exact() {
         assert_eq!(a1, b1, "turn 1 after another conversation");
         assert_eq!(a2, b2, "turn 2 after another conversation");
     }
@@ -244,7 +190,7 @@ fn timed(
 #[test]
 fn shared_prefix_under_offload() {
     let Some((_held, model)) = common::model() else { return };
-    let exact = std::env::var("MICRINF_OFFLOAD_CPU_EXPERTS").as_deref() == Ok("0");
+    let exact = exact();
     let pre: usize = std::env::var("MICRINF_P2_PREFIX").ok().and_then(|v| v.parse().ok()).unwrap_or(20000);
     // the prefix ends inside a page (16) and an indexer group (4)
     let p = prompt(pre + 9, 4);

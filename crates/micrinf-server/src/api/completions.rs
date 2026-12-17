@@ -20,11 +20,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::backend::{End, EndReason};
-use crate::engine::{Job, Priority, WorkerEvent};
-use crate::parser::{held_back, random_id};
-use crate::server::{check_auth, sampling_from, AppState, JobGuard};
-use crate::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::api::server::{check_auth, sampling_from, AppState, JobGuard};
+use crate::scheduler::backend::{End, EndReason};
+use crate::scheduler::{Job, Priority, WorkerEvent};
+use crate::text::parser::{held_back, random_id};
+use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
 
 /// `max_tokens` when the request has none.
 const DEFAULT_MAX_TOKENS: u64 = 256;
@@ -145,7 +145,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
         return oa_error(StatusCode::BAD_REQUEST, "max_tokens: must be at least 1");
     }
     let max_new = max_tokens.min((max_context - n_prompt) as u64) as u32;
-    let presence = match crate::sampling::openai_penalties(&v) {
+    let presence = match crate::text::sampling::openai_penalties(&v) {
         Ok((p, ignored)) => {
             ignored.iter().for_each(|n| tracing::warn!("req#{req_id} [completions] {n}"));
             p
@@ -153,10 +153,10 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
         Err(e) => return oa_error(StatusCode::BAD_REQUEST, e),
     };
     // raw text (code completion): no script-switch penalty, no repetition guard (code repeats on purpose)
-    let sampling = crate::backend::Sampling {
+    let sampling = crate::scheduler::backend::Sampling {
         script_penalty: 0.0,
         repeat: Default::default(),
-        ..sampling_from(cfg, &v, crate::sampling::COMPLETION, presence)
+        ..sampling_from(cfg, &v, crate::text::sampling::COMPLETION, presence)
     };
     let mut stops: Vec<String> = match v.get("stop") {
         Some(Value::String(s)) => vec![s.clone()],
@@ -176,7 +176,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let job = Job {
         req_id,
-        priority: crate::server::request_priority(&headers, Priority::Main),
+        priority: crate::api::server::request_priority(&headers, Priority::Main),
         label: "completions".into(),
         ids,
         max_new,

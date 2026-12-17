@@ -315,10 +315,10 @@ impl C8Table {
 }
 
 /// Metal header of the trellis dense kernels (kernels/dense.metal, after the trellis and engine headers): the codec types
-/// C8C ([`Tag::C8`]) and S1C ([`Tag::S1`]), then kC8Header.
+/// C8C ([`Tag::C8`]) and S1C ([`Tag::S1`]), then trellis_fwht_header.
 pub fn header() -> &'static str {
     static H: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("{}{}", header_prefill(), crate::kernels::kC8Dot));
+        std::sync::LazyLock::new(|| format!("{}{}", header_prefill(), crate::kernels::trellis_segment_dot_lib));
     &H
 }
 
@@ -347,7 +347,7 @@ template<uint B> using DenseCodec =
             Tag::C5.codec().metal_type(),
             Codec::tail(7, Tag::C5.codec().cb).metal_type(),
             Codec::tail(8, Tag::C8.codec().cb).metal_type(),
-            crate::kernels::kC8Header
+            crate::kernels::trellis_fwht_header
         )
     });
     &H

@@ -4,8 +4,8 @@ mod common;
 
 use std::time::Instant;
 
-use micrinf_server::structured::Grammars;
-use micrinf_server::tokenizer::Tok;
+use micrinf_server::text::structured::Grammars;
+use micrinf_server::text::tokenizer::Tok;
 use serde_json::json;
 
 fn allowed(bits: &[u32], t: u32) -> bool {

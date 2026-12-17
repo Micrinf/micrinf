@@ -19,7 +19,7 @@ pub(crate) struct Tree {
     pub(crate) kgt: Vec<Option<Buffer>>,
     /// PLE conv states of the rows [TMAX][9][HC] f16
     pub(crate) ple: Buffer,
-    /// the commit's paths for kTDeltaFold: per tree [n, rows...] (TMAX + 1 ints)
+    /// the commit's paths for deltanet_fold_tree: per tree [n, rows...] (TMAX + 1 ints)
     pr: Buffer,
     /// staging rows of the commit's moves (a path row's slot can be another path row's destination)
     stage: Buffer,
@@ -144,12 +144,12 @@ impl Engine {
         let sp = ms::spec;
         let mut insts = Vec::new();
         for nt in 1..=TMAX {
-            insts.push(sp("kTDeltaStep").instance(&t_vdelta(nt)));
+            insts.push(sp("deltanet_step_tree").instance(&t_vdelta(nt)));
         }
-        insts.push(sp("kTDeltaFold").instance(&t_fold()));
-        insts.push(sp("kTAttnPrep").instance(&self.t_tprep(self.capacity)));
-        insts.push(sp("kTIdxGroupKey").instance(&[("ID", i(128)), ("RD", i(64))]));
-        insts.push(sp("kTPleConv").instance(&[("HC", i(HC as i64))]));
+        insts.push(sp("deltanet_fold_tree").instance(&t_fold()));
+        insts.push(sp("attention_prep_tree").instance(&self.t_tprep(self.capacity)));
+        insts.push(sp("attention_indexer_group_key_tree").instance(&[("ID", i(ID as i64)), ("RD", i(RD as i64))]));
+        insts.push(sp("hyper_ple_conv_tree").instance(&[("HC", i(HC as i64))]));
         let c = &self.cfg;
         let cd = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let tw = c.lin_dk + c.lin_dv + 2;
@@ -163,14 +163,14 @@ impl Engine {
             } else {
                 tape.push(None);
                 conv.push(None);
-                kgt.push(Some(g.buffer(TMAX * 128 * 2)?));
+                kgt.push(Some(g.buffer(TMAX * ID_BYTES)?));
             }
         }
         // moved rows: K / V of 2 heads (at most 512 bytes each) + an indexer key per attention layer, a feature and a
         // bus row
         let na = c.linear.iter().filter(|&&l| !l).count();
-        let stage = g.buffer(TMAX * (na * (4 * 512 + 256) + crate::draft::dflash2::FEAT * 2 + HC * 2))?;
-        let ple = g.buffer(TMAX * 9 * HC * 2)?;
+        let stage = g.buffer(TMAX * (na * (2 * NKV * HD * 2 + ID_BYTES) + crate::draft::dflash2::FEAT * 2 + HC * 2))?;
+        let ple = g.buffer(TMAX * PLE_STATE_ROWS * HC * 2)?;
         let tr = Tree {
             tape,
             conv,
@@ -194,16 +194,16 @@ impl Engine {
         self.vf.as_ref().and_then(|v| v.tree.as_ref()).map_or(0.0, |t| t.gpu_ms)
     }
 
-    /// kTAttnPrep template arguments at KV capacity `cap`
+    /// attention_prep_tree template arguments at KV capacity `cap`
     pub(crate) fn t_tprep(&self, cap: usize) -> TA {
         vec![
-            ("NH", i(16)),
-            ("NKV", i(2)),
-            ("HD", i(256)),
-            ("RD", i(64)),
+            ("NH", i(NH as i64)),
+            ("NKV", i(NKV as i64)),
+            ("HD", i(HD as i64)),
+            ("RD", i(RD as i64)),
             ("CAP", i(cap as i64)),
-            ("ID", i(128)),
-            ("IH", i(4)),
+            ("ID", i(ID as i64)),
+            ("IH", i(IH as i64)),
             self.kq(),
             super::t_lp(),
         ]
@@ -211,16 +211,17 @@ impl Engine {
 
     /// Row r has depth d(r) (root 0) and the logical position pos0 + d(r) (RoPE, indexer, attention length); it writes
     /// its K / V and raw indexer key at the slot pos0 + r, so rows at the same depth never collide.
-    /// - Attention: every row runs the SPARSE kAttnKeys over a token list of physical cache rows (kIdxSel TREE): logical
+    /// - Attention: every row runs the SPARSE attention_keys_nax over a token list of physical cache rows (attention_indexer_select TREE): logical
     ///   positions before pos0 as themselves, positions pos0 + d as the slot of the row's ancestor at depth d. Dense
     ///   rows list every key, sparse rows the indexer's selection (plain decoding's: same scores, same order) expanded
     ///   the same way; the attention loop and its arithmetic are the dense one's.
-    /// - Indexer group keys completed inside the tree go to a per-row tree slot (kTIdxGroupKey); kIdxScores reads them
-    ///   along the row's path. The commit writes the accepted path's into the group-key cache.
-    /// - DeltaNet: kTDeltaStep (rows in order, a row that does not continue the previous one refolds its path from the
-    ///   committed state through the per-row "tape" of k, v, beta, g); the commit folds the accepted path into the
-    ///   state (kTDeltaFold). Conv states per row (window from the path), PLE conv from the parent's state, n-gram
-    ///   context = the path's last tokens, presence / script / ban / DRY guards per path (ops/head.rs).
+    /// - Indexer group keys completed inside the tree go to a per-row tree slot (attention_indexer_group_key_tree);
+    ///   attention_indexer_scores_nax reads them along the row's path. The commit writes the accepted path's into the
+    ///   group-key cache.
+    /// - DeltaNet: deltanet_step_tree (rows in order, a row that does not continue the previous one refolds its path
+    ///   from the committed state through the per-row "tape" of k, v, beta, g); the commit folds the accepted path into
+    ///   the state (deltanet_fold_tree). Conv states per row (window from the path), PLE conv from the parent's state,
+    ///   n-gram context = the path's last tokens, presence / script / ban / DRY guards per path (ops/head.rs).
     /// - Commit of the path rows p_0 = 0, p_1, .., p_{k-1} (p_d at depth d): K / V and indexer key rows of slot
     ///   pos0 + p_d move to pos0 + d (ascending d: p_d >= d, so no source is overwritten before it is read; a chain of
     ///   rows 0.. moves nothing), the DeltaNet fold, conv / PLE state of the last row, captured features and bus rows
@@ -475,7 +476,7 @@ impl Engine {
         }
         let c = &self.cfg;
         let tape_row = c.lin_nv * (c.lin_dk + c.lin_dv + 2) * 4;
-        let fold = v.k.get("kTDeltaFold", &t_fold())?;
+        let fold = v.k.get("deltanet_fold_tree", &t_fold())?;
         let pf = self.gpu.submit_concurrent(|enc| {
             for (g, (p, sv)) in pend.iter().zip(&seqs).enumerate() {
                 for (li, ls) in sv.state.iter().enumerate() {
@@ -483,7 +484,7 @@ impl Engine {
                         enc.dispatch(
                             fold,
                             &[at(tape, p.r0 * tape_row), at(&tr.pr, g * prow * 4), Arg::from(st)],
-                            [32 * 1024, 1, 1],
+                            [NV * 1024, 1, 1],
                             [1024, 1, 1],
                         )?;
                     }
@@ -496,7 +497,7 @@ impl Engine {
         // moves within a buffer, through the stage (one row's source can be another's destination)
         let mut moves: Vec<(Arg, Arg, usize)> = Vec::new();
         let kq = self.kv.kq();
-        let row = if kq == 0 { 2 * 256 } else { 256 + 2 * (256 / kq) };
+        let row = if kq == 0 { 2 * HD } else { HD + 2 * (HD / kq) };
         let cap = self.capacity;
         let ring = crate::context::IK_RING;
         let lp = self.kvp.lp;
@@ -509,7 +510,7 @@ impl Engine {
                 }
             }
             if self.has_ple() {
-                let n = 9 * HC * 2;
+                let n = PLE_STATE_ROWS * HC * 2;
                 copies.push((at(&tr.ple, last * n), Arg::from(&sv.ple[par]), n));
             }
             // K / V and raw indexer key rows of the path rows that are not at their depth's slot
@@ -522,7 +523,7 @@ impl Engine {
                 }
             };
             let (krow, kgrp) = (|q| page(q, lp), |g| page(g, lp.saturating_sub(2)));
-            let gc = p.pos0 / 4;
+            let gc = p.pos0 / RATIO;
             for li in 0..self.state.len() {
                 let Some(kgt) = &tr.kgt[li] else { continue };
                 let [kc, vc, ik, kg, _] = self.kv_at(li, p.slot);
@@ -537,13 +538,21 @@ impl Engine {
                         }
                     }
                     let (rs, rd) = ((p.pos0 + r) & (ring - 1), (p.pos0 + d) & (ring - 1));
-                    moves.push((at(ik.buf, ik.offset + rs * 256), at(ik.buf, ik.offset + rd * 256), 256));
+                    moves.push((
+                        at(ik.buf, ik.offset + rs * ID_BYTES),
+                        at(ik.buf, ik.offset + rd * ID_BYTES),
+                        ID_BYTES,
+                    ));
                 }
                 // group keys completed on the path
-                for j in 0..4 {
-                    let dd = 4 * (gc + j) + 3 - p.pos0;
+                for j in 0..RATIO {
+                    let dd = RATIO * (gc + j) + RATIO - 1 - p.pos0;
                     if dd < keep {
-                        copies.push((at(kgt, (p.r0 + path[dd]) * 256), at(kg.buf, kgrp(gc + j) * 256), 256));
+                        copies.push((
+                            at(kgt, (p.r0 + path[dd]) * ID_BYTES),
+                            at(kg.buf, kgrp(gc + j) * ID_BYTES),
+                            ID_BYTES,
+                        ));
                     }
                 }
             }
@@ -590,15 +599,15 @@ fn par(pend: &[TPend], p: &TPend, keep: usize) -> usize {
 impl TPend {
     /// The rows' parameters (`PI` ints each; row numbers count from the tree's first row).
     fn params(&self, prm: &mut [i32]) {
-        let (pos0, gc) = (self.pos0, self.pos0 / 4);
+        let (pos0, gc) = (self.pos0, self.pos0 / RATIO);
         for (r, p) in prm.chunks_exact_mut(PI).enumerate() {
             let d = self.shape.depth[r];
             let path = &self.shape.path[r];
             let pos = pos0 + d;
             let t_ = pos + 1;
-            let ng = t_ / 4;
-            let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+            let ng = t_ / RATIO;
+            let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+            let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
             // logical position q -> the slot (ring row) that holds it on this path
             let slot = |q: usize| if q < pos0 { q } else { pos0 + path[q - pos0] };
             p.fill(-1);
@@ -616,21 +625,21 @@ impl TPend {
                 self.shape.parent[r],
                 d as i32,
             ]);
-            // conv window: path index w = d + q (0..3: the committed conv rows, 3 + e: the row at depth e)
-            for q in 0..3 {
+            // conv window: path index w = d + q (the first CONV - 1: the committed conv rows, CONV - 1 + e: the row at depth e)
+            for q in 0..CONV - 1 {
                 let w = d + q;
-                p[12 + q] = if w < 3 { -1 - w as i32 } else { path[w - 3] as i32 };
+                p[12 + q] = if w < CONV - 1 { -1 - w as i32 } else { path[w - (CONV - 1)] as i32 };
             }
             // groups gc.. completed on the path (by the row at depth 4 g + 3 - pos0)
-            for j in 0..4 {
-                let dd = 4 * (gc + j) + 3 - pos0;
+            for j in 0..RATIO {
+                let dd = RATIO * (gc + j) + RATIO - 1 - pos0;
                 if dd <= d {
                     p[16 + j] = path[dd] as i32;
                 }
             }
             if g >= 0 {
-                for m in 0..4 {
-                    p[20 + m] = slot(4 * g as usize + m) as i32;
+                for m in 0..RATIO {
+                    p[20 + m] = slot(RATIO * g as usize + m) as i32;
                 }
             }
             for (e, &a) in path.iter().enumerate() {
@@ -641,5 +650,5 @@ impl TPend {
 }
 
 fn t_fold() -> TA {
-    vec![("NV", i(32)), ("DK", i(128)), ("DV", i(128))]
+    vec![("NV", i(NV as i64)), ("DK", i(DK as i64)), ("DV", i(DV as i64))]
 }

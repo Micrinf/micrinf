@@ -13,12 +13,12 @@ impl Engine {
                 self.qmv(
                     "plain",
                     &w.q,
-                    QmvP { x: a.mixed.ptr, y: a.qg.ptr, xrs: H as i32, yrs: 8192, ..Default::default() },
+                    QmvP { x: a.mixed.ptr, y: a.qg.ptr, xrs: H as i32, yrs: QG_DIM as i32, ..Default::default() },
                     n,
                 )
             },
-            &|| self.gemv(&w.kv, a.mixed.ptr, a.kv.ptr, None, n, H, 1024),
-            &|| self.gemv(&w.iqk, a.mixed.ptr, a.qk.ptr, None, n, H, 640),
+            &|| self.gemv(&w.kv, a.mixed.ptr, a.kv.ptr, None, n, H, KV_DIM),
+            &|| self.gemv(&w.iqk, a.mixed.ptr, a.qk.ptr, None, n, H, IQK_DIM),
         ])?;
         if v.batch {
             return self.enc_attn_batch(li, w, n);
@@ -36,13 +36,13 @@ impl Engine {
             let tab = if table_kv() { self.tab_at(r, li) } else { 0 };
             let sparse = r >= v.sparse_from;
             let p = AttnPrepP {
-                qg: a.qg.at(r * 8192 * 2),
-                kv: a.kv.at(r * 1024 * 2),
-                qk: a.qk.at(r * 640 * 2),
+                qg: a.qg.at(r * QG_DIM * 2),
+                kv: a.kv.at(r * KV_DIM * 2),
+                qk: a.qk.at(r * IQK_DIM * 2),
                 qn: w.qn,
                 kn: w.kn,
                 prm,
-                q: a.q.at(r * 4096 * 2),
+                q: a.q.at(r * Q_DIM * 2),
                 kc,
                 vc,
                 ik,
@@ -53,27 +53,27 @@ impl Engine {
             };
             self.k(if q8 { "attn_prep_q8" } else { "attn_prep_f16" }, [18, 1, 1], [64, 1, 1], 0, &p)?;
             if sparse {
-                let p = IdxQP { qk: a.qk.at(r * 640 * 2), w: w.iqn, prm, iq: a.iq.ptr, rb, eps: self.cfg.eps };
-                self.k("idx_q", [4, 1, 1], [32, 1, 1], 0, &p)?;
+                let p = IdxQP { qk: a.qk.at(r * IQK_DIM * 2), w: w.iqn, prm, iq: a.iq.ptr, rb, eps: self.cfg.eps };
+                self.k("idx_q", [IDX_HEADS as u32, 1, 1], [32, 1, 1], 0, &p)?;
             }
             if v.group {
                 let p = IdxGroupP { ik, w: w.ikn, prm, kg, theta: self.cfg.rope_theta, eps: self.cfg.eps, tab };
                 self.k("idx_group_key", [1, 1, 1], [32, 1, 1], 0, &p)?;
             }
             if sparse {
-                let p = IdxScoreP { iq: a.iq.ptr, kg, prm, sc: a.sc.ptr, isq: (128f32).sqrt(), tab };
-                self.k("idx_score", [(cap / 4).div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
+                let p = IdxScoreP { iq: a.iq.ptr, kg, prm, sc: a.sc.ptr, isq: (ID as f32).sqrt(), tab };
+                self.k("idx_score", [(cap / RATIO).div_ceil(8) as u32, 1, 1], [256, 1, 1], 0, &p)?;
                 let p = IdxTopkP { sc: a.sc.ptr, prm, toks: a.toks.ptr };
                 self.k("idx_topk", [1, 1, 1], [1024, 1, 1], 0, &p)?;
             }
             self.sdpa_t(
-                a.q.at(r * 4096 * 2),
+                a.q.at(r * Q_DIM * 2),
                 kc,
                 vc,
                 prm,
                 sparse,
-                a.qg.at(r * 8192 * 2),
-                a.og.at(r * 4096 * 2),
+                a.qg.at(r * QG_DIM * 2),
+                a.og.at(r * Q_DIM * 2),
                 cap,
                 tab,
             )?;
@@ -81,7 +81,7 @@ impl Engine {
         self.qmv(
             "inject",
             &w.o,
-            QmvP { x: a.og.ptr, inj: a.inj.ptr, y: a.hx.ptr, xrs: 4096, yrs: HC as i32, ..Default::default() },
+            QmvP { x: a.og.ptr, inj: a.inj.ptr, y: a.hx.ptr, xrs: Q_DIM as i32, yrs: HC as i32, ..Default::default() },
             n,
         )
     }
@@ -100,18 +100,18 @@ impl Engine {
         let tab = self.tab_at(0, li);
         let prm = self.prm_at(0);
         let rb = self.cfg.rope_theta.log2();
-        let scs = (cap / 4) as i32;
+        let scs = (cap / RATIO) as i32;
         self.branches(&[
             &|| {
                 self.qmv(
                     "plain",
                     &w.q,
-                    QmvP { x: a.mixed.ptr, y: a.qg.ptr, xrs: H as i32, yrs: 8192, ..Default::default() },
+                    QmvP { x: a.mixed.ptr, y: a.qg.ptr, xrs: H as i32, yrs: QG_DIM as i32, ..Default::default() },
                     n,
                 )
             },
-            &|| self.gemv(&w.kv, a.mixed.ptr, a.kv.ptr, None, n, H, 1024),
-            &|| self.gemv(&w.iqk, a.mixed.ptr, a.qk.ptr, None, n, H, 640),
+            &|| self.gemv(&w.kv, a.mixed.ptr, a.kv.ptr, None, n, H, KV_DIM),
+            &|| self.gemv(&w.iqk, a.mixed.ptr, a.qk.ptr, None, n, H, IQK_DIM),
         ])?;
         let p = AttnPrepP {
             qg: a.qg.ptr,
@@ -137,11 +137,17 @@ impl Engine {
             &AttnPrepBP { a: p, ts },
         )?;
         let p = IdxQP { qk: a.qk.ptr, w: w.iqn, prm, iq: b.iq.ptr, rb, eps: self.cfg.eps };
-        self.k("idx_q_b", [4, nu, 1], [32, 1, 1], 0, &p)?;
+        self.k("idx_q_b", [IDX_HEADS as u32, nu, 1], [32, 1, 1], 0, &p)?;
         let p = IdxGroupP { ik: 0, w: w.ikn, prm, kg: 0, theta: self.cfg.rope_theta, eps: self.cfg.eps, tab };
         self.k("idx_group_key_b", [1, nu, 1], [32, 1, 1], 0, &IdxGroupBP { a: p, ts })?;
-        let p = IdxScoreP { iq: b.iq.ptr, kg: 0, prm, sc: b.sc.ptr, isq: (128f32).sqrt(), tab };
-        self.k("idx_score_b", [(cap / 4).div_ceil(8) as u32, nu, 1], [256, 1, 1], 0, &IdxScoreBP { a: p, ts, scs })?;
+        let p = IdxScoreP { iq: b.iq.ptr, kg: 0, prm, sc: b.sc.ptr, isq: (ID as f32).sqrt(), tab };
+        self.k(
+            "idx_score_b",
+            [(cap / RATIO).div_ceil(8) as u32, nu, 1],
+            [256, 1, 1],
+            0,
+            &IdxScoreBP { a: p, ts, scs },
+        )?;
         let p = IdxTopkP { sc: b.sc.ptr, prm, toks: b.toks.ptr };
         self.k("idx_topk_b", [1, nu, 1], [1024, 1, 1], 0, &IdxTopkBP { a: p, scs })?;
         let p = SdpaP {
@@ -151,20 +157,20 @@ impl Engine {
             toks: b.toks.ptr,
             prm,
             part: b.part.ptr,
-            scale: 1.0 / (256f32).sqrt(),
+            scale: 1.0 / (HD as f32).sqrt(),
             cap: stride as i32,
             tab,
         };
         self.k(
             if q8 { "sdpa_part_b_q8" } else { "sdpa_part_b_f16" },
-            [16, SDPA_SPLITS as u32, nu],
+            [NH as u32, SDPA_SPLITS as u32, nu],
             [256, 1, 1],
             0,
             &SdpaBP { a: p, ts },
         )?;
         self.k(
             "sdpa_combine_b",
-            [16, nu, 1],
+            [NH as u32, nu, 1],
             [256, 1, 1],
             0,
             &SdpaCombP { part: b.part.ptr, qg: a.qg.ptr, og: a.og.ptr },
@@ -172,12 +178,12 @@ impl Engine {
         self.qmv(
             "inject",
             &w.o,
-            QmvP { x: a.og.ptr, inj: a.inj.ptr, y: a.hx.ptr, xrs: 4096, yrs: HC as i32, ..Default::default() },
+            QmvP { x: a.og.ptr, inj: a.inj.ptr, y: a.hx.ptr, xrs: Q_DIM as i32, yrs: HC as i32, ..Default::default() },
             n,
         )
     }
 
-    /// One-query attention of the 16 heads at `q` over the cache (keys / selection from `prm`), gated by qg -> og;
+    /// One-query attention of the NH heads at `q` over the cache (keys / selection from `prm`), gated by qg -> og;
     /// `tab` non-zero: the cache pointers from the row's table entry.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sdpa_t(
@@ -201,7 +207,7 @@ impl Engine {
             toks: a.toks.ptr,
             prm,
             part: a.part.ptr,
-            scale: 1.0 / (256f32).sqrt(),
+            scale: 1.0 / (HD as f32).sqrt(),
             cap: cap as i32,
             tab,
         };
@@ -211,8 +217,8 @@ impl Engine {
             (true, false) => "sdpa_part_q8",
             (true, true) => "sdpa_part_q8_sparse",
         };
-        self.k(name, [16, SDPA_SPLITS as u32, 1], [256, 1, 1], 0, &p)?;
+        self.k(name, [NH as u32, SDPA_SPLITS as u32, 1], [256, 1, 1], 0, &p)?;
         let p = SdpaCombP { part: a.part.ptr, qg, og };
-        self.k("sdpa_combine", [16, 1, 1], [256, 1, 1], 0, &p)
+        self.k("sdpa_combine", [NH as u32, 1, 1], [256, 1, 1], 0, &p)
     }
 }

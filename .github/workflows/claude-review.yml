@@ -43,16 +43,17 @@ jobs:
           git -C repo.git fetch -q origin "pull/$PR/head"
           head=$(git -C repo.git rev-parse FETCH_HEAD)
           base=$(git -C repo.git merge-base "$(jq -r .baseRefName pr.json)" "$head")
-          git -C repo.git diff --no-ext-diff --no-textconv -M -U8 "$base" "$head" -- . ':!Cargo.lock' > pr.diff
+          git -C repo.git diff --no-ext-diff --no-textconv -M -U5 --irreversible-delete "$base" "$head" -- . ':!Cargo.lock' > pr.diff
           echo "HEAD_SHA=$head" >> "$GITHUB_ENV"
           wc -c pr.diff
       - name: Ask Claude
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          # about 1M tokens fit; a larger diff is refused, not cut
-          if [ "$(wc -c < pr.diff)" -gt 2000000 ]; then
-            echo "The diff is too large for one review ($(wc -c < pr.diff) bytes)." > review.md
+          # (a token is about 2 bytes of a diff) about 1M tokens fit; a larger diff is refused, not cut
+          size=$(wc -c < pr.diff)
+          if [ "$size" -gt 1900000 ]; then
+            echo "The diff is too large for one review ($((size / 1000)) KB)." > review.md
             exit 0
           fi
           cat > system.txt <<'TXT'
@@ -61,6 +62,9 @@ jobs:
           user data, and tests that no longer test what they claim. Check in particular: buffer sizes and offsets between
           Rust and the kernels, parameter structs that must match on both sides, unsafe blocks, locks, error paths, and
           code that a deletion or a move left behind or broke. Leave out style, naming, formatting and praise.
+          The repository is public. Of a deleted file only the name is in the diff. Other checks run on every pull request:
+          the compiler, clippy and the tests of the server and the CLI on Linux and the Mac, the syntax of the CUDA
+          kernels; do not warn that something may not compile.
           For each finding give the file and line, what goes wrong and with which input or state, and how sure you are.
           Put the most serious first. You see only the diff: say so when a finding depends on code outside it. If you find
           nothing, say that in one sentence. Write plain English in GitHub Markdown.

@@ -16,7 +16,7 @@ pub struct Mapped {
     pub tools: Vec<Value>,
     /// xhigh | high | low | off
     pub effort: String,
-    /// the request's own effort when the server replaced it (`crate::server::pin_effort`)
+    /// the request's own effort when the server replaced it (`crate::api::server::pin_effort`)
     pub requested_effort: Option<String>,
     /// tool name -> input_schema (to type tool-call parameter values)
     pub tool_schemas: HashMap<String, Value>,

@@ -22,13 +22,13 @@ impl Engine {
         let can_prefetch =
             self.pf_top > 0 && n == 1 && self.concurrent && !self.gm.get() && self.prof.borrow().is_none();
         if let Some((o, li)) = self.off.as_ref().zip(li.filter(|&l| can_prefetch && l + 1 < self.layers.len())) {
-            self.cuda.stream.d2d(self.pf_x.ptr, a.mixed.ptr, 2048 * 2)?;
+            self.cuda.stream.d2d(self.pf_x.ptr, a.mixed.ptr, H * 2)?;
             self.pf_fork.record(&self.cuda.stream)?;
             self.side[2].wait(&self.pf_fork)?;
             self.cur.set(3);
             let p = OffPfPlanP {
                 l: o.layers[li + 1].param,
-                rec_bytes: o.layers[li + 1].param.cls + 256 * 4,
+                rec_bytes: o.layers[li + 1].param.cls + (EXPERTS * 4) as u64,
                 gate: self.layers[li + 1].moe.router.w,
                 x: self.pf_x.ptr,
                 list: self.pf_list.ptr,
@@ -47,7 +47,7 @@ impl Engine {
         }
         let routed = || -> Result<()> {
             // router logits (rows 0..256) and the shared expert gate sigmoid (row 256) in one GEMV
-            self.gemv(&m.router, a.mixed.ptr, a.rl.ptr, Some(256), n, H, 260)?;
+            self.gemv(&m.router, a.mixed.ptr, a.rl.ptr, Some(EXPERTS), n, H, ROUTER_ROWS)?;
             self.k(
                 "router_topk",
                 [nu, 1, 1],
@@ -60,8 +60,8 @@ impl Engine {
                 let p = OffPlanP {
                     l: o.layers[li].param,
                     idx: a.idx.ptr,
-                    pairs: (8 * n) as i32,
-                    topk: 8,
+                    pairs: (PER_TOKEN * n) as i32,
+                    topk: PER_TOKEN as i32,
                     hidden: a.mixed.ptr,
                     hrows: n as i32,
                     src,
@@ -86,17 +86,17 @@ impl Engine {
             }
             let (rec, fmt) = (m.ex.rec_ptr(), m.ex.fmt_ptr());
             let p = ExpAP { rec, fmt, idx: a.idx.ptr, x: a.mixed.ptr, xr: a.xr.ptr, gu: a.gu.ptr, src, dst, cpu };
-            self.k("exp_gate_up", [32, 8 * nu, 1], [256, 1, 1], 0, &p)?;
+            self.k("exp_gate_up", [32, PER_TOKEN as u32 * nu, 1], [256, 1, 1], 0, &p)?;
             self.k(
                 "exp_act",
-                [8 * nu, 1, 1],
+                [PER_TOKEN as u32 * nu, 1, 1],
                 [256, 1, 1],
                 0,
                 &ExpActP { rec, fmt, idx: a.idx.ptr, gu: a.gu.ptr, act: a.act.ptr, src, cpu },
             )?;
             self.k(
                 "exp_down",
-                [64, 8 * nu, 1],
+                [64, PER_TOKEN as u32 * nu, 1],
                 [256, 1, 1],
                 0,
                 &ExpBP { rec, fmt, idx: a.idx.ptr, act: a.act.ptr, y: a.y.ptr, src, dst, cpu },
@@ -106,13 +106,13 @@ impl Engine {
             self.qmv(
                 "plain",
                 &m.sgu,
-                QmvP { x: a.mixed.ptr, y: a.sgu.ptr, xrs: H as i32, yrs: 1024, ..Default::default() },
+                QmvP { x: a.mixed.ptr, y: a.sgu.ptr, xrs: H as i32, yrs: (2 * INTER) as i32, ..Default::default() },
                 n,
             )?;
             self.qmv(
                 "swiglu",
                 &m.sdown,
-                QmvP { x: a.sgu.ptr, y: a.sh.ptr, xrs: 1024, yrs: H as i32, ..Default::default() },
+                QmvP { x: a.sgu.ptr, y: a.sh.ptr, xrs: (2 * INTER) as i32, yrs: H as i32, ..Default::default() },
                 n,
             )
         };
@@ -124,7 +124,7 @@ impl Engine {
                 y: a.y.ptr,
                 w: a.w.ptr,
                 sh: a.sh.ptr,
-                sg: a.rl.at(256 * 2),
+                sg: a.rl.at(EXPERTS * 2),
                 inj: a.inj.ptr,
                 hx: a.hx.ptr,
                 cpu,
@@ -136,7 +136,7 @@ impl Engine {
                 y: a.y.ptr,
                 w: a.w.ptr,
                 sh: a.sh.ptr,
-                sg: a.rl.at(256 * 2),
+                sg: a.rl.at(EXPERTS * 2),
                 inj: a.inj.ptr,
                 hx: a.hx.ptr,
                 ..Default::default()

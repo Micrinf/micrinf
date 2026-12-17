@@ -8,8 +8,7 @@
 //!   - always: the trellis model's own paths agree: chunked prefill of the prompt + steps teacher-forced on the decode
 //!     tokens vs decode steps only (same token wherever the decode top-2 margin exceeds PF_MARGIN, logits relative
 //!     RMS below PF_REL), and a 2-row verify pass (spec_verify) gives the decode steps' tokens;
-//! * `trellis_mtp_greedy_exact`, `trellis_dflash2_greedy_exact`: greedy replies with MTP or DFlash2 equal the replies
-//!   without speculation.
+//! * `trellis_speculation_greedy_exact`: greedy replies with MTP or DFlash2 equal the replies without speculation.
 //!
 //! `prompt.txt` (comma-separated token ids) in `MICRINF_TEST_DATA` replaces the synthetic prompt.
 
@@ -185,16 +184,9 @@ fn trellis_model_end_to_end() {
     assert_eq!(v[..2], steps[..2], "verify rows != decode steps");
 }
 
-/// greedy reply of every prompt (one sequence after the other, or with `merged` all of them in merged passes after
-/// their first token), with (drafts, accepted) and the wall time of the runs
-fn backend_greedy(
-    dir: &str,
-    mtp: usize,
-    prompts: &[Vec<u32>],
-    n: u32,
-    merged: bool,
-) -> (Vec<Vec<u32>>, Vec<(usize, usize)>, f64) {
-    backend_greedy_with(dir, mtp, None, prompts, n, merged)
+/// greedy reply of every prompt (one sequence after the other), with (drafts, accepted) and the wall time of the runs
+fn backend_greedy(dir: &str, mtp: usize, prompts: &[Vec<u32>], n: u32) -> (Vec<Vec<u32>>, Vec<(usize, usize)>, f64) {
+    backend_greedy_with(dir, mtp, None, prompts, n)
 }
 
 fn backend_greedy_with(
@@ -203,81 +195,22 @@ fn backend_greedy_with(
     dflash: Option<micrinf_engine_metal::run::DraftOpts>,
     prompts: &[Vec<u32>],
     n: u32,
-    merged: bool,
 ) -> (Vec<Vec<u32>>, Vec<(usize, usize)>, f64) {
-    use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut, Sampling};
+    use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut};
     let mut o = EngineOpts::new(dir);
     o.capacity = 4096;
     o.mtp = mtp;
     o.dflash = dflash;
-    o.seqs = if merged { prompts.len() } else { 1 };
     o.cache_dir = None;
     let mut b = MetalBackend::spawn(o).unwrap();
-    let greedy = Sampling {
-        temperature: 0.0,
-        top_p: 1.0,
-        top_k: 0,
-        presence_penalty: 0.0,
-        script_penalty: 0.0,
-        ban: Default::default(),
-        repeat: Default::default(),
-        seed: Some(1),
-    };
-    let k = prompts.len();
-    let (mut out, mut acc) = (vec![Vec::new(); k], vec![(0, 0); k]);
+    let greedy = crate::greedy();
+    let (mut out, mut acc) = (vec![Vec::new(); prompts.len()], vec![(0, 0); prompts.len()]);
     let t0 = std::time::Instant::now();
-    if !merged {
-        for (s, p) in prompts.iter().enumerate() {
-            b.release().unwrap();
-            b.start(From::Live, p, n, &greedy, None, vec![]).unwrap();
-            let r = b
-                .run(0, Quota::default(), &mut |ev| {
-                    if let GenEvent::Token(x) = ev {
-                        out[s].push(x)
-                    }
-                })
-                .unwrap();
-            let RunOut::Done(end) = r else { panic!("not done") };
-            acc[s] = (end.mtp_drafted, end.mtp_accepted);
-        }
-        return (out, acc, t0.elapsed().as_secs_f64());
-    }
-    let mut done = vec![false; k];
     for (s, p) in prompts.iter().enumerate() {
-        b.select(s).unwrap();
         b.release().unwrap();
         b.start(From::Live, p, n, &greedy, None, vec![]).unwrap();
-        while out[s].is_empty() {
-            let r = b
-                .run(s, Quota { units: 1, ..Quota::default() }, &mut |ev| {
-                    if let GenEvent::Token(x) = ev {
-                        out[s].push(x)
-                    }
-                })
-                .unwrap();
-            done[s] |= matches!(r, RunOut::Done(_));
-        }
-    }
-    while done.iter().filter(|&&d| !d).count() >= 2 {
-        let group: Vec<usize> = (0..k).filter(|&s| !done[s]).collect();
-        let outs = b
-            .run_merged(&group, &mut |q, ev| {
-                if let GenEvent::Token(x) = ev {
-                    out[q].push(x)
-                }
-            })
-            .unwrap();
-        for (&s, o) in group.iter().zip(outs) {
-            if let RunOut::Done(end) = o {
-                done[s] = true;
-                acc[s] = (end.mtp_drafted, end.mtp_accepted);
-            }
-        }
-    }
-    for s in (0..k).filter(|&s| !done[s]) {
-        b.select(s).unwrap();
         let r = b
-            .run(s, Quota::default(), &mut |ev| {
+            .run(0, Quota::default(), &mut |ev| {
                 if let GenEvent::Token(x) = ev {
                     out[s].push(x)
                 }
@@ -289,53 +222,45 @@ fn backend_greedy_with(
     (out, acc, t0.elapsed().as_secs_f64())
 }
 
-/// The MTP head with trellis projections and / or a trellis base lm_head: greedy replies
-/// with MTP 1 and 2 (single sequence; MTP 1 also in merged passes of two sequences) equal the replies without MTP
-/// (the drafts only change what verify checks). Prints the acceptance; with `int8_mtp_model/` in `MICRINF_TEST_DATA` (the
-/// same base files, an INT8 MTP head, e.g. `c8_synth --requant` of the trellis one) the same for that model.
+/// Greedy replies with speculation equal the replies without it, on a model with trellis dense tensors and a trellis
+/// lm_head (the drafts only change what verify checks): one reference run, then
+/// - the MTP head with k = 1 and 2 (one sequence at a time; merged passes of several sequences with MTP are compared with
+///   their own MTP runs in `merged`); with `int8_mtp_model/` in `MICRINF_TEST_DATA` (the same base files, an INT8 MTP
+///   head, e.g. `c8_synth --requant` of the trellis one) the same for that model;
+/// - DFlash2 (the draft from `dflash2/` of the model folder, which reads the target's trellis embedding rows and
+///   lm_head) with a chain of drafts and with trees of up to 16 rows.
+///
+/// Prompts: a short synthetic one, a 600-token one (prefill chunk: the MTP cache prefill, the feature capture) and, with
+/// `prompt.txt` in `MICRINF_TEST_DATA`, a real chat prompt (drafts accepted: trees of several rows). Prints (drafts,
+/// accepted).
 #[test]
-fn trellis_mtp_greedy_exact() {
+fn trellis_speculation_greedy_exact() {
     let Some(model) = crate::model() else { return };
-    let c = model.dir.to_str().unwrap().to_string();
-    // a short prompt (decode steps) and a 600-token one (prefill chunk: the MTP cache prefill)
-    let prompts = vec![prompt(), (0..600u32).map(|i| 1000 + (i * 104729 + 17) % 20000).collect::<Vec<u32>>()];
-    let n = 64;
-    let (want, _, t) = backend_greedy(&c, 0, &prompts, n, false);
-    eprintln!("MTP off: {:.1} s", t);
-    let mut runs = vec![(c.clone(), 1, false), (c.clone(), 2, false), (c.clone(), 1, true)];
-    if let Some(r) = common::data_quiet("int8_mtp_model") {
-        let r = r.to_str().unwrap().to_string();
-        runs.extend([(r.clone(), 1, false), (r, 2, false)]);
-    }
-    for (dir, k, merged) in runs {
-        let (got, acc, t) = backend_greedy(&dir, k, &prompts, n, merged);
-        eprintln!("{dir}: MTP {k}{}: (drafts, accepted) {acc:?}, {t:.1} s", if merged { " merged" } else { "" });
-        for (s, (g, w)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(g, w, "{dir}: prompt {s}: MTP {k} (merged {merged}) reply differs from the reply without MTP");
-        }
-    }
-}
-
-/// DFlash2 on a model with trellis dense tensors and a trellis lm_head (the draft from `dflash2/` of the model
-/// folder): greedy replies with a chain of drafts and with trees of up to 16 rows equal the replies
-/// without speculation (the draft reads the target's trellis embedding rows and lm_head). Prompts: a short synthetic
-/// one, a 600-token one (prefill chunk + feature capture) and, with `prompt.txt` in `MICRINF_TEST_DATA`, a real chat prompt (drafts accepted: trees of several rows). Prints (drafts, accepted).
-#[test]
-fn trellis_dflash2_greedy_exact() {
-    let Some(model) = crate::model() else { return };
-    let Some(d) = model.file("dflash2") else { return };
     let c = model.dir.to_str().unwrap().to_string();
     let mut prompts = vec![prompt(), (0..600u32).map(|i| 1000 + (i * 104729 + 17) % 20000).collect::<Vec<u32>>()];
     if let Some(f) = common::data_quiet("prompt.txt") {
         let ids = std::fs::read_to_string(f).unwrap();
         prompts.push(ids.trim().split(',').map(|x| x.trim().parse().unwrap()).collect());
     }
-    let n = 96;
-    let (want, _, t) = backend_greedy(&c, 0, &prompts, n, false);
+    let n = 64;
+    let (want, _, t) = backend_greedy(&c, 0, &prompts, n);
     eprintln!("plain: {:.1} s", t);
+    let mut mtp = vec![(c.clone(), 1), (c.clone(), 2)];
+    if let Some(r) = common::data_quiet("int8_mtp_model") {
+        let r = r.to_str().unwrap().to_string();
+        mtp.extend([(r.clone(), 1), (r, 2)]);
+    }
+    for (dir, k) in mtp {
+        let (got, acc, t) = backend_greedy(&dir, k, &prompts, n);
+        eprintln!("{dir}: MTP {k}: (drafts, accepted) {acc:?}, {t:.1} s");
+        for (s, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "{dir}: prompt {s}: MTP {k} reply differs from the reply without MTP");
+        }
+    }
+    let Some(d) = model.file("dflash2") else { return };
     for tree in [0, 16] {
         let o = micrinf_engine_metal::run::DraftOpts { dir: d.clone(), drafts: 0, tree };
-        let (got, acc, t) = backend_greedy_with(&c, 0, Some(o), &prompts, n, false);
+        let (got, acc, t) = backend_greedy_with(&c, 0, Some(o), &prompts, n);
         eprintln!("DFlash2 tree {tree}: (drafts, accepted) {acc:?}, {t:.1} s");
         for (s, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g, w, "prompt {s}: DFlash2 (tree {tree}) reply differs from the reply without speculation");

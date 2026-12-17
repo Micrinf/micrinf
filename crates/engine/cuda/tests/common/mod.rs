@@ -11,8 +11,8 @@
 //!   - `dense_tr_vectors/`: the reference decoder's vectors of the trellis-coded dense tensors (`<tag>_<k>.raw`)
 //!
 //! Options of single tests, not locations: `MICRINF_TEST_CONTEXTS` (the context sizes of `long_context`),
-//! `MICRINF_TEST_RESUME_TOKENS` (the prompt lengths of the resume test of `swap`), `MICRINF_TEST_GEMM_DRIFT=1` (the
-//! GEMM drift report of `merged`). Files that tests write (swap files) go to the temporary folder (`TMPDIR`).
+//! `MICRINF_TEST_RESUME_TOKENS` (the prompt lengths of the resume test of `swap`). Files that tests write (swap
+//! files) go to the temporary folder (`TMPDIR`).
 //!
 //! A test that cannot run prints one line `skipped: <what is missing>` and returns.
 //!
@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
+use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, Quota, RunOut, Sampling};
 use micrinf_engine_cuda::cuda::Cuda;
 
 static MODEL: Mutex<()> = Mutex::new(());
@@ -90,6 +91,103 @@ pub fn data(name: &str) -> Option<PathBuf> {
         eprintln!("skipped: {} not found", p.display());
         None
     }
+}
+
+/// A small deterministic generator (splitmix64) for test data.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn u(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// Uniform in [0, 1).
+    pub fn f64(&mut self) -> f64 {
+        (self.u() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    pub fn f(&mut self) -> f32 {
+        self.f64() as f32
+    }
+    /// Approximately normal, mean 0.
+    pub fn n(&mut self) -> f32 {
+        (0..4).map(|_| self.f()).sum::<f32>() - 2.0
+    }
+    pub fn vec(&mut self, n: usize, s: f32) -> Vec<f32> {
+        (0..n).map(|_| self.n() * s).collect()
+    }
+}
+
+/// A prompt of `n` token ids that differs with `salt`.
+pub fn prompt(n: usize, salt: u32) -> Vec<u32> {
+    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
+}
+
+/// The length of the common beginning of two token lists.
+pub fn agree(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Greedy sampling.
+pub fn greedy() -> Sampling {
+    Sampling {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        presence_penalty: 0.0,
+        script_penalty: 0.0,
+        ban: Default::default(),
+        repeat: Default::default(),
+        seed: None,
+    }
+}
+
+/// A generation of up to `n` tokens on the selected sequence, to its end: the tokens and the decode seconds.
+pub fn gen(b: &mut CudaBackend, from: From, ids: &[u32], n: u32, s: &Sampling) -> (Vec<u32>, f64) {
+    let mut out = Vec::new();
+    let e = b
+        .generate(from, ids, n, s, &mut |ev| {
+            if let GenEvent::Token(t) = ev {
+                out.push(t)
+            }
+        })
+        .unwrap();
+    assert_eq!(e.n_gen, out.len());
+    (out, e.decode_s)
+}
+
+/// Prompts started on sequences 0.., run round robin one unit at a time (`rows`: prefill chunk rows, 0 = whole prompt).
+pub fn interleaved(b: &mut CudaBackend, jobs: &[(From, Vec<u32>, Sampling)], n: u32, rows: usize) -> Vec<Vec<u32>> {
+    for (q, (from, ids, s)) in jobs.iter().enumerate() {
+        b.select(q).unwrap();
+        b.start(*from, ids, n, s, Vec::new()).unwrap();
+    }
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
+    let mut done = vec![false; jobs.len()];
+    let quota = Quota { units: 1, prefill_rows: rows, ..Default::default() };
+    while done.iter().any(|d| !d) {
+        for q in 0..jobs.len() {
+            if done[q] {
+                continue;
+            }
+            let o = &mut outs[q];
+            let r = b
+                .run(q, quota.clone(), &mut |ev| {
+                    if let GenEvent::Token(t) = ev {
+                        o.push(t)
+                    }
+                })
+                .unwrap();
+            match r {
+                RunOut::Yield => {}
+                RunOut::Done(_) => done[q] = true,
+                RunOut::Blocked { need } => panic!("sequence {q} blocked ({need} rows)"),
+            }
+        }
+    }
+    outs
 }
 
 /// A CUDA device, or None to skip the test.

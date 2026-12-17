@@ -1,19 +1,10 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Trellis codec shared by the expert and dense kernels: the codec type and its decode helpers, the segment dots
-// (decode and matrix-unit forms), the rotation helpers of the dense tensors. kHeader: the mul1 / trellis_state helpers
-// (state to fp16 value).
+// (decode and matrix-unit forms), the rotation helpers of the dense tensors. trellis_header: the trellis_state helper.
 //
-// ===== kHeader
+// ===== trellis_header
 
-inline float mul1(uint s) {
-  // fp16(fp32((1024 + bytesum(s * 0x83DCD12D)) * h(0x1EEE) + h(0xC931))): bit-exact with the encoder's table
-  uint x = s * 0x83DCD12Du;
-  uint b = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
-  const float a = float(as_type<half>(ushort(0x1EEE)));
-  const float c = float(as_type<half>(ushort(0xC931)));
-  return float(half((1024.0f + float(b)) * a + c));
-}
 inline uint trellis_state(const device uint* row, uint S, uint s, uint t) {
   uint w = t >> 3, sh = (t & 7) * 4;
   uint lo = row[w * 4 * S + s];        // rows4: row points at [r/4][0][r%4][0]
@@ -21,21 +12,20 @@ inline uint trellis_state(const device uint* row, uint S, uint s, uint t) {
   uint v = sh ? ((lo >> sh) | (hi << (32 - sh))) : lo;
   return v & 0xFFFF;
 }
-// ===== kCodec
+// ===== trellis_codec_lib
 
 // A part codec (src/codec.rs) as compile-time constants: state t of a segment is the 16-bit window at bit
 // trellis_off<C>(t) = floor((t + 1) NB / 128) - floor(NB / 128) of the segment's NW words, read cyclically
-// (trellis_wrap); value = codebook CB (0: mul1, 1: 3INST with the store's constants MULT, ADD, MASK, XOR for the
+// (trellis_wrap); value = 3INST with the store's constants MULT, ADD, MASK, XOR for the
 // part's rate, compile-time like the layout: the decode's instruction sequence is the same for every constant set).
 // Segment walk of seg_dot: groups of GB blocks of 8 values
 // (WPG whole words, every window offset inside a group constant; at 1.25 bits (NB 160) the group is the whole segment,
-// 5 words). Blocks of 16 states of kGroupedNax2: BB bits each, at
+// 5 words). Blocks of 16 states of experts_grouped_prefill_nax: BB bits each, at
 // most BSH bits into their first word, NWB words hold every window of a block.
-template <uint NB_, uint NW_, uint CB_, uint MULT_, uint ADD_, uint MASK_, uint XOR_> struct TrellisCodec {
+template <uint NB_, uint NW_, uint MULT_, uint ADD_, uint MASK_, uint XOR_> struct TrellisCodec {
   enum : uint {
     NB = NB_,
     NW = NW_,
-    INST3 = CB_,
     MULT = MULT_,
     ADD = ADD_,
     MASK = MASK_,
@@ -52,16 +42,6 @@ template <typename C> constexpr uint trellis_off(uint t) { return (t + 1) * C::N
 // word index of stream word wi < 2 NW: the stream is cyclic (free-first-state codecs never reach NW)
 template <typename C> constexpr uint trellis_wrap(uint wi) { return wi < C::NW ? wi : wi - C::NW; }
 
-// byte sum of the mul1 product of state st (<= 1020): the two 16-bit lanes' byte-pair sums, added as 16-bit values
-inline ushort mul1_bsum(uint st) {
-  uint x = st * 0x83DCD12Du;
-  ushort2 p = as_type<ushort2>((x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu));
-  return p.x + p.y;
-}
-inline half2 mul1_pair(uint st0, uint st1) {
-  half2 hv = as_type<half2>(ushort2(mul1_bsum(st0), mul1_bsum(st1)) | ushort2(0x6400));
-  return fma(hv, half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
-}
 // 3INST values of two states with the constants of codec C: m = ((s * MULT + ADD) & MASK) ^ XOR read as two fp16
 // (lo, hi), value = lo + hi (one fp16 add)
 template <typename C> inline half2 inst3_pair(uint st0, uint st1) {
@@ -72,8 +52,7 @@ template <typename C> inline half2 inst3_pair(uint st0, uint st1) {
 }
 // codebook values of two states of codec C
 template <typename C> inline half2 trellis_pair(uint st0, uint st1) {
-  if (C::INST3) return inst3_pair<C>(st0, st1);
-  return mul1_pair(st0, st1);
+  return inst3_pair<C>(st0, st1);
 }
 // codebook values of the 4 consecutive states t0 .. t0 + 3 of a block (t0 % 4 == 0, compile-time): the 64-bit word pair
 // (hi:lo) shifted down by sh holds state t0 at bit 0
@@ -82,8 +61,7 @@ template <typename C> inline half4 trellis_quad(uint lo, uint hi, uint sh, uint 
   uint s[4];
   _Pragma("clang loop unroll(full)")
   for (uint e = 0; e < 4; ++e) s[e] = uint(win >> (trellis_off<C>(t0 + e) - trellis_off<C>(t0))) & 0xFFFFu;
-  if (C::INST3) return half4(inst3_pair<C>(s[0], s[1]), inst3_pair<C>(s[2], s[3]));
-  return half4(mul1_pair(s[0], s[1]), mul1_pair(s[2], s[3]));
+  return half4(inst3_pair<C>(s[0], s[1]), inst3_pair<C>(s[2], s[3]));
 }
 // trellis_quad for codecs whose 4 states do not fit one 64-bit word pair (7-bit steps): each state's window read on
 // its own from the block's words wd (state t0 + e at bit trellis_off(t0 + e) - trellis_off(t0) + b0, b0 = the quad's
@@ -97,10 +75,9 @@ template <typename C> inline half4 trellis_quad_w(const thread uint* wd, uint b0
     if (sh > 16) v |= wd[w + 1] << (32 - sh);
     s[e] = v & 0xFFFFu;
   }
-  if (C::INST3) return half4(inst3_pair<C>(s[0], s[1]), inst3_pair<C>(s[2], s[3]));
-  return half4(mul1_pair(s[0], s[1]), mul1_pair(s[2], s[3]));
+  return half4(inst3_pair<C>(s[0], s[1]), inst3_pair<C>(s[2], s[3]));
 }
-// ===== kLib
+// ===== trellis_lib
 // 16-bit trellis state at bit `o` (compile-time constant after unrolling) of the word window wv[]
 inline uint trellis_win(const thread uint* wv, uint o) {
   uint w = o >> 5, sh = o & 31;
@@ -362,8 +339,9 @@ template <typename P> inline uint vexp_chunk(P idx, uint np, uint p, uint lane, 
   return rank % 8 == 0 ? nm : 0;
 }
 // The gate/up + swiglu of the rows pm[0 .. nm) (pairs p = row * 8 + k; nm <= 8) that picked expert te, the output rows
-// rp0 .. rp0 + RP - 1 of a simdgroup (kExpA's lanes: 16 segments of the gate row, 16 of the up row): one decode for
-// all of them (seg_dotg), per row bit-identical with kExpA. Input row r = xh[r * 2048 ...] (pair p: row p / 8).
+// rp0 .. rp0 + RP - 1 of a simdgroup (experts_up's lanes: 16 segments of the gate row, 16 of the up row): one decode
+// for all of them (seg_dotg), per row bit-identical with experts_up. Input row r = xh[r * 2048 ...] (pair p: row p /
+// 8).
 template <uint RP, typename PX, typename PV, typename PS>
 inline void vexp_a_rows(const thread uint* pm, uint nm, TrellisExpert te, PX xh, PV gv, PS gs, device half* h,
                         uint rp0, uint lane) {
@@ -398,13 +376,13 @@ inline void vexp_a_rows(const thread uint* pm, uint nm, TrellisExpert te, PX xh,
     }
   }
 }
-// The down projection of the rows pm[0 .. nm) (nm <= 8) that picked expert te, from kVHad's inputs hs (pair p at
-// hs[p * 512 ...]): output rows (g0 + pass * 256 + thread) / 4 of RB passes of a threadgroup (kExpB's 4 segments per
-// row), one decode for all rows, per row bit-identical with kExpB.
+// The down projection of the rows pm[0 .. nm) (nm <= 8) that picked expert te, from experts_down_input_verify's inputs
+// hs (pair p at hs[p * 512 ...]): output rows (g0 + pass * 256 + thread) / 4 of RB passes of a threadgroup
+// (experts_down's 4 segments per row), one decode for all rows, per row bit-identical with experts_down.
 template <uint RB, typename PX, typename PV, typename PS>
 inline void vexp_b_rows(const thread uint* pm, uint nm, TrellisExpert te, PX hs, PV dv, PS ds, device half* y,
                         uint g0, uint tid, uint lane, uint sg) {
-  constexpr uint H = 2048;
+  constexpr uint H = M_H;
   if (te.f < 0) {
     for (uint pass = 0; pass < RB * 8; ++pass) {
       uint r = (g0 / 256 * 8 + pass) * 8 + sg;
@@ -476,7 +454,7 @@ inline void seg_fastgn(P W, const device uint4* xs, const thread uint* off, thre
   else if (nm <= 4) seg_fastg<C, S, 4>(W, xs, off, acc);
   else seg_fastg<C, S, 8>(W, xs, off, acc);
 }
-// ===== kCanLib
+// ===== trellis_canonical_lib
 // A1 canonical order on the neural accelerators (kXCanA / kXCanB; needs the MPP header): the twin of seg_canon.
 // The words of quarter j (values 32 j .. 32 j + 31) of a segment (word stride S), shifted so that the state of value
 // 32 j + u is the window at bit trellis_off<C>(u): the quarter starts at bit j NB / 4 (a multiple of 16).
@@ -563,7 +541,7 @@ template <uint S> inline void xcan_butterfly(thread float* v) {
     for (uint q = 0; q < S; ++q) v[q] = nv[q];
   }
 }
-// kC8Can's segment sums of one 16-row tile of a tensor of codec C (S segments per row, L lane groups, KPS = L / NSG groups
+// dense_trellis_matvec_rows_nax's segment sums of one 16-row tile of a tensor of codec C (S segments per row, L lane groups, KPS = L / NSG groups
 // per simdgroup `sg`): v[k * 8 + i] = the segments gl + q L (gl = sg + k NSG) added in q order from 0, rows wa / wb the
 // words of the tile's rows fm and fm + 8, x0 / x1 their input rows (as xcan_segr).
 template <typename C, uint S, uint L, uint NSG, uint KPS, typename P>
@@ -584,7 +562,7 @@ inline void xcan_row_sums(P wa, P wb, uint j, uint sg, const device half* x0, co
     }
   }
 }
-// ===== kC8Header
+// ===== trellis_fwht_header
 
 // FWHT of K values spread over NT threads (thread t holds elements t V .. t V + V - 1 in v[], V = K / NT; NT a
 // multiple of 32, 32 V <= K): spans < V in registers, V .. 16 V across the lanes, 32 V .. K / 2 across the
@@ -683,7 +661,7 @@ template <uint NW, uint S> inline const device uint* c8_row4(const device uint* 
   return W + (size_t(row >> 2) * NW * 4 + (row & 3)) * S;
 }
 
-// kC8Deq's values of one row (word 0 of segment 0 at R, S segments of the row, V values per thread): state of value i of
+// dense_trellis_decode_prefill's values of one row (word 0 of segment 0 at R, S segments of the row, V values per thread): state of value i of
 // the thread's run -> codebook value * scale.
 template <typename C, uint S, uint V>
 inline void c8_deq_vals(const device uint* R, float scl, uint tid, thread float* v) {
@@ -696,15 +674,15 @@ inline void c8_deq_vals(const device uint* R, float scl, uint tid, thread float*
     v[j] = float(trellis_pair<C>(st, st).x) * scl;
   }
 }
-// ===== kC8Dot
+// ===== trellis_segment_dot_lib
 // One 128-value segment of codec C (word stride WS) against NR input vectors x' (fp16), walked as seg_dot (groups of
 // whole words, compile-time window offsets) with one decode for all vectors. FA 0: per block of 8 values an fp16 fma
 // chain from 0, then added into f32 (seg_dot's arithmetic, as the routed experts); FA 1: every product added into f32
-// by fma in value order; FA 2: the A1 canonical order (seg_canon of kLib: the arithmetic of the neural accelerators'
-// matmul2d in the quarter mapping, so kC8Can forms the same sums); FA 3: f32 in two chains (even / odd values); FA 4:
-// f32 per block of 8 values, then added into f32 (3 and 4: accumulation experiments). x' of vector m: pair p (values
-// 2 p, 2 p + 1) at X::pair(m, p). c8_segn: any NR, the segment dots into r[NR]; c8_seg: NR <= 4 as a float4 (the
-// same arithmetic per vector whatever NR is).
+// by fma in value order; FA 2: the A1 canonical order (seg_canon of trellis_lib: the arithmetic of the neural
+// accelerators' matmul2d in the quarter mapping, so dense_trellis_matvec_rows_nax forms the same sums); FA 3: f32 in
+// two chains (even / odd values); FA 4: f32 per block of 8 values, then added into f32 (3 and 4: accumulation
+// experiments). x' of vector m: pair p (values 2 p, 2 p + 1) at X::pair(m, p). c8_segn: any NR, the segment dots into
+// r[NR]; c8_seg: NR <= 4 as a float4 (the same arithmetic per vector whatever NR is).
 // seg_canon's input blocks (values 8 b .. 8 b + 7 of vector m) from a pair accessor
 template <typename X> struct c8_blk {
   X x;
@@ -821,8 +799,9 @@ inline float c8_pair_row_dot(const device uint* W, uint row, bool live, const th
   if (B2 == 0 || row < N0) return c8_row_dot<DenseCodec<B1>, K, FA>(W, row, live, xs, lane);
   return c8_row_dot<DenseCodec<B2>, K, FA>(W + size_t(N0) * S * DenseCodec<B1>::NW, row - N0, live, xs, lane);
 }
-// The row sums of kC8MvN of one row (word 0 of its segment 0 at W, S segments, lane group gl of L; xr = the row's
-// tensor's x' rows, vector m NT K halves further on): the segments gl + q L added in q order into acc[R].
+// The row sums of dense_trellis_matvec_rows of one row (word 0 of its segment 0 at W, S segments, lane group gl of L;
+// xr = the row's tensor's x' rows, vector m NT K halves further on): the segments gl + q L added in q order into
+// acc[R].
 template <typename C, uint S, uint L, uint R, uint FA, uint NT, uint K>
 inline void c8_mvn_row(const device uint* W, uint gl, const device half* xr, thread float* acc) {
   constexpr uint SPL = S / L;

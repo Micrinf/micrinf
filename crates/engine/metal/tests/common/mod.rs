@@ -18,7 +18,7 @@
 //! A test that cannot run prints one line `skipped: <what is missing>` and returns.
 //!
 //! The GPU is shared by the tests of one program: kernel tests run side by side, a model test (its engine holds ~20 GB)
-//! and the timing test run alone. Never two models at once.
+//! runs alone. Never two models at once.
 #![allow(dead_code)]
 pub mod attn;
 pub mod scores;
@@ -83,12 +83,6 @@ fn open() -> Option<Gpu> {
 /// The GPU for a kernel test, or None to skip the test. Other kernel tests may run at the same time.
 pub fn gpu() -> Option<Held> {
     let lock = read_lock();
-    open().map(|gpu| Held { gpu, _lock: Box::new(lock) })
-}
-
-/// The GPU for a test that measures time: no other test runs on it meanwhile.
-pub fn gpu_alone() -> Option<Held> {
-    let lock = write_lock();
     open().map(|gpu| Held { gpu, _lock: Box::new(lock) })
 }
 

@@ -214,7 +214,8 @@ impl TreeCost {
         let a1 = match std::env::var("MICRINF_TREE_COST").as_deref() {
             Ok("a1") => true,
             Ok("pre") => false,
-            _ => crate::run::c8_fa() == 2,
+            // (the A1 order's multi-row passes are cheaper on the matrix units only)
+            _ => crate::run::c8_fa() == 2 && crate::device::choose::units(),
         };
         if !a1 {
             return TreeCost::fixed(TREE_COST.to_vec(), 0.25);

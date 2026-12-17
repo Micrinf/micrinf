@@ -1,8 +1,8 @@
 //! Selective buffering for ordinary prose. No speculative output is retracted.
 //! Wait for three identical sentences. Release all held tokens on any mismatch.
 use crate::{
-    engine::WorkerEvent,
-    tokenizer::{IncrementalDecoder, Tok},
+    scheduler::WorkerEvent,
+    text::tokenizer::{IncrementalDecoder, Tok},
 };
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -130,7 +130,7 @@ impl AnswerGuard {
             let _ = ev.send(WorkerEvent::Token(t));
             return;
         }
-        if self.prose.disabled || crate::tokenizer::is_eos(t) {
+        if self.prose.disabled || crate::text::tokenizer::is_eos(t) {
             self.flush(ev);
             let _ = ev.send(WorkerEvent::Token(t));
             return;

@@ -45,7 +45,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: CUDA kernels (syntax)
-        run: clang++ --version && tools/check-cuda-syntax.sh
+        run: clang++ --version && tools/test/check-cuda-syntax.sh
       - name: Clippy
         run: cargo clippy -p micrinf-engine-cuda -p micrinf-engine-common -p micrinf-models -p micrinf-server -p micrinf --all-targets -- -D warnings
       - name: Test

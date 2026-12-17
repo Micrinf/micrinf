@@ -587,18 +587,18 @@ impl Engine {
     /// Device byte offset of raw indexer key row `t` in an attention layer's `ik` ring (kv::IK_RING, the kernels'
     /// `ik_row`).
     pub(crate) fn ik_row(&self, t: usize) -> usize {
-        (t & (crate::context::pages::IK_RING - 1)) * 256
+        (t & (crate::context::pages::IK_RING - 1)) * ID * 2
     }
 
-    /// Raw indexer keys of the incomplete group (rows `[pos / 4 * 4, pos)`), per attention layer.
+    /// Raw indexer keys of the incomplete group (rows `[pos / RATIO * RATIO, pos)`), per attention layer.
     pub(crate) fn ik_tail(&self) -> Result<Vec<Vec<u8>>> {
-        let g0 = self.pos / 4 * 4;
+        let g0 = self.pos / RATIO * RATIO;
         let mut out = Vec::new();
         for s in &self.state {
             if let Some(ik) = &s.ik {
-                let mut t = Vec::with_capacity((self.pos - g0) * 256);
+                let mut t = Vec::with_capacity((self.pos - g0) * ID * 2);
                 for p in g0..self.pos {
-                    t.extend(ik.bytes(self.ik_row(p), 256)?);
+                    t.extend(ik.bytes(self.ik_row(p), ID * 2)?);
                 }
                 out.push(t);
             }
@@ -608,10 +608,10 @@ impl Engine {
 
     /// Writes [`Engine::ik_tail`] rows of position `pos` back.
     pub(crate) fn put_ik_tail(&self, pos: usize, tail: &[Vec<u8>]) -> Result<()> {
-        let g0 = pos / 4 * 4;
+        let g0 = pos / RATIO * RATIO;
         for (ik, t) in self.state.iter().filter_map(|s| s.ik.as_ref()).zip(tail) {
             for (k, p) in (g0..pos).enumerate() {
-                ik.write(self.ik_row(p), &t[k * 256..(k + 1) * 256])?;
+                ik.write(self.ik_row(p), &t[k * ID * 2..(k + 1) * ID * 2])?;
             }
         }
         Ok(())
@@ -632,7 +632,11 @@ impl Engine {
                         v.push(RowChunk { unit: u1, base: b.at(h * cap * row), pages: pages(KV_PAGE) });
                     }
                 }
-                v.push(RowChunk { unit: Unit { bytes: 256, rows: 4 }, base: kg.ptr, pages: pages(KV_PAGE / 4) });
+                v.push(RowChunk {
+                    unit: Unit { bytes: ID * 2, rows: RATIO },
+                    base: kg.ptr,
+                    pages: pages(KV_PAGE / RATIO),
+                });
             }
         }
         if let Some((kc, vc, _)) = self.mtp_bufs() {
@@ -682,7 +686,7 @@ impl Engine {
             }
         }
         v.push(self.act.ple[0].len);
-        v.extend(self.state.iter().filter(|s| s.ik.is_some()).map(|_| (pos - pos / 4 * 4) * 256));
+        v.extend(self.state.iter().filter(|s| s.ik.is_some()).map(|_| (pos - pos / RATIO * RATIO) * ID * 2));
         if self.mtp.is_some() {
             v.push(HC * 2);
         }
@@ -946,7 +950,7 @@ impl Engine {
         }
         for s in &self.state {
             if let Some(ik) = &s.ik {
-                self.cuda.stream.memset(ik.at(0), 0x5a, rows.min(crate::context::pages::IK_RING) * 256)?;
+                self.cuda.stream.memset(ik.at(0), 0x5a, rows.min(crate::context::pages::IK_RING) * ID * 2)?;
             }
         }
         self.cuda.stream.sync()

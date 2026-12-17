@@ -8,7 +8,7 @@
 //!     cargo test --release -p micrinf-engine-cuda --test model swap:: -- --nocapture --test-threads 1
 //! `persist_restart_resume_without_prefill` takes the prompt lengths from `MICRINF_TEST_RESUME_TOKENS` (default
 //! 20000; e.g. `20000,100000`).
-use crate::common;
+use crate::common::{self, prompt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -21,10 +21,6 @@ fn kv_dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
-}
-
-fn prompt(n: usize, salt: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919 + salt * 104729) % 20000).collect()
 }
 
 fn opts(model: &Path, capacity: usize, dir: &Path) -> EngineOpts {
@@ -261,7 +257,7 @@ fn persist_restart_resume_without_prefill() {
 /// well. Then a persisted sequence is loaded into another sequence and continues exactly.
 #[test]
 fn idle_sequence_swapped_out_for_others() {
-    use micrinf_engine_cuda::backend::{CudaBackend, From, GenEvent, Sampling};
+    use micrinf_engine_cuda::backend::{CudaBackend, From, Sampling};
     let Some((_held, model)) = common::model() else { return };
     let model = PathBuf::from(model);
     let dir = kv_dir("seqs");
@@ -272,27 +268,9 @@ fn idle_sequence_swapped_out_for_others() {
     o.kv_pool = cap + 4096;
     let mut b = CudaBackend::spawn(o).unwrap();
     assert_eq!(b.seqs(), 3);
-    let greedy = Sampling {
-        temperature: 0.0,
-        top_p: 1.0,
-        top_k: 0,
-        presence_penalty: 0.0,
-        script_penalty: 0.0,
-        ban: Default::default(),
-        repeat: Default::default(),
-        seed: None,
-    };
+    let greedy = common::greedy();
     let sampled = Sampling { temperature: 0.8, top_p: 0.95, top_k: 40, seed: Some(11), ..greedy.clone() };
-    let gen = |b: &mut CudaBackend, from: From, ids: &[u32], n: u32, s: &Sampling| -> Vec<u32> {
-        let mut out = Vec::new();
-        b.generate(from, ids, n, s, &mut |ev| {
-            if let GenEvent::Token(t) = ev {
-                out.push(t)
-            }
-        })
-        .unwrap();
-        out
-    };
+    let gen = |b: &mut CudaBackend, from: From, ids: &[u32], n: u32, s: &Sampling| common::gen(b, from, ids, n, s).0;
     let a = prompt(9002, 1);
     let n = 24;
     // reference on sequence 0: turn 1, turn 2 (greedy), turn 3 (sampled), uninterrupted
@@ -352,7 +330,7 @@ fn idle_sequence_swapped_out_for_others() {
     assert_eq!(pz.pos, a.len() + n as usize - 1);
     assert_eq!(gen(&mut b, From::Live, &t2, n, &greedy), g2, "turn 2 after persist / load into another sequence");
 
-    // a full slot of a long conversation through the pinned staging buffers (formerly a pageable copy)
+    // a full slot of a long conversation through the pinned staging buffers
     let t = Instant::now();
     b.save("s").unwrap();
     eprintln!("sequences: slot save of {} tokens in {:.1} ms", a.len() + 2 * n as usize, ms(t));

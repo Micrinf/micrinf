@@ -5,13 +5,14 @@ use crate::run::*;
 
 /// Attention layers; i32 entries per layer of the selection buffer (selected tokens + tail).
 pub use micrinf_engine_common::model::ATTN_LAYERS;
-pub const TOKS_STRIDE: usize = KG * 4 + 4;
+pub const TOKS_STRIDE: usize = RATIO * (KG + 1);
 
-/// - `kIdxScores`, as on the normal path, scores every complete group (the group keys stay in RAM, all of them) per
-///   attention layer (`raw`, read after the step to find the pages the exact selection wanted); `kIdxMask` copies the
-///   scores for `kIdxSel` with -inf for the groups whose page is not resident: the top-512 is taken among resident ones;
-/// - `kPageMap` maps the selected positions (and the tail of the incomplete group) to slot rows;
-/// - `kAttnKeys` (SPARSE) reads them; `kAttnPrep` (WR) writes the new token's K / V at slot row prm[5].
+/// - `attention_indexer_scores_nax`, as on the normal path, scores every complete group (the group keys stay in RAM,
+///   all of them) per attention layer (`raw`, read after the step to find the pages the exact selection wanted);
+///   `attention_indexer_resident_mask` copies the scores for `attention_indexer_select` with -inf for the groups whose
+///   page is not resident: the top-512 is taken among resident ones;
+/// - `attention_page_map` maps the selected positions (and the tail of the incomplete group) to slot rows;
+/// - `attention_keys_nax` (SPARSE) reads them; `attention_prep` (WR) writes the new token's K / V at slot row prm[5].
 ///
 /// With every page resident and the identity table (slot = page) the step computes exactly what [`Engine::step`]
 /// computes (logits bit for bit), so a simulated residency on an in-RAM context measures what the
@@ -28,17 +29,18 @@ pub struct TierGpu {
     ptab: Buffer,
     /// [ATTN_LAYERS][lcap / 4] f32: raw indexer scores of the last step
     raw: Buffer,
-    /// [lcap / 4] f32: masked scores (kIdxSel input, shared by the layers)
+    /// [lcap / 4] f32: masked scores (attention_indexer_select input, shared by the layers)
     sc: Buffer,
     /// [ATTN_LAYERS][TOKS_STRIDE] i32: the logical selection (+ tail) of the last step
     toks: Buffer,
-    /// [TOKS_STRIDE] i32: the same as slot rows (kAttnKeys input)
+    /// [TOKS_STRIDE] i32: the same as slot rows (attention_keys_nax input)
     ptoks: Buffer,
     /// own pooled group keys per attention layer ([lcap / 4][128] fp16), when the logical context exceeds the
     /// region (None: the region's group keys)
     kg: Option<Vec<Buffer>>,
     /// the identity KV page table over `lcap` (paged KV, context/seq.rs): what the kernels bind for the contiguous
-    /// buffers of the tier (own group keys, the prefill window) and for the logical selection of kIdxSel
+    /// buffers of the tier (own group keys, the prefill window) and for the logical selection of
+    /// attention_indexer_select
     ident: Buffer,
 }
 
@@ -73,11 +75,11 @@ impl Engine {
         }
         let lcap = lcap.div_ceil(BLOCK) * BLOCK;
         let want: Vec<(&'static str, TArgs)> = vec![
-            ("kAttnPrep", t_attn_prep_wr(self.capacity, self.kv)),
-            ("kIdxScores", t_idx_scores(lcap, 8, false)),
-            ("kIdxMask", vec![("P", i(p as i64))]),
-            ("kIdxSel", t_idx_sel(false)),
-            ("kPageMap", vec![("P", i(p as i64)), ("SR", i(p as i64))]),
+            ("attention_prep", t_attn_prep_wr(self.capacity, self.kv)),
+            ("attention_indexer_scores_nax", t_idx_scores(lcap, 8, false)),
+            ("attention_indexer_resident_mask", vec![("P", i(p as i64))]),
+            ("attention_indexer_select", t_idx_sel(false)),
+            ("attention_page_map", vec![("P", i(p as i64)), ("SR", i(p as i64))]),
         ];
         let missing: Vec<(&'static str, TArgs)> =
             want.into_iter().filter(|(src, t)| !self.pidx.contains_key(&pkey(src, t))).collect();
@@ -96,7 +98,7 @@ impl Engine {
         let kg = if own_kg {
             let mut v = Vec::with_capacity(ATTN_LAYERS);
             for _ in 0..ATTN_LAYERS {
-                v.push(g.buffer_prio(lcap / 4 * 256, crate::device::mlock::Prio::State)?);
+                v.push(g.buffer_prio(lcap / RATIO * ID_BYTES, crate::device::mlock::Prio::State)?);
             }
             Some(v)
         } else {
@@ -106,8 +108,8 @@ impl Engine {
             p,
             lcap,
             ptab,
-            raw: g.buffer(ATTN_LAYERS * lcap / 4 * 4)?,
-            sc: g.buffer(lcap / 4 * 4)?,
+            raw: g.buffer(ATTN_LAYERS * lcap / RATIO * 4)?,
+            sc: g.buffer(lcap / RATIO * 4)?,
             toks: g.buffer(ATTN_LAYERS * TOKS_STRIDE * 4)?,
             ptoks: g.buffer(TOKS_STRIDE * 4)?,
             kg,
@@ -158,14 +160,14 @@ impl Engine {
     pub fn tier_layer(&self, l: usize) -> (&[i32], &[f32]) {
         let t = self.tier.as_ref().expect("tier on");
         let t_ = self.pos; // tokens after the step
-        let ng = t_ / 4;
-        let nsel = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
+        let ng = t_ / RATIO;
+        let nsel = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
         // SAFETY: GPU idle between steps; shared views only (callers hold the slices of several layers at once:
         // `as_mut_slice` here made a new `&mut` over the whole buffer while earlier results were alive)
         let toks = unsafe { t.toks.as_slice::<i32>() };
         // SAFETY: as above
         let raw = unsafe { t.raw.as_slice::<f32>() };
-        let c4 = t.lcap / 4;
+        let c4 = t.lcap / RATIO;
         (&toks[l * TOKS_STRIDE..l * TOKS_STRIDE + nsel], &raw[l * c4..l * c4 + ng])
     }
 
@@ -188,7 +190,7 @@ impl Engine {
             return Err(Error(format!("step_tiered: row {write_row} outside the region")));
         }
         // SAFETY: GPU idle between steps (every step is waited for; the pending commit copy does not touch prm); prm
-        // slot 5 is the write row of kAttnPrep (WR)
+        // slot 5 is the write row of attention_prep (WR)
         unsafe { self.act.prm.as_mut_slice::<i32>()[5] = write_row as i32 };
         let icb = &self.icbs[&v];
         let pending = self.gpu.submit_concurrent(|enc| {
@@ -207,7 +209,7 @@ impl Engine {
         let a = &self.act;
         let t = self.tier.as_ref().expect("tier on");
         let cap = self.capacity;
-        let c4 = t.lcap / 4;
+        let c4 = t.lcap / RATIO;
         let toks = Arg { buf: &t.toks, offset: ai * TOKS_STRIDE * 4 };
         self.qmv(enc, &w.q, &a.mixed, Arg::from(&a.qg))?;
         self.hl(enc, &w.kv, &a.mixed, &a.kv)?;
@@ -234,13 +236,20 @@ impl Engine {
             vc,
             ik,
         ];
-        self.d(enc, "kAttnPrep", &t_attn_prep_wr(cap, self.kv), &args, [18 * 64, 1, 1], [64, 1, 1])?;
+        self.d(enc, "attention_prep", &t_attn_prep_wr(cap, self.kv), &args, [(NH + NKV) * 64, 1, 1], [64, 1, 1])?;
         let args = [Arg::from(&a.qk), self.wa(w.iqn), Arg::from(&a.prm), self.fc(0), Arg::from(&a.iq)];
-        self.d(enc, "kIdxQ", &[("ID", i(128)), ("RD", i(64))], &args, [4 * 32, 1, 1], [32, 1, 1])?;
+        self.d(
+            enc,
+            "attention_indexer_query",
+            &[("ID", i(ID as i64)), ("RD", i(RD as i64))],
+            &args,
+            [4 * 32, 1, 1],
+            [32, 1, 1],
+        )?;
         enc.barrier();
         if v.group_done {
             let args = [ik, self.wa(w.ikn), Arg::from(&a.prm), self.fc(4), ptg, kg];
-            self.d(enc, "kIdxGroupKey", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
+            self.d(enc, "attention_indexer_group_key", &t_group_key(), &args, [32, 1, 1], [32, 1, 1])?;
             enc.barrier();
         }
         let pages = t.pages();
@@ -248,13 +257,13 @@ impl Engine {
         self.idx_scores(enc, t.lcap, 1, Arg::from(&a.iq), [kg, ptg], None, (Arg::from(&a.prm), 8), raw)?;
         enc.barrier();
         let args = [raw, Arg::from(&a.prm), Arg { buf: &t.ptab, offset: ai * pages * 4 }, Arg::from(&t.sc)];
-        self.d(enc, "kIdxMask", &[("P", i(t.p as i64))], &args, [c4, 1, 1], [256, 1, 1])?;
+        self.d(enc, "attention_indexer_resident_mask", &[("P", i(t.p as i64))], &args, [c4, 1, 1], [256, 1, 1])?;
         enc.barrier();
         self.d(
             enc,
-            "kIdxSel",
+            "attention_indexer_select",
             &t_idx_sel(false),
-            // (the identity table: logical positions, for kPageMap)
+            // (the identity table: logical positions, for attention_page_map)
             &[Arg::from(&t.sc), Arg::from(&a.prm), ident, toks],
             [1024, 1, 1],
             [1024, 1, 1],
@@ -262,7 +271,7 @@ impl Engine {
         enc.barrier();
         let args = [toks, Arg { buf: &t.ptab, offset: ai * pages * 4 }, Arg::from(&a.prm), Arg::from(&t.ptoks)];
         let tp = [("P", i(t.p as i64)), ("SR", i(t.p as i64))];
-        self.d(enc, "kPageMap", &tp, &args, [TOKS_STRIDE.div_ceil(256) * 256, 1, 1], [256, 1, 1])?;
+        self.d(enc, "attention_page_map", &tp, &args, [TOKS_STRIDE.div_ceil(256) * 256, 1, 1], [256, 1, 1])?;
         enc.barrier();
         let row = AttnRow {
             q: Arg::from(&a.q),

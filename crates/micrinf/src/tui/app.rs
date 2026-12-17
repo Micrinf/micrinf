@@ -565,7 +565,7 @@ impl App {
         let mut out = vec![
             Line::from(vec![
                 Span::styled(
-                    micrinf_server::brand::CLI,
+                    micrinf_server::run::brand::CLI,
                     Style::default().add_modifier(Modifier::BOLD).fg(Color::Magenta),
                 ),
                 Span::styled(format!("  ·  {}  ·  local", s.cfg.model_id), dim()),
@@ -806,7 +806,7 @@ impl App {
         if let Some(sp) = s.speculate.as_deref().map(speculate_label) {
             first.insert(2, (sp, plain));
         }
-        use micrinf_server::timing::{gen_field, live_prefill_field, prefill_field, LIVE_MIN_S};
+        use micrinf_server::scheduler::timing::{gen_field, live_prefill_field, prefill_field, LIVE_MIN_S};
         let (prefill, decode, reuse) = match (live, &s.last) {
             (Some(l), _) => {
                 let t = &l.timing;
@@ -918,7 +918,7 @@ pub fn render_message(
             out.push(Line::from(vec![
                 Span::styled("● ", Style::default().fg(Color::Magenta)),
                 Span::styled(
-                    micrinf_server::brand::ASSISTANT,
+                    micrinf_server::run::brand::ASSISTANT,
                     Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(if m.compact { " · summary" } else { "" }, dim()),
@@ -1037,7 +1037,7 @@ fn tool_call_lines(name: &str, input: &serde_json::Value, width: usize) -> Vec<L
 }
 
 /// Status bar sampling: `greedy` or `T 1`, plus the presence penalty when set (`T 0.7 pp 1.5`).
-fn sampling_label(p: &micrinf_server::sampling::Params) -> String {
+fn sampling_label(p: &micrinf_server::text::sampling::Params) -> String {
     let t = if p.temperature == 0.0 { "greedy".to_string() } else { format!("T {}", p.temperature) };
     if p.presence_penalty != 0.0 {
         format!("{t} pp {}", p.presence_penalty)

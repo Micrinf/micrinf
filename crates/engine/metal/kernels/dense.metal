@@ -9,21 +9,24 @@
 // C5 codec. Words in the rows4 order of the expert parts ([N / 4][NW][4][K / 128], kernels/trellis.metal) or rows1
 // ([N][K / 128][NW], row lookups).
 //
-// Header (src/c8.rs `header`): the trellis codec type (kCodec) and seg_dot (kLib), the engine helpers
-// (engine.metal), the codec types C8C / S1C, then kC8Header below.
+// Header (src/c8.rs `header`): the trellis codec type (trellis_codec_lib) and seg_dot (trellis_lib), the engine helpers
+// (engine.metal), the codec types C8C / S1C, then trellis_fwht_header below.
 //
-//   kC8Mv          decode GEMV, rotation fused per threadgroup (plain / swiglu input)
-//   kC8MvInject    out_proj / o_proj + hyper-connection inject
-//   kC8Rot         rotation of R input rows into device memory (x', for the multi-row and prefill kernels)
-//   kC8MvN         GEMV of R rows of x' (verify / merged passes / MTP), per row bit-identical with kC8Mv
-//   kC8MvNInject   kC8MvN of out_proj / o_proj + the inject of kC8MvInject (multi-row)
-//   kC8Can         kC8MvN / kC8MvNInject (FA 2, the canonical order) of R rows on the matrix units, bit-identical per row
+//   dense_trellis_matvec          decode GEMV, rotation fused per threadgroup (plain / swiglu input)
+//   dense_trellis_matvec_inject    out_proj / o_proj + hyper-connection inject
+//   dense_trellis_rotate         rotation of R input rows into device memory (x', for the multi-row and prefill
+//     kernels)
+//   dense_trellis_matvec_rows         GEMV of R rows of x' (verify / merged passes / MTP), per row bit-identical with
+//     dense_trellis_matvec
+//   dense_trellis_matvec_rows_inject   dense_trellis_matvec_rows of out_proj / o_proj + the inject of
+//     dense_trellis_matvec_inject (multi-row)
+//   dense_trellis_matvec_rows_nax         dense_trellis_matvec_rows / dense_trellis_matvec_rows_inject (FA 2, the canonical order) of R rows on the matrix units, bit-identical per row
 //
 // Every rotation is the FWHT of c8_fwht (spans 1, 2, 4, ... in f32, a + b / a - b: bit-identical with src/c8.rs
 // `fwht`), the input rounded to fp16 after the sign, x' rounded to fp16. A GEMV row is the sum over its segments of
 // c8_seg (template FA: the experts' fp16 blocks of 8, or f32 accumulation), lanes of a row reduced by xor shuffles.
 //
-// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: gemv.h (GEMVKernel) and the dot product order (kGemvF16), quantized.h (qmv_fast), gemv.h (the multi-row and INT8 kernels))
+// Portions of this file are ported from Apple MLX (mlx/backend/metal/kernels: gemv.h (GEMVKernel) and the dot product order (dense_fp16_matvec), quantized.h (qmv_fast), gemv.h (the multi-row and INT8 kernels))
 // so that the results are bit-identical to MLX's; those portions are distributed under the following license:
 //
 // MIT License
@@ -48,7 +51,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// ===== kC8Rot
+// ===== dense_trellis_rotate
   // x' = H (signs * x) of R input rows into xr [R][NT][K] fp16 (tensor t of NT with signs sg_ + t K): one threadgroup
   // per (tensor, row) = grid (NT * 256, R, 1), threadgroup (256, 1, 1). XF 0: x[r K + i]; 1: swiglu of gu [R][2 K];
   // 2: hn of hx [R][K] (K = 4 * 2048: rms per stream of 2048, 1/rms into inv_out [R][4]); 3: hyper act of dn [R][K].
@@ -73,7 +76,7 @@
     uint p = i / 2;
     o[i] = xh[2 * ((p / 64) * 65 + p % 64) + (i & 1)];
   }
-// ===== kC8Mv
+// ===== dense_trellis_matvec
   // y[N] = W x (decode, one input row; rows N0 .. N - 1 are a second tensor with its own signs, concatenated: qkv + z,
   // shared gate + up). XF 0: x plain; 1: x = silu(gu[0:K]) * gu[K:2K] (shared expert down). Each threadgroup rotates
   // the input with its tensor's signs, then 8 simdgroups compute RP passes of 32 / L rows (L = min(K / 128, 32) lanes
@@ -94,9 +97,10 @@
     float acc = c8_pair_row_dot<CK, N0, K, FA>(w, row, live, xs, lane);
     if (live && lane % L == 0) y[row] = half(acc * sc[row]);
   }
-// ===== kC8MvInject
+// ===== dense_trellis_matvec_inject
   // out_proj / o_proj with the hyper-connection inject epilogue (as kQmvInject): y = W x, hx[s N + r] = h0[s N + r] +
-  // fp16(fp16(y[r]) * inj[s]) for the NS streams (hx may alias h0). Grid / threadgroup as kC8Mv (N0 = N).
+  // fp16(fp16(y[r]) * inj[s]) for the NS streams (hx may alias h0). Grid / threadgroup as dense_trellis_matvec (N0 =
+  // N).
   constexpr uint S = K / 128, L = S < 32 ? S : 32, RPS = 32 / L, RT = 8 * RP * RPS;
   threadgroup half2 xs[S * 65];
   threadgroup float tmp[K < 2048 ? K : 2048];
@@ -115,10 +119,10 @@
       }
     }
   }
-// ===== kC8MvN
+// ===== dense_trellis_matvec_rows
   // y[R][N] = W x'_r for the R rows of x' (xr [R][NT][K]: rows N0 .. N - 1 read tensor 1's x'), one weight decode for
-  // all rows per segment pass; per row bit-identical with kC8Mv (any R: the same arithmetic per row). Grid /
-  // threadgroup as kC8Mv.
+  // all rows per segment pass; per row bit-identical with dense_trellis_matvec (any R: the same arithmetic per row).
+  // Grid / threadgroup as dense_trellis_matvec.
   // CK 0: the C8 codec; 1: the lm_head stage-1 codec (S1C, 4 bits, C5 constants); else the bits per weight, a fused pair
   // of two rates: the second's shifted left by 4 (c8_pair_row_dot)
   using CC = DenseCodec<CK & 15u>;
@@ -150,9 +154,10 @@
       if (live && gl == 0) y[m * N + row] = half(v * sc[row]);
     }
   }
-// ===== kC8MvNInject
-  // kC8MvN (one tensor, N0 = N) with the inject epilogue of kC8MvInject per row m: hx[m][s N + r] = h0[m][s N + r] +
-  // fp16(fp16(y) * inj[m][s]) (hx may alias h0); per row bit-identical with kC8MvInject. Grid / threadgroup as kC8Mv.
+// ===== dense_trellis_matvec_rows_inject
+  // dense_trellis_matvec_rows (one tensor, N0 = N) with the inject epilogue of dense_trellis_matvec_inject per row m:
+  // hx[m][s N + r] = h0[m][s N + r] + fp16(fp16(y) * inj[m][s]) (hx may alias h0); per row bit-identical with
+  // dense_trellis_matvec_inject. Grid / threadgroup as dense_trellis_matvec.
   constexpr uint S = K / 128, L = S < 32 ? S : 32, SPL = S / L, RPS = 32 / L, RT = 8 * RP * RPS;
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
   const uint row0 = threadgroup_position_in_grid.x * RT;
@@ -188,15 +193,15 @@
       }
     }
   }
-// ===== kC8Can
-  // A1: kC8MvN (EPI 0) / kC8MvNInject (EPI 1, NS streams) with FA 2 for R = nr[0] rows of x' (xr [R][NT][K], rows
-  // N0 .. N - 1 read tensor 1) on the neural accelerators, every (row, output) bit-identical with the ALU kernels
-  // (whatever R is). Threadgroup = 16 outputs (n0 = 16 y) x 16 rows (m0 = 16 z) with NSG = min(L, 8) simdgroups:
-  // simdgroup s forms the sums of the lane groups gl = s + k NSG (k < L / NSG) as kC8MvN's lane gl does (its segments
-  // g = gl + q L added in q order from 0; xcan_seg's segment sums = seg_canon's), then the butterfly steps d = L / 2 ..
-  // NSG among its own lane groups; the steps d = NSG / 2 .. 1 over the NSG partials in threadgroup memory (lane gl = 0's
-  // result). Output rows past N (N % 16 != 0) read row N - 1 and are not stored.
-  // Grid (32 NSG, ceil(N / 16), ceil(R / 16)), threadgroup (32 NSG, 1, 1); N0 % 16 == 0.
+// ===== dense_trellis_matvec_rows_nax
+  // A1: dense_trellis_matvec_rows (EPI 0) / dense_trellis_matvec_rows_inject (EPI 1, NS streams) with FA 2 for R =
+  // nr[0] rows of x' (xr [R][NT][K], rows N0 .. N - 1 read tensor 1) on the neural accelerators, every (row, output)
+  // bit-identical with the ALU kernels (whatever R is). Threadgroup = 16 outputs (n0 = 16 y) x 16 rows (m0 = 16 z) with
+  // NSG = min(L, 8) simdgroups: simdgroup s forms the sums of the lane groups gl = s + k NSG (k < L / NSG) as
+  // dense_trellis_matvec_rows's lane gl does (its segments g = gl + q L added in q order from 0; xcan_seg's segment
+  // sums = seg_canon's), then the butterfly steps d = L / 2 .. NSG among its own lane groups; the steps d = NSG / 2 ..
+  // 1 over the NSG partials in threadgroup memory (lane gl = 0's result). Output rows past N (N % 16 != 0) read row N -
+  // 1 and are not stored. Grid (32 NSG, ceil(N / 16), ceil(R / 16)), threadgroup (32 NSG, 1, 1); N0 % 16 == 0.
   // (CK: the bits per weight; a fused pair of two rates: the second's shifted left by 4, see c8_pair_row_dot)
   using CC = DenseCodec<CK & 15u>;
   constexpr uint B2 = CK >> 4;
@@ -258,7 +263,7 @@
       }
     }
   }
-// ===== kGemvF16
+// ===== dense_fp16_matvec
   // y[N] = W x for an fp16 matrix W [N, K] (row-major) and fp16 x [K]: MLX's GEMVKernel (gemv.h, the non-transposed
   // "gemv_" kernel that mx::matmul(x, transpose(W)) runs for one row) with the same tile parameters as MLX's
   // gemv_axbpy dispatch picks (BM, BN, SM, SN, TM, TN), float accumulation.
@@ -278,7 +283,7 @@
   }
   q4_gemv<K, N, BM, BN, SM, SN, TM, TN>(w, q4_x_plain{x}, y, tgp_memory, threadgroup_position_in_grid.x,
                                         simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-// ===== kVGemvM
+// ===== dense_fp16_matvec_rows
   // MLX gemv (gemv.h GEMVKernel, non-transposed, BN = 1 tiles) of an fp16 matrix W [N, K] for R = nr[0] input rows at
   // once: y[m N ...] = W x[m K ...]; every row's accumulation order is mq_gemv's (bit-identical to one mx::matmul of that
   // row), the weight tiles are read once per MR rows. Grid (ceil(N / (BM SM TM)) * 32, 1, BM * ceil(R / MR)) with
@@ -334,8 +339,8 @@
       for (int tm = 0; tm < TM; tm++) y[size_t(m0 + m) * N + out_row + tm] = static_cast<half>(result[m][tm]);
     }
   }
-// ===== kMGemvM
-  // kVGemvM with fully unrolled row / tile loops (merged decode passes; same arithmetic).
+// ===== dense_fp16_matvec_rows_merged
+  // dense_fp16_matvec_rows with fully unrolled row / tile loops (merged decode passes; same arithmetic).
   // MLX gemv (gemv.h GEMVKernel, non-transposed, BN = 1 tiles) of an fp16 matrix W [N, K] for R = nr[0] input rows at
   // once: y[m N ...] = W x[m K ...]; every row's accumulation order is mq_gemv's (bit-identical to one mx::matmul of that
   // row), the weight tiles are read once per MR rows. Grid (ceil(N / (BM SM TM)) * 32, 1, BM * ceil(R / MR)) with
@@ -403,12 +408,12 @@
       for (int tm = 0; tm < TM; tm++) y[size_t(m0 + m) * N + out_row + tm] = static_cast<half>(result[m][tm]);
     }
   }
-// ===== kVAddTile
+// ===== dense_add_streams
   // hx[(m NS + s) H + c] += e[m H + c] (fp16 add; the fc_hidden epilogue of the MTP layer). Grid (H, R * NS, 1).
   uint c = thread_position_in_grid.x, r = thread_position_in_grid.y;
   size_t o = size_t(r) * H + c;
   hx[o] = hx[o] + e[size_t(r / NS) * H + c];
-// ===== kA1Q8
+// ===== dense_int8_matvec_rows_nax
   // A1 canonical dense linear on the neural accelerators: y = W x for R = nr[0] input rows (MLX affine 8-bit g128 W:
   // u32 [N, K / 4], s / b half [N, K / 128]), every (row, output) in the same order whatever R is (1-row decode steps
   // included): weights dequantized to fp16(fma(q, s, b)), inputs fp16, matmul2d 16x16x32 (fp32 destination from 0) over
@@ -416,13 +421,13 @@
   // fm + 8 and the same inputs of tokens fm, fm + 8; tokens past R read the block's first row, their outputs are not
   // stored). SPLIT > 1 (a function of the matrix shape only): the K range in SPLIT chunks, one simdgroup each from 0,
   // the chunk partials added in chunk order from 0. ORD 1 (SPLIT 1): every 128-group's 4 ops from 0, the group partials
-  // added in group order from 0 (kA1Q8A's order: its ALU twin for 1-2 rows). A threadgroup holds T = max(1, 4 / SPLIT) tiles of 16 outputs and
+  // added in group order from 0 (dense_int8_matvec_rows's order: its ALU twin for 1-2 rows). A threadgroup holds T = max(1, 4 / SPLIT) tiles of 16 outputs and
   // MB blocks of 16 input rows (one weight decode for all of them; MB changes no bits).
   // Input transform XM and epilogue EPI as kMtpQmv (yv = fp16(result)):
   //   XM 0  x[m K + i];  XM 1  silu(gu[m 2K + i]) * gu[m 2K + K + i]   (fp16 ops)
   //   EPI 0 y[m N + r] = yv;  1  y[m 4N + s N + r] = a0[m 4N + s N + r] + fp16(yv * a1[m 4 + s]), s < 4 (y may alias
   //   a0);  2  y[m N + r] = yv + a0[(m / 4) N + r]
-  // W16: W is an fp16 matrix [N, K] (row-major; s, b unused), its values taken as they are.
+  // W is an fp16 matrix [N, K] (row-major; s, b unused), its values taken as they are.
   // Grid (32 SPLIT T, ceil(N / (16 T)), ceil(R / (16 MB))), threadgroup (32 SPLIT T, 1, 1); K % (128 SPLIT) == 0,
   // N % 16 == 0, MB 1 / 2 / 4.
   constexpr uint T = SPLIT >= 4 ? 1 : 4 / SPLIT;
@@ -464,41 +469,21 @@
     xa[bk] = x + size_t(m0 + (fm < nm ? fm : 0)) * XS + 32 * j;
     xb[bk] = x + size_t(m0 + (fm + 8 < nm ? fm + 8 : 0)) * XS + 32 * j;
   }
-  const device uchar* wa = (const device uchar*)w + size_t(ra) * K * (W16 ? 2 : 1) + 32 * j * (W16 ? 2 : 1);
-  const device uchar* wb = (const device uchar*)w + size_t(rb) * K * (W16 ? 2 : 1) + 32 * j * (W16 ? 2 : 1);
+  const device uchar* wa = (const device uchar*)w + size_t(ra) * K * 2 + 32 * j * 2;
+  const device uchar* wb = (const device uchar*)w + size_t(rb) * K * 2 + 32 * j * 2;
   for (uint g = chunk * GC; g < (chunk + 1) * GC; g++) {
-    uint4 qa0 = 0, qa1 = 0, qb0 = 0, qb1 = 0;
-    float sa = 0.0f, ba = 0.0f, sb = 0.0f, bb = 0.0f;
-    if (!W16) {
-      qa0 = *(const device uint4*)(wa + 128 * g), qa1 = *(const device uint4*)(wa + 128 * g + 16);
-      qb0 = *(const device uint4*)(wb + 128 * g), qb1 = *(const device uint4*)(wb + 128 * g + 16);
-      sa = s[ra * G + g], ba = b[ra * G + g], sb = s[rb * G + g], bb = b[rb * G + g];
-    }
     for (short t = 0; t < 4; t++) {
       auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-      if (W16) {
-        // fp16 weights: values 128 g + 32 j + 8 t .. + 7 of rows ra / rb as they are
-        const uint4 ua = *(const device uint4*)(wa + 2 * (128 * g + 8 * t));
-        const uint4 ub = *(const device uint4*)(wb + 2 * (128 * g + 8 * t));
-        const half4 a0 = as_type<half4>(ua.xy), a1 = as_type<half4>(ua.zw);
-        const half4 b0 = as_type<half4>(ub.xy), b1 = as_type<half4>(ub.zw);
-        for (short i = 0; i < 4; i++) {
-          ca[i] = a0[i];
-          ca[8 + i] = a1[i];
-          ca[4 + i] = b0[i];
-          ca[12 + i] = b1[i];
-        }
-      } else {
-        const uint a0w = t == 0 ? qa0.x : t == 1 ? qa0.z : t == 2 ? qa1.x : qa1.z;
-        const uint a1w = t == 0 ? qa0.y : t == 1 ? qa0.w : t == 2 ? qa1.y : qa1.w;
-        const uint b0w = t == 0 ? qb0.x : t == 1 ? qb0.z : t == 2 ? qb1.x : qb1.z;
-        const uint b1w = t == 0 ? qb0.y : t == 1 ? qb0.w : t == 2 ? qb1.y : qb1.w;
-        for (short i = 0; i < 4; i++) {
-          ca[i] = half(fma(float((a0w >> (8 * i)) & 255u), sa, ba));
-          ca[8 + i] = half(fma(float((a1w >> (8 * i)) & 255u), sa, ba));
-          ca[4 + i] = half(fma(float((b0w >> (8 * i)) & 255u), sb, bb));
-          ca[12 + i] = half(fma(float((b1w >> (8 * i)) & 255u), sb, bb));
-        }
+      // fp16 weights: values 128 g + 32 j + 8 t .. + 7 of rows ra / rb as they are
+      const uint4 ua = *(const device uint4*)(wa + 2 * (128 * g + 8 * t));
+      const uint4 ub = *(const device uint4*)(wb + 2 * (128 * g + 8 * t));
+      const half4 a0 = as_type<half4>(ua.xy), a1 = as_type<half4>(ua.zw);
+      const half4 b0 = as_type<half4>(ub.xy), b1 = as_type<half4>(ub.zw);
+      for (short i = 0; i < 4; i++) {
+        ca[i] = a0[i];
+        ca[8 + i] = a1[i];
+        ca[4 + i] = b0[i];
+        ca[12 + i] = b1[i];
       }
       const uint k = 128 * g + 8 * t;
       for (uint bk = 0; bk < MB; bk++) {
@@ -596,13 +581,13 @@
     for (uint c = 0; c < SPLIT; ++c) v = v + p[c * 256];
     a1q8_epi<N, EPI>(static_cast<half>(v), m0 + m, n, a0, a1, y);
   }
-// ===== kA1Q8A
-  // ALU twin of kA1Q8 (ORD 1) for NR = 1 / 2 input rows (decode steps, 2-row passes), bit for bit: per output row and
-  // input row, every 128-group's sum in the NAX order (seg_canon's: quarter q = bytes 32 q .., step t, the 8 groups
-  // (h, jj, qq), products fp32-exact, fl(fl(p0 + p1) + fl(p2 + p3)) added one by one from 0) with weights fp16(fma(q, s,
-  // b)), then the group partials added in group order from 0. Lane = 128-group (L = min(G, 32) lanes per output row,
-  // GL = G / L groups per lane at g = lane + q L), RS = 32 / L output rows per simdgroup; XM / EPI / W16 as kA1Q8.
-  // Grid (128, ceil(N / (4 RS)), 1), threadgroup (128, 1, 1); K % 128 == 0.
+// ===== dense_int8_matvec_rows
+  // ALU twin of dense_int8_matvec_rows_nax (ORD 1) for NR = 1 / 2 input rows (decode steps, 2-row passes), bit for bit:
+  // per output row and input row, every 128-group's sum in the NAX order (seg_canon's: quarter q = bytes 32 q .., step
+  // t, the 8 groups (h, jj, qq), products fp32-exact, fl(fl(p0 + p1) + fl(p2 + p3)) added one by one from 0) with the
+  // fp16 weights, then the group partials added in group order from 0. Lane = 128-group (L = min(G, 32) lanes per
+  // output row, GL = G / L groups per lane at g = lane + q L), RS = 32 / L output rows per simdgroup; XM / EPI as
+  // dense_int8_matvec_rows_nax. Grid (128, ceil(N / (4 RS)), 1), threadgroup (128, 1, 1); K % 128 == 0.
   constexpr uint G = K / 128, L = G < 32 ? G : 32, GL = G / L, RS = 32 / L, XS = XM == 1 ? 2 * K : K;
   static_assert(G % L == 0, "whole groups per lane");
   const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -613,16 +598,15 @@
   float p[GL][NR];
   for (uint q = 0; q < GL; ++q) {
     const uint g = gl + q * L;
-    const device uint4* wp = (const device uint4*)((const device uchar*)w + (size_t(rr) * K + 128 * g) * (W16 ? 2 : 1));
-    uint wq[W16 ? 64 : 32];
-    for (uint i = 0; i < (W16 ? 16u : 8u); ++i) {
+    const device uint4* wp = (const device uint4*)((const device uchar*)w + (size_t(rr) * K + 128 * g) * 2);
+    uint wq[64];
+    for (uint i = 0; i < 16u; ++i) {
       const uint4 v = wp[i];
       wq[4 * i] = v.x;
       wq[4 * i + 1] = v.y;
       wq[4 * i + 2] = v.z;
       wq[4 * i + 3] = v.w;
     }
-    const float sa = W16 ? 0.0f : float(s[rr * G + g]), ba = W16 ? 0.0f : float(b[rr * G + g]);
     float acc[NR];
     for (uint m = 0; m < NR; ++m) acc[m] = 0.0f;
     _Pragma("clang loop unroll(full)")
@@ -632,12 +616,7 @@
       for (uint qu = 0; qu < 4; ++qu)
         _Pragma("clang loop unroll(full)")
         for (uint c = 0; c < 4; ++c) {
-          if (W16) {
-            v[qu][c] = as_type<half2>(wq[16 * qu + 4 * t + c]);
-          } else {
-            const uint wd = wq[8 * qu + 2 * t + (c >> 1)], sh = (c & 1) * 16;
-            v[qu][c] = half2(half(fma(float((wd >> sh) & 255u), sa, ba)), half(fma(float((wd >> (sh + 8)) & 255u), sa, ba)));
-          }
+          v[qu][c] = as_type<half2>(wq[16 * qu + 4 * t + c]);
         }
       _Pragma("clang loop unroll(full)")
       for (uint m = 0; m < NR; ++m) {
@@ -685,13 +664,13 @@
     for (uint g = 0; g < G; ++g) vsum = vsum + simd_shuffle(p[g / L][m], ushort(base + g % L));
     if (live && gl == 0 && m < nrow) a1q8_epi<N, EPI>(static_cast<half>(vsum), m, r, a0, a1, y);
   }
-// ===== kA1Lib
-// kA1Q8's arithmetic as a function (the A1 hyper-connection kernels): weight rows ra (fragment row fm) and rb (fm + 8)
-// of an INT8 g128 matrix (row length K) times the input rows of nb <= MB blocks of 16 (block bk: xa[bk] = token fm,
-// xb[bk] = token fm + 8) over the K range [k0, k1) (whole groups), matmul2d 16x16x32 from 0, one weight decode for all
-// blocks; block bk's destination (rows fm, fm + 8 x tokens 4 j ..) to part[bk pstride + row * 16 + token].
-// input rows as plain fp16 (A1XPlain) or as hn formed on the fly (A1XHn: fp16(x / rms * (1 + nw)), kVHnRows' values)
-// kA1Q8's epilogue for output r of input row m (EPI: kMtpQmv's)
+// ===== dense_int8_matvec_lib
+// dense_int8_matvec_rows_nax's arithmetic as a function (the A1 hyper-connection kernels): weight rows ra (fragment row
+// fm) and rb (fm + 8) of an INT8 g128 matrix (row length K) times the input rows of nb <= MB blocks of 16 (block bk:
+// xa[bk] = token fm, xb[bk] = token fm + 8) over the K range [k0, k1) (whole groups), matmul2d 16x16x32 from 0, one
+// weight decode for all blocks; block bk's destination (rows fm, fm + 8 x tokens 4 j ..) to part[bk pstride + row * 16
+// + token]. input rows as plain fp16 (A1XPlain) or as hn formed on the fly (A1XHn: fp16(x / rms * (1 + nw)), kVHnRows'
+// values) dense_int8_matvec_rows_nax's epilogue for output r of input row m (EPI: kMtpQmv's)
 template <int N, int EPI>
 inline void a1q8_epi(half yv, uint m, uint r, const device half* a0, const device half* a1, device half* y) {
   if (EPI == 1) {
@@ -717,7 +696,7 @@ struct A1XHn {
   half4 at(uint k) const {
     half4 r;
     for (short i = 0; i < 4; i++) {
-      float n = float(x[k + i]) * inv[(k + i) / 2048];
+      float n = float(x[k + i]) * inv[(k + i) / M_H];
       r[i] = static_cast<half>(n * (1.0f + float(nw[k + i])));
     }
     return r;

@@ -4,13 +4,9 @@
 //! continues exactly like an uninterrupted run of the same prefix (logits bit for bit). Loads the model, so it runs
 //! only when `MICRINF_TEST_MODEL=<model dir>` is set (one model at a time):
 //!   MICRINF_TEST_MODEL=<model dir> cargo test --release -p micrinf-engine-cuda --test model ik_ring:: -- --nocapture
-use crate::common;
+use crate::common::{self, prompt};
 use micrinf_engine_cuda::engine::{Engine, EngineOpts};
 use micrinf_engine_cuda::kv::IK_RING;
-
-fn prompt(n: usize) -> Vec<u32> {
-    (0..n as u32).map(|i| 1000 + (i * 7919) % 20000).collect()
-}
 
 fn prefill(e: &mut Engine, ids: &[u32]) -> u32 {
     let (st, n) = e.prefill_cancellable(ids, &mut |_, _| {}, &|| false).unwrap();
@@ -44,7 +40,7 @@ fn snapshot_restored_after_the_ring_wrapped() {
     let mut e = Engine::new(&o).unwrap();
     // p = 2 mod 4: the snapshot's last group is incomplete (its 2 raw keys must survive the wrap)
     let p = 9002;
-    let ids = prompt(p + IK_RING + 16);
+    let ids = prompt(p + IK_RING + 16, 0);
     // reference: never leaving the state; then snapshot at p, `extra` more tokens, restore, decode: 0 (control),
     // 100 (inside the ring), 8192 + 16 (the ring wraps over the snapshot's incomplete group). All bit-identical.
     let mut runs = Vec::new();

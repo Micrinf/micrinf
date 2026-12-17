@@ -10,7 +10,7 @@
 //!   * otherwise                                        -> "The user greets me.</think>Hello! How can I help?".
 //!
 //! With effort off (prompt ends in `<think></think>`) the reasoning part is cut off, as it is when the response so far
-//! already holds `</think>` (a continuation after the thinking budget, `crate::engine::ThinkBudget`). The reply is tokenized in pieces
+//! already holds `</think>` (a continuation after the thinking budget, `crate::scheduler::ThinkBudget`). The reply is tokenized in pieces
 //! split at `~|~` (removed), which gives the non-canonical tokens a sampled reply may have (e.g. `wonder~|~ful`).
 //! Tokens the request bans (`Sampling::ban`) are left out. EOS (248046) is appended.
 //! A raw prompt (no chat template, `/v1/completions`) gets the `FAKE_REPLY<<...>>` text of the prompt or " world".
@@ -41,10 +41,10 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::backend::{
+use crate::scheduler::backend::{
     Backend, End, EndReason, From, GenEvent, KvSource, PoolStatus, Quota, Resized, RunOut, Sampling, TokenMask,
 };
-use crate::tokenizer::Tok;
+use crate::text::tokenizer::Tok;
 
 const EOS: u32 = 248046;
 /// Splits the tokenization of a reply (see the module doc).

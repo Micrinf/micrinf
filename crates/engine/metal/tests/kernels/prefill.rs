@@ -1,8 +1,8 @@
 //! The prefill module compiles every kernel for the model's shapes in one library (src/prefill/mod.rs `Prefill::new`),
 //! for both KV cache formats.
+use crate::a;
 use crate::common;
 use micrinf_engine_metal::context::KvCache;
-use micrinf_engine_metal::device::gpu::{Arg, Buffer};
 use micrinf_engine_metal::run::chunk::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 use micrinf_engine_metal::weights::store;
@@ -31,12 +31,9 @@ fn halves(next: &mut impl FnMut() -> u32, n: usize, low: u32, span: u32) -> Vec<
     let half = |r: u32| ((r >> 31) << 15 | (low + r % span) << 10 | (r >> 8) & 1023) as u16;
     (0..n).map(|_| half(next())).collect()
 }
-fn a(buf: &Buffer) -> Arg<'_> {
-    Arg { buf, offset: 0 }
-}
-
-/// The simple matmul2d tiles (kPfMm, kPfMmDown, kPfMmMix) give the staged kernels' results bit for bit: every dense
-/// shape and a hyper-connection on random values, for whole and for cut tiles.
+/// The simple matmul2d tiles (dense_matmul_prefill_nax, dense_matmul_down_prefill_nax, dense_matmul_mix_prefill_nax)
+/// give the staged kernels' results bit for bit: every dense shape and a hyper-connection on random values, for whole
+/// and for cut tiles.
 #[test]
 fn simple_tiles_match_the_staged_ones() {
     let Some(gpu) = common::gpu() else { return };
@@ -88,8 +85,9 @@ fn simple_tiles_match_the_staged_ones() {
     }
 }
 
-/// The delta rule in steps of 32 rows (kPfGdnPre, kPfGdnScan) gives the outputs and the state of kPfGdnChunk up to fp16
-/// rounding: whole and cut steps, the state carried over several chunks.
+/// The delta rule in steps of 32 rows (deltanet_scan_prep_prefill_nax, deltanet_scan_prefill_nax) gives the outputs and
+/// the state of deltanet_chunk_prefill_nax up to fp16 rounding: whole and cut steps, the state carried over several
+/// chunks.
 #[test]
 fn delta_rule_matches_the_old_kernel() {
     let Some(gpu) = common::gpu() else { return };
@@ -139,7 +137,7 @@ fn delta_rule_matches_the_old_kernel() {
     }
 }
 
-/// kPfAttnTile and kPfAttnGroups give the attention of the kernels they replace (kPfAttn, kLcPfGatherAttn) up to fp16 rounding: whole and cut
+/// attention_tile_prefill_nax and attention_blocked_sparse_prefill_nax give the attention of the kernels they replace (attention_split_dim_prefill_nax, attention_per_query_gather_prefill) up to fp16 rounding: whole and cut
 /// chunks, at the start and later in the cache, aligned to a group or not, INT8 and fp16.
 #[test]
 fn attention_tiles_match_the_old_kernels() {

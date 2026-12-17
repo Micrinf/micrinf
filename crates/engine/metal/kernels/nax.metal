@@ -23,12 +23,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// kNaxHeader: MLX steel NAX tile types (BaseNAXFrag, NAXTile, tile_matmad_nax) for the GPU neural accelerators
+// nax_header: MLX steel NAX tile types (BaseNAXFrag, NAXTile, tile_matmad_nax) for the GPU neural accelerators
 // of Apple M5 and later; used as a library header by the prefill kernels.
 //
 // Kernel sections: each `// ===== kName` line starts the body of constant kName (the text up to the next marker,
 // byte for byte; see build.rs). Nothing between two markers may be edited without changing that kernel.
-// ===== kNaxHeader
+// ===== nax_header
 // Copyright © 2025 Apple Inc.
 
 

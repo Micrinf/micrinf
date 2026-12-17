@@ -478,7 +478,7 @@ impl<B: SpecBase + ?Sized, C: BorrowMut<MtpCache>> Drafter<B> for MtpDrafter<'_,
 
 /// | state | kept during verify | after commit(keep) |
 /// |---|---|---|
-/// | DeltaNet state + conv state (30 layers) | the state after each token t (S copies: the fused `kDeltaStep` run token by token, input state t-1 -> output slot t) | slot keep - 1 ([`state_slot`]) |
+/// | DeltaNet state + conv state (30 layers) | the state after each token t (S copies: the fused `deltanet_step` run token by token, input state t-1 -> output slot t) | slot keep - 1 ([`state_slot`]) |
 /// | attention K/V, indexer keys (10 layers) | KV offset before the pass `off0` (rows off0.. written) | offset off0 + keep ([`kv_offset_after`]); rows past it are stale and overwritten later |
 /// | indexer group keys | groups done `ng_done` | min(ng_done, offset / ratio) ([`groups_done_after`]): a group completed by a rejected token is recomputed |
 /// | PLE conv state (layer 1) | state before the pass (Lc = 9 rows) + the pass's S new conv input rows | last Lc rows of [prev; rows[..keep]] ([`ple_conv_after`]) |

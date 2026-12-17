@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use micrinf_server::brand;
+use micrinf_server::run::brand;
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DownloadArgs {
@@ -79,7 +79,7 @@ fn not_published(repo: &str) -> Option<String> {
 
 /// `<home>/models/<repo name>`
 fn default_dir(repo: &str) -> PathBuf {
-    micrinf_server::daemon::models_dir().join(repo.rsplit('/').next().unwrap_or(repo))
+    micrinf_server::run::daemon::models_dir().join(repo.rsplit('/').next().unwrap_or(repo))
 }
 
 #[derive(Clone)]
@@ -661,7 +661,7 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
                 println!("  ... and {} more", extra.len() - 20);
             }
         }
-        let report = micrinf_server::model::check_model(dir);
+        let report = micrinf_server::run::model::check_model(dir);
         for w in &report.warnings {
             eprintln!("warning: {w}");
         }
@@ -747,6 +747,11 @@ mod tests {
         assert_eq!(next_link("<https://x>; rel=\"prev\""), None);
         assert_eq!(part_path(Path::new("/a/b.bin")), PathBuf::from("/a/b.bin.part"));
         assert!(free_bytes(Path::new("/tmp/does/not/exist")).unwrap() > 0);
+        // what is worth another attempt: 429 and 5xx, a body that ends early; not the other statuses
+        let status = |c| anyhow::Error::new(HttpStatus(c));
+        assert!([429, 500, 503].into_iter().all(|c| retryable(&status(c))));
+        assert!([400, 403, 404].into_iter().all(|c| !retryable(&status(c))));
+        assert!(retryable(&anyhow::Error::new(ShortBody)));
     }
 
     /// A file with the listed size counts as here only with the listed SHA-256 (remembered while unchanged); a
@@ -819,7 +824,7 @@ mod tests {
         assert_eq!(T::parse_from(["t"]).a.repo, brand::MODEL_REPO);
         assert!(T::try_parse_from(["t", "--repo", "someone/other-model"]).is_err());
         assert_eq!(not_published(brand::MODEL_REPO), None);
-        assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::model::default_dir());
+        assert_eq!(default_dir(brand::MODEL_REPO), micrinf_server::run::model::default_dir());
         #[cfg(target_os = "macos")]
         {
             assert!(T::try_parse_from(["t", "--repo", "Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac"]).is_err());

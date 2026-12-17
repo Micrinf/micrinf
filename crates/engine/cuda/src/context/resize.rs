@@ -124,7 +124,7 @@ impl Engine {
         }
         let row = self.kv.row_bytes();
         let na = self.state.iter().filter(|s| s.kc.is_some()).count();
-        let per_layer = |c: usize| 2 * (2 * c * row) + c / 4 * 256;
+        let per_layer = |c: usize| 2 * (2 * c * row) + c / RATIO * ID * 2;
         let mtp = |c: usize| if self.mtp.is_some() { 2 * (2 * c * row) } else { 0 };
         let pf = |c: usize| {
             if self.pf.is_some() {
@@ -192,13 +192,13 @@ impl Engine {
             Item::Kg(li) if self.kv_el.is_some() => return self.resize_groups(li, from, to),
             Item::Kg(li) => {
                 let s = &mut self.state[li];
-                let new = regrow(s.kg.as_ref().unwrap(), 1, from / 4, to / 4, 256, pos / 4)?;
+                let new = regrow(s.kg.as_ref().unwrap(), 1, from / RATIO, to / RATIO, ID * 2, pos / RATIO)?;
                 s.kg = Some(new);
             }
             Item::Sc => {
                 // no state: freed before the new one is allocated
                 self.act.sc = DevBuf::new(256)?;
-                self.act.sc = DevBuf::zeroed(to / 4 * 4)?;
+                self.act.sc = DevBuf::zeroed(to / RATIO * 4)?;
             }
             Item::Mtp => self.mtp_set_capacity(from, to)?,
             Item::Pf => self.pf_set_capacity(to)?,
@@ -211,14 +211,14 @@ impl Engine {
     fn resize_groups(&mut self, li: usize, from: usize, to: usize) -> Result<()> {
         let a = self.state[..li].iter().filter(|s| s.kc.is_some()).count();
         let t = self.kv_el.as_ref().unwrap().tokens.min(to);
-        let mut na = crate::device::cuda::VmmArena::reserve(self.cuda.dev, to / 4 * 256)?;
-        let want = (t / 4 * 256).div_ceil(na.gran) * na.gran + (64 << 20);
+        let mut na = crate::device::cuda::VmmArena::reserve(self.cuda.dev, to / RATIO * ID * 2)?;
+        let want = (t / RATIO * ID * 2).div_ceil(na.gran) * na.gran + (64 << 20);
         let (free, _) = self.cuda.mem_info()?;
         if free < want {
             self.slots_yield(want - free)?;
         }
-        na.back(0, t / 4 * 256)?;
-        let keep = (self.kv_keep_rows().min(t).min(from) / 4) * 256;
+        na.back(0, t / RATIO * ID * 2)?;
+        let keep = (self.kv_keep_rows().min(t).min(from) / RATIO) * ID * 2;
         let kv = self.kv_el.as_mut().unwrap();
         crate::device::cuda::copy_d2d(na.ptr, kv.groups[a].ptr, keep)?;
         let view = na.view();
@@ -305,7 +305,8 @@ impl Engine {
         let cap = self.capacity;
         // bytes of the chunks still to back (an over-estimate by at most a chunk per range)
         let (old, gran) = (kv.tokens, kv.arenas.first().map(|a| a.gran).unwrap_or(1 << 21));
-        let per_layer = 2 * 2 * ((t - old) * row).div_ceil(gran) * gran + ((t - old) / 4 * 256).div_ceil(gran) * gran;
+        let per_layer =
+            2 * 2 * ((t - old) * row).div_ceil(gran) * gran + ((t - old) / RATIO * ID * 2).div_ceil(gran) * gran;
         let want = per_layer * kv.arenas.len() / 2 + (128 << 20);
         let (free, _) = self.cuda.mem_info()?;
         if free < want {
@@ -317,7 +318,7 @@ impl Engine {
             a.back(cap * row, t * row)?;
         }
         for g in kv.groups.iter_mut() {
-            g.back(0, t / 4 * 256)?;
+            g.back(0, t / RATIO * ID * 2)?;
         }
         kv.tokens = t;
         let b = kv.arenas.iter().chain(kv.groups.iter()).map(|a| a.backed_bytes()).sum::<usize>();
@@ -340,7 +341,7 @@ impl Engine {
             }
             let k = crate::device::cuda::VmmArena::reserve(self.cuda.dev, 2 * cap * row)?;
             let v = crate::device::cuda::VmmArena::reserve(self.cuda.dev, 2 * cap * row)?;
-            let g = crate::device::cuda::VmmArena::reserve(self.cuda.dev, cap / 4 * 128 * 2)?;
+            let g = crate::device::cuda::VmmArena::reserve(self.cuda.dev, cap / RATIO * ID * 2)?;
             views.push([k.view(), v.view(), g.view()]);
             arenas.extend([k, v]);
             groups.push(g);
@@ -406,7 +407,7 @@ impl Engine {
             a.trim_range(cap * row + t * row, a.len)?;
         }
         for g in kv.groups.iter_mut() {
-            g.trim_range(t / 4 * 256, g.len)?;
+            g.trim_range(t / RATIO * ID * 2, g.len)?;
         }
         kv.tokens = t;
         Ok(())

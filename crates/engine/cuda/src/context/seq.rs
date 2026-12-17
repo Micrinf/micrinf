@@ -131,9 +131,9 @@ pub fn seq_bytes_elastic(
     let cd = 2 * cfg.lin_nk * cfg.lin_dk + cfg.lin_nv * cfg.lin_dv;
     let lin = cfg.linear.iter().filter(|&&l| l).count();
     let attn = cfg.layers - lin;
-    let own = if pooled { 0 } else { KV_STEP / 4 * 256 + KV_STEP * 2 * 2 * kv.row_bytes() };
+    let own = if pooled { 0 } else { KV_STEP / RATIO * ID * 2 + KV_STEP * 2 * 2 * kv.row_bytes() };
     lin * (nds * cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4 + ncs * (cfg.conv_k - 1) * cd * 2)
-        + attn * (crate::context::pages::IK_RING * 256 + own)
+        + attn * (crate::context::pages::IK_RING * ID * 2 + own)
         + ncs * 9 * HC * 2
         + if mtp && !pooled { 2 * 2 * cap * kv.row_bytes() + HC * 2 } else { 0 }
 }
@@ -145,7 +145,7 @@ pub fn seq_bytes(cfg: &Config, kv: KvCache, cap: usize, nds: usize, ncs: usize, 
     let attn = cfg.layers - lin;
     let row = kv.row_bytes();
     lin * (nds * cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4 + ncs * (cfg.conv_k - 1) * cd * 2)
-        + attn * (2 * 2 * cap * row + cap / 4 * 256)
+        + attn * (2 * 2 * cap * row + cap / RATIO * ID * 2)
         + crate::context::pages::ik_ring_bytes(1)
         + ncs * 9 * HC * 2
         + if mtp { 2 * 2 * cap * row + HC * 2 } else { 0 }
@@ -232,7 +232,7 @@ impl Engine {
         let paged = n > 1 && self.kv_el.is_none() && std::env::var("MICRINF_KV_PAGED").map_or(true, |v| v != "0");
         if paged {
             let rows = if pool > 0 { pool.max(self.capacity) } else { n * self.capacity };
-            self.kv_pool_alloc(rows.div_ceil(2048) * 2048)?;
+            self.kv_pool_alloc(rows.div_ceil(BLOCK) * BLOCK)?;
             self.kv_pages_init(n)?;
         }
         let mut parked: Vec<Option<Parked>> = vec![None];
@@ -338,7 +338,7 @@ impl Engine {
                     conv: None,
                     kc: None,
                     vc: None,
-                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * 128 * 2)?),
+                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * ID * 2)?),
                     kg: None,
                 });
             } else if let Some([kc, vc, kg]) = el_views.next() {
@@ -347,7 +347,7 @@ impl Engine {
                     conv: None,
                     kc: Some(kc),
                     vc: Some(vc),
-                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * 128 * 2)?),
+                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * ID * 2)?),
                     kg: Some(kg),
                 });
             } else {
@@ -357,8 +357,8 @@ impl Engine {
                     kc: Some(DevBuf::zeroed(2 * cap * row)?),
                     vc: Some(DevBuf::zeroed(2 * cap * row)?),
                     // raw indexer keys: a ring of IK_RING rows per sequence (context/pages.rs)
-                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * 128 * 2)?),
-                    kg: Some(DevBuf::zeroed(cap / 4 * 128 * 2)?),
+                    ik: Some(DevBuf::zeroed(crate::context::pages::IK_RING * ID * 2)?),
+                    kg: Some(DevBuf::zeroed(cap / RATIO * ID * 2)?),
                 });
             }
         }
@@ -595,7 +595,7 @@ impl Engine {
                     s.d2d(dk.at(h * cap * row), sk.at(h * cap * row), rows * row)?;
                     s.d2d(dv.at(h * cap * row), sv.at(h * cap * row), rows * row)?;
                 }
-                s.d2d(dg.ptr, sg.ptr, rows / 4 * 256)?;
+                s.d2d(dg.ptr, sg.ptr, rows / RATIO * ID * 2)?;
             }
         }
         if let (Some(m), Some(pm)) = (self.mtp.as_ref(), p.mtp.as_ref()) {
@@ -649,9 +649,9 @@ impl Engine {
                 }
             }
             let t_ = p + 1;
-            let ng = t_ / 4;
-            let n_attn = if ng > KG { KG * 4 + (t_ - ng * 4) } else { t_ };
-            let g = if t_.is_multiple_of(4) { (t_ / 4) as i32 - 1 } else { -1 };
+            let ng = t_ / RATIO;
+            let n_attn = if ng > KG { KG * RATIO + (t_ - ng * RATIO) } else { t_ };
+            let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
             // (paged pool: the row's pages mapped / made private, its table in prm[6..7])
             self.kv_rows(p, p + 1)?;
             let pt = self.kv_prm_pt();
