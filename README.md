@@ -87,7 +87,7 @@
 
 ## Mac Performance · Mac 성능
 
-**3.8-bit** is the default. The 2.5-bit and 5.2-bit editions are selectable in v0.3.1 and later, the 1.9-bit edition in the first version after v0.3.2. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
+**3.8-bit** is the default. The 2.5-bit and 5.2-bit editions are selectable in v0.3.1 and later, the 1.9-bit edition in v0.3.3 and later. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
 
 ![Micrinf generation speed and GPU memory usage by Mac model](assets/micrinf-speed-history-en.png)
 

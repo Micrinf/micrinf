@@ -44,7 +44,7 @@ overrides the choice.
 | 3.8-bit (default) | `Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac` | about 22 GB | 44.8 GB |
 | 5.2-bit | `Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac` | about 27.5 GB | 50.5 GB |
 
-Use Micrinf 0.3.1 or later for the 2.5-bit and 5.2-bit Mac editions, and a version after 0.3.2 for 1.9-bit. We recommend at least 48 GB of
+Use Micrinf 0.3.1 or later for the 2.5-bit and 5.2-bit Mac editions, and 0.3.3 or later for 1.9-bit. We recommend at least 48 GB of
 memory for 5.2-bit. Update models from 0.2.x in Settings or with `micrinf download --repo` and the repository
 name above. The 3.8-bit model from 0.3.0 still works.
 
