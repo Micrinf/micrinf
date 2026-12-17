@@ -40,6 +40,11 @@ fn backend_merged_drafts_match_alone() {
     o.mtp = 1;
     o.seqs = 4;
     let mut b = CudaBackend::spawn(o).unwrap();
+    // merged passes with drafts
+    if !common::resident_only(b.offload()) {
+        std::env::remove_var("MICRINF_MERGED_DRAFT_ROWS");
+        return;
+    }
     let prompts = [prompt(700, 21), prompt(2600, 22), prompt(300, 23), prompt(1200, 24)];
     let n = 40u32;
     for t in [0.0f32, 0.7] {

@@ -284,26 +284,30 @@ fn decode_kernels_paged_equal_contiguous() {
 
 /// Prefill attention launch of `name` for `s` rows from `p0` (smem / grid as engine_prefill.rs pf_attn).
 fn pf_attn_launch(c: &Cuda, name: &'static str, p: &PfAttnP, s: usize) {
-    const KG: usize = 512;
     if name.starts_with("pf_attn_q8") || name.starts_with("pf_attn_f16") {
         run(c, name, [2, s.div_ceil(8) as u32, 1], [256, 1, 1], 0, p);
     } else if name.starts_with("pf_attn_tc_") {
-        let smem = (16 * 264 * 2 + 2 * 64 * 264 * 2 + 16 * 64 * 4 + 16 * 72 * 2 + 16 * 256 * 4 + 3 * 16 * 4) as u32;
-        run(c, name, [2, s as u32, 1], [128, 1, 1], smem, p);
+        run(c, name, [2, s as u32, 1], [128, 1, 1], pf_attn_smem(name) as u32, p);
     } else {
         let r = if name.starts_with("pf_attn_tc4") { 4 } else { 2 };
-        let small = name.contains("tc2s");
-        let tk = if r == 4 || small { 32 } else { 64 };
-        let gw = (CAP / 4).div_ceil(32);
-        let ta = 8 * r * 264 * 2
-            + 2 * tk * 264 * 2
-            + 8 * r * tk * 4
-            + 8 * r * (tk + 8) * 2
-            + 8 * r * 256 * 4
-            + 3 * 8 * r * 4;
-        let smem = (ta + r * gw * 4 + (KG * 4 + 4) * 4) as u32;
+        let smem = pf_attn_smem(name) as u32;
         run(c, name, [2, s.div_ceil(r) as u32, 1], [(32 * r * 2).max(128) as u32, 1, 1], smem, p);
     }
+}
+
+/// Dynamic shared memory of the tensor-core prefill attention kernel `name` at capacity `CAP`.
+fn pf_attn_smem(name: &str) -> usize {
+    const KG: usize = 512;
+    if name.starts_with("pf_attn_tc_") {
+        return 16 * 264 * 2 + 2 * 64 * 264 * 2 + 16 * 64 * 4 + 16 * 72 * 2 + 16 * 256 * 4 + 3 * 16 * 4;
+    }
+    let r = if name.starts_with("pf_attn_tc4") { 4 } else { 2 };
+    let small = name.contains("tc2s");
+    let tk = if r == 4 || small { 32 } else { 64 };
+    let gw = (CAP / 4).div_ceil(32);
+    let ta =
+        8 * r * 264 * 2 + 2 * tk * 264 * 2 + 8 * r * tk * 4 + 8 * r * (tk + 8) * 2 + 8 * r * 256 * 4 + 3 * 8 * r * 4;
+    ta + r * gw * 4 + (KG * 4 + 4) * 4
 }
 
 #[test]
@@ -415,6 +419,17 @@ fn prefill_kernels_paged_equal_contiguous() {
                 ("pf_attn_tc2_f16", true) => "pf_attn_tc2s_f16",
                 _ => name,
             };
+            // the 1-row and the 4-row kernels need more shared memory than the opt-in limit of a GPU like the sm_86 one (the
+            // engine uses them only with MICRINF_PF_ATTN1=1 / MICRINF_PF_ATTN_ROWS=4): the variants the GPU can launch
+            // are compared, the ones the engine would pick there
+            let limit = c.max_smem.max(0) as usize - 8 * 1024;
+            if name.starts_with("pf_attn_tc") && pf_attn_smem(name) > limit {
+                eprintln!(
+                    "skipped: {name} needs {} bytes of shared memory, this GPU allows {limit} per block",
+                    pf_attn_smem(name)
+                );
+                continue;
+            }
             let (o0, op) = (DevBuf::zeroed(s * 8192).unwrap(), DevBuf::zeroed(s * 8192).unwrap());
             let pa = |kc: &DevBuf, vc: &DevBuf, og: &DevBuf, pt: u64| PfAttnP {
                 q: q.ptr,

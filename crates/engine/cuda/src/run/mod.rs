@@ -337,7 +337,7 @@ pub struct Engine {
     pub(crate) lm8: QLin,
     /// lm_head stage 1 trellis-coded (lm_head.s1), decoded to FP16 [vocab A][H]: the approximate logits by FP16 GEMV
     pub(crate) lm1h: Option<DevBuf>,
-    /// lm_head stage 1 run directly from its trellis codes (s1: rows4, 512 bits), and the rotated hidden rows of
+    /// lm_head stage 1 run directly from its trellis codes (s1: rows4, 384 or 512 bits), and the rotated hidden rows of
     /// the stage 1 / stage 2 signs ([2][64][2048] f32)
     pub(crate) lm1t: Option<Lm1t>,
     pub(crate) lm_xr: DevBuf,

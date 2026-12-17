@@ -220,9 +220,10 @@ constexpr int GT_LD = GT_K + 8;
 constexpr int GT_THREADS = 128;
 
 // fmt2 tail-biting rows of N bits per segment: thread t decodes the 32 states offset .. offset + 31 of row t / 2
-// (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset N / 128 = (offset / 32) N / 4 of the segment
-// (a multiple of 16), so the in-word shift S is 0 or 16 (a template argument: the bit positions stay compile-time
-// constants); the words wrap modulo N / 32. Codebook mul1, or 3INST when INST.
+// (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset (offset / 32) N / 4 of the segment
+// (a multiple of 16 for N a multiple of 64, of 8 for N = 160), so the in-word shift S is 0 or 16 (0, 8, 16 or 24 for
+// N = 160; a template argument: the bit positions stay compile-time constants); the words wrap modulo N / 32.
+// Codebook mul1, or 3INST when INST.
 template <int N, int S, bool INST>
 __device__ __forceinline__ void gt_load_trellis_tb(const uint8_t* values, int row0, int k0, int cols, half* tile)
 {
@@ -265,10 +266,25 @@ template <int N, bool INST = false>
 __device__ __forceinline__ void gt_load_trellis_tb_any(const uint8_t* values, int row0, int k0, int cols, half* tile)
 {
     const int offset = k0 % 128 + (threadIdx.x % GT_THREADS % 2) * 32;
-    if ((offset / 32) * (N / 4) % 32 == 0)
-        gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
-    else
-        gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
+    const int sh = ((offset / 32) * (N / 4)) % 32; // in-word shift of the first window: N / 4 bits per 32 states
+    if constexpr ((N / 4) % 16 == 0)               // 0 or 16
+    {
+        if (sh == 0)
+            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
+        else
+            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
+    }
+    else // N = 160: N / 4 = 40, the shift is 0, 8, 16 or 24
+    {
+        if (sh == 0)
+            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
+        else if (sh == 8)
+            gt_load_trellis_tb_call<N, 8, INST>(values, row0, k0, cols, tile);
+        else if (sh == 16)
+            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
+        else
+            gt_load_trellis_tb_call<N, 24, INST>(values, row0, k0, cols, tile);
+    }
 }
 // fmt2 part of rate code c: 3INST (inst: codes <= the store's c_inst3_max) or mul1
 __device__ __forceinline__ void gt_load_trellis_tb_c(int c, bool inst, const uint8_t* values, int row0, int k0, int cols,
@@ -287,7 +303,9 @@ __device__ __forceinline__ void gt_load_trellis_tb_c(int c, bool inst, const uin
         case 6: gt_load_trellis_tb_any<640, true>(values, row0, k0, cols, tile); break;
         case 7: gt_load_trellis_tb_any<768, true>(values, row0, k0, cols, tile); break;
         case 8: gt_load_trellis_tb_any<896, true>(values, row0, k0, cols, tile); break;
-        default: gt_load_trellis_tb_any<1024, true>(values, row0, k0, cols, tile); break;
+        case 9: gt_load_trellis_tb_any<1024, true>(values, row0, k0, cols, tile); break;
+        case 10: gt_load_trellis_tb_any<128, true>(values, row0, k0, cols, tile); break;
+        default: gt_load_trellis_tb_any<160, true>(values, row0, k0, cols, tile); break;
         }
         return;
     }
@@ -302,7 +320,9 @@ __device__ __forceinline__ void gt_load_trellis_tb_c(int c, bool inst, const uin
     case 6: gt_load_trellis_tb_any<640>(values, row0, k0, cols, tile); break;
     case 7: gt_load_trellis_tb_any<768>(values, row0, k0, cols, tile); break;
     case 8: gt_load_trellis_tb_any<896>(values, row0, k0, cols, tile); break;
-    default: gt_load_trellis_tb_any<1024>(values, row0, k0, cols, tile); break;
+    case 9: gt_load_trellis_tb_any<1024>(values, row0, k0, cols, tile); break;
+    case 10: gt_load_trellis_tb_any<128>(values, row0, k0, cols, tile); break;
+    default: gt_load_trellis_tb_any<160>(values, row0, k0, cols, tile); break;
     }
 }
 

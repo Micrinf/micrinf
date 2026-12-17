@@ -32,12 +32,13 @@ KERNEL void __launch_bounds__(256) tr_rot_rows(TrRotP p)
 
 struct Lm1tP
 {
-    const uint32_t* w; // s1 words (rows4, 512 bits, 16 segments per row)
+    const uint32_t* w; // s1 words (rows4, 384 or 512 bits, 16 segments per row)
     const float* sc;
     const float* xr;   // rotated rows [R][2048] f32
     half* y;           // logits rows of ldy
     int N;             // rows to compute
     int ldy;
+    int tn;            // bits per segment of the s1 tensor: 384 or 512 (0 = 512)
 };
 // lm_head stage 1: the first N rows of the s1 tensor against R rotated rows; 8 warps, one 4-row group each.
 template <int R>
@@ -67,7 +68,10 @@ __device__ __forceinline__ void lm1t(const Lm1tP& p)
 #pragma unroll
         for (int r = 0; r < 4; ++r)
             acc[q][r] = 0.0F;
-    tr_group<512, R>(p.w, 16, rows, lane, 32, &xh[0][0], 68 * 16, acc);
+    if (p.tn == 384)
+        tr_group<384, R>(p.w, 16, rows, lane, 32, &xh[0][0], 68 * 16, acc);
+    else
+        tr_group<512, R>(p.w, 16, rows, lane, 32, &xh[0][0], 68 * 16, acc);
     const float norm = sqrtf(2048.0F);
 #pragma unroll
     for (int q = 0; q < R; ++q)
@@ -135,6 +139,7 @@ KERNEL void __launch_bounds__(256) lm2t_scatter(Lm2tP p)
     __syncthreads();
     switch (p.tn)
     {
+    case 384: lm2t<384>(p, xs); break;
     case 512: lm2t<512>(p, xs); break;
     case 640: lm2t<640>(p, xs); break;
     case 768: lm2t<768>(p, xs); break;

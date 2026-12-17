@@ -79,7 +79,8 @@ const INST_BITS: i32 = 0x1000;
 /// The CPU experts' 3INST constants (store.json inst3, per rate code).
 pub fn set_inst3(t: &crate::weights::store::Inst3) {
     let flat: Vec<u32> = t.consts.iter().flatten().copied().collect();
-    // SAFETY: 32 words, copied by the callee
+    // SAFETY: the callee copies the first 8 of the 12 entries (32 words): 3INST codes are <= kINST_MAX_CODE, the
+    // higher rate codes are mul1
     unsafe { micrinf_trellis_set_inst3(flat.as_ptr()) };
 }
 
@@ -578,5 +579,94 @@ mod tests {
             }
         }
         set_inst3(&crate::weights::store::Inst3::QTIP);
+    }
+
+    /// Rate codes 10 / 11 (1.0 / 1.25 bits, mul1) on the AVX2 kernels against the format's reference
+    /// (`rates_10_11_vectors/` of MICRINF_TEST_DATA, as the GPU test `low_rate_vectors`): the records of `list_m19.txt`,
+    /// one-hot inputs at the columns around the segment starts, the middle and the ends (the 160-bit segments are not
+    /// word-aligned), each output row one reference weight x sqrt(cols): within the int8 activation rounding (0.3 %).
+    #[test]
+    fn trellis_gemv_low_rate_reference_records() {
+        let Some(dir) =
+            std::env::var_os("MICRINF_TEST_DATA").map(|d| std::path::PathBuf::from(d).join("rates_10_11_vectors"))
+        else {
+            eprintln!("skipped: MICRINF_TEST_DATA not set");
+            return;
+        };
+        if !dir.is_dir() {
+            eprintln!("skipped: {} not found", dir.display());
+            return;
+        }
+        if !trellis_supported() {
+            eprintln!("no AVX2: skipped");
+            return;
+        }
+        let rd = |n: &str| std::fs::read(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let f32s =
+            |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+        let u32s =
+            |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+        // a mul1 store: every part is mul1, so the part's bits carry no 3INST flag (no process-wide table is touched)
+        let bits_of = |f: i32, down: bool| crate::weights::store::part_bits(f, down).unwrap() as i32;
+        let gu_cols = [0usize, 1, 2, 31, 32, 63, 64, 65, 79, 80, 95, 96, 125, 126, 127, 1920, 1921, 2045, 2046, 2047];
+        let dn_cols = [0usize, 1, 2, 31, 32, 63, 64, 65, 79, 80, 95, 96, 126, 127, 384, 509, 510, 511];
+        let (gu_sel, dn_sel) = ([0usize, 1, 2, 3, 511, 512, 1023], [0usize, 1, 2, 3, 2047]);
+        let list = String::from_utf8(rd("list_m19.txt")).unwrap();
+        let mut checked = 0;
+        for f in list.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+            let rec = rd(&format!("rec_{f}.bin"));
+            assert_eq!(rec.len(), crate::weights::store::record_bytes(f).unwrap(), "record {f}");
+            let (guv, gus, dnv, dns) = layout(f);
+            let (gu_rows, dn_rows) =
+                (f32s(&rd(&format!("rec_{f}.m19.gu.f32"))), f32s(&rd(&format!("rec_{f}.m19.dn.f32"))));
+            // (values, scales, bits, cols, rows, selected rows, their reference rows, columns, is down)
+            let parts = [
+                (guv, gus, bits_of(f, false), H, 2 * I, &gu_sel[..], &gu_rows, &gu_cols[..]),
+                (dnv, dns, bits_of(f, true), I, H, &dn_sel[..], &dn_rows, &dn_cols[..]),
+            ];
+            for (vo, so, bits, cols, rows, sel, want, ccols) in parts {
+                let nvals = rows * (cols / 128) * (bits as usize & 0xfff) / 32;
+                let vals = u32s(&rec[vo..vo + nvals * 4]);
+                let scales = f32s(&rec[so..so + rows * 4]);
+                for &j in ccols {
+                    let mut x = vec![0f32; cols];
+                    x[j] = 1.0;
+                    let mut storage = vec![SlotWords([0; SLOT_WORDS]); 2];
+                    let mut p = Prepared { slots: 0, slot: [Slot { xd: std::ptr::null(), q: 0.0, sum: 0, row: 0 }; 8] };
+                    let mut out = vec![0f32; rows];
+                    // SAFETY: storage holds two slots; vals / scales cover `rows` rows; out has `rows` floats
+                    unsafe {
+                        p.slots = micrinf_trellis_prepare_row(
+                            x.as_ptr(),
+                            cols as i32,
+                            0,
+                            storage[0].0.as_mut_ptr(),
+                            p.slot.as_mut_ptr(),
+                        );
+                        micrinf_trellis_gemv(
+                            vals.as_ptr(),
+                            scales.as_ptr(),
+                            bits,
+                            cols as i32,
+                            &p,
+                            0,
+                            rows as i32,
+                            out.as_mut_ptr(),
+                            rows as i32,
+                        );
+                    }
+                    for (i, &r) in sel.iter().enumerate() {
+                        let w = want[i * cols + j] * (cols as f32).sqrt();
+                        assert!(
+                            (out[r] - w).abs() <= 3e-3 * w.abs() + 1e-7,
+                            "record {f} {cols} cols, row {r}, column {j}: {} vs {w}",
+                            out[r]
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 }

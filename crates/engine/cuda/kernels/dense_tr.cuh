@@ -2,7 +2,7 @@
 //
 // Dense (non-expert) tensors run directly from their trellis codes (fmt2_c8 version 4, codebook mul1; 3INST dense
 // tensors are decoded to FP16 at load). A coded tensor of K columns and N rows
-// holds, per row, K / 128 tail-biting segments of NB bits (512 .. 1024, NB / 32 words), one F32 scale per row and
+// holds, per row, K / 128 tail-biting segments of NB bits (384 .. 1024, NB / 32 words), one F32 scale per row and
 // one I8 sign per column. Its weights are W[r] = signs . H (CB[states of row r] scale_r), H the unnormalized
 // Sylvester Hadamard matrix of order K, so y_r = scale_r sum_j CB[state_rj] x'_j with the rotated input
 // x' = H (signs . x) (H is symmetric). The kernels compute x' once per block (an orthonormal rotation, rounded to
@@ -212,6 +212,7 @@ __device__ __forceinline__ void tr_group_nb(int nb, const uint32_t* words, int s
 {
     switch (nb)
     {
+    case 384: tr_group<384, R>(words, segs, rows, c0, cs, xh, qs, acc); break;
     case 512: tr_group<512, R>(words, segs, rows, c0, cs, xh, qs, acc); break;
     case 640: tr_group<640, R>(words, segs, rows, c0, cs, xh, qs, acc); break;
     case 768: tr_group<768, R>(words, segs, rows, c0, cs, xh, qs, acc); break;

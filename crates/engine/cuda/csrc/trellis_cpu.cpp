@@ -510,6 +510,8 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
     switch (bits)
     {
         // fmt2 tail-biting segments of `bits` bits
+        TRELLIS_CPU_CASE(128, 0, 128)
+        TRELLIS_CPU_CASE(160, 0, 160)
         TRELLIS_CPU_CASE(192, 0, 192)
         TRELLIS_CPU_CASE(256, 0, 256)
         TRELLIS_CPU_CASE(320, 0, 320)
@@ -528,6 +530,8 @@ void gemv(uint32_t const* values, float const* scales, int32_t bits, int32_t col
                : gemvAllInst<N, false>(values, scales, cols, prepared, rowBegin, rowEnd, out, outStride);              \
         break;
         // fmt2 3INST parts (rate codes up to the store's highest)
+        TRELLIS_CPU_INST(128)
+        TRELLIS_CPU_INST(160)
         TRELLIS_CPU_INST(192)
         TRELLIS_CPU_INST(256)
         TRELLIS_CPU_INST(320)

@@ -89,8 +89,10 @@ grids and arguments: the model tests cover that.
 `tools/test/check-cuda-syntax.sh` (also part of `tools/test/check.sh` and CI) checks the CUDA kernels with clang
 and stand-in headers, without a CUDA toolkit: names, types, the order of declarations.
 `tools/test/check-cuda.sh` builds with nvcc, runs the kernel tests (and the model tests with `MICRINF_TEST_MODEL`, the
-reference-vector tests with `MICRINF_TEST_DATA`) and prints a short block (GPU, driver, commit, passed / failed /
-skipped) to paste into the pull request.
+reference-vector tests with `MICRINF_TEST_DATA`) and prints a short block (GPU, driver, commit, strategy, passed /
+failed / not applicable / skipped) to paste into the pull request. A test of what only the Resident strategy does (merged
+passes) prints `not applicable` and passes on a GPU that runs Offload; `skipped` means that something is
+missing (the model, reference files, disk).
 
 CI runs two jobs:
 

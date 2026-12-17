@@ -92,9 +92,19 @@ fn merged(b: &mut CudaBackend, prompts: &[Vec<u32>], n: u32, group: usize, alone
 fn sequences_on_the_cuda_engine() {
     let Some((_held, model)) = common::model() else { return };
     let mut o = EngineOpts::new(std::path::PathBuf::from(model));
+    // Offload: replies are exact only with every expert on the GPU, and its pool is one capacity shared by all
+    // sequences (a region of 16384 rows per sequence on Resident)
+    common::exact_experts();
     o.capacity = 16384;
     o.seqs = 8;
-    let mut b = CudaBackend::spawn(o).unwrap();
+    let mut b = CudaBackend::spawn(o.clone()).unwrap();
+    let merged_passes = !b.offload();
+    if !merged_passes {
+        drop(b);
+        o.capacity = 8 * 16384;
+        b = CudaBackend::spawn(o).unwrap();
+        eprintln!("Offload: the interleaved scenarios and the cancel run; merged passes are Resident only");
+    }
     assert_eq!(b.seqs(), 8);
     // 2600 / 3100 tokens: sparse attention (> 2051); 700, 300: dense
     let prompts = [prompt(2600, 1), prompt(700, 2), prompt(3100, 3), prompt(300, 4)];
@@ -186,16 +196,19 @@ fn sequences_on_the_cuda_engine() {
         "interleaved with 512-row prefill chunks: leading tokens equal to the whole-prompt replies {ag:?} of {n}"
     );
 
-    // ---- merged passes: up to 4 rows run the exact GEMV kernels: 3 rows then alone, 4 rows
-    let m3 = merged(&mut b, &prompts[..3], n, 3, 8);
-    for q in 0..3 {
-        assert_eq!(m3[q], ref1[q], "merged (3 rows, then alone), sequence {q}");
+    // ---- merged passes (Resident only: Offload runs one sequence's unit at a time): up to 4 rows run the exact GEMV
+    // kernels: 3 rows then alone, 4 rows
+    if merged_passes {
+        let m3 = merged(&mut b, &prompts[..3], n, 3, 8);
+        for q in 0..3 {
+            assert_eq!(m3[q], ref1[q], "merged (3 rows, then alone), sequence {q}");
+        }
+        let m4 = merged(&mut b, &prompts, n, 4, 0);
+        for q in 0..4 {
+            assert_eq!(m4[q], ref1[q], "merged (4 rows), sequence {q}");
+        }
+        eprintln!("merged: 3-row passes then single units, and 4-row passes, equal the sequential replies");
     }
-    let m4 = merged(&mut b, &prompts, n, 4, 0);
-    for q in 0..4 {
-        assert_eq!(m4[q], ref1[q], "merged (4 rows), sequence {q}");
-    }
-    eprintln!("merged: 3-row passes then single units, and 4-row passes, equal the sequential replies");
 
     // ---- cancel inside a prefill: Done(Cancelled); the sequence serves the next generation
     b.select(2).unwrap();
@@ -217,6 +230,9 @@ fn sequences_on_the_cuda_engine() {
     let p = b.pool().unwrap();
     eprintln!("pool: capacity {} rows, per sequence {:?}, free {}", p.capacity, p.seqs, p.free_rows);
     assert_eq!(p.capacity, 8 * 16384);
+    if !merged_passes {
+        return;
+    }
 
     // ---- 8 rows: the GEMM passes (MICRINF_BATCH_GEMM_MIN = 5) round differently, so their tokens are not compared;
     // every sequence must finish with tokens

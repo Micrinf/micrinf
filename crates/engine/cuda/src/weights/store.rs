@@ -29,7 +29,7 @@ pub const NFMT: usize = 32;
 pub const FMT2_CLASS0: usize = 7;
 /// Record format ids: 0, 64..127 (fmt2) and 256..511 (extended fmt2, spec 8.2).
 pub const NCODES: usize = 512;
-/// Extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..9, every part 3INST up to the store's highest
+/// Extended fmt2 records (spec 8.2): 256 + 16 c_gu + c_dn, rate codes 0..11, every part 3INST up to the store's highest
 /// 3INST code (mul1 above).
 pub const EXT_FIRST: i32 = 256;
 /// Records at or above this id (the extended ones, 256..511) read their parts of rate code <= the store's highest
@@ -37,10 +37,11 @@ pub const EXT_FIRST: i32 = 256;
 pub const INST_FIRST: i32 = 192;
 /// Highest 3INST rate code without a store table (store.json inst3).
 pub const INST_MAX_CODE: usize = 4;
-/// fmt2 bits per 128-weight segment of rate code c (codes 8 / 9: 7 / 8 bits, extended records only).
-pub const TB_BITS: [usize; 10] = [192, 256, 320, 384, 448, 512, 640, 768, 896, 1024];
+/// fmt2 bits per 128-weight segment of rate code c (codes 8 / 9: 7 / 8 bits; codes 10 / 11: 1.0 / 1.25 bits, the lowest
+/// rates with the highest numbers; extended records only).
+pub const TB_BITS: [usize; 12] = [192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 128, 160];
 
-/// fmt2 rate codes (gate_up, down) of a record format (64..127, 256..511 with codes <= 9), None otherwise.
+/// fmt2 rate codes (gate_up, down) of a record format (64..127, 256..511 with codes <= 11), None otherwise.
 pub fn tb_codes(format: i32) -> Option<(usize, usize)> {
     if (64..128).contains(&format) {
         return Some((((format >> 3) & 7) as usize, (format & 7) as usize));
@@ -59,11 +60,11 @@ pub const INST3_QTIP: [u32; 4] = Inst3Consts::QTIP.as_array();
 pub struct Inst3 {
     /// the highest rate code read with 3INST; -1 (mul1 store): every part is mul1
     pub max_code: i32,
-    pub consts: [[u32; 4]; 10],
+    pub consts: [[u32; 4]; 12],
 }
 
 impl Inst3 {
-    pub const QTIP: Inst3 = Inst3 { max_code: INST_MAX_CODE as i32, consts: [INST3_QTIP; 10] };
+    pub const QTIP: Inst3 = Inst3 { max_code: INST_MAX_CODE as i32, consts: [INST3_QTIP; 12] };
 
     /// The table of `store.json` (`Inst3::QTIP` without an "inst3" entry).
     pub fn of_json(j: &serde_json::Value) -> Result<Inst3> {
@@ -80,16 +81,17 @@ impl Inst3 {
         let bad = |m: &str| Error(format!("store.json inst3: {m}"));
         let max_code = match t.get("max_rate_code") {
             Some(v) => {
-                v.as_i64().filter(|&m| (-1..=9).contains(&m)).ok_or_else(|| bad("max_rate_code must be -1..9"))? as i32
+                v.as_i64().filter(|&m| (-1..=11).contains(&m)).ok_or_else(|| bad("max_rate_code must be -1..11"))?
+                    as i32
             }
             None => INST_MAX_CODE as i32,
         };
-        let mut consts = [INST3_QTIP; 10];
+        let mut consts = [INST3_QTIP; 12];
         if let Some(c) = t.get("consts") {
             let c = c.as_object().ok_or_else(|| bad("consts must map rate codes to [MULT, ADD, MASK, XOR]"))?;
             for (k, v) in c {
                 let code: usize =
-                    k.parse().ok().filter(|&c: &usize| c < 10).ok_or_else(|| bad("rate code must be 0..9"))?;
+                    k.parse().ok().filter(|&c: &usize| c < 12).ok_or_else(|| bad("rate code must be 0..11"))?;
                 let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad("constants must be 4 numbers"))?;
                 for (i, x) in a.iter().enumerate() {
                     consts[code][i] =
@@ -114,8 +116,8 @@ impl Inst3 {
 /// as under its own table (3INST with its code's constants, or mul1 above its highest 3INST code). None when no
 /// table satisfies both.
 pub fn merge_inst3(a: &Inst3, fa: &[i32], b: &Inst3, fb: &[i32]) -> Option<Inst3> {
-    let mut need: [Option<[u32; 4]>; 10] = [None; 10];
-    let (mut lo, mut hi) = (-1i32, 9i32); // merged max_code in [lo, hi]
+    let mut need: [Option<[u32; 4]>; 12] = [None; 12];
+    let (mut lo, mut hi) = (-1i32, 11i32); // merged max_code in [lo, hi]
     let mut any = false;
     for (t, fs) in [(a, fa), (b, fb)] {
         for &f in fs {
@@ -536,7 +538,7 @@ mod tests {
     #[test]
     fn merged_inst3_tables() {
         let c5 = [936_265_119u32, 888_060_807, 0x8FFF_9FFF, 0x30E5_2248];
-        let mtp = Inst3 { max_code: 7, consts: [c5; 10] };
+        let mtp = Inst3 { max_code: 7, consts: [c5; 12] };
         // a mul1 main store (64..127) and a C5 head store: the head's table serves both
         let m = merge_inst3(&Inst3::QTIP, &[73, 82], &mtp, &[341, 273]).unwrap();
         assert_eq!((m.max_code, m.consts[5], m.consts[1]), (7, c5, c5));
@@ -557,9 +559,26 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((t.max_code, t.consts[0], t.consts[7], t.consts[3]), (7, c5, c5, INST3_QTIP));
-        assert!(Inst3::of_json(&j(r#"{"inst3": {"max_rate_code": 10}}"#)).is_err());
+        assert!(Inst3::of_json(&j(r#"{"inst3": {"max_rate_code": 12}}"#)).is_err());
         assert!(Inst3::of_json(&j(r#"{"inst3": {"consts": {"0": [1, 2, 3]}}}"#)).is_err());
-        assert!(Inst3::of_json(&j(r#"{"inst3": {"consts": {"10": [1, 2, 3, 4]}}}"#)).is_err());
+        assert!(Inst3::of_json(&j(r#"{"inst3": {"consts": {"12": [1, 2, 3, 4]}}}"#)).is_err());
+    }
+
+    #[test]
+    fn rate_codes_10_and_11() {
+        // N = 128 / 160 (1.0 / 1.25 bit): ids 256 + 16 c_gu + c_dn up to 443, record sizes of the reference encoder
+        assert_eq!(tb_codes(426), Some((10, 10)));
+        assert_eq!(tb_codes(443), Some((11, 11)));
+        assert_eq!(tb_codes(427), Some((10, 11)));
+        assert_eq!(tb_codes(444), None);
+        assert_eq!(record_bytes(426), Some(408_064));
+        assert_eq!(record_bytes(443), Some(506_368));
+        assert_eq!(TB_BITS[10..], [128, 160]);
+        let t = Inst3::of_json(
+            &serde_json::json!({"inst3": {"max_rate_code": 11, "consts": {"10": [1, 2, 3, 4], "11": [5, 6, 7, 8]}}}),
+        )
+        .unwrap();
+        assert_eq!((t.max_code, t.consts[10], t.consts[11]), (11, [1, 2, 3, 4], [5, 6, 7, 8]));
     }
 
     /// The next-layer prefetch copies a record in 16-byte words (kernels/offload.cuh off_pf_copy): every format's record
@@ -576,10 +595,10 @@ mod tests {
         assert!(n > 100);
     }
 
-    /// The rate codes this engine reads are the first ten of the common table.
+    /// The rate codes this engine reads are all of the common table.
     #[test]
     fn rate_bits_are_the_common_prefix() {
-        assert_eq!(TB_BITS[..], micrinf_engine_common::format::trellis::RATE_BITS[..TB_BITS.len()]);
+        assert_eq!(TB_BITS, micrinf_engine_common::format::trellis::RATE_BITS);
     }
 
     #[test]
@@ -602,7 +621,7 @@ mod tests {
         // extended ids: the layout of the 64..127 record with the same codes, 3INST on parts of rate code <= 4 only
         assert_eq!(record_bytes(256 + 16 + 1), record_bytes(73));
         assert_eq!(record_bytes(256 + 16 * 7 + 6), record_bytes(126));
-        assert_eq!(record_bytes(256 + 16 * 10), None);
+        assert_eq!(record_bytes(256 + 16 * 12), None);
         let (e45, e56) = (256 + 16 * 4 + 5, 256 + 16 * 5 + 6);
         assert!(part_inst(e45, false) && !part_inst(e45, true) && !part_inst(e56, false) && !part_inst(101, false));
         assert_eq!((cb_3inst(0), cb_3inst(0xFFFF)), (crate::util::f16_to_f32(0x3A25), crate::util::f16_to_f32(0xB110)));

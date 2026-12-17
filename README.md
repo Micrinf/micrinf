@@ -70,7 +70,7 @@
 
 **Tiered VRAM and RAM offload.** The CUDA engine keeps dense weights and the KV cache in VRAM and gives frequently routed experts priority in the GPU cache. System RAM backs the expert store. On a cache miss, the engine weighs GPU transfer against CPU execution. If the store cannot fit in RAM, the least-used experts are read from SSD on demand. [CUDA offload implementation](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
 
-**You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 37–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB)
+**You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 34–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB)
 
 - **Docker server (recommended)** — only the server runs in a container (an image of about 1 GB; needs the NVIDIA Container Toolkit). The host's `micrinf` starts and stops it, with the same model folder as the local install.
   ```sh
@@ -80,7 +80,7 @@
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
-- Details: [docs/cuda.md](docs/cuda.md)
+- Details: [docs/cuda.md](docs/cuda.md) · [Compare RTX 3080 speeds](#rtx-3080-speeds-en)
 
 <a id="mac-speeds-en"></a>
 <a id="mac-model-speeds"></a>
@@ -120,6 +120,41 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 </details>
 
+<a id="rtx-3080-speeds-en"></a>
+
+## RTX 3080 Performance · RTX 3080 성능
+
+**3.8-bit** is the default. The figures below are tokens per second for a single request on an RTX 3080 (10 GB) with 32 GB of RAM (x86_64, AVX2), without MTP.
+
+| Model | Prefill 2K | Prefill 8K | Korean | English | Code |
+|:--|--:|--:|--:|--:|--:|
+| [1.9-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda)¹ | 1,899 | 2,226 | **129.6** | **132.3** | **129.3** |
+| [2.5-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda) | 1,792 | 2,127 | 120.0 | 117.3 | 114.1 |
+| **[3.8-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) · default** | 1,388 | 1,844 | 93.4 | 83.8 | 81.0 |
+| [5.2-bit](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda)² | 1,122 | 1,614 | 78.5 | 66.1 | 64.7 |
+
+Prefill measures prompt processing: the prompt's tokens divided by the time from the request to the first token. The last three columns measure generation after the first token, with greedy decoding, thinking off and 512 generated tokens. Default settings, including the CPU calibration at start-up.
+
+¹ The smallest edition (34 GB on disk): the fastest, and the one that gives up the most quality (KLD-11 `global` 0.3540, top-1 agreement 80.0 %; see [Quantization Quality](#quantization-quality)).
+
+² We recommend more than 32 GB of RAM for the 5.2-bit edition. Its store (22 GB) takes most of the 32 GB of the test machine: about 5 GB were free while it ran, and the server kept MTP off on its own, so the MTP table has no figure for it.
+
+<details>
+<summary>MTP and methodology</summary>
+
+| Model | Generation | Korean | English | Code |
+|:--|:--|--:|--:|--:|
+| 1.9-bit | MTP greedy | 153.6 | 149.5 | 157.6 |
+| 2.5-bit | MTP greedy | 136.1 | 133.3 | 134.4 |
+| 3.8-bit | MTP greedy | 98.5 | 84.9 | 84.4 |
+| 5.2-bit | MTP greedy | – | – | – |
+
+- Prefill was timed separately using 2,048 and 8,192 input tokens of this repository's own text, from the request to the first token (a one-token answer, the client's clock; the server's own `prefill_tok_s` leaves out part of the time of long prompts and was not used). The prompts asked for a hash map explanation in Korean and English and a Python date parser (the same as for the Mac figures).
+- Each figure is the median of 3 runs (5 for the 5.2-bit edition, whose RAM is tight); every run started the server anew. The method follows `tools/test/speed.py`.
+- MTP drafts one token per step (the default). The context was the default for this GPU (128K; 256K for the 1.9-bit edition, whose store is smaller) and the strategy was Offload (a part of the experts in VRAM, the rest in RAM).
+
+</details>
+
 <a id="quantization-quality"></a>
 
 ### Quantization Quality · Micrinf Internal Evaluation
@@ -154,7 +189,7 @@ Task scores are one run of 500 questions per benchmark in Micrinf v0.3.1 with `k
 |---|---|---|
 | Install | app (brew · dmg) | Docker server · local install |
 | How it runs | only what is needed in memory, the rest on the SSD | GPU cache for frequently routed experts, expert store in RAM |
-| Answer speed (alone) | about 64–75 tok/s (DFlash 2) | about 60–80 tok/s |
+| Answer speed (alone) | about 64–75 tok/s (DFlash 2) | about 81–93 tok/s ([table](#rtx-3080-speeds-en)) |
 | Requests at once | Up to 4 | 2 |
 | Largest context | 288K (1M with the SSD) | 128K |
 | Memory | about 22 GB (64K) | 10 GB of VRAM · about 19 GB of RAM |

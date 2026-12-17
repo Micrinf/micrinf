@@ -34,6 +34,7 @@ fn diff(a: &[Vec<u32>], b: &[Vec<u32>]) -> Vec<usize> {
 #[test]
 fn snapshot_restored_after_the_ring_wrapped() {
     let Some((_held, model)) = common::model() else { return };
+    common::exact_experts();
     let mut o = EngineOpts::new(std::path::PathBuf::from(model));
     o.capacity = 20480;
     o.mtp = 0;

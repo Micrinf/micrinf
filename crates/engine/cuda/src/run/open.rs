@@ -380,7 +380,7 @@ impl Engine {
             );
         }
         // lm_head stage 1 trellis-coded (tag s1): run directly from its codes (lm1t), or
-        // (not mul1 / not rows4 512 bits: the Mac editions) its rows decoded to FP16, an FP16 GEMV
+        // (not mul1 / not rows4 384 or 512 bits: the Mac editions) its rows decoded to FP16, an FP16 GEMV
         let mut lm1t = None;
         let lm1h = match c8t.get(lmb, "s1") {
             Some(c) => {
@@ -392,7 +392,7 @@ impl Engine {
                 }
                 if crate::weights::c8::direct_ok(&c, rows, cols)
                     && c.rows4
-                    && c.n == 512
+                    && matches!(c.n, 384 | 512)
                     && cols == H
                     && !std::env::var("MICRINF_DENSE_DIRECT").is_ok_and(|v| v == "0")
                 {
@@ -402,6 +402,7 @@ impl Engine {
                         w: DevBuf::from_slice(&words)?,
                         sc: DevBuf::from_slice(&sc)?,
                         sg: DevBuf::from_slice(&sg)?,
+                        tn: c.n as i32,
                     });
                     eprintln!(
                         "{lmb} stage 1: trellis-coded, run directly from its codes ({rows} rows, {:.2} GB)",

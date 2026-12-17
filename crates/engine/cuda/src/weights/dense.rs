@@ -23,6 +23,8 @@ pub(crate) struct Lm1t {
     pub(crate) w: DevBuf,
     pub(crate) sc: DevBuf,
     pub(crate) sg: DevBuf,
+    /// bits per 128-weight segment (384 or 512)
+    pub(crate) tn: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
