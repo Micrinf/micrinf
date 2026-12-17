@@ -1085,7 +1085,7 @@ fn row_at(buf: &Buffer, r: usize, w: usize) -> Arg<'_> {
     Arg { buf, offset: r * w * 4 }
 }
 
-/// neox RoPE table of `n` rows at positions p0.. into out[row][HD / 2][cos, sin], the HF / SGLang way: inv_freq =
+/// neox RoPE table of `n` rows at positions p0.. into out[row][HD / 2][cos, sin], the HF way: inv_freq =
 /// 1 / theta^(2 i / HD) rounded to float, the angle = float(pos) * inv_freq in float, cos / sin of that angle.
 pub fn rope_rows(theta: f64, p0: usize, n: usize, out: &mut [f32]) {
     for r in 0..n {

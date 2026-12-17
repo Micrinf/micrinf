@@ -86,3 +86,16 @@ pub fn wait_ready(base: &str, key: Option<&str>) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+/// The server's status (`url`: /engine/v1/status) once `done` holds for it: an answer goes out just before the server
+/// counts its request as done and writes down what it did. At most 5 s; the caller checks the result.
+pub async fn status_when(url: &str, done: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    loop {
+        let st: serde_json::Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        if done(&st) || start.elapsed() > std::time::Duration::from_secs(5) {
+            return st;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}

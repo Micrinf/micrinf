@@ -136,7 +136,7 @@ async fn thinking_budget_ends_a_long_reasoning() {
     assert!(gens[1]["ban_once"].is_null() && gens[1]["ban"].as_array().unwrap().contains(&gens[0]["ban_once"]));
     let n_gen = n1 + forced + ends[1]["n_gen"].as_u64().unwrap();
     assert_eq!(m["usage"]["output_tokens"].as_u64().unwrap(), n_gen);
-    let st: Value = c.get(s.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
+    let st = s.idle_status().await;
     assert_eq!((st["last"]["think_budget"].as_u64(), st["last"]["gen_tokens"].as_u64()), (Some(64), Some(n_gen)));
     let lines = s.log_lines();
     assert!(lines.iter().any(|l| l.contains("thinking budget reached") && l.contains("effort low")), "{lines:#?}");

@@ -238,7 +238,7 @@ async fn text_match_reuses_non_canonical_replies() {
     continues_live(&m, live, matches + 1);
 
     // the status reports the last generation and the thermal state (Linux: no thermal state, "unknown")
-    let st: Value = c.get(s.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
+    let st = s.idle_status().await;
     let states: &[&str] =
         if cfg!(target_os = "macos") { &["nominal", "fair", "serious", "critical"] } else { &["unknown"] };
     assert!(states.contains(&st["thermal_state"].as_str().unwrap()), "{st}");

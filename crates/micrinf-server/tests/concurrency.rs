@@ -484,7 +484,7 @@ async fn beyond_ram_request_runs_alone() {
     assert_eq!(on.len(), 1, "{log:?}");
     // c's conversation needed the sequences: the idle long one was released
     assert!(log.iter().any(|x| x["cmd"] == "long_off" && x["seq"] == on[0]["seq"]), "{log:?}");
-    let st: Value = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
+    let st = common::status_when(&s.url("/engine/v1/status"), |st| st["one_at_a_time"].is_null()).await;
     assert!(st["one_at_a_time"].is_null(), "{st}");
 }
 
@@ -508,11 +508,7 @@ async fn cancel_during_interleave() {
     assert!(after <= 2, "{after} tokens after the cancel");
     assert_eq!(b.end["reason"], "eos");
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
-    // (an answer goes out just before the server counts the request as done)
-    let (start, mut st) = (Instant::now(), json!({"busy": true}));
-    while st["busy"] == true && start.elapsed() < Duration::from_secs(5) {
-        st = reqwest::get(s.url("/engine/v1/status")).await.unwrap().json().await.unwrap();
-    }
+    let st = common::status_when(&s.url("/engine/v1/status"), |st| st["busy"] == false).await;
     assert_eq!(st["busy"], false, "{st}");
     // b's conversation continues on its sequence: only the new tokens are sent
     let mut ids = ids_for(&rb, 3);

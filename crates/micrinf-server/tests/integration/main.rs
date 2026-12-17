@@ -88,17 +88,9 @@ impl Server {
         self.stderr.lock().unwrap().clone()
     }
 
-    /// The status once no request runs. An answer goes out just before the server counts the request as done, so
-    /// right after one it may still say `busy` (at most 5 s here; the caller checks the result).
+    /// The status once no request runs.
     async fn idle_status(&self) -> Value {
-        let start = Instant::now();
-        loop {
-            let st: Value = client().get(self.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
-            if st["busy"] == false || start.elapsed() > Duration::from_secs(5) {
-                return st;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        common::status_when(&self.url("/engine/v1/status"), |st| st["busy"] == false).await
     }
 
     fn runner_log(&self) -> Vec<Value> {

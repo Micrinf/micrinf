@@ -256,7 +256,7 @@ mod tests {
 // ------------------------------------------------------------------------------------------------------------------
 // The draft's candidates and the candidate selector's walk (CPU): per draft position the top-k tokens of the target
 // lm_head's logits (unary logits), then one path through them from the anchor token, scored with the selector's
-// low-rank codebooks (SGLang `CandidateSelector.build_lattice` / `sample_path`, greedy rows).
+// low-rank codebooks.
 
 /// The k largest of `(value, index)` pairs, largest first; ties: lower index first. NaN values are never chosen.
 pub fn top_k(vals: impl Iterator<Item = (f32, u32)>, k: usize) -> Vec<(f32, u32)> {

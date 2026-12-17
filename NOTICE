@@ -8,8 +8,8 @@ from Claude (Anthropic).
 Apple MLX (MIT License)
 --------------------------------------------------------------------------------------------------------------------
 
-Micrinf does not use MLX at run time, but its Metal kernels were developed against MLX
-(https://github.com/ml-explore/mlx) as the numerical reference, and some of them contain code from MLX:
+Micrinf's Metal kernels were developed against MLX (https://github.com/ml-explore/mlx) as the numerical reference, and
+some of them contain code from MLX:
 
 Included verbatim:
   crates/engine/metal/kernels/nax.metal
@@ -93,7 +93,7 @@ The trellis (bitshift-trellis code) quantization of the routed expert weights, d
 kernels, follows the QTIP / QuIP# line of work ("QuIP#: Even Better LLM Quantization with Hadamard Incoherence and
 Lattice Codebooks", 2024; "QTIP: Quantization with Trellises and Incoherence Processing", 2024). The computed
 codebook of the Mac version's trellis formats is the construction published in the QTIP paper (Tseng et al., 2024),
-with the constants given there or Micrinf's own. No code from those projects is included.
+with the constants given there or Micrinf's own.
 
 --------------------------------------------------------------------------------------------------------------------
 ExLlamaV3 (MIT License)
@@ -101,20 +101,19 @@ ExLlamaV3 (MIT License)
 
 The mul1 trellis codebook used by every mul1 trellis decoder (the Metal and CUDA kernels) is
 ExLlamaV3's (https://github.com/turboderp-org/exllamav3, MIT License, Copyright (c) 2025 Turboderp): the value of a
-state is an affine function of the byte sum of the state times a constant. No ExLlamaV3 code is included.
+state is an affine function of the byte sum of the state times a constant.
 
 The CPU trellis kernels of the CUDA engine's Offload strategy (crates/engine/cuda/csrc/trellis_cpu.cpp) follow the
 method of ExLlamaV3's CPU MoE kernel for the mul1 codebook (exllamav3_ext/cpu/moe_mul1.cpp, MIT License, Copyright
 (c) 2025 Turboderp): the mul1 value of a trellis state is affine in the byte sum of the state times a constant, so
 with int8 activations a dot product reduces to byte sums (vpmaddubsw / vpmaddwd on AVX2), and rows that int8 would
-quantize too coarsely are carried as two int8 rows. The kernels are Micrinf's own code for its record layout; no
-ExLlamaV3 code is included.
+quantize too coarsely are carried as two int8 rows. The kernels are written for Micrinf's record layout.
 
 --------------------------------------------------------------------------------------------------------------------
 Model
 --------------------------------------------------------------------------------------------------------------------
 
 Micrinf runs Qwen4-35B-A3B (Qwen team, Alibaba Cloud; https://huggingface.co/Qwen/Qwen4-35B-A3B) in the quantized
-format published as Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac. The model weights are not part of this repository and
-are distributed under their own license. The test fixtures in crates/micrinf-server/tests/fixtures/model (the model's
+format published as Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac. The model weights are distributed
+under their own license. The test fixtures in crates/micrinf-server/tests/fixtures/model (the model's
 tokenizer, gzip-compressed, and its chat template) come from that model and are covered by the model's license.
