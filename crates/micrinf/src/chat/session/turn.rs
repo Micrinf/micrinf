@@ -194,6 +194,7 @@ impl Session {
             priority: micrinf_server::scheduler::Priority::Interactive,
             label: if compact.is_some() { "compact".into() } else { "chat".into() },
             ids: ids.clone(),
+            images: Vec::new(),
             max_new,
             // no tools in the chat
             sampling: Sampling { ban: self.tok.chat_ban(false, in_thinking), ..self.sampling() },

@@ -209,13 +209,8 @@ impl Engine {
         let _phase = crate::stats::on().then(crate::stats::prefill_scope);
         let rows = self.pf.as_ref().map(|p| p.c.rows).unwrap_or(0);
         // chunks of `rows` rows; a remainder of <= 4 tokens (or everything when prefill is off) runs as decode steps
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
-        let mut done = 0;
-        while rows > 0 && tokens.len() - done > 4 {
-            let n = (tokens.len() - done).min(rows);
-            chunks.push((done, n));
-            done += n;
-        }
+        let (chunks, done) =
+            micrinf_engine_common::vision::plan_chunks(tokens.len(), rows, self.last_image_row(self.pos, tokens.len()));
         let tail = &tokens[done..];
         let mut stats = PrefillStats {
             step: Step { token: 0, index: 0, gpu_s: 0.0, wall_s: 0.0 },
@@ -261,6 +256,9 @@ impl Engine {
             stats.step.index = out[0] as u32;
         }
         // decode steps (the reference's last chunk of 1 token is a decode step; 2-4 rows take MLX's small-M routes there)
+        if self.images_in(self.pos, tail.len()) {
+            return Err(Error("prefill: image rows fall into the last tokens, which run as decode steps".into()));
+        }
         for (j, &t) in tail.iter().enumerate() {
             if let Some(c) = cancel {
                 if c() {
@@ -328,13 +326,17 @@ impl Engine {
             })
         };
         let width = self.ngram.width();
-        let emb = inp.embeddings()?;
+        let mut emb = inp.embeddings()?;
+        self.patch_image_rows(&mut emb, pos, s);
         let mut wait_s = tc.elapsed().as_secs_f64();
         {
             let pf = self.pf.as_ref().unwrap();
             // SAFETY: the GPU is idle between chunks (every command buffer is waited for before returning)
             unsafe { pf.c.write_bus(&emb[..s * H]) };
             pf.pre.set_params(&pf.c, s, pos, new_groups);
+            if !self.rope.is_empty() {
+                pf.c.set_rope(&self.rope, s, pos, new_groups);
+            }
         }
         // A also when the n-gram rows are ready: the GPU starts on A while B is encoded
         let pa = if first_ple > 0 { Some(encode(self, 0, first_ple, false)?.commit()) } else { None };

@@ -25,8 +25,8 @@ impl App {
                 let may_start = !self.menubar_only.load(Ordering::SeqCst);
                 let update = self.update.lock().unwrap().clone();
                 self.emit(json!({"ev": "update", "update": update}));
-                if let Some(k) = self.hotkey_failed.lock().unwrap().take() {
-                    self.emit(json!({"ev": "hotkey_failed", "shortcut": k}));
+                for (which, k) in std::mem::take(&mut *self.hotkey_failed.lock().unwrap()) {
+                    self.emit(json!({"ev": "hotkey_failed", "which": which, "shortcut": k}));
                 }
                 std::thread::spawn(move || me.connect(may_start));
             }
@@ -92,7 +92,8 @@ impl App {
                 // only a model the user clicked, and only one that is published
                 let m = micrinf_models::by_repo(v["repo"].as_str().unwrap_or("")).filter(|m| m.available);
                 if let Some(m) = m {
-                    std::thread::spawn(move || me.download(m));
+                    let vision = v["vision"].as_bool() == Some(true);
+                    std::thread::spawn(move || me.download(m, vision));
                 }
             }
             "select_model" => self.select_model(v["repo"].as_str().unwrap_or(""), v["restart"].as_bool() == Some(true)),
@@ -282,7 +283,7 @@ impl App {
                 let s = settings::load();
                 let lang = if s.ui_lang == "en" { "en" } else { "ko" };
                 let text = v["text"].as_str().unwrap_or("");
-                let buttons = quick::buttons(&s.quick_actions, lang);
+                let buttons = quick::buttons(quick::Kind::Selection, &s.quick_actions, lang);
                 let request = |v: &Value| match v["request"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
                     Some(r) => Some(r.to_string()),
                     None => {
@@ -330,8 +331,11 @@ impl App {
             "quick_stop" => quick::cancel(&self.quick_active),
             // Settings records new keys: the current shortcut must reach the page, not open the panel
             "quick_record" => {
-                let s = if v["on"].as_bool() == Some(true) { String::new() } else { settings::load().quick_shortcut };
-                hotkey::set(&s);
+                let recording = v["on"].as_bool() == Some(true);
+                let s = settings::load();
+                // (both are released, so that none of them reaches the app)
+                hotkey::set(hotkey::Slot::Quick, if recording { "" } else { &s.quick_shortcut });
+                hotkey::set(hotkey::Slot::Capture, if recording { "" } else { &s.capture_shortcut });
             }
             "quick_resize" => {
                 if let Some(h) = v["height"].as_f64() {
@@ -347,6 +351,7 @@ impl App {
                     selection::prompt_accessibility();
                 });
             }
+            c if c.starts_with("capture_") && self.capture_ipc(c, &v) => {}
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
             _ => {}
         }

@@ -273,6 +273,10 @@ impl Engine {
             put_u64(&mut b, buf.len() as u64);
             b.extend_from_slice(buf);
         }
+        // the images of the conversation (vision), after everything an older file has: absent without images
+        if !cp.rope.is_empty() {
+            b.extend_from_slice(&cp.rope.to_bytes());
+        }
         let tmp = path.with_extension("state.tmp");
         std::fs::write(&tmp, &b)
             .and_then(|_| std::fs::rename(&tmp, path.with_extension("state")))
@@ -319,7 +323,11 @@ impl Engine {
             o += n;
             bufs.push(crate::device::mlock::LockedBytes::new(v, crate::device::mlock::Kind::Snapshot));
         }
-        let cp = Snapshot { pos, ctx, bufs, kv: false };
+        let rope = match b.get(o..) {
+            Some([]) | None => ImageSpans::default(),
+            Some(rest) => ImageSpans::from_bytes(rest).ok_or_else(|| Error("persisted state: image list".into()))?,
+        };
+        let cp = Snapshot { pos, ctx, bufs, kv: false, rope };
         // a corrupt or foreign file fails here, before the sequence changes (restore_state would refuse it later)
         self.check_state(&cp)?;
         if rows < pos || rows > self.capacity {

@@ -7,8 +7,8 @@
 //! below that have a route for the plain cores ask it: [`c8_nax_min`] (the trellis projections' canonical order,
 //! dense_trellis_matvec_rows_nax), [`a1f16_fits`] (the fp16 linears' canonical order, dense_int8_matvec_rows_nax), the
 //! setting of the sums ([`sums::sums`], which the two before follow), the DFlash2 draft's `nax` bits
-//! (draft/dflash2/draft.rs) and its cost table of verify passes (draft/dflash2/tree.rs). MICRINF_MATRIX_UNITS=0 answers
-//! no on any Mac (for trying those routes on an M5).
+//! (draft/dflash2/draft.rs) and its cost table of verify passes (draft/dflash2/tree.rs), the vision tower's attention
+//! ([`vision_attention_nax`]). MICRINF_MATRIX_UNITS=0 answers no on any Mac (for trying those routes on an M5).
 //!
 //! Needs the matrix units, no other route yet (the kernels are built on them; an engine on a GPU without them cannot run
 //! these):
@@ -45,6 +45,13 @@ pub fn matrix_units(gpu: &Gpu) -> bool {
 /// What [`matrix_units`] found when the [`Gpu`] was created (the same answer for the choices that have none at hand).
 pub(crate) fn units() -> bool {
     MATRIX_UNITS.get().copied().unwrap_or(true)
+}
+
+/// Whether the vision tower's attention runs on the matrix units (vision_attention_flash_nax), else on simdgroup
+/// matrices (vision_attention_flash); MICRINF_VISION_ATTENTION=flash takes the second on any GPU. The tower's products
+/// (dense_matmul_prefill_nax) have no other route yet.
+pub(crate) fn vision_attention_nax(gpu: &Gpu) -> bool {
+    matrix_units(gpu) && std::env::var("MICRINF_VISION_ATTENTION").as_deref() != Ok("flash")
 }
 
 use crate::run::verify::TMAX;

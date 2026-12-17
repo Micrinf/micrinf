@@ -179,6 +179,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
         priority: crate::api::server::request_priority(&headers, Priority::Main),
         label: "completions".into(),
         ids,
+        images: Vec::new(),
         max_new,
         sampling,
         mask: None,

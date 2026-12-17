@@ -19,8 +19,10 @@ const now = () => performance.now() / 1000;
 const S = {
   ready: false,        // the server answers and the model is loaded
   conn: null,          // last connection event
-  history: [],         // OpenAI messages: {role, content[, reasoning_content]}
-  queue: [],           // texts waiting for their turn
+  history: [],         // OpenAI messages: {role, content[, reasoning_content]}; a user message may have images: [{mime, data, w, h}]
+  queue: [],           // messages waiting for their turn: the text, or {text, images} (images.js)
+  draft: [],           // the images under the input, not sent yet
+  encoding: 0,         // images being prepared
   paused: false,       // the queue waits after an error (Enter resumes)
   hold: null,          // timer: the queue continues 1 s after a stopped reply
   busy: null,          // the running turn

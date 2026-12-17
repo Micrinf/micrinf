@@ -9,6 +9,7 @@
 mod common;
 mod draft;
 mod end_to_end;
+mod images;
 mod long_context;
 mod merged;
 mod sequences;

@@ -9,6 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+micrinf-engine-common = { path = "../engine/common" }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [lints]

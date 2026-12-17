@@ -354,6 +354,7 @@ pub(super) fn run_job(
         }
     };
     let masked = mask.map_or(Ok(()), |m| backend.set_mask(m));
+    let masked = masked.and_then(|()| set_images(backend, &p.job));
     let mut generated = Vec::new();
     let meter = &mut p.meter;
     meter.resume(Instant::now());
@@ -377,4 +378,12 @@ pub(super) fn run_job(
     });
     p.generated = generated;
     finish_job(backend, cache, p, result, "")
+}
+
+/// Gives the backend the images of a job's prompt (nothing for a prompt without images).
+pub(super) fn set_images(backend: &mut dyn Backend, job: &Job) -> anyhow::Result<()> {
+    if job.images.is_empty() {
+        return Ok(());
+    }
+    backend.set_images(job.images.clone())
 }

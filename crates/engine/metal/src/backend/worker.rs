@@ -67,12 +67,24 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
             pin = PinRetry::new();
         }
         match cmd {
-            Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, events } => {
+            Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, events } => {
                 warm.active();
                 cancel.store(false, Ordering::SeqCst);
                 let slot = e.selected();
                 let r = guard(|| {
-                    start_task(&mut e, &mut m, &mut sq, &mut rng, from, ids, max_new, sampling, mask, checkpoints)?;
+                    start_task(
+                        &mut e,
+                        &mut m,
+                        &mut sq,
+                        &mut rng,
+                        from,
+                        ids,
+                        max_new,
+                        sampling,
+                        mask,
+                        checkpoints,
+                        images,
+                    )?;
                     let cancelled = || cancel.swap(false, Ordering::SeqCst);
                     match run_task(&mut e, &mut m, &mut sq, &mut cps, slot, &Quota::default(), &events, &cancelled)? {
                         RunOut::Done(end) => Ok(end),
@@ -90,10 +102,22 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
                 let _ = events.send(Ev::Done(r));
                 warm.active();
             }
-            Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, reply } => {
+            Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, reply } => {
                 warm.active();
                 let r = guard(|| {
-                    start_task(&mut e, &mut m, &mut sq, &mut rng, from, ids, max_new, sampling, mask, checkpoints)
+                    start_task(
+                        &mut e,
+                        &mut m,
+                        &mut sq,
+                        &mut rng,
+                        from,
+                        ids,
+                        max_new,
+                        sampling,
+                        mask,
+                        checkpoints,
+                        images,
+                    )
                 });
                 let _ = reply.send(r);
             }

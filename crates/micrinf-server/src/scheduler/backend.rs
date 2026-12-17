@@ -7,6 +7,11 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Result};
 pub use micrinf_engine::backend::{Ban, Repeat, TokenMask};
 
+/// Whether the native engine takes images. The server offers image input (`Config::vision`) only when the model has a
+/// vision part and the engine takes images (the Metal engine does: vision tower and 3-D positions; the CUDA engine not
+/// yet).
+pub const NATIVE_IMAGES: bool = cfg!(target_os = "macos");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum From {
     /// the current decoding state
@@ -189,6 +194,12 @@ pub trait Backend: Send {
     fn set_mask(&mut self, _mask: Box<dyn TokenMask>) -> Result<()> {
         bail!("constrained decoding is not supported by this backend")
     }
+    /// The images of the next `generate` / `start` call's prompt (`ids` holds image keys for their pads, see
+    /// `crate::vision::prompt`): the backend turns each key into the pad token and supplies the image's rows at the
+    /// pad's position. Only called for a prompt with images; Err: not supported.
+    fn set_images(&mut self, _images: Vec<std::sync::Arc<crate::vision::PromptImage>>) -> Result<()> {
+        bail!("images are not supported by this backend")
+    }
     /// Checkpoints for the next `generate` call: once the prefill has consumed `ids[..at]`, save the recurrent state
     /// (no KV rows) as `name`, for each (at, name). Err: not supported.
     fn set_checkpoints(&mut self, _at: Vec<(usize, String)>) -> Result<()> {
@@ -307,6 +318,9 @@ pub struct MetalEngine(micrinf_engine::backend::MetalBackend, Option<Box<dyn Tok
 /// Checkpoints requested for the next generate / saved by the last one.
 #[derive(Default)]
 struct CheckpointState {
+    /// the images of the next generation's prompt (`Backend::set_images`)
+    #[cfg(target_os = "macos")]
+    images: Vec<Arc<crate::vision::PromptImage>>,
     next: Vec<(usize, String)>,
     saved: Vec<(String, u64)>,
     /// selected sequence, and the checkpoints each sequence's running generation may save (freed if it fails)
@@ -316,6 +330,36 @@ struct CheckpointState {
 
 #[cfg(target_os = "macos")]
 impl MetalEngine {
+    /// The ids the engine gets: the image keys turned into the pad token, and the images of this prompt handed on:
+    /// those whose pads are in `ids` (a cached prefix holds the rest), each with the ordinal of its first pad there.
+    fn give_images(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
+        let images = std::mem::take(&mut self.2.images);
+        if images.is_empty() {
+            return Ok(crate::vision::prompt::real_ids(ids).into_owned());
+        }
+        let mut used = Vec::new();
+        let mut i = 0;
+        while i < ids.len() {
+            if !crate::vision::prompt::is_key(ids[i]) {
+                i += 1;
+                continue;
+            }
+            let run = ids[i..].iter().take_while(|&&t| crate::vision::prompt::is_key(t)).count();
+            let (img, first) = images
+                .iter()
+                .find_map(|im| im.keys.iter().position(|&k| k == ids[i]).map(|p| (im, p)))
+                .ok_or_else(|| anyhow!("an image key of the prompt belongs to no image"))?;
+            if img.keys[first..first + run.min(img.keys.len() - first)] != ids[i..i + run] || first + run != img.pads()
+            {
+                bail!("the pads of an image in the prompt do not match its keys");
+            }
+            used.push((img.source(), first));
+            i += run;
+        }
+        self.0.set_images(used);
+        Ok(crate::vision::prompt::real_ids(ids).into_owned())
+    }
+
     /// Loads the model (expert banks, dense arena, n-gram tiers) on the engine thread; returns when ready.
     pub fn spawn(opts: micrinf_engine::engine::EngineOpts) -> Result<Self> {
         let b = micrinf_engine::backend::MetalBackend::spawn(opts).map_err(|e| anyhow!("metal engine: {e}"))?;
@@ -337,6 +381,8 @@ impl Backend for MetalEngine {
         let cps = std::mem::take(&mut self.2.next);
         self.2.saved.clear();
         let names: Vec<String> = cps.iter().map(|c| c.1.clone()).collect();
+        let ids = self.give_images(ids)?;
+        let ids = &ids[..];
         let r = self.0.generate_with(mb_from(from), ids, max_new, &mb_sampling(s), self.1.take(), cps, &mut |ev| {
             on_event(match ev {
                 mb::GenEvent::Token(t) => GenEvent::Token(t),
@@ -412,12 +458,18 @@ impl Backend for MetalEngine {
         let cps = std::mem::take(&mut self.2.next);
         self.2.saved.clear();
         self.2.running.insert(self.2.sel, cps.iter().map(|c| c.1.clone()).collect());
+        let ids = self.give_images(ids)?;
         self.0
-            .start(mb_from(from), ids, max_new, &mb_sampling(s), self.1.take(), cps)
+            .start(mb_from(from), &ids, max_new, &mb_sampling(s), self.1.take(), cps)
             .map_err(|e| anyhow!("metal engine: {e}"))
     }
     fn prefill_soon(&mut self, before: &[u32], ids: &[u32], rows: usize) {
-        self.0.prefill_soon(before, ids, rows)
+        use crate::vision::prompt::real_ids;
+        self.0.prefill_soon(&real_ids(before), &real_ids(ids), rows)
+    }
+    fn set_images(&mut self, images: Vec<Arc<crate::vision::PromptImage>>) -> Result<()> {
+        self.2.images = images;
+        Ok(())
     }
     fn run(&mut self, seq: usize, quota: Quota, on_event: &mut dyn FnMut(GenEvent)) -> Result<RunOut> {
         use micrinf_engine::backend as mb;

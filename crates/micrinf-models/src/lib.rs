@@ -242,7 +242,7 @@ pub const MODELS: &[Model] = &[
         label: "3.8-bit",
         memory_gb: 22.0,
         note: ("the default", "기본"),
-        bytes: 44_840_000_000,
+        bytes: 45_734_000_000,
         experts: 16_549_984_768,
         available: true,
         heads: BOTH_MODES,
@@ -252,7 +252,7 @@ pub const MODELS: &[Model] = &[
         label: "2.5-bit",
         memory_gb: 15.0,
         note: ("small, all languages", "작은 모델 · 모든 언어"),
-        bytes: 37_802_000_000,
+        bytes: 38_699_000_000,
         experts: 10_304_993_792,
         available: true,
         heads: BOTH_MODES,
@@ -262,7 +262,7 @@ pub const MODELS: &[Model] = &[
         label: "1.9-bit",
         memory_gb: 13.0,
         note: ("smallest, lower quality", "가장 작은 모델 · 품질이 낮음"),
-        bytes: 23_727_000_000,
+        bytes: 24_624_000_000,
         experts: 7_803_943_424,
         available: true,
         heads: BOTH_MODES,
@@ -272,7 +272,7 @@ pub const MODELS: &[Model] = &[
         label: "5.2-bit",
         memory_gb: 27.5,
         note: ("48 GB+ Macs, closer to the original", "48 GB 이상 Mac, 원본에 더 가까움"),
-        bytes: 50_460_000_000,
+        bytes: 51_354_000_000,
         experts: 22_169_958_912,
         available: true,
         heads: BOTH_MODES,
@@ -628,6 +628,8 @@ pub fn obsolete_files(dir: &Path, listed: &std::collections::HashSet<&str>) -> V
     out
 }
 
+/// A download is half done: the marker of a full download (written before the first file, removed after the last,
+/// so it also covers a stop inside `vision/`), or a `.part` file outside `vision/`.
 pub fn pending(dir: &Path) -> bool {
     dir.join(INSTALL_PENDING).is_file() || has_part_files(dir)
 }
@@ -646,19 +648,41 @@ pub fn is_complete(dir: &Path) -> bool {
     files.iter().all(|f| dir.join(f).is_file()) && !needs_update(dir) && !pending(dir)
 }
 
+/// `.part` files of the model's own download. The vision part is separate (`micrinf download --vision`): a stopped
+/// one must not make a working model incomplete.
 fn has_part_files(dir: &Path) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_dir() => {
+                    if !(d == dir && e.file_name() == micrinf_engine_common::vision::DIR) {
+                        stack.push(e.path());
+                    }
+                }
                 _ if e.path().extension().is_some_and(|x| x == "part") => return true,
                 _ => {}
             }
         }
     }
     false
+}
+
+/// The folder of the vision part in a model folder.
+pub use micrinf_engine_common::vision::DIR as VISION_DIR;
+
+/// The vision part of a model folder (what lets the model take images): `ready` when the engine accepts it (the same
+/// test as the engine's, `vision_in`), `partial` when `vision/` holds something else (a download that stopped),
+/// else `missing`. It does not affect [`is_complete`] or [`download_state`].
+pub fn vision_state(dir: &Path) -> &'static str {
+    if micrinf_engine_common::vision::vision_in(dir).is_some() {
+        "ready"
+    } else if std::fs::read_dir(dir.join(micrinf_engine_common::vision::DIR)).is_ok_and(|mut r| r.next().is_some()) {
+        "partial"
+    } else {
+        "missing"
+    }
 }
 
 /// The local folder size is not a reliable progress counter during a repository upgrade.
@@ -808,6 +832,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The vision part has a state of its own: a stopped download of it never makes a working model incomplete, and a
+    /// full download that stops inside `vision/` stays resumable (its marker is still there).
+    #[test]
+    fn vision_part_is_separate() {
+        let root = tmp("vision");
+        let m = &MODELS[0];
+        let d = root.join(m.name());
+        fake_model(&d);
+        fake_edition(&d, m);
+        assert_eq!((vision_state(&d), download_state(&d)), ("missing", "ready"));
+        // stopped inside the vision files: the model is still complete, the part is partial
+        std::fs::create_dir_all(d.join("vision")).unwrap();
+        std::fs::write(d.join("vision/vision.safetensors.part"), b"x").unwrap();
+        std::fs::write(d.join("vision/vision.safetensors.part.ranges"), b"x").unwrap();
+        assert_eq!((vision_state(&d), download_state(&d)), ("partial", "ready"));
+        assert!(is_complete(&d) && !pending(&d));
+        assert_eq!(choose_in(&root, Some(&d)), Some((d.clone(), false)));
+        // ready exactly when the engine accepts the folder
+        std::fs::write(d.join("vision/config.json"), b"{}").unwrap();
+        assert_eq!(vision_state(&d), "partial");
+        std::fs::write(d.join("vision/vision.safetensors"), b"x").unwrap();
+        assert_eq!(vision_state(&d), "ready");
+        assert!(micrinf_engine_common::vision::vision_in(&d).is_some());
+        // a part file elsewhere still means a half done download of the model
+        std::fs::write(d.join("d4p-rows4/experts.bin.part"), b"x").unwrap();
+        assert!(!is_complete(&d) && pending(&d));
+        std::fs::remove_file(d.join("d4p-rows4/experts.bin.part")).unwrap();
+        // a full download that stopped inside vision/: the marker says so
+        std::fs::write(d.join(INSTALL_PENDING), b"").unwrap();
+        assert_eq!(download_state(&d), "partial");
+        assert!(choose_in(&root, Some(&d)).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn upgrade_and_resume_before_autostart() {
@@ -868,7 +926,7 @@ mod tests {
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
         {
-            assert!(MODELS[0].about().starts_with("3.8-bit: about 45 GB on disk, about 22 GB of memory at 64K"));
+            assert!(MODELS[0].about().starts_with("3.8-bit: about 46 GB on disk, about 22 GB of memory at 64K"));
             assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
             assert_eq!(
                 by_bits().into_iter().filter(|m| m.available).map(|m| m.label).collect::<Vec<_>>(),

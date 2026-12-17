@@ -229,7 +229,10 @@ impl Sched {
     /// The job will not fit the KV pool (prompt + max_new tokens: the backend's measure) and the backend serves it
     /// beyond RAM (`PoolStatus::long_max`): it runs alone.
     fn is_long(&self, job: &Job) -> bool {
-        self.long_max > 0 && self.capacity > 0 && job.ids.len() + job.max_new as usize > self.capacity
+        self.long_max > 0
+            && self.capacity > 0
+            && job.images.is_empty()
+            && job.ids.len() + job.max_new as usize > self.capacity
     }
 
     /// The next job to admit is beyond RAM and waits for the running jobs to end.
@@ -395,6 +398,7 @@ impl Sched {
             }
             let r = mask
                 .map_or(Ok(()), |m| backend.set_mask(m))
+                .and_then(|()| super::one_job::set_images(backend, &p.job))
                 .and_then(|()| backend.start(p.plan.from, p.remainder(), p.job.max_new, &p.job.sampling));
             (p, r)
         }));

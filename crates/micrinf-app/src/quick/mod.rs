@@ -1,7 +1,11 @@
 //! The quick panel's requests about the selected text, streamed from the local Micrinf server: the buttons (built-in
 //! or the user's own, Settings) and a request typed into the panel.
+pub(crate) mod capture;
+pub(crate) mod capture_io;
 pub(crate) mod hotkey;
 pub(crate) mod panel;
+pub(crate) mod permission;
+pub(crate) mod place;
 pub(crate) mod selection;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +17,26 @@ use serde_json::{json, Value};
 
 use crate::chat;
 use crate::server::daemon::{self, Server};
+
+/// The page of a panel: the panel's own file with the parts both panels share (`panel-common.css` / `.js`: the look of
+/// the cards and buttons, the answer's drawing and the events of a request) and the picture encoding of the chat
+/// (`js/encode.js`) put in.
+pub fn page(own: &str) -> String {
+    own.replace("/*COMMON_CSS*/", include_str!("../ui/panel-common.css"))
+        .replace("/*COMMON_JS*/", include_str!("../ui/panel-common.js"))
+        .replace("/*ENCODE_JS*/", include_str!("../ui/js/encode.js"))
+}
+
+/// The quick panel's page, its width and its greatest height (points).
+pub fn quick_page() -> String {
+    page(include_str!("../ui/quick.html"))
+}
+/// The capture panel's page.
+pub fn capture_page() -> String {
+    page(include_str!("../ui/capture.html"))
+}
+pub const PANEL_WIDTH: f64 = 356.0;
+pub const PANEL_MAX_HEIGHT: f64 = 520.0;
 
 /// The most buttons the panel shows.
 pub const MAX_ACTIONS: usize = 4;
@@ -29,13 +53,14 @@ pub struct Action {
     pub prompt: String,
 }
 
-struct BuiltIn {
-    id: &'static str,
-    ko: (&'static str, &'static str),
-    en: (&'static str, &'static str),
+pub struct BuiltIn {
+    pub id: &'static str,
+    pub ko: (&'static str, &'static str),
+    pub en: (&'static str, &'static str),
 }
 
-const BUILT_IN: &[BuiltIn] = &[
+/// The buttons of the quick panel (about selected text).
+const SELECTION: &[BuiltIn] = &[
     BuiltIn {
         id: "translate",
         ko: ("번역", "글을 자연스러운 {target}로 번역하세요. 번역문만 출력하고 설명은 붙이지 마세요."),
@@ -80,15 +105,33 @@ impl BuiltIn {
     }
 }
 
+/// Which panel's buttons: each panel has its own list in Settings and its own built-in ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// the quick panel, about the selected text
+    Selection,
+    /// the capture panel, about a picture of the screen
+    Capture,
+}
+
+impl Kind {
+    fn built_in(self) -> &'static [BuiltIn] {
+        match self {
+            Kind::Selection => SELECTION,
+            Kind::Capture => capture::BUILT_IN,
+        }
+    }
+}
+
 /// The buttons of a new installation: the built-in ones.
-pub fn default_actions() -> Vec<Action> {
-    BUILT_IN.iter().map(|b| Action { id: b.id.into(), ..Action::default() }).collect()
+pub fn default_actions(kind: Kind) -> Vec<Action> {
+    kind.built_in().iter().map(|b| Action { id: b.id.into(), ..Action::default() }).collect()
 }
 
 /// The built-in names and requests by language, for Settings.
-pub fn catalog() -> Value {
+pub fn catalog(kind: Kind) -> Value {
     let of = |lang: &str| -> Vec<Value> {
-        BUILT_IN
+        kind.built_in()
             .iter()
             .map(|b| {
                 let (name, prompt) = b.text(lang);
@@ -100,13 +143,14 @@ pub fn catalog() -> Value {
 }
 
 /// `(name, request)` of each button, the built-in texts filled in.
-pub fn buttons(actions: &[Action], lang: &str) -> Vec<(String, String)> {
+pub fn buttons(kind: Kind, actions: &[Action], lang: &str) -> Vec<(String, String)> {
     let or =
         |own: &str, built_in: &str| if own.trim().is_empty() { built_in.to_string() } else { own.trim().to_string() };
     actions
         .iter()
         .map(|a| {
-            let (name, prompt) = BUILT_IN.iter().find(|b| b.id == a.id).map(|b| b.text(lang)).unwrap_or_default();
+            let (name, prompt) =
+                kind.built_in().iter().find(|b| b.id == a.id).map(|b| b.text(lang)).unwrap_or_default();
             (or(&a.name, name), or(&a.prompt, prompt))
         })
         .filter(|(name, prompt)| !name.is_empty() && !prompt.is_empty())
@@ -115,11 +159,11 @@ pub fn buttons(actions: &[Action], lang: &str) -> Vec<(String, String)> {
 }
 
 /// What is wrong with the buttons, if anything.
-pub fn check(actions: &[Action]) -> Option<String> {
+pub fn check(kind: Kind, actions: &[Action]) -> Option<String> {
     if actions.is_empty() || actions.len() > MAX_ACTIONS {
         return Some(format!("must be 1 to {MAX_ACTIONS} buttons"));
     }
-    if buttons(actions, "ko").len() != actions.len() {
+    if buttons(kind, actions, "ko").len() != actions.len() {
         return Some("every button needs a name and a request".into());
     }
     if actions.iter().any(|a| a.name.trim().chars().count() > MAX_NAME || a.prompt.chars().count() > MAX_PROMPT) {
@@ -279,7 +323,7 @@ mod tests {
         assert!(has_korean("안녕하세요 오늘 날씨가 좋네요"));
         assert!(!has_korean("Hello, how is the weather today?"));
         for (lang, ko, en) in [("ko", "한국어로", "영어로"), ("en", "idiomatic Korean", "idiomatic English")] {
-            let prompt = &buttons(&default_actions(), lang)[0].1;
+            let prompt = &buttons(Kind::Selection, &default_actions(Kind::Selection), lang)[0].1;
             assert!(button_request(prompt, "오늘 회의 정리해줘", lang).contains(en));
             assert!(button_request(prompt, "Summarize today's meeting", lang).contains(ko));
         }
@@ -287,26 +331,28 @@ mod tests {
 
     #[test]
     fn buttons_fill_in_what_the_user_did_not_change() {
-        let b = buttons(&default_actions(), "ko");
+        let b = buttons(Kind::Selection, &default_actions(Kind::Selection), "ko");
         assert_eq!(b.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["번역", "추가설명", "재작성", "문법체크"]);
-        let mut a = default_actions();
+        let mut a = default_actions(Kind::Selection);
         a[1].prompt = "한 줄로 설명하세요.".into();
         a[3] = own("요약", "세 줄로 요약하세요.");
-        let b = buttons(&a, "en");
+        let b = buttons(Kind::Selection, &a, "en");
         assert_eq!(b[1], ("Explain".into(), "한 줄로 설명하세요.".into()));
         assert_eq!(b[3], ("요약".into(), "세 줄로 요약하세요.".into()));
     }
 
     #[test]
     fn checks_the_buttons() {
-        assert_eq!(check(&default_actions()), None);
-        assert!(check(&[]).is_some());
+        assert_eq!(check(Kind::Selection, &default_actions(Kind::Selection)), None);
+        assert!(check(Kind::Selection, &[]).is_some());
         assert!(
-            check(&vec![own("a", "b"); MAX_ACTIONS]).is_none()
-                && check(&vec![own("a", "b"); MAX_ACTIONS + 1]).is_some()
+            check(Kind::Selection, &vec![own("a", "b"); MAX_ACTIONS]).is_none()
+                && check(Kind::Selection, &vec![own("a", "b"); MAX_ACTIONS + 1]).is_some()
         );
-        assert!(check(&[own("a", " ")]).is_some() && check(&[own("", "b")]).is_some());
-        assert!(check(&[own(&"가".repeat(MAX_NAME + 1), "b")]).is_some());
+        assert!(
+            check(Kind::Selection, &[own("a", " ")]).is_some() && check(Kind::Selection, &[own("", "b")]).is_some()
+        );
+        assert!(check(Kind::Selection, &[own(&"가".repeat(MAX_NAME + 1), "b")]).is_some());
     }
 
     #[test]

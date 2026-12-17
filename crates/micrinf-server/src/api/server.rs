@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::api::mapping::{map_request, Mapped};
+use crate::api::mapping::{map_request_vision, Mapped};
 use crate::scheduler::backend::{End, EndReason, Sampling, TokenMask};
 use crate::scheduler::{CancelHandle, Engine, Job, Priority, ThinkBudget, WorkerEvent};
 use crate::text::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
@@ -62,6 +62,8 @@ pub struct Config {
     /// usage.input_tokens = whole prompt (true) or the uncached part (false, Anthropic semantics)
     pub usage_full_input: bool,
     pub ping_interval: Duration,
+    /// what images a request may carry; None: the model takes no images (they become "[image omitted]")
+    pub vision: Option<crate::vision::VisionConfig>,
 }
 
 /// What the server runs (for the status endpoint).
@@ -346,8 +348,9 @@ async fn hello() -> &'static str {
     "ok"
 }
 
-/// The largest request body: a prompt of 1M tokens is under 10 MB of text, JSON escapes included a few times that.
-const MAX_BODY: usize = 64 << 20;
+/// The largest request body: a prompt of 1M tokens is under 10 MB of text, JSON escapes included a few times that; the
+/// images of a conversation come with every request, as base64 (4/3 of their size; the app sends up to 64 MiB of them).
+const MAX_BODY: usize = 96 << 20;
 
 const CREATED_AT: &str = "2026-12-07T00:00:00Z";
 
@@ -379,7 +382,10 @@ async fn model(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Pa
 
 pub struct Prepared {
     pub mapped: Mapped,
+    /// the prompt's token ids; an image's pads are its image keys (`crate::vision::prompt`)
     pub ids: Vec<u32>,
+    /// the images of the prompt, in order
+    pub images: Vec<Arc<crate::vision::PromptImage>>,
     /// the prompt ends inside an open <think>
     pub in_thinking: bool,
 }
@@ -554,6 +560,18 @@ pub fn think_label(t: &Option<ThinkBudget>) -> String {
     t.as_ref().map(|t| format!(" think_budget={}", t.budget)).unwrap_or_default()
 }
 
+/// The tokens a reply may have: `max_tokens` within what the context leaves after the prompt. A conversation with
+/// images stays in the KV pool (it cannot go to the SSD tier), so there the pool, not the (larger) context, is the
+/// limit, and a prompt that does not fit it is refused with a clear text.
+pub fn clamp_new(st: &AppState, n_prompt: usize, has_images: bool, max_tokens: u64) -> Result<u32, String> {
+    let limit = st.max_context();
+    if !has_images {
+        return Ok(max_tokens.min((limit - n_prompt) as u64) as u32);
+    }
+    let pool = st.engine.status().kv_pool.filter(|p| p.0 > 0).map_or(limit, |p| p.0.min(limit));
+    crate::vision::prompt::pool_clamp(n_prompt, pool, max_tokens)
+}
+
 /// Template inputs (reasoning re-inserted, `crate::text::reasoning`) -> rendered prompt -> token ids.
 pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
     crate::text::template::add_system_hint(&mut mapped.messages, st.cfg.system_hint);
@@ -561,7 +579,12 @@ pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
     if n > 0 {
         tracing::debug!("re-inserted the reasoning of {n} assistant message(s)");
     }
-    render_mapped(&st.tpl, &st.tok, mapped)
+    let mut p = render_mapped(&st.tpl, &st.tok, mapped)?;
+    if !p.mapped.images.is_empty() {
+        let limits = st.cfg.vision.map(|v| v.limits).unwrap_or_default();
+        (p.ids, p.images) = crate::vision::prompt::attach(std::mem::take(&mut p.mapped.images), limits, &p.ids)?;
+    }
+    Ok(p)
 }
 
 /// Template inputs -> rendered prompt -> token ids.
@@ -588,7 +611,7 @@ pub fn render_mapped(tpl: &ChatTemplate, tok: &Tok, mapped: Mapped) -> Result<Pr
         }
     }
     let ids = tok.encode(&prompt).map_err(|e| format!("{e:#}"))?;
-    Ok(Prepared { mapped, ids, in_thinking })
+    Ok(Prepared { mapped, ids, images: Vec::new(), in_thinking })
 }
 
 pub async fn parse_and_prepare(
@@ -604,7 +627,7 @@ pub async fn parse_and_prepare(
     let st2 = st.clone();
     let v2 = v.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let mut m = map_request(&v2, &st2.cfg.default_effort).map_err(|e| e.0)?;
+        let mut m = map_request_vision(&v2, &st2.cfg.default_effort, st2.cfg.vision.as_ref()).map_err(|e| e.0)?;
         pin_effort(&mut m, pinned);
         prepare(&st2, m)
     })
@@ -785,7 +808,10 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     if max_tokens == 0 {
         return bad_request("max_tokens: must be at least 1");
     }
-    let max_new = max_tokens.min((max_context - n_prompt) as u64) as u32;
+    let max_new = match clamp_new(&st, n_prompt, !prepared.images.is_empty(), max_tokens) {
+        Ok(n) => n,
+        Err(e) => return bad_request(e),
+    };
     let sampling = Sampling {
         ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
         ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), None)
@@ -836,6 +862,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         priority,
         label,
         ids: prepared.ids,
+        images: prepared.images,
         max_new,
         sampling,
         mask,

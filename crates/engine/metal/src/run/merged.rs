@@ -76,6 +76,15 @@ impl Engine {
         Ok(SeqView { state: &p.state, ple: &p.ple, pen: &p.pen, slot })
     }
 
+    /// The images of sequence `slot`.
+    pub(crate) fn rope_of(&self, slot: usize) -> &ImageSpans {
+        if slot == self.slot {
+            &self.rope
+        } else {
+            self.parked[slot].as_ref().map_or(&self.rope, |p| &p.rope)
+        }
+    }
+
     /// (position, parity) of sequence `slot`.
     pub fn slot_pos(&self, slot: usize) -> usize {
         if slot == self.slot {
@@ -286,6 +295,7 @@ impl Engine {
                     let g = if t_.is_multiple_of(RATIO) { (t_ / RATIO) as i32 - 1 } else { -1 };
                     let o = (r0 + j) * PRM_STRIDE / 4;
                     prm[o..o + 8].copy_from_slice(&[pos as i32, n_attn as i32, g, ng as i32, t_ as i32, 0, 0, 0]);
+                    prm[o + PRM_DELTA] = self.rope_of(q).delta(pos);
                     if ng > KG && sparse_from == n {
                         sparse_from = j;
                     }

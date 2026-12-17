@@ -165,6 +165,11 @@ fn server_binary() -> Option<PathBuf> {
 }
 
 fn start_fake(tmp: &Path, extra: &[&str], env: &[(&str, &str)]) -> Option<FakeServer> {
+    start_fake_with(tmp, extra, env, false)
+}
+
+/// `vision`: the model folder has a vision part (empty files, the fake reads none), so the server takes images.
+fn start_fake_with(tmp: &Path, extra: &[&str], env: &[(&str, &str)], vision: bool) -> Option<FakeServer> {
     let Some(bin) = server_binary() else {
         eprintln!(
             "skipped: no micrinf-server binary (cargo build --release -p micrinf-server, or set MICRINF_TEST_SERVER)"
@@ -177,6 +182,12 @@ fn start_fake(tmp: &Path, extra: &[&str], env: &[(&str, &str)]) -> Option<FakeSe
     let tok = Command::new("/usr/bin/gunzip").arg("-c").arg(fixtures.join("tokenizer.json.gz")).output().unwrap();
     std::fs::write(model.join("tokenizer/tokenizer.json"), tok.stdout).unwrap();
     std::fs::copy(fixtures.join("chat_template.jinja"), model.join("tokenizer/chat_template.jinja")).unwrap();
+    if vision {
+        std::fs::create_dir_all(model.join("vision")).unwrap();
+        for f in ["config.json", "vision.safetensors"] {
+            std::fs::write(model.join("vision").join(f), b"{}").unwrap();
+        }
+    }
     let mut child = Command::new(bin)
         .args(["--fake", "--port", "0", "--no-state-file"])
         .args(extra)
@@ -464,4 +475,153 @@ fn full_context_and_compact_against_the_fake_server() {
         assert_eq!(done["messages"][0]["content"], "Continuing.");
         assert_eq!(done["finish"], "stop");
     }
+}
+
+fn picture(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../micrinf-server/tests/fixtures/images").join(name);
+    let mime = if name.ends_with(".png") { "image/png" } else { "image/jpeg" };
+    json!({"mime": mime, "data": crate::base64(&std::fs::read(path).unwrap()), "w": 24, "h": 16})
+}
+
+#[test]
+fn images_become_content_parts_of_their_user_message() {
+    let (a, b) = (picture("rgb.png"), picture("baseline.jpg"));
+    let h = vec![
+        json!({"role": "user", "content": "what are these?", "images": [a, b]}),
+        json!({"role": "assistant", "content": "two pictures", "images": [a]}),
+        json!({"role": "user", "content": "", "images": [a]}),
+        // not taken: an odd type, no data, and a message whose images are all of that kind
+        json!({"role": "user", "content": "x", "images": [{"mime": "image/gif", "data": "R0lG"}, {"mime": "image/png", "data": ""}]}),
+    ];
+    let sent = api_messages(&h);
+    let url = |i: &Value| format!("data:{};base64,{}", i["mime"].as_str().unwrap(), i["data"].as_str().unwrap());
+    assert_eq!(
+        sent[0],
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url(&a)}},
+            {"type": "image_url", "image_url": {"url": url(&b)}},
+            {"type": "text", "text": "what are these?"}]})
+    );
+    // only user messages carry images
+    assert_eq!(sent[1], json!({"role": "assistant", "content": "two pictures"}));
+    // images alone: no empty text part
+    assert_eq!(sent[2]["content"].as_array().unwrap().len(), 1);
+    // nothing usable left: the message is sent as plain text, as one without images
+    assert_eq!(sent[3], json!({"role": "user", "content": "x"}));
+}
+
+#[test]
+fn a_chat_without_images_is_sent_as_before() {
+    let h = vec![
+        json!({"role": "user", "content": "q", "images": []}),
+        json!({"role": "assistant", "content": "a", "reasoning_content": "r", "stats": "s"}),
+    ];
+    assert_eq!(
+        api_messages(&h),
+        [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "a", "reasoning_content": "r"})
+        ]
+    );
+}
+
+#[test]
+fn images_count_as_prompt_tokens_in_the_estimates() {
+    let big = json!({"mime": "image/png", "data": "AA", "w": 2000, "h": 2000});
+    let small = json!({"mime": "image/png", "data": "AA", "w": 100, "h": 100});
+    let unknown = json!({"mime": "image/png", "data": "AA"});
+    let tokens = |i: &Value| image_tokens(&json!({"role": "user", "content": "", "images": [i]}));
+    // one token per 32 x 32 pixels, between the server's smallest and largest area
+    assert_eq!((tokens(&big), tokens(&small), tokens(&unknown)), (1536, 64, 1536));
+    // a message of images alone makes the conversation due for a summary earlier than its text says
+    let h = vec![
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "a"}),
+        json!({"role": "user", "content": "look", "images": [big.clone(), big.clone()]}),
+    ];
+    assert!(compact_due(&h, 1000, 4096));
+    assert!(!compact_due(
+        &h[..2].iter().cloned().chain([json!({"role": "user", "content": "look"})]).collect::<Vec<_>>(),
+        1000,
+        4096
+    ));
+    // after a long text an image still counts at its own tokens, not at the text's tokens per character
+    let h = vec![
+        json!({"role": "user", "content": "a".repeat(9000)}),
+        json!({"role": "assistant", "content": "b".repeat(3000)}),
+        json!({"role": "user", "content": "look", "images": [big]}),
+    ];
+    assert!(compact_due(&h, 3000, 4096 + 512));
+}
+
+#[test]
+fn fitting_keeps_the_images_of_the_messages_it_keeps() {
+    let img = json!({"mime": "image/png", "data": "AA", "w": 1024, "h": 1024});
+    let h = vec![
+        json!({"role": "user", "content": "a".repeat(20_000), "images": [img.clone()]}),
+        json!({"role": "assistant", "content": "b".repeat(20_000)}),
+        json!({"role": "user", "content": "c".repeat(3000), "images": [img.clone()]}),
+    ];
+    let (out, fit) = fit_messages(&plain_messages(&h), 12_000);
+    assert!(fit.truncated > 0 || fit.omitted > 0, "{fit:?}");
+    let total: usize = out.iter().map(chars).sum();
+    assert!(total <= 12_000, "{total}");
+    for m in &out {
+        if m["images"].is_array() {
+            assert_eq!(m["images"].as_array().unwrap().len(), 1);
+        }
+    }
+    // a conversation of images that fits is returned as it is
+    let (same, fit) = fit_messages(&plain_messages(&h[2..]), 50_000);
+    assert_eq!((same.len(), fit), (1, Fit::default()));
+}
+
+/// The images reach the model: the prompt of the same words is longer by the image's rows (the fake server counts
+/// them as the real one), a chat can go on after the image message, and Compact reads a conversation with images.
+#[test]
+fn images_against_the_fake_server() {
+    let d = tmp("images");
+    let Some(fake) = start_fake_with(&d, &[], &[], true) else { return };
+    let server = || Server { url: fake.url.clone(), api_key: None };
+    let st = crate::server::daemon::probe(&server()).unwrap();
+    assert_eq!(st["images"], true);
+    let ask = |id: u64, history: Vec<Value>| {
+        let ev = run(|a, emit| {
+            turn(Turn { server: server(), id, history, effort: "off".into(), settings: Settings::default() }, a, emit)
+        });
+        ev.into_iter().find(|e| e["ev"] == "done" || e["ev"] == "error").expect("no end event")
+    };
+    let words = "FAKE_REPLY<<A picture.>>";
+    let plain = ask(1, vec![json!({"role": "user", "content": words})]);
+    let with = ask(2, vec![json!({"role": "user", "content": words, "images": [picture("rgb.png")]})]);
+    assert_eq!(with["ev"], "done", "{with}");
+    assert_eq!(with["messages"][0]["content"], "A picture.");
+    let rows = with["usage"]["prompt_tokens"].as_u64().unwrap() - plain["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(rows >= 64, "the image should add its rows to the prompt, added {rows}");
+
+    // the next turn of that chat, and the summary of it
+    let mut h = vec![json!({"role": "user", "content": words, "images": [picture("rgb.png")], "stats": "x"})];
+    h.extend(with["messages"].as_array().unwrap().iter().cloned());
+    h.push(json!({"role": "user", "content": "FAKE_REPLY<<And more.>>"}));
+    assert_eq!(ask(3, h.clone())["messages"][0]["content"], "And more.");
+    h.pop();
+    let ev =
+        run(|a, emit| compact(Compact { server: server(), id: 4, history: h, tokens: 0, max_context: 65536 }, a, emit));
+    let c = ev.iter().find(|e| e["ev"] == "compacted").unwrap();
+    assert!(c.get("error").is_none() && c["summary"].as_str().unwrap().starts_with("FAKE SUMMARY"), "{c}");
+
+    // more than the server takes in one request is refused with its message, not lost
+    let most = st["max_images"].as_u64().unwrap() as usize;
+    let more = vec![json!({"role": "user", "content": words, "images": vec![picture("rgb.png"); most + 1]})];
+    let e = ask(5, more);
+    assert_eq!((e["ev"].as_str(), e["status"].as_u64()), (Some("error"), Some(400)), "{e}");
+}
+
+/// A server whose model has no vision part says so, and answers a message with images in text.
+#[test]
+fn a_model_without_a_vision_part_is_told_apart() {
+    let d = tmp("no-images");
+    let Some(fake) = start_fake(&d, &[], &[]) else { return };
+    let st = crate::server::daemon::probe(&Server { url: fake.url.clone(), api_key: None }).unwrap();
+    assert_eq!(st["images"], false);
 }

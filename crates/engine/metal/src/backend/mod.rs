@@ -12,6 +12,7 @@ use crate::draft::dflash2::DraftModel;
 use crate::draft::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
 pub use crate::run::repeat::Repeat;
 use crate::run::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHead, Snapshot};
+use micrinf_engine_common::vision::ImageSource;
 
 mod merged;
 mod pick;
@@ -125,6 +126,7 @@ enum Cmd {
         sampling: Sampling,
         mask: Option<Box<dyn TokenMask>>,
         checkpoints: Vec<(usize, String)>,
+        images: Vec<(Arc<ImageSource>, usize)>,
         events: Sender<Ev>,
     },
     LoadCheckpoint(String, KvSource, Sender<Result<()>>),
@@ -141,6 +143,7 @@ enum Cmd {
         sampling: Sampling,
         mask: Option<Box<dyn TokenMask>>,
         checkpoints: Vec<(usize, String)>,
+        images: Vec<(Arc<ImageSource>, usize)>,
         reply: Sender<Result<()>>,
     },
     PrefillSoon {
@@ -220,6 +223,8 @@ pub struct MetalBackend {
     seqs: usize,
     /// rows per prefill chunk of the engine
     chunk: usize,
+    /// the images of the next generation's prompt ([`MetalBackend::set_images`])
+    images: Vec<(Arc<ImageSource>, usize)>,
 }
 
 /// The engine and its drafter, with the machine's setting for the sums (crate::device::choose::sums): the forced or the saved
@@ -310,7 +315,16 @@ impl MetalBackend {
             })
             .map_err(|e| Error(format!("engine thread: {e}")))?;
         ready_rx.recv().map_err(|_| Error("engine thread exited".into()))??;
-        Ok(MetalBackend { tx: Some(tx), thread: Some(thread), cancel, seqs: nseq, chunk })
+        Ok(MetalBackend { tx: Some(tx), thread: Some(thread), cancel, seqs: nseq, chunk, images: Vec::new() })
+    }
+
+    /// The images of the next generation's prompt (`generate_with` / `start`), in order, each with the ordinal of the
+    /// pad its run starts with (0, or more when the prompt continues a cached prefix cut inside the image): the
+    /// prompt's `ids` hold one run of the image pad token for each, of `grid.pads()` tokens less that ordinal. The
+    /// engine runs its vision tower on them and puts the rows at the pads' positions; the tower is loaded for that
+    /// and freed after it.
+    pub fn set_images(&mut self, images: Vec<(Arc<ImageSource>, usize)>) {
+        self.images = images;
     }
 
     /// Cancel flag of the running (or next) generation: setting it makes [`MetalBackend::generate`] stop before its
@@ -364,6 +378,7 @@ impl MetalBackend {
             return Err(Error("gen needs at least one id".into()));
         }
         let (tx, rx) = channel();
+        let images = std::mem::take(&mut self.images);
         self.send(Cmd::Gen {
             from,
             ids: ids.to_vec(),
@@ -371,6 +386,7 @@ impl MetalBackend {
             sampling: sampling.clone(),
             mask,
             checkpoints,
+            images,
             events: tx,
         })?;
         loop {
@@ -424,7 +440,8 @@ impl MetalBackend {
         checkpoints: Vec<(usize, String)>,
     ) -> Result<()> {
         let (ids, sampling) = (ids.to_vec(), sampling.clone());
-        self.simple(|reply| Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, reply })
+        let images = std::mem::take(&mut self.images);
+        self.simple(|reply| Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, reply })
     }
     /// Hint, before the calls that prepare a sequence for a generation (saving the old conversation, restoring a
     /// prefix, [`MetalBackend::start`]): it will prefill `ids`, after the tokens `before`, in chunks of `rows` rows
@@ -725,6 +742,11 @@ struct Task {
     ids: Vec<u32>,
     /// prompt tokens consumed
     done: usize,
+    /// the rows of the prompt's images: (sequence index of the first pad, rows)
+    vis: Vec<(usize, crate::vision::ImageRows)>,
+    /// the images whose rows the vision tower has yet to make, one per work unit: (sequence index of the first pad,
+    /// image), in prompt order
+    todo: Vec<(usize, std::sync::Arc<micrinf_engine_common::vision::ImageSource>)>,
     max_new: u32,
     s: Sampling,
     mask: Option<Box<dyn TokenMask>>,

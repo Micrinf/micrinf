@@ -43,7 +43,8 @@ impl App {
             // the language modes the model in use offers (korean; global too with both output heads)
             "model_modes": model.as_deref().map(|m| micrinf_models::modes_in(m).iter().map(|x| x.as_str()).collect::<Vec<_>>()),
             "estimate": settings::estimate(&s, model.as_deref()),
-            "quick_buttons": quick::catalog(),
+            "quick_buttons": quick::catalog(quick::Kind::Selection),
+            "capture_buttons": quick::catalog(quick::Kind::Capture),
             "plan": plan,
             "restart_fields": settings::RESTART_FIELDS,
             "restart_pending": restart,
@@ -65,6 +66,7 @@ impl App {
             model: st.get("model_id").and_then(|m| m.as_str()).unwrap_or("qwen4-35b-a3b").to_string(),
             context: st.get("max_context").and_then(|c| c.as_u64()).unwrap_or(s.max_context as u64),
             max_output: (s.max_tokens as u64).min(32768),
+            images: st.get("images").and_then(|i| i.as_bool()) == Some(true),
         }
     }
 
@@ -113,13 +115,7 @@ impl App {
             }
             None => {
                 let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
-                // where it is: the folder in use when it is this model (e.g. one picked by hand), else the models
-                // folder
-                let current = current_model(&settings::load());
-                let dir = current
-                    .filter(|c| daemon::known_model(c).is_some_and(|k| k.repo == m.repo))
-                    .unwrap_or_else(|| m.dir());
-                (dir, m.label.to_string())
+                (model_folder(m), m.label.to_string())
             }
         };
         if !daemon::has_model(&dir) {
@@ -174,15 +170,26 @@ impl App {
         // the display language is set on its own (`set_ui_lang`, at once): the form's copy may be older
         s.ui_lang = prev.ui_lang.clone();
         s.accessibility_version = prev.accessibility_version.clone();
+        s.screen_recording_version = prev.screen_recording_version.clone();
+        s.capture_used = prev.capture_used;
+        s.capture_dir = prev.capture_dir.clone();
         let errors = settings::validate(&s);
         if !errors.is_empty() {
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": errors}));
         }
         // the shortcut first: macOS may refuse it, and then the old one stays
-        if s.quick_shortcut != prev.quick_shortcut && !hotkey::set(&s.quick_shortcut) {
-            hotkey::set(&prev.quick_shortcut);
-            let msg = "macOS refused this shortcut; another app may be using it";
-            return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["quick_shortcut", msg]]}));
+        let msg = "macOS refused this shortcut; another app may be using it";
+        for (slot, field, new, old) in [
+            (hotkey::Slot::Quick, "quick_shortcut", &s.quick_shortcut, &prev.quick_shortcut),
+            (hotkey::Slot::Capture, "capture_shortcut", &s.capture_shortcut, &prev.capture_shortcut),
+        ] {
+            if new != old && !hotkey::set(slot, new) {
+                hotkey::set(slot, old);
+                // (one that was changed before stays registered only if it is saved: back to the old ones)
+                hotkey::set(hotkey::Slot::Quick, &prev.quick_shortcut);
+                hotkey::set(hotkey::Slot::Capture, &prev.capture_shortcut);
+                return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [[field, msg]]}));
+            }
         }
         if !s.quick_shortcut.is_empty() {
             let _ = self.proxy.send_event(UserEvent::QuickPrepare);
@@ -194,9 +201,8 @@ impl App {
             s.model_dir = settings::model_in(&models, current_model(&s).as_deref()).map(|d| d.display().to_string());
         }
         if let Err(e) = settings::save(&s) {
-            if s.quick_shortcut != prev.quick_shortcut {
-                hotkey::set(&prev.quick_shortcut);
-            }
+            hotkey::set(hotkey::Slot::Quick, &prev.quick_shortcut);
+            hotkey::set(hotkey::Slot::Capture, &prev.capture_shortcut);
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": [["", format!("cannot write {}: {e}", settings::path().display())]]}));
         }
         let st = self.state.lock().unwrap();
@@ -210,6 +216,17 @@ impl App {
         std::thread::spawn(move || me.check_update());
     }
 }
+
+/// Where a published model is: the folder in use when it is this model (e.g. one picked by hand), else the models
+/// folder.
+fn model_folder(m: &daemon::Model) -> PathBuf {
+    current_model(&settings::load())
+        .filter(|c| daemon::known_model(c).is_some_and(|k| k.repo == m.repo))
+        .unwrap_or_else(|| m.dir())
+}
+
+/// What the vision files add to a download that is not known yet (the listing then gives the figure).
+const VISION_BYTES: u64 = 900_000_000;
 
 /// "Choose existing folder…": a model folder (its parent becomes the models folder) or a models folder (the model
 /// in it, as [`settings::model_in`]).
@@ -228,22 +245,26 @@ impl App {
     /// again continues), showing verified download progress (and the file names the CLI reports). On the first run
     /// (no model yet) it is the connection state and the server starts when it completes; a model chosen in Settings
     /// downloads beside the running server and is then selected (the page offers to restart the server with it).
-    pub(super) fn download(self: &Arc<Self>, model: &'static daemon::Model) {
+    ///
+    /// `vision`: only the vision part (`micrinf download --vision`) into the folder the model is in, which gives a
+    /// model downloaded earlier the ability to read images; the events carry `vision: true`, nothing else changes
+    /// (the model is neither selected nor restarted).
+    pub(super) fn download(self: &Arc<Self>, model: &'static daemon::Model, vision: bool) {
         if self.download.lock().unwrap().is_some() {
             return;
         }
-        let first_run = self.conn_state.lock().unwrap().as_str() == "setup";
-        let dest = model.dir();
+        let first_run = !vision && self.conn_state.lock().unwrap().as_str() == "setup";
+        let dest = if vision { model_folder(model) } else { model.dir() };
         let _ = std::fs::create_dir_all(&dest);
         let ev = |state: &str, extra: Value| {
             let mut v = json!({"ev": "download", "state": state, "repo": model.repo, "label": model.label,
-                               "first_run": first_run});
+                               "first_run": first_run, "vision": vision});
             if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
                 o.extend(e);
             }
             v
         };
-        let Some(mut cmd) = daemon::download_command(self.cli.as_deref(), model.repo, &dest) else {
+        let Some(mut cmd) = daemon::download_command(self.cli.as_deref(), model.repo, &dest, vision) else {
             return self.emit(ev(
                 "error",
                 json!({"msg": "the micrinf command-line tool was not found (it comes with the app)"}),
@@ -262,7 +283,7 @@ impl App {
         if first_run {
             self.conn("downloading", json!({}));
         }
-        let total = Arc::new(AtomicU64::new(model.bytes));
+        let total = Arc::new(AtomicU64::new(if vision { VISION_BYTES } else { model.bytes }));
         let cli_done = Arc::new(AtomicU64::new(0));
         let file = Arc::new(Mutex::new(String::new()));
         let cli_error = Arc::new(Mutex::new(None::<String>));
@@ -274,7 +295,7 @@ impl App {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                     let Some(p) = daemon::parse_progress(&line) else { continue };
-                    if let Some(t) = p.total.filter(|t| *t > 1_000_000_000) {
+                    if let Some(t) = p.total.filter(|t| vision || *t > 1_000_000_000) {
                         total.store(t, Ordering::SeqCst);
                     }
                     if let Some(d) = p.done {
@@ -326,7 +347,9 @@ impl App {
         match status {
             Some(s) if s.success() => {
                 let done = total.load(Ordering::SeqCst);
-                settings::update(|x| x.model_dir = Some(dest.display().to_string()));
+                if !vision {
+                    settings::update(|x| x.model_dir = Some(dest.display().to_string()));
+                }
                 self.emit(ev("done", json!({"done": done, "total": done})));
                 if first_run {
                     let me = self.clone();

@@ -645,6 +645,8 @@ impl TPend {
             for (e, &a) in path.iter().enumerate() {
                 p[24 + e] = a as i32;
             }
+            // (tree passes are speculation, which a sequence with images does not do: no rope delta)
+            p[PRM_DELTA] = 0;
         }
     }
 }

@@ -13,7 +13,8 @@ fn defaults_validate_and_args() {
     assert!(serve_args(&off, Path::new("/nonexistent")).windows(2).any(|w| w == ["--idle-unlock-minutes", "0"]));
     assert!(s.menubar_with_cli && s.auto_compact);
     assert_eq!(s.quick_shortcut, crate::quick::hotkey::DEFAULT);
-    assert_eq!(s.quick_actions, crate::quick::default_actions());
+    assert_eq!(s.capture_shortcut, crate::quick::hotkey::DEFAULT_CAPTURE);
+    assert_eq!(s.quick_actions, crate::quick::default_actions(crate::quick::Kind::Selection));
     let s2 = Settings { api_key: "k".into(), max_concurrency: 1, ..s.clone() };
     assert_eq!(
         serve_args(&s2, Path::new("/nonexistent/m")),
@@ -436,4 +437,59 @@ fn estimate_matches_server_calibration() {
     );
     let gb = e["total_bytes"].as_u64().unwrap() as f64 / 1e9;
     assert!((gb - 28.95).abs() < 0.2, "{gb}");
+}
+
+#[test]
+fn capture_shortcut_rules() {
+    let with = |quick: &str, capture: &str| {
+        validate(&Settings { quick_shortcut: quick.into(), capture_shortcut: capture.into(), ..Settings::default() })
+    };
+    // an older file has none: the default
+    assert_eq!(from_json(&json!({"port": 9000})).capture_shortcut, "alt+shift+Digit4");
+    // off, on, and both off
+    assert!(with("alt+shift+Space", "").is_empty());
+    assert!(with("", "alt+shift+Digit4").is_empty());
+    assert!(with("", "").is_empty());
+    // the same keys twice are refused, on the capture shortcut
+    let e = with("alt+shift+Digit4", "alt+shift+Digit4");
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].0, "capture_shortcut");
+    // the same checks as the quick panel's: a letter alone is no shortcut
+    assert_eq!(with("alt+shift+Space", "Digit4")[0].0, "capture_shortcut");
+    assert_eq!(with("alt+shift+Space", "nonsense")[0].0, "capture_shortcut");
+}
+
+#[test]
+fn the_capture_buttons_are_a_list_of_their_own() {
+    use crate::quick::{buttons, default_actions, Action, Kind};
+    // a file without the field gets the built-in three
+    let s = from_json(&json!({"port": 9000}));
+    assert_eq!(s.capture_actions, default_actions(Kind::Capture));
+    assert_eq!(buttons(Kind::Capture, &s.capture_actions, "en").len(), 3);
+    // the two lists are independent: editing one leaves the other as it was
+    let own = |n: &str| Action { id: String::new(), name: n.into(), prompt: "p".into() };
+    let s = from_json(&json!({"capture_actions": [own("A")], "quick_actions": []}));
+    assert_eq!(s.capture_actions, vec![own("A")]);
+    assert!(validate(&s).iter().any(|(f, _)| f == "quick_actions"), "an empty quick list is refused");
+    assert!(!validate(&s).iter().any(|(f, _)| f == "capture_actions"));
+    let s = from_json(&json!({"capture_actions": [own("A")]}));
+    assert_eq!(s.quick_actions, default_actions(Kind::Selection));
+    assert!(validate(&s).is_empty());
+    // 1 to 4 buttons, each with a name and a request
+    let with = |a: Vec<Action>| validate(&Settings { capture_actions: a, ..Settings::default() });
+    assert!(with(vec![]).iter().any(|(f, _)| f == "capture_actions"));
+    assert!(with(vec![own("1"), own("2"), own("3"), own("4")]).is_empty());
+    assert!(with(vec![own("1"), own("2"), own("3"), own("4"), own("5")]).iter().any(|(f, _)| f == "capture_actions"));
+    assert!(!with(vec![Action { name: "x".into(), ..Action::default() }]).is_empty());
+    // the built-in buttons follow the language; an edited one and one of your own stay as typed
+    let mut a = default_actions(Kind::Capture);
+    a[1].prompt = "한 줄로.".into();
+    a[2] = own("Mine");
+    let b = buttons(Kind::Capture, &a, "ko");
+    assert_eq!((b[0].0.as_str(), b[1].1.as_str(), b[2].0.as_str()), ("번역", "한 줄로.", "Mine"));
+    assert_eq!(buttons(Kind::Capture, &a, "en")[0].0, "Translate");
+    // the requests of the page are texts: removing or editing a button later does not change a follow-up
+    let turn = json!({"request": b[1].1, "answer": "A"});
+    a.remove(1);
+    assert_eq!(crate::quick::capture::request_of(&turn).as_deref(), Some("한 줄로."));
 }

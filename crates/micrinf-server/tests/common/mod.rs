@@ -39,6 +39,30 @@ pub fn model_dir() -> PathBuf {
     .clone()
 }
 
+/// A model directory whose model also has a vision part (`vision/`: empty files, the fake model reads none): the
+/// server then takes images. Shares the tokenizer and template of [`model_dir`].
+pub fn vision_model_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = model_dir();
+        let dir = base.with_file_name(format!("{}-vision", base.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::create_dir_all(dir.join("vision"));
+        for f in ["config.json", "vision.safetensors"] {
+            let p = dir.join("vision").join(f);
+            if !p.is_file() {
+                std::fs::write(&p, b"{}").unwrap();
+            }
+        }
+        let link = dir.join("tokenizer");
+        if !link.exists() {
+            // (test binaries may race: the loser's error is fine when the link is there)
+            let _ = std::os::unix::fs::symlink(base.join("tokenizer"), &link);
+        }
+        dir
+    })
+    .clone()
+}
+
 /// Writes `path` through a temporary file and a rename (test binaries may race), unless it already exists.
 fn install(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) {
     if path.is_file() {

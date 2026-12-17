@@ -14,7 +14,7 @@ function recallList() {
   const add = (t) => { if (t && t.trim()) { const k = list.indexOf(t); if (k >= 0) list.splice(k, 1); list.push(t); } };
   sentLog.forEach(add);
   (S.history || []).forEach((m) => { if (m.role === 'user' && !m.summary && typeof m.content === 'string') add(m.content); });
-  S.queue.forEach(add);
+  S.queue.forEach((m) => add(msgText(m)));
   return list;
 }
 function recallStep(dir) {
@@ -41,17 +41,25 @@ function recallStep(dir) {
 
 function submit() {
   S.lastSubmit = performance.now();
+  // nothing is lost: the text and the images stay where they are
+  if (S.encoding) { notice(tr('The images are still being prepared…', '이미지를 준비하는 중입니다…')); return; }
+  if (S.draft.length && imageSupport() === false) { if (visionOffer()) offerVision(); else notice(NO_VISION()); return; }
+  // (another chat may have been opened with images under the input)
+  if (S.draft.length && imagesInUse().length > imgMax()) { notice(TOO_MANY(0)); return; }
   const text = input.value.replace(/\s+$/, '');
   input.value = '';
   recall = null;
   autosize();
   if (text.trim()) { const k = sentLog.indexOf(text); if (k >= 0) sentLog.splice(k, 1); sentLog.push(text); }
-  if (!text.trim()) {
+  if (!text.trim() && !S.draft.length) {
     if (S.paused) { S.paused = false; pump(); } // Enter on an empty input resumes a paused queue
     return;
   }
-  if (S.paused) { S.paused = false; S.queue.unshift(text); } // sent first, then the queue resumes
-  else S.queue.push(text);
+  const msg = mkMsg(text, S.draft);
+  S.draft = [];
+  renderDraft();
+  if (S.paused) { S.paused = false; S.queue.unshift(msg); } // sent first, then the queue resumes
+  else S.queue.push(msg);
   pump();
 }
 
@@ -185,7 +193,7 @@ function addSummary(m, parentId) {
 }
 function renderStatic(m, parentId) {
   if (m.role === 'user' && m.summary) return addSummary(m, parentId);
-  if (m.role === 'user') return addUser(m.content);
+  if (m.role === 'user') return addUser(m.content, m.images);
   if (m.role !== 'assistant') return;
   const t = {};
   addAssistant(t);
@@ -279,7 +287,7 @@ function resendAfterRestart(st) {
   divider(line);
   if (S.pending) { S.queue.unshift(S.pending); S.pending = null; return; }
   const last = S.history[S.history.length - 1];
-  if (last && last.role === 'user' && !last.summary && !S.busy) startTurn(last.content, true);
+  if (last && last.role === 'user' && !last.summary && !S.busy) startTurn(mkMsg(last.content, last.images || []), true);
 }
 // Compact: the model summarizes the chat and a new chat continues from the summary (`auto`: before a message that
 // would take the chat over 90 %, which is then sent)
@@ -303,7 +311,18 @@ function startCompact(auto) {
 // a held message goes back into the input box (Compact did not happen), so the user can always keep chatting
 function returnPending() {
   if (!S.pending) return;
-  if (!input.value.trim()) { input.value = S.pending; autosize(); S.pending = null; } else S.full = true;
+  if (inputFree()) { fillInput(S.pending); S.pending = null; } else S.full = true;
+}
+// a message goes back into the input box (its text and its images) when that is empty
+const inputFree = () => !input.value.trim() && !S.draft.length;
+function fillInput(msg) {
+  input.value = msgText(msg);
+  S.draft = msgImages(msg).slice();
+  renderDraft();
+  autosize();
+}
+function putBack(msg) {
+  if (inputFree()) fillInput(msg); else S.queue.unshift(msg);
 }
 function onCompacted(t, e) {
   t.tEnd = now();
@@ -355,7 +374,7 @@ function newChat(quiet) {
   if (S.busy) { post({ cmd: 'stop' }); endTurn(S.busy); saveChat(); } // keeps the message that was being answered
   if (S.hold) { clearTimeout(S.hold); S.hold = null; }
   // a message held for Compact goes back into the input box (not when Compact itself starts the new chat)
-  if (!quiet && S.pending && !input.value.trim()) { input.value = S.pending; autosize(); }
+  if (!quiet && S.pending && inputFree()) fillInput(S.pending);
   S.history = [];
   S.queue = [];
   S.paused = false;

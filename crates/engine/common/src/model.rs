@@ -47,6 +47,23 @@ pub const INTER: usize = 512;
 pub const PLE: usize = 2048;
 pub const PLE_CONV: usize = 4;
 
+/// The vision tower (images): blocks, width, heads and head dimension, the MLP's width; the patch's side in pixels, the
+/// frames a patch spans (an image is repeated), the side of the merged group of patches (2 x 2 patches become one row
+/// of the language model), the side of the learned position grid, and the hidden size of the language model it feeds.
+pub const VIS_DEPTH: usize = 27;
+pub const VIS_H: usize = 1152;
+pub const VIS_HEADS: usize = 16;
+pub const VIS_HD: usize = 72;
+pub const VIS_INTER: usize = 4304;
+pub const VIS_PATCH: usize = 16;
+pub const VIS_TEMPORAL: usize = 2;
+pub const VIS_MERGE: usize = 2;
+pub const VIS_GRID: usize = 48;
+/// Token ids of the vision delimiters and of the pad that stands for one row of an image.
+pub const VISION_START: u32 = 248053;
+pub const VISION_END: u32 = 248054;
+pub const IMAGE_PAD: u32 = 248056;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hidden: usize,

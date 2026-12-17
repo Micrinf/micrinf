@@ -9,3 +9,6 @@
 # editor / patch leftovers
 *.orig
 *.rej
+
+# python caches
+__pycache__/

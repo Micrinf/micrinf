@@ -190,6 +190,9 @@ pub struct ChunkBuffers {
     /// int params: [S] / [S, off] / attention / indexer blocks (written by the host before encoding)
     pub prm: Buffer,
     pub fprm: Buffer,
+    /// rotary positions (time, height, width) of the chunk's rows, then of the first tokens of the groups it
+    /// completes: [rows][3] int32, then [rows / 4 + 2][3] from byte `rg_offset` (written by the host, vision)
+    pub rp: Buffer,
     /// long-context int32 [16] block (longctx::Params)
     pub lp: Buffer,
     // hyper-connection
@@ -240,6 +243,28 @@ pub fn max_tiles(rows: usize) -> usize {
 }
 
 impl ChunkBuffers {
+    /// Byte offset of the groups' rope positions in [`ChunkBuffers::rp`].
+    pub fn rg_offset(&self) -> usize {
+        self.rows * 3 * 4
+    }
+
+    /// Writes the rope positions of a chunk of `s` rows at sequence index `off` and of the groups `new_groups` it
+    /// completes (the first token of group g is at 4 g): the 3-D positions of `images` (vision), else the index.
+    /// Call while the GPU does not use the chunk's buffers.
+    pub fn set_rope(
+        &self,
+        images: &micrinf_engine_common::vision::ImageSpans,
+        s: usize,
+        off: usize,
+        new_groups: (usize, usize),
+    ) {
+        // SAFETY: the caller guarantees the GPU is not using the chunk buffers
+        let rp = unsafe { self.rp.as_mut_slice::<i32>() };
+        let (rows, groups) = rp.split_at_mut(self.rows * 3);
+        images.fill(off, 1, s, rows);
+        images.fill(new_groups.0 * RATIO, RATIO, new_groups.1.saturating_sub(new_groups.0), groups);
+    }
+
     pub fn new(gpu: &Gpu, rows: usize, cap: usize) -> Result<Self> {
         let h = |n: usize| gpu.buffer(rows * n * 2);
         let i32s = |n: usize| gpu.buffer(n * 4);
@@ -271,6 +296,7 @@ impl ChunkBuffers {
             words: i32s(16)?,
             prm: gpu.buffer(64 * 4)?,
             fprm: gpu.buffer(16 * 4)?,
+            rp: gpu.buffer((rows * 3 + (rows / RATIO + 2) * 3) * 4)?,
             lp: gpu.buffer(16 * 4)?,
             hn: h(HC)?,
             dn: h(HL)?,
@@ -736,6 +762,8 @@ impl Prefill {
         lp.wstride = 0;
         // SAFETY: as above
         unsafe { lp.write(&c.lp, 0) };
+        // rope positions: the index (a sequence with images overrides them: `ChunkBuffers::set_rope`)
+        c.set_rope(&Default::default(), s, off, new_groups);
     }
 
     /// Encodes layer `i` of a chunk: rows 0..s of c.hx (the embeddings, written by the host) at positions off..off + s.

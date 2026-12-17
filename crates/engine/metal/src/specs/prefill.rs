@@ -155,12 +155,23 @@ pub static DELTANET_OUT_PREFILL: PfSpec = PfSpec {
 
 pub static ATTENTION_PREP_PREFILL: PfSpec = PfSpec {
     name: "attention_prep_prefill",
-    inputs: &[("qg", F16), ("kv", F16), ("qk", F16), ("qn", F16), ("kn", F16), ("prm", I32), ("rb", F32), ("pt", I32)],
+    inputs: &[
+        ("qg", F16),
+        ("kv", F16),
+        ("qk", F16),
+        ("qn", F16),
+        ("kn", F16),
+        ("prm", I32),
+        ("rb", F32),
+        ("pt", I32),
+        ("rp", I32),
+    ],
     outputs: &[("q", F16), ("kc", F16), ("vc", F16), ("ik", F16)],
     tparams: &["NH", "NKV", "HD", "RD", "CAP", "ID", "IH", "KQ", "LP"],
     body: kernels::attention_prep_prefill,
     constant: &["prm", "rb"],
-    launch: "grid (HD/4*(NH+NKV), S, 1) tg (HD/4, 1, 1); prm = [S, off], rb = [log2(theta)]",
+    launch:
+        "grid (HD/4*(NH+NKV), S, 1) tg (HD/4, 1, 1); prm = [S, off], rb = [log2(theta)], rp = [S][3] rope positions",
 };
 
 pub static ATTENTION_SPLIT_DIM_PREFILL_NAX: PfSpec = PfSpec {
@@ -265,7 +276,7 @@ pub static ATTENTION_BLOCKED_SPARSE_PREFILL_NAX: PfSpec = PfSpec {
 
 pub static ATTENTION_INDEXER_QUERY_PREFILL: PfSpec = PfSpec {
     name: "attention_indexer_query_prefill",
-    inputs: &[("qk", F16), ("qw", F16), ("prm", I32), ("rb", F32)],
+    inputs: &[("qk", F16), ("qw", F16), ("prm", I32), ("rb", F32), ("rp", I32)],
     outputs: &[("iq", F16)],
     tparams: &["ID", "RD", "IH"],
     body: kernels::attention_indexer_query_prefill,
@@ -275,12 +286,12 @@ pub static ATTENTION_INDEXER_QUERY_PREFILL: PfSpec = PfSpec {
 
 pub static ATTENTION_INDEXER_GROUP_KEYS_PREFILL: PfSpec = PfSpec {
     name: "attention_indexer_group_keys_prefill",
-    inputs: &[("ik", F16), ("kw", F16), ("prm", I32), ("th", F32), ("pt", I32)],
+    inputs: &[("ik", F16), ("kw", F16), ("prm", I32), ("th", F32), ("pt", I32), ("rg", I32)],
     outputs: &[("kg", F16)],
     tparams: &["RD", "LP"],
     body: kernels::attention_indexer_group_keys_prefill,
     constant: &["prm", "th"],
-    launch: "grid (ceil((g1-g0)/8)*256, 1, 1) tg (256, 1, 1); prm = [g0, g1]",
+    launch: "grid (ceil((g1-g0)/8)*256, 1, 1) tg (256, 1, 1); prm = [g0, g1], rg = [g1 - g0][3] rope positions of the groups' first tokens",
 };
 
 // ---------------------------------------------------------------- glue (kernels/experts_prefill.metal, hyper.metal)
@@ -599,6 +610,82 @@ pub static ATTENTION_PER_QUERY_GATHER_PREFILL: PfSpec = PfSpec {
     body: kernels::attention_per_query_gather_prefill,
     constant: &[],
     launch: "grid (S * NSG * 32, 2, 1) tg (NSG * 32, 1, 1)",
+};
+
+/// The image tower's kernels (kernels/vision.metal; the products are dense_matmul_prefill_nax). `prm` is the image's
+/// sizes (int32, see each body).
+pub static VISION_EMBED_ADD: PfSpec = PfSpec {
+    name: "vision_embed_add",
+    inputs: &[("y", F16), ("bias", F16), ("pos", F16), ("idx", U32), ("wgt", F32), ("prm", I32)],
+    outputs: &[("h", F32)],
+    tparams: &[],
+    body: kernels::vision_embed_add,
+    constant: &["prm"],
+    launch: "grid (1152, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_LAYERNORM: PfSpec = PfSpec {
+    name: "vision_layernorm",
+    inputs: &[("h", F32), ("g", F16), ("b", F16), ("prm", I32)],
+    outputs: &[("x", F16)],
+    tparams: &[],
+    body: kernels::vision_layernorm,
+    constant: &["prm"],
+    launch: "grid (128, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_QKV_ROPE: PfSpec = PfSpec {
+    name: "vision_qkv_rope",
+    inputs: &[("qkv", F16), ("bias", F16), ("cs", F32), ("prm", I32)],
+    outputs: &[("q", F16), ("k", F16), ("v", F16)],
+    tparams: &["LD"],
+    body: kernels::vision_qkv_rope,
+    constant: &["prm"],
+    launch: "grid (576, NP, 1) tg (192, 1, 1)",
+};
+pub static VISION_ATTENTION_FLASH: PfSpec = PfSpec {
+    name: "vision_attention_flash",
+    inputs: &[("q", F16), ("k", F16), ("v", F16), ("prm", I32)],
+    outputs: &[("attn", F16)],
+    tparams: &[],
+    body: kernels::vision_attention_flash,
+    constant: &["prm"],
+    launch: "grid (NP / 32 * 128, 16, 1) tg (128, 1, 1)",
+};
+pub static VISION_ATTENTION_FLASH_NAX: PfSpec = PfSpec {
+    name: "vision_attention_flash_nax",
+    inputs: &[("q", F16), ("k", F16), ("v", F16), ("prm", I32)],
+    outputs: &[("attn", F16)],
+    tparams: &[],
+    body: kernels::vision_attention_flash_nax,
+    constant: &["prm"],
+    launch: "grid (NP / 64 * 192, 16, 1) tg (192, 1, 1)",
+};
+pub static VISION_RESIDUAL_ADD: PfSpec = PfSpec {
+    name: "vision_residual_add",
+    inputs: &[("y", F16), ("bias", F16), ("prm", I32)],
+    outputs: &[("h", F32)],
+    tparams: &[],
+    body: kernels::vision_residual_add,
+    constant: &["prm"],
+    launch: "grid (1152, N, 1) tg (128, 1, 1)",
+};
+/// In place: `x` is the only output (and is read).
+pub static VISION_BIAS_GELU: PfSpec = PfSpec {
+    name: "vision_bias_gelu",
+    inputs: &[("bias", F16), ("prm", I32)],
+    outputs: &[("x", F16)],
+    tparams: &["C", "MODE"],
+    body: kernels::vision_bias_gelu,
+    constant: &["prm"],
+    launch: "grid (C, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_BIAS_ADD: PfSpec = PfSpec {
+    name: "vision_bias_add",
+    inputs: &[("bias", F16), ("prm", I32)],
+    outputs: &[("x", F16)],
+    tparams: &["C"],
+    body: kernels::vision_bias_add,
+    constant: &["prm"],
+    launch: "grid (C, rows, 1) tg (128, 1, 1)",
 };
 
 /// One compiled instantiation.
