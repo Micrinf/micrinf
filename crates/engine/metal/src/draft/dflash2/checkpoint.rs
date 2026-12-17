@@ -353,9 +353,8 @@ impl DraftConfig {
     }
 
     /// The engine layers whose attention-input mix (the hyper-connection's `mixed` output) is captured: target layer
-    /// id `l` names the output of layer `l` (0-based), which SGLang's Qwen4 reads at the start of layer `l + 1`
-    /// (`set_dflash_layers_to_capture([l + 1 ...])`, captured after `attn_boundary.prepare`, i.e. after the PLE and
-    /// the attention hyper-connection's mix).
+    /// id `l` names the output of layer `l` (0-based), read at the start of layer `l + 1`, after the PLE and the
+    /// attention hyper-connection's mix.
     pub fn capture_layers(&self) -> Vec<usize> {
         self.target_layers.iter().map(|l| l + 1).collect()
     }

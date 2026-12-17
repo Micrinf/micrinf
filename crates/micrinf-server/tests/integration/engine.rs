@@ -285,7 +285,8 @@ async fn live_context_resize() {
     let gen1: Vec<u32> =
         lines.iter().filter(|l| l["event"] == "token").map(|l| l["id"].as_u64().unwrap() as u32).collect();
     let live = p1.len() + gen1.len() - 1;
-    assert_eq!(status().await["live_tokens"], live);
+    let st = common::status_when(&s.url("/engine/v1/status"), |st| st["live_tokens"] == live).await;
+    assert_eq!(st["live_tokens"], live, "{st}");
 
     // invalid sizes: 400
     for body in
@@ -352,7 +353,8 @@ async fn live_context_resize() {
     let r = c.post(s.url("/engine/v1/generate")).json(&req).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("\"end\""));
-    assert_eq!(status().await["live_tokens"], 20000);
+    let st = common::status_when(&s.url("/engine/v1/status"), |st| st["live_tokens"] == 20000).await;
+    assert_eq!(st["live_tokens"], 20000, "{st}");
 
     // shrink: not below the live length, down to it is fine
     let (code, v) = ctx(json!({"max_context": 19999})).await;
