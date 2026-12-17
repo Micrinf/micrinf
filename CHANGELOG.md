@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.3 - 2026-12-17
+
+A quick panel for text selected in any app, a smaller model, and faster prompts and answers on the Mac. New editions of
+the 2.5-, 3.8- and 5.2-bit models on Linux.
+
+Mac (installed models keep working: no download needed):
+
+- Quick panel: select text in any app and press ⌥⇧Space to translate, explain, rewrite or correct it, or to type a
+  request of your own. ⇧Enter asks further about the answer. The buttons and the shortcut can be changed in Settings.
+- New 1.9-bit Mac model, the smallest: 23.7 GB on disk and about 13 GB of memory at 64K context, with lower quality
+  than 2.5-bit (KLD-11 from BF16 0.3421, 2.5-bit 0.1991). 3.8-bit stays the default.
+- Faster prompts on an M5 MacBook Air (32 GB) with the 3.8-bit model: the first token of a 2,048-token prompt after
+  1.38 s (1.62 s before), of a 20,480-token prompt after 15.5 s (18.8 s).
+- Faster decoding and verification passes: more weights and keys are read once for several tokens, and text copied from
+  the context is proposed without the draft model.
+- Several answers at once keep their DFlash 2 drafts. Total speed with the 3.8-bit model against passes without drafts:
+  two answers +19 %, three +21 %, four +12 %.
+- The same prompt gives the same answer, with sampling off, also while another answer is written. A long prompt used to
+  be read in other parts then.
+- The app shows the reading speed while a prompt is read, and how warm the Mac is (Cool, Warm, Hot, Very Hot).
+- Steadier start when memory is short: the model's memory is locked step by step while it is read, and a first GPU step
+  without enough memory is tried again.
+
+Linux (CUDA):
+
+- The 2.5-, 3.8- and 5.2-bit CUDA models have new editions with the `korean` and the `global` mode (`micrinf serve --mode
+  global`): about 37, 44 and 50 GB. `micrinf download` updates a folder in place and then deletes the files of the
+  earlier edition. A folder of an earlier edition is shown as "update required". The 6-bit model is unchanged.
+- The projections and the output head run directly from their compressed weights on the GPU.
+- RTX cards: the experts of the next layer are fetched ahead, and the least used ones leave the GPU first. An RTX 3080
+  10 GB with the same 2.5-bit model takes 6 to 12 % less time per token.
+
+Both: request bodies are limited to 64 MB (512 MB before).
+
+After the update on the Mac:
+
+- Text can differ from 0.3.2, as the prompt kernels sum in another order; the distance from BF16 is the same within the
+  measurement (0.0660 and 0.0650 on 24 documents).
+- Each saved conversation is read once from the beginning when it is continued.
+- macOS asks again for the Accessibility permission, which the quick panel needs to read the selected text, after every
+  update.
+
 ## 0.3.2 - 2026-12-15
 
 Faster first token on the Mac. Same models, same output: no download needed.
