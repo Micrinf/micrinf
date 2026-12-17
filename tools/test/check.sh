@@ -157,12 +157,23 @@ step "CUDA kernels: syntax" tools/test/check-cuda-syntax.sh
 step "tests" env -u MICRINF_TEST_MODEL cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
 # one step at a time: each loads the model
 model_tests() { MICRINF_TEST_MODEL=$model cargo test --release -p micrinf-engine-metal "$@"; }
+# (cargo is content when a name matches no test: after a rename the step must not pass with fewer)
+main_tests() {
+    local out=$work/main-tests.log
+    model_tests --test model -- --test-threads=1 "${main_model_tests[@]}" 2>&1 | tee "$out"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+    local name missing=0
+    for name in "${main_model_tests[@]}"; do
+        grep -q "^test .*$name " "$out" || { echo "no test named $name"; missing=1; }
+    done
+    return $missing
+}
 # multi-row kernels, merged passes, KV pages, and the whole engine with the draft
 main_model_tests=(block_verify_commits_like_decode_steps merged_passes_match_decode_steps
     swapped_out_sequence_continues_exactly trellis_model_end_to_end trellis_speculation_greedy_exact)
 case "$level" in
     engine)
-        step "main model tests" model_tests --test model -- --test-threads=1 "${main_model_tests[@]}"
+        step "main model tests" main_tests
         step "answers" tools/test/answers.py "$model"
         ;;
     release)

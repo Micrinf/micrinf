@@ -91,8 +91,7 @@ struct App {
     /// a newer release found by the update check and not dismissed (`micrinf update-check`'s answer)
     update: Mutex<Option<Value>>,
     /// a server restart runs (`restart_server`); asked again meanwhile: one more after it
-    restarting: AtomicBool,
-    restart_again: AtomicBool,
+    restarts: Restarts,
     quick_outbox: Mutex<Vec<Value>>,
     quick_active: Arc<Mutex<chat::Active>>,
     quick_seq: AtomicU64,
@@ -273,8 +272,7 @@ pub(crate) fn run(menubar_only: bool) {
         menubar_only: AtomicBool::new(menubar_only),
         applied_files: Mutex::new(HashMap::new()),
         update: Mutex::new(None),
-        restarting: AtomicBool::new(false),
-        restart_again: AtomicBool::new(false),
+        restarts: Restarts::default(),
         quick_outbox: Mutex::new(vec![]),
         quick_active: Arc::new(Mutex::new(chat::Active::default())),
         quick_seq: AtomicU64::new(0),
@@ -528,6 +526,33 @@ fn new_quick_panel(app: &Arc<App>, mtm: objc2::MainThreadMarker) -> panel::Panel
     panel::Panel::new(mtm, move |msg| ipc.on_ipc(msg), dismiss)
 }
 
+/// One restart at a time: one asked for while another runs follows it, with the settings saved by then.
+#[derive(Default)]
+struct Restarts {
+    running: AtomicBool,
+    again: AtomicBool,
+}
+
+impl Restarts {
+    /// Whether the caller is to [`Restarts::run`] (else the running one restarts again).
+    fn ask(&self) -> bool {
+        self.again.store(true, Ordering::SeqCst);
+        !self.running.swap(true, Ordering::SeqCst)
+    }
+
+    /// Restarts until no one asked meanwhile. `restart` must return once the new server is there.
+    fn run<T>(&self, restart: impl Fn() -> T) -> T {
+        loop {
+            self.again.store(false, Ordering::SeqCst);
+            let result = restart();
+            self.running.store(false, Ordering::SeqCst);
+            if !self.again.load(Ordering::SeqCst) || self.running.swap(true, Ordering::SeqCst) {
+                return result;
+            }
+        }
+    }
+}
+
 const INDEX: &str = include_str!("../ui/index.html");
 const CSS: &str = include_str!("../ui/style.css");
 const JS: &str = concat!(
@@ -538,3 +563,29 @@ const JS: &str = concat!(
     include_str!("../ui/js/composer.js"),
     include_str!("../ui/js/start.js"),
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_restart_asked_for_happens() {
+        let (r, done) = (Restarts::default(), std::cell::Cell::new(0));
+        let restart = || done.set(done.get() + 1);
+        for n in 1..=3 {
+            assert!(r.ask());
+            r.run(restart);
+            assert_eq!(done.get(), n);
+        }
+        // asked for twice while one runs: one more follows
+        assert!(r.ask());
+        r.run(|| {
+            restart();
+            if done.get() == 4 {
+                assert!(!r.ask() && !r.ask());
+            }
+        });
+        assert_eq!(done.get(), 5);
+        assert!(r.ask());
+    }
+}

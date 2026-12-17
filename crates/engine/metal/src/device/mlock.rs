@@ -63,7 +63,8 @@ pub const HEADROOM: u64 = 3 << 30;
 /// 5. [`Prio::Snapshot`]: the prefix-cache snapshots (host copies of the filled KV prefix), while they live, within
 ///    [`snapshot_cap`].
 ///
-/// [`Mode::NonExperts`] skips routed experts on Macs with 16 or 24 GiB of physical memory.
+/// [`expert_share`] percent of each expert bank are locked, from its start; the rest stays pageable. The default is all
+/// of them, and none with [`Mode::NonExperts`], the default on Macs with less than 32 GiB of memory.
 /// [`Mode::Cpu`] locks only the CPU-side data (n-gram tiers, snapshots).
 ///
 /// On a 32 GB Mac about 24 GB fit below the limit, less than the engine's ~27 GB at the default context: the rest
@@ -78,7 +79,7 @@ pub const HEADROOM: u64 = 3 << 30;
 /// The soft `RLIMIT_MEMLOCK` is raised to the hard limit. A lock that does not fit is shortened to what fits (whole
 /// pages) or left for the next attempt; never fatal.
 ///
-/// Configuration: `MICRINF_MLOCK` = `all` (default) | `cpu` | `off` (also `0`), or [`configure`] before the engine
+/// Configuration: `MICRINF_MLOCK` = `all` | `non-experts` | `cpu` | `off` (also `0`), or [`configure`] before the engine
 /// loads (`micrinf serve --no-mlock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -87,7 +88,8 @@ pub enum Mode {
     Cpu = 1,
     /// CPU-side data and every GPU buffer
     All = 2,
-    /// Keep routed experts pageable. Shared experts are fixed weights.
+    /// As `All`, but the routed experts stay pageable unless [`set_expert_share`] says otherwise. Shared experts are
+    /// fixed weights.
     NonExperts = 3,
 }
 
@@ -124,6 +126,7 @@ pub enum Prio {
 
 const UNSET: u8 = 255;
 static MODE: AtomicU8 = AtomicU8::new(UNSET);
+static EXPERT_SHARE: AtomicU8 = AtomicU8::new(UNSET);
 static INIT: Once = Once::new();
 static CAP: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -147,9 +150,12 @@ impl Region {
     /// page-aligned start and the bytes from it that cover [addr, addr + want)
     fn target(&self) -> (usize, usize) {
         if self.want == 0 {
-            (span(self.addr, 1).0, 0)
-        } else {
-            span(self.addr, self.want)
+            return (span(self.addr, 1).0, 0);
+        }
+        let (a, n) = span(self.addr, self.want);
+        match self.prio {
+            Prio::Experts => (a, part(n, expert_share())),
+            _ => (a, n),
         }
     }
 }
@@ -171,7 +177,7 @@ pub fn configure(mode: Mode) {
 
 fn default_mode(physical: Option<u64>) -> Mode {
     match physical {
-        Some(n) if n == 16 << 30 || n == 24 << 30 => Mode::NonExperts,
+        Some(n) if n < 32 << 30 => Mode::NonExperts,
         _ => Mode::All,
     }
 }
@@ -198,6 +204,57 @@ pub fn mode() -> Mode {
         1 => Mode::Cpu,
         3 => Mode::NonExperts,
         _ => Mode::All,
+    }
+}
+
+/// `share` percent of `n` bytes in whole pages (nothing when that is too little to be worth locking).
+fn part(n: usize, share: u8) -> usize {
+    let bytes = if share >= 100 { n } else { n / 100 * share as usize / page() * page() };
+    if bytes < MIN_BYTES {
+        0
+    } else {
+        bytes
+    }
+}
+
+/// The share of the routed experts to keep locked, in percent.
+pub fn expert_share() -> u8 {
+    match EXPERT_SHARE.load(Ordering::Relaxed) {
+        UNSET if mode() == Mode::NonExperts => 0,
+        UNSET => 100,
+        share => share,
+    }
+}
+
+/// Sets [`expert_share`] (None: by the mode), also while the engine runs: what is locked beyond it is unlocked now; more
+/// is locked by a thread of its own in a few attempts, because the limit refuses locks until Metal has unwired the
+/// buffers (what is left then is locked after the next request).
+pub fn set_expert_share(share: Option<u8>) {
+    EXPERT_SHARE.store(share.map_or(UNSET, |s| s.min(100)), Ordering::Relaxed);
+    let mut regs = REGIONS.lock().unwrap();
+    for r in regs.iter_mut() {
+        let (a, n) = r.target();
+        if r.locked > n {
+            // SAFETY: whole pages this region locked; registered regions stay mapped until forgotten, and we hold the
+            // registry
+            unsafe { munlock((a + n) as *const _, r.locked - n) };
+            LOCKED[r.kind as usize].fetch_sub((r.locked - n) as u64, Ordering::Relaxed);
+            r.locked = n;
+        }
+    }
+    let more = regs.iter().any(|r| r.prio == Prio::Experts && r.locked < r.target().1);
+    drop(regs);
+    if more {
+        let set = EXPERT_SHARE.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            for wait in [0, 5, 10, 20, 30] {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                if EXPERT_SHARE.load(Ordering::Relaxed) != set || pending() == 0 {
+                    return;
+                }
+                lock_unless_paused();
+            }
+        });
     }
 }
 
@@ -282,12 +339,11 @@ fn wired_now() -> Option<u64> {
     (r == 0).then(|| (buf[1] >> 32) * page() as u64)
 }
 
-fn enabled(policy: Mode, kind: Kind, prio: Prio) -> bool {
+fn enabled(policy: Mode, kind: Kind) -> bool {
     match policy {
-        Mode::NonExperts => prio != Prio::Experts,
         Mode::Off => false,
         Mode::Cpu => kind != Kind::Gpu,
-        Mode::All => true,
+        Mode::All | Mode::NonExperts => true,
     }
 }
 
@@ -394,7 +450,7 @@ unsafe fn lock_at(a: usize, n: usize, kind: Kind, min: usize, wired_floor: u64) 
 /// # Safety
 /// The range must stay mapped until [`forget`] (or forever).
 pub unsafe fn register(ptr: *const u8, len: usize, kind: Kind, prio: Prio) {
-    if len < MIN_BYTES || !enabled(mode(), kind, prio) {
+    if len < MIN_BYTES || !enabled(mode(), kind) {
         return;
     }
     let addr = ptr as usize;
@@ -471,9 +527,21 @@ pub(crate) fn registered(addr: usize) -> bool {
 /// Locks the registered regions that are not locked yet, in priority order, as far as the limits allow (call while
 /// the GPU is idle: see the module docs). Returns the bytes newly locked.
 pub fn lock_pending() -> u64 {
+    lock_regions(&mut REGIONS.lock().unwrap())
+}
+
+/// [`lock_pending`], but nothing while the engine thread has the locks released ([`pause`] sets that with the registry
+/// held).
+fn lock_unless_paused() {
+    let mut regs = REGIONS.lock().unwrap();
+    if !paused() {
+        lock_regions(&mut regs);
+    }
+}
+
+fn lock_regions(regs: &mut [Region]) -> u64 {
     let w0 = wired_now().unwrap_or(0);
     WIRED_BEFORE.store(w0, Ordering::Relaxed);
-    let mut regs = REGIONS.lock().unwrap();
     let mut order: Vec<usize> = (0..regs.len()).filter(|&i| regs[i].locked < regs[i].target().1).collect();
     order.sort_by_key(|&i| (regs[i].prio, regs[i].seq));
     let mut new = 0;
@@ -579,7 +647,7 @@ pub fn room() -> u64 {
 /// # Safety
 /// The range must be mapped memory of this process.
 pub unsafe fn lock(ptr: *const u8, len: usize, kind: Kind) -> usize {
-    if len < MIN_BYTES || !enabled(mode(), kind, Prio::Hot) {
+    if len < MIN_BYTES || !enabled(mode(), kind) {
         return 0;
     }
     // SAFETY: the caller's range is mapped (this function's contract)
@@ -714,23 +782,56 @@ pub(crate) mod tests {
         for gib in [16u64, 24] {
             let policy = default_mode(Some(gib << 30));
             assert_eq!(policy, Mode::NonExperts);
-            assert!(!enabled(policy, Kind::Gpu, Prio::Experts));
-            for (kind, prio) in [
-                (Kind::Cpu, Prio::Ngram),
-                (Kind::Gpu, Prio::Hot),
-                (Kind::Gpu, Prio::State),
-                (Kind::Snapshot, Prio::Snapshot),
-            ] {
-                assert!(enabled(policy, kind, prio));
-            }
+            assert!([Kind::Cpu, Kind::Gpu, Kind::Snapshot].iter().all(|&k| enabled(policy, k)));
         }
         for physical in [None, Some(32 << 30), Some(48 << 30)] {
             assert_eq!(default_mode(physical), Mode::All);
         }
         assert_eq!("non-experts".parse::<Mode>(), Ok(Mode::NonExperts));
-        assert!(enabled(Mode::All, Kind::Gpu, Prio::Experts));
-        assert!(!enabled(Mode::Cpu, Kind::Gpu, Prio::Hot));
-        assert!(!enabled(Mode::Off, Kind::Cpu, Prio::Ngram));
+        assert!(enabled(Mode::All, Kind::Gpu));
+        assert!(!enabled(Mode::Cpu, Kind::Gpu));
+        assert!(!enabled(Mode::Off, Kind::Cpu));
+    }
+
+    #[test]
+    fn part_of_a_bank() {
+        let (p, n) = (page(), 1000 * page());
+        assert_eq!((part(n, 100), part(n + p, 50), part(n, 0)), (n, n / 2, 0));
+        assert_eq!(part(n, 33), 330 * p);
+        assert_eq!(part(MIN_BYTES, 50), 0); // too little to be worth it
+    }
+
+    /// The share of the experts changes while the engine runs: less is unlocked at once, the other buffers stay.
+    #[test]
+    fn expert_share_changes_live() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !enabled(mode(), Kind::Gpu) || room() < 64 << 20 {
+            eprintln!("skipped: {}", describe());
+            return;
+        }
+        let Ok(gpu) = crate::device::gpu::Gpu::new() else { return };
+        let before = stats().gpu;
+        let mb = |n: u64| before + (n << 20);
+        set_expert_share(Some(100));
+        let (experts, other) = (gpu.buffer_prio(16 << 20, Prio::Experts).unwrap(), gpu.buffer(4 << 20).unwrap());
+        lock_pending();
+        assert_eq!(stats().gpu, mb(20), "{}", describe());
+        set_expert_share(Some(50));
+        assert!((mb(11)..=mb(12)).contains(&stats().gpu) && pending() == 0, "{}", describe());
+        set_expert_share(Some(0));
+        assert_eq!(stats().gpu, mb(4));
+        set_expert_share(Some(100));
+        for _ in 0..100 {
+            if stats().gpu == mb(20) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(stats().gpu, mb(20), "{}", describe());
+        set_expert_share(None);
+        gpu.unpin(&experts);
+        gpu.unpin(&other);
+        assert_eq!(stats().gpu, before);
     }
 
     #[test]
@@ -797,7 +898,7 @@ pub(crate) mod tests {
     #[test]
     fn gpu_buffer_locked_and_unpinned() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if !enabled(mode(), Kind::Gpu, Prio::Hot) {
+        if !enabled(mode(), Kind::Gpu) {
             return;
         }
         init();
@@ -808,7 +909,7 @@ pub(crate) mod tests {
         let Ok(gpu) = crate::device::gpu::Gpu::new() else { return };
         let before = stats().gpu;
         let experts = gpu.buffer_prio(4 << 20, Prio::Experts).unwrap();
-        assert_eq!(registered(experts.raw_ptr() as usize), mode() == Mode::All);
+        assert!(registered(experts.raw_ptr() as usize));
         gpu.unpin(&experts);
         let b = gpu.buffer(4 << 20).unwrap();
         lock_pending();

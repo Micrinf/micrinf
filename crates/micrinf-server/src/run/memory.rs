@@ -192,19 +192,25 @@ impl Estimate {
             self.cpu_fixed as f64 / GB,
             self.snapshot as f64 / GB,
             match micrinf_engine::mlock::mode() {
+                #[cfg(target_os = "macos")]
+                micrinf_engine::mlock::Mode::All | micrinf_engine::mlock::Mode::NonExperts => {
+                    let pageable = 100 - micrinf_engine::mlock::expert_share() as u64;
+                    self.locked().saturating_sub(self.routed_experts * pageable / 100)
+                }
+                #[cfg(not(target_os = "macos"))]
                 micrinf_engine::mlock::Mode::All => self.locked(),
-                #[cfg(target_os="macos")]
-                micrinf_engine::mlock::Mode::NonExperts => self.locked().saturating_sub(self.routed_experts),
                 micrinf_engine::mlock::Mode::Cpu => self.cpu_fixed.saturating_sub(CPU_OVERHEAD),
                 micrinf_engine::mlock::Mode::Off => 0,
             } as f64
                 / GB,
             match micrinf_engine::mlock::mode() {
-                micrinf_engine::mlock::Mode::All => "",
-                #[cfg(target_os="macos")]
-                micrinf_engine::mlock::Mode::NonExperts => ", excluding routed experts",
-                micrinf_engine::mlock::Mode::Cpu => ", CPU side only",
-                micrinf_engine::mlock::Mode::Off => " off",
+                #[cfg(target_os = "macos")]
+                micrinf_engine::mlock::Mode::All | micrinf_engine::mlock::Mode::NonExperts =>
+                    format!(", {} % of the routed experts", micrinf_engine::mlock::expert_share()),
+                #[cfg(not(target_os = "macos"))]
+                micrinf_engine::mlock::Mode::All => String::new(),
+                micrinf_engine::mlock::Mode::Cpu => ", CPU side only".to_string(),
+                micrinf_engine::mlock::Mode::Off => " off".to_string(),
             }
         )
     }
@@ -242,6 +248,24 @@ pub fn max_fitting_context(files: &Files, kv: KvCache, mtp: bool, budget: u64) -
     }
     let n = ((budget - e.gpu_fixed) / e.per_token) as usize;
     (n / 8192 * 8192).min(MAX_CONTEXT_LIMIT)
+}
+
+/// The smallest context the server starts with by itself (the app offers no smaller one either).
+#[cfg(target_os = "macos")]
+const MIN_DEFAULT: usize = 32768;
+
+/// The default context on this machine: the brand default, or the largest size that fits when the model leaves less
+/// room. Below [`MIN_DEFAULT`] it stays the default, and [`check`] refuses the model.
+#[cfg(target_os = "macos")]
+pub fn fitted_default(files: &Files, kv: KvCache, mtp: bool, lim: &Limits) -> usize {
+    let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
+    if lim.working_set == 0 {
+        return default;
+    }
+    match max_fitting_context(files, kv, mtp, lim.working_set.saturating_sub(GPU_MARGIN)) {
+        fit if (MIN_DEFAULT..default).contains(&fit) => fit,
+        _ => default,
+    }
 }
 
 /// Peak GPU memory while the KV capacity changes from `from` to `to` tokens at run time (live context resizing,
@@ -383,7 +407,7 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
             let mut hint = if fit >= 8192 {
                 format!("use --max-context {fit} or less")
             } else {
-                "the model does not fit".to_string()
+                "the model does not fit: choose a smaller one".to_string()
             };
             if kv == KvCache::F16 {
                 let fit8 = max_fitting_context(&files, KvCache::Int8, mtp, budget);
@@ -562,6 +586,36 @@ mod tests {
         // shrinking frees memory: never more than now
         assert_eq!(resize_peak(&f, 131072, 65536, kv, true), estimate(&f, 131072, kv, true).gpu());
         assert_eq!(max_resize_context(&f, 131072, kv, true, 21_000_000_000), 131072);
+    }
+
+    /// Smaller Macs: what decides is whether the model fits, not the size of the memory.
+    #[test]
+    fn smaller_macs() {
+        let mac = |gib: u64, working_set| Limits { working_set, physical: gib << 30, ..Limits::default() };
+        let (m24, m16, m8) = (mac(24, 19_069_670_000), mac(16, 12_713_120_000), mac(8, 5_726_620_000));
+        // the 1.9-bit model in korean mode with its DFlash2 draft
+        let small = Files {
+            experts: 7_803_943_424,
+            mtp_experts: 0,
+            dense: 2_180_000_000,
+            mtp: 0,
+            ngram_resident: 412_500_128,
+            draft: 395_000_000,
+        };
+        let kv = KvCache::Int8;
+        let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
+        assert_eq!(fitted_default(&small, kv, false, &M5_32), default);
+        assert_eq!(fitted_default(&small, kv, false, &m24), default);
+        // 16 GB: a smaller default, which the check accepts
+        let c = fitted_default(&small, kv, false, &m16);
+        assert!((MIN_DEFAULT..default).contains(&c), "{c}");
+        assert!(estimate(&small, c, kv, false).gpu() <= m16.working_set - GPU_MARGIN);
+        // 8 GB: no context fits
+        assert_eq!(max_fitting_context(&small, kv, false, m8.working_set - GPU_MARGIN), 0);
+        assert_eq!(fitted_default(&small, kv, false, &m8), default);
+        // the 3.8-bit model on 24 GB: refused, with what to do
+        let e = check(Path::new("/nonexistent"), default, kv, true, &m24).unwrap_err();
+        assert!(e.contains("choose a smaller one"), "{e}");
     }
 
     #[test]

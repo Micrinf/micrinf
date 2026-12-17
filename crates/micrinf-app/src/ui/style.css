@@ -343,12 +343,27 @@ header { position: relative; }
 .ctxline.full { color: var(--danger); }
 button.link { background: none; border: none; padding: 0 0 0 10px; color: var(--accent); font-size: 12.5px; }
 button.link:hover { text-decoration: underline; }
-.ctxopts { display: flex; flex-direction: column; gap: 3px; }
-.ctxopt { display: flex; gap: 8px; align-items: center; font-size: 13px; }
-.ctxopt b { min-width: 44px; font-weight: 500; }
-.ctxopt .cnote { font-size: 12px; color: var(--dim); }
-.ctxopt.nofit .cnote { color: var(--danger); }
-.ctxopt input[type=text] { width: 110px; }
+#s-ctx-row { align-items: start; }
+.ctxopts { display: flex; flex-direction: column; gap: 5px; max-width: 520px; }
+.ctxopts .cnote { font-size: 12px; color: var(--dim); }
+.ctxopts .cnote.bad { color: var(--danger); }
+.ctxhead { display: flex; gap: 8px; align-items: baseline; }
+.ctxhead b { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ctxhead button { margin-left: auto; }
+.ctxopts input[type=range] { width: 100%; margin: 0; padding: 0; accent-color: var(--accent); }
+.ctxends { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--dim); }
+.membar { position: relative; display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--line); }
+.membar i.model { background: var(--dim); }
+.membar i.ctx { background: var(--accent); border-left: 2px solid var(--bg); box-sizing: border-box; }
+.membar.tight i.ctx { background: #d98a00; }
+.membar i.free { border-left: 2px solid var(--bg); box-sizing: border-box;
+  background: repeating-linear-gradient(135deg, var(--dim) 0 2px, transparent 2px 6px); }
+.membar i.lock { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--danger); }
+#s-ctx-more > summary { cursor: pointer; font-size: 12.5px; color: var(--dim); }
+#s-ctx-more[open] > summary { margin-bottom: 8px; }
+#s-ctx-more .cnote { margin: 3px 0 6px; }
+#s-ctx-more .ctxhead { font-size: 12.5px; }
+#s-ctx-more .ctxhead b { font-size: 13px; }
 .row .ctxstatus { white-space: pre-wrap; }
 .row .ctxstatus.bad { color: var(--danger); }
 #s-ctx-row.flash > label { color: var(--accent); }

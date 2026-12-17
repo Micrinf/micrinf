@@ -51,7 +51,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
                 heads.clone()
             };
             json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
-                   "available": m.available, "recommended": m.is_default(), "heads": heads, "modes": modes,
+                   "available": m.available, "recommended": m.is_recommended(), "heads": heads, "modes": modes,
                    "downloaded": complete, "install_state":state,
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
@@ -318,6 +318,14 @@ pub enum ContextChange {
     Failed(String),
 }
 
+/// Sets the share of the routed experts the running server keeps locked (percent; None: its default). False: it does not
+/// know the setting (an older version) or did not answer.
+pub fn set_lock_experts(s: &Server, share: Option<u8>) -> bool {
+    let body = json!({"lock_experts": share});
+    http::json(&s.url, "POST", "/engine/v1/memory", s.api_key.as_deref(), Some(&body), Duration::from_secs(30))
+        .is_ok_and(|(code, _)| code == 200)
+}
+
 /// Change the running server's context without restarting it (the model stays loaded).
 pub fn set_context(s: &Server, max_context: usize) -> ContextChange {
     let body = json!({"max_context": max_context});
@@ -329,14 +337,10 @@ pub fn set_context(s: &Server, max_context: usize) -> ContextChange {
     }
 }
 
-/// The running server's memory figures of the context sizes (`GET /engine/v1/context/plan`, with `n` added), if it
-/// has the endpoint.
-pub fn context_plan(s: &Server, n: Option<usize>) -> Option<Value> {
-    let path = match n {
-        Some(n) => format!("/engine/v1/context/plan?n={n}"),
-        None => "/engine/v1/context/plan".to_string(),
-    };
-    let (code, v) = http::json(&s.url, "GET", &path, s.api_key.as_deref(), None, Duration::from_secs(3)).ok()?;
+/// The running server's memory figures of the context sizes (`GET /engine/v1/context/plan`), if it has the endpoint.
+pub fn context_plan(s: &Server) -> Option<Value> {
+    let path = "/engine/v1/context/plan";
+    let (code, v) = http::json(&s.url, "GET", path, s.api_key.as_deref(), None, Duration::from_secs(3)).ok()?;
     (code == 200 && v["candidates"].is_array()).then_some(v)
 }
 
@@ -593,8 +597,14 @@ mod tests {
         assert_eq!(c[1]["dir"].as_str(), Some("/somewhere/Qwen4-35B-A3B-Trellis-2.5bit-Mac"));
         assert_eq!(c[1]["downloaded"].as_bool(), Some(false));
         // 3.8-bit: recommended and offered; 2.5-bit: offered
-        assert_eq!((c[0]["recommended"].as_bool(), c[0]["available"].as_bool()), (Some(true), Some(true)));
-        assert_eq!((c[1]["recommended"].as_bool(), c[1]["available"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(
+            (c[0]["recommended"].as_bool(), c[0]["available"].as_bool()),
+            (Some(super::MODELS[0].is_recommended()), Some(true))
+        );
+        assert_eq!(
+            (c[1]["recommended"].as_bool(), c[1]["available"].as_bool()),
+            (Some(super::MODELS[1].is_recommended()), Some(true))
+        );
         // the language modes before the download: 3.8-bit has both heads; a model on this Mac: its files say
         assert_eq!(c[0]["heads"], serde_json::json!(["korean", "global"]));
         if c[0]["downloaded"] == false {

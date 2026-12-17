@@ -34,13 +34,16 @@ impl App {
             "estimate" => {
                 if let Ok(s) = serde_json::from_value::<Settings>(v["settings"].clone()) {
                     let model = current_model(&s);
-                    let custom = v["custom"].as_str().unwrap_or("").to_string();
                     std::thread::spawn(move || {
-                        let plan = me.context_plan(&s, model.as_deref(), &custom);
+                        let plan = me.context_plan(&s, model.as_deref());
                         me.emit(json!({"ev": "estimate", "estimate": settings::estimate(&s, model.as_deref()),
                                        "plan": plan}));
                     });
                 }
+            }
+            "set_lock_experts" => {
+                let share = v["share"].as_u64().map(|p| p.min(100) as u8);
+                std::thread::spawn(move || me.change_lock_experts(share));
             }
             "set_context" => {
                 let text =

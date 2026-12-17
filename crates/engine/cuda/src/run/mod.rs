@@ -46,8 +46,8 @@ pub(crate) const Q_DIM: usize = NH * HD;
 pub(crate) const QG_DIM: usize = 2 * Q_DIM;
 /// K and V of one token.
 pub(crate) const KV_DIM: usize = 2 * NKV * HD;
-/// Indexer heads (the kernels idx_q, pf_idx_q: one block each; not in the model list).
-pub(crate) const IDX_HEADS: usize = 4;
+/// Indexer heads (the kernels idx_q, pf_idx_q: one block each).
+pub(crate) const IDX_HEADS: usize = micrinf_engine_common::model::IH;
 /// Indexer queries of a token, and with its key (one projection).
 pub(crate) const IQ_DIM: usize = IDX_HEADS * ID;
 pub(crate) const IQK_DIM: usize = IQ_DIM + ID;

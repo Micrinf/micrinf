@@ -25,6 +25,7 @@ import time
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
+BUILD = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", HERE.parents[1] / "target"))
 ANSWERS = HERE / "answers"
 
 
@@ -89,7 +90,7 @@ def serving(binary, model, state, *options):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model", type=pathlib.Path)
-    ap.add_argument("--bin", type=pathlib.Path, default=HERE.parents[1] / "target/release/micrinf")
+    ap.add_argument("--bin", type=pathlib.Path, default=BUILD / "release/micrinf")
     ap.add_argument("--speculate", default="dflash2", choices=["dflash2", "mtp", "off"])
     ap.add_argument("--alone", action="store_true")
     ap.add_argument("--update", action="store_true")

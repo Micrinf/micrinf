@@ -84,7 +84,7 @@ function showSettings(d) {
   $('s-tier').checked = !!s.kv_tier;
   $('s-tier-label').textContent = tr('Beyond memory (SSD)', '메모리 초과 (SSD)');
   $('s-tier-text').textContent = tr('Contexts larger than memory, with the KV on the SSD (experimental)', '메모리보다 큰 문맥: KV를 SSD에 둠 (실험적)');
-  setHint('s-tier-hint', tr('For sizes that do not fit in memory (512K, 1M, custom). Experimental, off by default.', '메모리에 안 맞는 크기(512K, 1M, 직접 입력)용. 실험적, 기본은 꺼짐.'),
+  setHint('s-tier-hint', tr('For contexts that do not fit in memory, up to 1M. Experimental, off by default.', '메모리에 안 맞는 문맥용(1M까지). 실험적, 기본은 꺼짐.'),
     tr('Other requests still run side by side; a conversation that is beyond memory runs alone (the others wait for it) and keeps up to ~5.7 GB (512K) or ~11 GB (1M) on the SSD, deleted when it ends; reading a full 512K prompt takes ~20 minutes (1M: ~50), then answers come at ~20 tokens/s and follow-up questions start within seconds. Each answer token looks at the parts of the document held in memory (about half at 512K), so results can differ slightly from a Mac with enough memory. Off by default.',
       '다른 요청은 그대로 함께 처리되고, 메모리를 넘는 대화는 혼자 처리되며(다른 요청은 기다림) SSD에 최대 약 5.7 GB(512K)·11 GB(1M)를 쓰며 대화가 끝나면 지웁니다. 512K 프롬프트를 처음 읽는 데 약 20분(1M: 약 50분)이 걸리고, 그 뒤 답변은 약 20 tok/s, 이어지는 질문은 몇 초 안에 시작합니다. 답변은 메모리에 있는 문서 부분(512K에서 약 절반)을 보고 만들므로 메모리가 충분한 Mac과 결과가 조금 다를 수 있습니다. 기본은 꺼짐.'));
   $('s-port').value = s.port;
@@ -369,8 +369,7 @@ function requestEstimate() {
   clearTimeout(estTimer);
   estTimer = setTimeout(() => {
     const { s, bad } = buildSettings();
-    const c = $('s-ctx-custom');
-    if (!bad.length) post({ cmd: 'estimate', settings: s, custom: c ? c.value : '' });
+    if (!bad.length) post({ cmd: 'estimate', settings: s });
   }, 150);
 }
 
@@ -389,89 +388,114 @@ function ro(label) { return /[M036]$/.test(label) ? '으로' : '로'; }
 function curCtx() {
   return (S.conn && S.conn.state === 'ready' && S.conn.status && S.conn.status.max_context) || (SET.saved && SET.saved.max_context) || DEFAULT_CTX;
 }
-// "+2.1 GB · 36 GB 이상 필요": the extra memory compared with the default, and a caution when it does not or barely fits
-function ctxNote(o, plan) {
-  if (!o) return '';
-  const bits = [o.context === DEFAULT_CTX ? tr('default', '기본') : (o.extra_bytes < 0 ? '−' : '+') + gb(Math.abs(o.extra_bytes))];
-  const mac = plan.physical_gb;
-  if (o.ssd) {
-    // measured on a 32 GB M5 at 512K: ~20 min to read the prompt, ~20 tok/s answers; longer contexts read more slowly
-    const r = o.context / 524288, mins = Math.round(20 * r * Math.pow(r, 0.25)), tps = o.context > 524288 ? '17-19' : '20';
-    bits.push(tr(`SSD: ${gb(o.ssd.disk_bytes)} of disk while in use · runs alone · a full prompt takes ~${mins} min to read, answers ~${tps} tok/s`,
-      `SSD: 사용 중 디스크 ${gb(o.ssd.disk_bytes)} · 혼자 처리 · 가득 찬 프롬프트 읽기 약 ${mins}분, 답변 약 ${tps} tok/s`));
-  }
-  else if (!o.fits) bits.push(o.needs_gb ? tr(`needs ${o.needs_gb} GB or more`, `${o.needs_gb} GB 이상 필요`) : tr('does not fit on this Mac', '이 Mac에는 맞지 않음'));
-  else if (o.tight) bits.push(mac ? tr(`tight on this ${mac} GB Mac`, `이 Mac(${mac} GB)에서 빠듯함`) : tr('tight on this Mac', '이 Mac에서 빠듯함'));
-  return bits.join(' · ');
-}
-// "288K · 이 Mac(32 GB) 최대": the largest size that fits (rounded down to 16K)
-function ctxMaxNote(plan) {
-  const mac = plan.physical_gb;
-  return mac ? tr(`max for this ${mac} GB Mac · recommended for long chats and Claude Code`, `이 Mac(${mac} GB) 최대 · 긴 대화·Claude Code에 추천`)
-    : tr('max for this Mac · recommended for long chats and Claude Code', '이 Mac 최대 · 긴 대화·Claude Code에 추천');
-}
-// 64K (default), 128K, Max for this Mac, 256K, 512K, 1M and Custom; `reset`: check the current size (after a change;
-// 'open': the page opens)
+// The slider: 32K to the largest context that fits (with the SSD cache: to 1M). Dragging shows the memory, letting go
+// applies it. `reset`: back to the current size (the page opens, or after a change)
 function renderCtxOptions(plan, reset) {
   if (plan) SET.plan = plan;
   plan = SET.plan;
-  const box = $('s-ctx-opts');
   if (!plan) return;
-  if (!box.children.length) {
-    for (const o of plan.options) {
-      const lab = el('label', 'ctxopt preset');
-      const r = document.createElement('input');
-      r.type = 'radio'; r.name = 's-ctxopt'; r.value = String(o.context);
-      r.onchange = () => setContext(o.context);
-      lab.append(r, el('b', null, ctxLabel(o.context)), el('span', 'cnote'));
-      box.append(lab);
-      if (o.context !== 131072) continue;
-      const ml = el('label', 'ctxopt max');
-      const m = document.createElement('input');
-      m.type = 'radio'; m.name = 's-ctxopt'; m.value = 'max';
-      m.onchange = () => { if (SET.plan.mac_max) setContext(SET.plan.mac_max); };
-      ml.append(m, el('b'), el('span', 'cnote'));
-      box.append(ml);
-    }
-    const lab = el('label', 'ctxopt custom');
-    const r = document.createElement('input');
-    r.type = 'radio'; r.name = 's-ctxopt'; r.value = 'custom';
-    const inp = document.createElement('input');
-    inp.type = 'text'; inp.id = 's-ctx-custom'; inp.spellcheck = false; inp.placeholder = '300K';
-    r.onchange = () => { inp.focus(); if (inp.value.trim()) setContext(inp.value.trim()); };
-    inp.oninput = () => { r.checked = true; requestEstimate(); };
-    inp.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); } };
-    inp.onchange = () => { if (inp.value.trim()) { r.checked = true; setContext(inp.value.trim()); } };
-    lab.append(r, el('b', null, tr('Custom', '직접 입력')), inp, el('span', 'cnote'));
-    box.append(lab);
+  const box = $('s-ctx-opts'), points = plan.points;
+  $('s-ctx-more').classList.toggle('hidden', !points.length);
+  if (!points.length) {
+    box.replaceChildren(el('div', 'cnote bad', tr('Not even a 32K context fits with this model: choose a smaller model above.',
+      '이 모델은 32K 문맥도 이 Mac의 메모리에 들어가지 않습니다. 위에서 더 작은 모델을 고르세요.')));
+    return;
   }
-  const labels = box.querySelectorAll('.ctxopt.preset');
-  plan.options.forEach((o, i) => {
-    labels[i].querySelector('.cnote').textContent = ctxNote(o, plan);
-    labels[i].classList.toggle('nofit', !o.fits);
-  });
-  const max = box.querySelector('.ctxopt.max');
-  if (max) {
-    max.classList.toggle('hidden', !plan.mac_max);
-    max.querySelector('b').textContent = plan.mac_max ? ctxLabel(plan.mac_max) : '';
-    max.querySelector('.cnote').textContent = ctxMaxNote(plan);
+  let range = box.querySelector('input');
+  if (!range) {
+    range = document.createElement('input');
+    range.type = 'range'; range.min = 0; range.step = 1; range.id = 's-ctx-range';
+    range.oninput = () => showCtxPoint(SET.plan.points[range.value].context);
+    range.onchange = () => setContext(SET.plan.points[range.value].context);
+    const bar = el('div', 'membar');
+    bar.append(el('i', 'model'), el('i', 'ctx'), el('i', 'free'), el('i', 'lock'));
+    const head = el('div', 'ctxhead'), rec = el('button', 'link');
+    rec.onclick = () => setContext(SET.plan.recommended);
+    head.append(el('b'), el('span', 'cnote'), rec);
+    const ends = el('div', 'ctxends');
+    ends.append(el('span'), el('span'));
+    box.replaceChildren(head, range, ends, bar, el('div', 'cnote mem'), el('div', 'cnote ssd'));
+    reset = true;
   }
-  const custom = box.querySelector('.ctxopt.custom'), inp = $('s-ctx-custom');
-  const cur = SET.saved ? SET.saved.max_context : DEFAULT_CTX;
-  if (reset) {
-    const preset = plan.options.some((o) => o.context === cur);
-    const atMax = !preset && plan.mac_max === cur;
-    box.querySelectorAll('input[type=radio]').forEach((r) => {
-      r.checked = preset ? r.value === String(cur) : atMax ? r.value === 'max' : r.value === 'custom';
-    });
-    if (!preset && !atMax) inp.value = ctxLabel(cur);
-    else if (reset === 'open') inp.value = '';
-    if (!preset && !atMax && !plan.custom && inp.value) requestEstimate(); // the custom size's note
-  }
-  custom.querySelector('.cnote').textContent = plan.custom ? ctxNote(plan.custom, plan)
-    : plan.custom_error && inp.value.trim() ? '⚠ ' + plan.custom_error : tr('tokens, e.g. 300K or 1M', '토큰 수, 예: 300K, 1M');
-  custom.classList.toggle('nofit', !!(plan.custom && !plan.custom.fits) || !!(plan.custom_error && inp.value.trim()));
+  const at = reset ? (SET.saved ? SET.saved.max_context : DEFAULT_CTX) : points[Math.min(range.value, points.length - 1)].context;
+  range.max = points.length - 1;
+  // (a size between two steps, or below 32K: the nearest step, the label says the real one)
+  range.value = points.reduce((best, p, i) => Math.abs(p.context - at) < Math.abs(points[best].context - at) ? i : best, 0);
+  range.setAttribute('aria-label', tr('Context size', '문맥 크기'));
+  const ends = box.querySelectorAll('.ctxends span'), last = points[points.length - 1].context;
+  ends[0].textContent = ctxLabel(points[0].context);
+  ends[1].textContent = ctxLabel(last) + ' · ' + (last > (plan.mac_max || 0) ? tr('with the SSD', 'SSD 사용') : tr('most for this Mac', '이 Mac 최대'));
+  box.querySelector('.ssd').textContent = plan.ssd
+    ? tr(`Above ${ctxLabel(plan.mac_max || 0)} a part is kept on the SSD: much slower.`, `${ctxLabel(plan.mac_max || 0)}보다 크면 일부를 SSD에 두어 많이 느립니다.`)
+    : tr('Up to 1M with "Beyond memory (SSD)" under Advanced, but much slower.', '고급의 "메모리 초과 (SSD)"를 켜면 1M까지 쓸 수 있지만 많이 느립니다.');
+  $('s-ctx-more-sum').textContent = tr('Advanced settings', '고급 설정');
+  showCtxPoint(at);
 }
+// the label, the bar and the notes for the context `n`; `share`: the experts' share while its slider is dragged
+function showCtxPoint(n, share) {
+  const box = $('s-ctx-opts'), plan = SET.plan;
+  const p = plan.points.reduce((a, b) => Math.abs(b.context - n) < Math.abs(a.context - n) ? b : a);
+  const total = p.total_bytes, locked = p.lock_bytes;
+  const rec = plan.recommended, limit = plan.limit_bytes || total, lock = plan.lockable_bytes;
+  box.querySelector('.ctxhead b').textContent = ctxLabel(n);
+  box.querySelector('.ctxhead .cnote').textContent = n === rec ? tr('recommended', '추천') : '';
+  const b = box.querySelector('.ctxhead button');
+  b.classList.toggle('hidden', !rec || n === rec);
+  b.textContent = rec ? tr(`Use ${ctxLabel(rec)} (recommended)`, `추천 ${ctxLabel(rec)} 쓰기`) : '';
+  const width = (sel, bytes) => { box.querySelector(sel).style.width = Math.min(100, 100 * bytes / limit) + '%'; };
+  // (hatched: the experts that are not locked and may leave memory between answers)
+  const set = SET.saved ? SET.saved.lock_experts : null, at = share ?? set ?? plan.expert_share;
+  const free = plan.expert_bytes * (100 - at) / 100;
+  width('.membar .model', plan.model_bytes - free);
+  width('.membar .ctx', total - plan.model_bytes);
+  width('.membar .free', free);
+  box.querySelector('.membar .free').classList.toggle('hidden', !free);
+  const over = lock ? locked - lock : 0;
+  box.querySelector('.membar').classList.toggle('tight', over > 0);
+  const mark = box.querySelector('.membar .lock');
+  mark.classList.toggle('hidden', !lock || lock >= limit || !$('s-ctx-more').open);
+  if (lock) mark.style.left = 100 * lock / limit + '%';
+  box.querySelector('.mem').textContent = tr(`Memory ${gb(total)} of ${gb(limit)}`, `메모리 ${gb(total)} / ${gb(limit)}`) + ' · '
+    + (over > 0 ? tr('tight: may slow down beside other large apps', '빠듯함: 큰 앱을 함께 쓰면 느려질 수 있습니다') : tr('comfortable', '여유 있음'))
+    + (free ? tr(` · ${gb(free)} may leave when idle`, ` · 쉴 때 ${gb(free)}는 비울 수 있음`) : '');
+  // the advanced part: how much of the experts stays locked, and what the system lets the server lock
+  const range = $('s-lock');
+  if (share == null) range.value = at;
+  $('s-lock-label').textContent = tr('MoE experts kept in memory', '메모리에 상주시킬 MoE 전문가');
+  range.setAttribute('aria-label', $('s-lock-label').textContent);
+  $('s-lock-size').textContent = `${at}% (${gb(plan.expert_bytes * at / 100)} / ${gb(plan.expert_bytes)})` + (set == null && share == null ? tr(' · default', ' · 기본값') : '');
+  $('s-lock-auto').textContent = tr('Default', '기본값으로');
+  $('s-lock-auto').classList.toggle('hidden', set == null);
+  $('s-lock-hint').textContent = at >= 100 ? tr('All of them stay in memory between answers: the next answer starts fastest.', '쉬는 동안에도 전부 메모리에 남아 다음 답이 가장 빨리 시작됩니다.')
+    : tr(`The other ${100 - at}% may leave memory between answers when other apps need it; the next answer then starts later. While answering, all of them are in memory.`,
+      `나머지 ${100 - at}%는 쉬는 동안 다른 앱이 필요하면 자리를 내주며, 그러면 다음 답이 늦게 시작됩니다. 답하는 동안에는 전부 메모리에 올라갑니다.`);
+  renderLocked();
+  const wired = locked - free, out = lock ? wired - lock : 0;
+  $('s-wired').textContent = !lock ? '' : tr(`Locked in memory (wired): ${gb(wired)}, this Mac allows about ${gb(lock)} (the red line).`,
+    `메모리 고정(wired): ${gb(wired)} / 이 Mac 한도 약 ${gb(lock)} (막대의 빨간 선).`)
+    + (out > 0 ? ' ' + tr(`${gb(out)} do not fit and stay unlocked.`, `한도를 넘는 ${gb(out)}는 고정되지 않습니다.`) : '');
+}
+// what the running server has locked now, and the wired memory of the whole Mac (as Activity Monitor shows it)
+function renderLocked() {
+  const st = S.conn && S.conn.state === 'ready' && S.conn.status;
+  $('s-locked').textContent = !st || !st.memory_locked_bytes || !st.system_wired_bytes ? ''
+    : tr(`Now: ${gb(st.memory_locked_bytes)} locked by Micrinf, ${gb(st.system_wired_bytes)} wired on the whole Mac. While answering and for some seconds after, macOS holds the whole model.`,
+      `지금: Micrinf 고정 ${gb(st.memory_locked_bytes)} · Mac 전체 wired ${gb(st.system_wired_bytes)}. 답하는 동안과 끝난 뒤 잠시는 macOS가 모델 전체를 잡아 둡니다.`);
+}
+function shownCtx() { return SET.plan.points[$('s-ctx-range').value].context; }
+$('s-lock').oninput = () => showCtxPoint(shownCtx(), Number($('s-lock').value));
+$('s-lock').onchange = (ev) => { ev.stopPropagation(); setLockExperts(Number($('s-lock').value)); };
+$('s-lock-auto').onclick = () => setLockExperts(null);
+function setLockExperts(share) {
+  if (SET.saved) SET.saved.lock_experts = share;
+  if (S.settings) S.settings.lock_experts = share;
+  post({ cmd: 'set_lock_experts', share });
+  showCtxPoint(shownCtx());
+}
+function onLockExperts(e) {
+  ctxStatus(e.live ? tr('Changed', '변경됨') : tr('Saved: used from the next server start', '저장됨: 다음 서버 시작부터 쓰입니다'));
+}
+$('s-ctx-more').addEventListener('toggle', () => { if (SET.plan && SET.plan.points.length) showCtxPoint(shownCtx()); });
 // a choice applies at once: live on a running server (the model stays loaded), saved for the next start
 function setContext(value) {
   const n = typeof value === 'number' ? value : null;

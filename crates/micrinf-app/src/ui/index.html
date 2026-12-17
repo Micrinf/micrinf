@@ -98,19 +98,29 @@
         <div class="hint" id="s-modelsdir-hint"></div>
       </div>
       <div class="row" data-field="model_dir" data-kw="model bits 3.8 3bit 모델 비트 download 다운로드">
-        <label><span id="s-models-label">Model</span> <span class="atag">applies now</span></label>
+        <label><span id="s-models-label">Model</span> <span class="rtag">restart</span></label>
         <div id="s-models" class="models"></div>
       </div>
       <div class="row" data-field="lang_mode" id="s-mode-row" data-kw="language mode korean global 언어 모드 한국어 어휘 vocabulary">
-        <label for="s-mode"><span id="s-mode-label">Language mode</span> <span class="atag">applies now</span></label>
+        <label for="s-mode"><span id="s-mode-label">Language mode</span> <span class="rtag">restart</span></label>
         <div class="ctl"><select id="s-mode"><option value="korean">korean</option><option value="global">global</option></select></div>
         <div class="hint" id="s-mode-hint"></div>
       </div>
       <div class="row" data-field="max_context" id="s-ctx-row" data-kw="context size memory 64K 128K 256K 문맥 크기 메모리 토큰 tokens">
         <label><span id="s-ctx-label">Context size</span> <span class="atag">applies now</span></label>
-        <div id="s-ctx-opts" class="ctxopts"></div>
-        <div class="hint ctxstatus" id="s-ctx-status"></div>
-        <div class="hint" id="s-mem"></div>
+        <div class="ctxopts">
+          <div id="s-ctx-opts" class="ctxopts"></div>
+          <div class="hint ctxstatus" id="s-ctx-status"></div>
+          <details id="s-ctx-more">
+            <summary id="s-ctx-more-sum">Advanced settings</summary>
+            <div class="ctxhead"><span id="s-lock-label">MoE experts kept in memory</span> <b id="s-lock-size"></b> <button id="s-lock-auto" class="link"></button></div>
+            <input id="s-lock" type="range" min="0" max="100" step="10">
+            <div class="cnote" id="s-lock-hint"></div>
+            <div class="cnote" id="s-wired"></div>
+            <div class="cnote" id="s-locked"></div>
+            <div class="cnote" id="s-mem"></div>
+          </details>
+        </div>
       </div>
     </section>
 

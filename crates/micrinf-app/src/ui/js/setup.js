@@ -201,9 +201,9 @@ function renderConnect(snips) {
       // Claude Code's auto-compact window is at least 100K: a smaller context fills before it compacts
       const L = ctxLabel(sn.min_context), now = ctxLabel(sn.context);
       const w = el('div', 'snote bad', tr(`Claude Code needs a context of ${L} or more (now ${now}) ·`, `Claude Code에는 문맥 ${L} 이상이 필요합니다 (지금 ${now}) ·`));
-      const mx = SET.plan && SET.plan.mac_max >= sn.min_context ? SET.plan.mac_max : 0;
+      const mx = SET.plan && SET.plan.mac_max >= sn.min_context ? Math.max(SET.plan.recommended, sn.min_context) : 0;
       const b = mx
-        ? el('button', 'link', tr(`Use ${ctxLabel(mx)} (max for this Mac, recommended)`, `${ctxLabel(mx)}로 늘리기 (이 Mac 최대, 추천)`))
+        ? el('button', 'link', tr(`Use ${ctxLabel(mx)} (recommended)`, `${ctxLabel(mx)}로 늘리기 (추천)`))
         : el('button', 'link', tr('Increase context', '문맥 늘리기'));
       b.onclick = () => (mx ? setContext(mx) : openContext());
       w.append(b);

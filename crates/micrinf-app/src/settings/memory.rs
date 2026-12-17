@@ -5,18 +5,19 @@ use serde_json::{json, Value};
 
 use super::*;
 
-/// Context sizes offered in Settings (64K, 128K, 256K, 512K, 1M), besides the largest for this Mac and a custom size.
-pub const CONTEXT_CHOICES: &[usize] = &[65536, 131072, 262144, 524288, 1 << 20];
-/// "Max for this Mac" in Settings is the largest size that fits, rounded down to a multiple of this.
-const MAC_MAX_STEP: u64 = 16384;
 /// GPU working set the server keeps free for other apps (micrinf-server `memory::GPU_MARGIN`).
 const GPU_MARGIN: u64 = 1_500_000_000;
 /// Physical memory the server keeps free for macOS and other apps (micrinf-server `memory::RAM_MARGIN`; it warns).
 const RAM_MARGIN: u64 = 6_000_000_000;
 /// A size that fits with less GPU memory than this to spare is "tight".
 const TIGHT_GPU: u64 = 1_000_000_000;
-/// Memory sizes Macs are sold with (GB), for "needs N GB or more".
-const MAC_MEMORY_GB: &[u64] = &[16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512];
+/// The smallest context Settings offers, and the step of its slider.
+pub const MIN_CONTEXT: usize = 32768;
+const CONTEXT_STEP: usize = 16384;
+/// What the engine keeps free below the system's wiring limit (micrinf-engine `mlock::HEADROOM`).
+const WIRE_HEADROOM: u64 = 3 << 30;
+/// What the wiring of macOS takes from the rest, about (a 32 GB M5 locked 22.8 GB of the 23.9 GB below the headroom).
+const OTHERS_WIRED: u64 = 1_000_000_000;
 
 /// A context size typed by the user: a number of tokens with an optional K (1024) or M (1048576) suffix, e.g.
 /// "300K", "1M", "1.5M", "200000" (not range-checked).
@@ -151,15 +152,28 @@ impl Files {
 pub struct Mac {
     pub working_set: Option<u64>,
     pub physical: Option<u64>,
+    /// how much memory programs may lock in all (`vm.global_user_wire_limit`)
+    pub wire_limit: Option<u64>,
 }
 
 impl Mac {
     pub fn this() -> Mac {
-        Mac { working_set: working_set(), physical: physical_memory() }
+        Mac { working_set: working_set(), physical: physical_memory(), wire_limit: wire_limit() }
     }
 
-    fn physical_gb(&self) -> Option<u64> {
-        self.physical.map(|p| (p as f64 / (1u64 << 30) as f64).round() as u64)
+    /// How much of the model and its context the server can keep locked, about (micrinf-engine `mlock`).
+    fn lockable(&self) -> Option<u64> {
+        Some(self.wire_limit?.saturating_sub(WIRE_HEADROOM + OTHERS_WIRED).min(self.physical?.saturating_sub(6 << 30)))
+    }
+
+    /// The share of the routed experts the server locks by itself: none on Macs with less than 32 GB (micrinf-engine
+    /// `mlock::expert_share`).
+    fn expert_share(&self) -> u8 {
+        if self.physical.is_none_or(|p| p >= 32 << 30) {
+            100
+        } else {
+            0
+        }
     }
 }
 
@@ -167,7 +181,7 @@ impl Mac {
 pub const SHARED_POOL: usize = 131072;
 
 /// The KV pool the server allocates for a per-request context (micrinf-server `memory::pool_tokens`): with several
-/// requests at once at least [`SHARED_POOL`] tokens when that fits, else the context.
+/// requests at once at least [`SHARED_POOL`] tokens when that fits; never less than the context.
 pub fn pool_tokens(context: usize, concurrency: u16, files: &Files, kv_cache: &str, working_set: Option<u64>) -> usize {
     let c = context.div_ceil(2048) * 2048;
     if concurrency <= 1 || c >= SHARED_POOL || !files.fits(SHARED_POOL, kv_cache, working_set) {
@@ -177,144 +191,67 @@ pub fn pool_tokens(context: usize, concurrency: u16, files: &Files, kv_cache: &s
     }
 }
 
-/// One context size in Settings: its memory (with the KV pool for `concurrency` requests at once), the extra memory
-/// compared with the default, and whether it fits on this Mac (`tight`: it passes the check with little to spare;
-/// `needs_gb`: the smallest Mac memory it would fit in).
-#[cfg(test)]
-pub fn context_option(context: usize, concurrency: u16, kv_cache: &str, files: &Files, mac: Mac) -> Value {
-    context_option_tier(context, concurrency, kv_cache, files, mac, false)
-}
-
-/// [`context_option`]; `tier`: the SSD tier is on (a size beyond memory then fits with a RAM pool, `ssd` says how).
-pub fn context_option_tier(
-    context: usize,
-    concurrency: u16,
-    kv_cache: &str,
-    files: &Files,
-    mac: Mac,
-    tier: bool,
-) -> Value {
-    let tpool = if tier { files.tier_pool(context, kv_cache, mac.working_set) } else { None };
-    if let Some(p) = tpool {
-        let row: u64 = if kv_cache == "f16" { 512 } else { 272 };
-        let total = files.total(p, kv_cache);
-        return json!({
-            "context": context,
-            "total_bytes": total,
-            "extra_bytes": total as i64 - files.total(pool_tokens(DEFAULT_CONTEXT, concurrency, files, kv_cache, mac.working_set), kv_cache) as i64,
-            "fits": true,
-            "tight": false,
-            "needs_gb": null,
-            "ssd": {
-                "pool": p,
-                "resident_percent": (100 * p / context.max(1)),
-                "disk_bytes": 10 * 4 * row * context.div_ceil(16) as u64 * 16,
-            },
-        });
-    }
-    let pool = |c: usize| pool_tokens(c, concurrency, files, kv_cache, mac.working_set);
-    let gpu = files.gpu(pool(context), kv_cache);
-    let total = files.total(pool(context), kv_cache);
-    let fits = files.fits(context, kv_cache, mac.working_set);
-    let tight = fits
-        && (mac.working_set.is_some_and(|ws| gpu + TIGHT_GPU > ws.saturating_sub(GPU_MARGIN))
-            || mac.physical.is_some_and(|p| total > p.saturating_sub(RAM_MARGIN)));
-    // the working set grows with the memory (about 3/4 of it); scale this Mac's ratio
-    let needs_gb = (!fits).then(|| {
-        let ratio = match (mac.working_set, mac.physical) {
-            (Some(ws), Some(p)) if p > 0 => ws as f64 / p as f64,
-            _ => 0.75,
-        };
-        let mine = mac.physical_gb().unwrap_or(0);
-        MAC_MEMORY_GB.iter().copied().find(|g| *g > mine && ((g << 30) as f64 * ratio) as u64 >= gpu + GPU_MARGIN)
-    });
+/// One context size of the slider: the memory with it (with the KV pool for `concurrency` requests at once), what of it
+/// the server can lock, and how it runs with the SSD tier when it is beyond memory.
+fn context_point(context: usize, concurrency: u16, kv_cache: &str, files: &Files, mac: Mac, tier: bool) -> Value {
+    let ssd = if tier { files.tier_pool(context, kv_cache, mac.working_set) } else { None };
+    let pool = ssd.unwrap_or_else(|| pool_tokens(context, concurrency, files, kv_cache, mac.working_set));
+    let row: u64 = if kv_cache == "f16" { 512 } else { 272 };
     json!({
         "context": context,
-        "total_bytes": total,
-        "extra_bytes": total as i64 - files.total(pool(DEFAULT_CONTEXT), kv_cache) as i64,
-        "fits": fits,
-        "tight": tight,
-        "needs_gb": needs_gb.flatten(),
+        "pool": pool,
+        "total_bytes": files.total(pool, kv_cache),
+        "lock_bytes": files.gpu(pool, kv_cache) + files.ngram,
+        "ssd_bytes": ssd.map(|_| 10 * 4 * row * context.div_ceil(16) as u64 * 16),
     })
 }
 
-/// The context choices for Settings (and a custom size as typed, if any): each [`context_option`], the largest size
-/// that fits (and as "Max for this Mac", [`mac_max`]), and this Mac's memory.
-#[cfg(test)]
-pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, custom: Option<&str>) -> Value {
-    context_plan_tier(kv_cache, concurrency, files, mac, custom, false)
-}
-
-/// [`context_plan`] with the SSD tier setting.
-pub fn context_plan_tier(
-    kv_cache: &str,
-    concurrency: u16,
-    files: &Files,
-    mac: Mac,
-    custom: Option<&str>,
-    tier: bool,
-) -> Value {
-    let option = |c: usize| context_option_tier(c, concurrency, kv_cache, files, mac, tier);
-    let (custom, custom_error) = match custom.map(str::trim).filter(|t| !t.is_empty()) {
-        None => (Value::Null, Value::Null),
-        Some(t) => match parse_context(t) {
-            Some(n) if (4096..=MAX_CONTEXT_LIMIT).contains(&n) => (option(n), Value::Null),
-            Some(_) => (Value::Null, json!("4K – 1M")),
-            None => (Value::Null, json!("e.g. 300K, 1M, 200000")),
-        },
-    };
+/// The context slider of Settings: its sizes from [`MIN_CONTEXT`] to the largest that fits on this Mac (with the SSD
+/// tier: to 1M), the size to recommend, and this Mac's limits.
+pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, tier: bool) -> Value {
     let max_fits = files.max_context(kv_cache, mac.working_set);
+    let max = mac_max(max_fits.unwrap_or(MAX_CONTEXT_LIMIT) as u64);
+    let top = if tier { MAX_CONTEXT_LIMIT } else { max.unwrap_or(0) as usize };
+    let budget = mac.working_set.map(|ws| ws.saturating_sub(GPU_MARGIN));
+    // with some memory to spare; the smallest size when only that fits
+    let roomy = |c: usize| {
+        let pool = pool_tokens(c, concurrency, files, kv_cache, mac.working_set);
+        budget.is_none_or(|b| files.gpu(pool, kv_cache) + TIGHT_GPU <= b)
+            && mac.physical.is_none_or(|p| files.total(pool, kv_cache) <= p.saturating_sub(RAM_MARGIN))
+    };
+    let recommended = [131_072, 65_536].into_iter().find(|&c| roomy(c)).or(max.map(|_| MIN_CONTEXT));
     json!({
-        "options": CONTEXT_CHOICES.iter().map(|c| option(*c)).collect::<Vec<_>>(),
-        "custom": custom,
-        "custom_error": custom_error,
-        "max_fits": max_fits,
-        "mac_max": mac_max(max_fits.map(|m| m as u64)),
-        "physical_gb": mac.physical_gb(),
+        "points": (MIN_CONTEXT..=top).step_by(CONTEXT_STEP)
+            .map(|c| context_point(c, concurrency, kv_cache, files, mac, tier)).collect::<Vec<_>>(),
+        "recommended": recommended,
+        "mac_max": max,
+        "model_bytes": files.total(0, kv_cache),
+        "expert_bytes": files.experts,
+        "expert_share": mac.expert_share(),
+        "limit_bytes": budget.map(|b| b + files.total(0, kv_cache) - files.gpu(0, kv_cache)),
+        "lockable_bytes": mac.lockable(),
+        "ssd": tier,
     })
 }
 
-/// The "Max for this Mac" choice: the largest size that fits, rounded down to a multiple of 16K (`None`: unknown).
-fn mac_max(max_fits: Option<u64>) -> Option<u64> {
-    max_fits.map(|m| m / MAC_MAX_STEP * MAC_MAX_STEP).filter(|m| *m > 0)
+/// The largest size the slider offers: what fits, rounded down to a step (`None`: not even [`MIN_CONTEXT`] fits).
+fn mac_max(max_fits: u64) -> Option<u64> {
+    let step = CONTEXT_STEP as u64;
+    Some(max_fits / step * step).filter(|m| *m >= MIN_CONTEXT as u64)
 }
 
-/// The running server's figures (`GET /engine/v1/context/plan`) in place of the app's for the sizes it lists: its own
-/// estimate, and whether a live change to the size fits (the peak while resizing, which the server checks), also for
-/// "Max for this Mac" (`max_context_fits`). The app's `needs_gb` stays for a size that fits neither way; `tight` also
-/// keeps the app's RAM check. Without a server the app's estimate stands, which is the server's start-up check
-/// (`max_context_fits_restart`).
+/// The running server knows better how far it can grow without a restart (`max_context_fits`): the slider ends there.
 pub fn merge_server_plan(plan: &mut Value, server: &Value) {
-    let Some(cands) = server["candidates"].as_array() else { return };
-    let find = |n: u64| cands.iter().find(|c| c["max_context"].as_u64() == Some(n.div_ceil(2048) * 2048));
-    let base = find(DEFAULT_CONTEXT as u64).and_then(|c| c["total_bytes"].as_i64());
-    let available = server["available_bytes"].as_u64();
-    let apply = |o: &mut Value| {
-        let Some(c) = o["context"].as_u64().and_then(find) else { return };
-        if let (Some(t), Some(b)) = (c["total_bytes"].as_i64(), base) {
-            o["total_bytes"] = json!(t);
-            o["extra_bytes"] = json!(t - b);
+    let Some(max) = server["max_context_fits"].as_u64().and_then(mac_max) else { return };
+    plan["mac_max"] = json!(max);
+    if plan["ssd"] != json!(true) {
+        if let Some(points) = plan["points"].as_array_mut() {
+            points.retain(|p| p["context"].as_u64().is_some_and(|c| c <= max));
         }
-        let fits = c["fits"].as_bool().unwrap_or(true);
-        let peak = c["peak_bytes"].as_u64().unwrap_or(0);
-        let tight = o["tight"].as_bool().unwrap_or(false) || available.is_some_and(|a| peak + TIGHT_GPU > a);
-        o["tight"] = json!(fits && tight);
-        if fits {
-            o["needs_gb"] = Value::Null;
-        }
-        o["fits"] = json!(fits);
-    };
-    if let Some(opts) = plan["options"].as_array_mut() {
-        opts.iter_mut().for_each(apply);
     }
-    if plan["custom"].is_object() {
-        apply(&mut plan["custom"]);
+    if plan["recommended"].as_u64().is_some_and(|r| r > max) {
+        plan["recommended"] = json!(max);
     }
-    if let Some(m) = server["max_context_fits"].as_u64() {
-        plan["max_fits"] = json!(m);
-        plan["mac_max"] = json!(mac_max(Some(m)));
-    }
-    plan["source"] = json!("server");
 }
 
 /// Why the server would refuse this context at start-up (its memory check; it never gets `--skip-checks`), with
@@ -368,10 +305,17 @@ pub(super) fn estimate_with(s: &Settings, files: &Files, mac: Mac) -> Value {
     })
 }
 
+fn wire_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| sysctl("vm.global_user_wire_limit"))
+}
+
 fn physical_memory() -> Option<u64> {
     static MEM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MEM.get_or_init(|| {
-        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    })
+    *MEM.get_or_init(|| sysctl("hw.memsize"))
+}
+
+fn sysctl(name: &str) -> Option<u64> {
+    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", name]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }

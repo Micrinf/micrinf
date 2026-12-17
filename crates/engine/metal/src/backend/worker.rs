@@ -445,7 +445,8 @@ impl PinRetry {
 /// mappings of the residency set down, and the next command buffer waits until all ~23 GB are mapped again (measured
 /// with a 4 GB set: ~30 ms of start delay after >= 3 s idle, none after 2 s; for the engine ~0.1-0.3 s per request).
 /// A one-thread dispatch every [`KeepWarm::INTERVAL`] keeps them up for 300 s after each
-/// generation. Cost: one tiny GPU wake-up per second during that window.
+/// generation. Cost: one tiny GPU wake-up per second during that window. Off while a part of the experts is to stay
+/// unlocked (crate::device::mlock::expert_share): every beat makes Metal hold all buffers wired, so nothing could leave memory.
 pub(super) struct KeepWarm {
     window: std::time::Duration,
     until: Option<Instant>,
@@ -457,7 +458,7 @@ pub(super) struct KeepWarm {
 impl KeepWarm {
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
-    fn new() -> KeepWarm {
+    pub(super) fn new() -> KeepWarm {
         KeepWarm {
             window: std::time::Duration::from_secs(300),
             until: None,
@@ -468,7 +469,7 @@ impl KeepWarm {
     }
 
     /// A generation ran: keep warm for the window from now.
-    fn active(&mut self) {
+    pub(super) fn active(&mut self) {
         if !self.window.is_zero() && !self.failed {
             let now = Instant::now();
             self.until = Some(now + self.window);
@@ -477,10 +478,12 @@ impl KeepWarm {
     }
 
     /// Time until the next beat, or None when not keeping warm.
-    fn wait(&mut self) -> Option<std::time::Duration> {
+    pub(super) fn wait(&mut self) -> Option<std::time::Duration> {
         let now = Instant::now();
         match self.until {
-            Some(u) if u > now => Some(self.next.saturating_duration_since(now)),
+            Some(u) if u > now && crate::device::mlock::expert_share() >= 100 => {
+                Some(self.next.saturating_duration_since(now))
+            }
             _ => {
                 self.until = None;
                 None
