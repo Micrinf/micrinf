@@ -1,31 +1,74 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-18
 
+Images on the Mac, in the app, through the API and with a shortcut that asks about a part of the screen. A redesigned
+Mac app, Macs with less than 32 GB, fewer script switches in the global mode, and the 1.9-bit model on Linux.
+
+Mac:
+
+- Images: a model with its vision part (`vision/`, 0.9 GB) reads PNG and JPEG images. In the app, drag, paste or attach
+  them (HEIC and other formats are converted). Through the OpenAI and Anthropic APIs, send them as base64: at most 32
+  images of 16 MiB each, 64 to 1,536 tokens per image. A model downloaded earlier gets the vision part with
+  `micrinf download --vision` or with "+ images" in Settings › Model. A conversation with images decodes without
+  speculation and stays in memory (not on the SSD tier).
+- Capture and ask: ⌥⇧4 captures an area of the screen into a small panel to translate, explain, extract the text or ask
+  a question of your own. The picture can be copied or saved, and the conversation continued as a chat. The shortcut
+  and the buttons can be changed in Settings.
+- App:
+  - Settings save as they change; an invalid or failed save keeps Settings open and says why.
+  - Appearance: Auto, Light or Dark.
+  - File and Chat menus that show their shortcuts.
+  - A getting-started card that asks for the permissions the shortcuts need, one at a time.
+  - The quick panel and the capture panel can be moved by dragging their top strip.
+  - The model loading log is six lines high.
+  - Long lines of code in the quick panel wrap.
+- The server no longer asks for 32 GB of memory. What decides is whether the model and at least a 32K context fit, and
+  the first run recommends the largest model that does. Without `--max-context` the context is 65536 tokens or the
+  largest size that fits; a size given is never changed. (Not tried on a real Mac with less than 32 GB yet.)
+- The context size is a slider in the app, from 32K to the most that fits, with a recommended size and the memory it
+  takes.
+- How much of the model's routed experts stays locked in memory can be chosen, 0 to 100 % (Settings > Context size >
+  Advanced settings, `--lock-experts`, `POST /engine/v1/memory`), without a restart. The rest can make room for other
+  apps between answers; while it answers, the model needs all of its memory.
+- Fixed: after one restart of the server from the app, later ones (another model, another language mode) were ignored,
+  and stopping the server started it once more.
+- Saved chats are readable by their user only.
+
+Mac and Linux:
+
+- Global mode: a token that switches into a script the request does not use (교토议定书 in a Korean answer) gets a
+  penalty, on by default (`--foreign-penalty`, default 4, 0 turns it off). A script the request contains or names
+  ("translate into Japanese") gets a quarter of it. Code, the text right after "(", requests with images, and single
+  Greek letters used as symbols (π, μm, Ω) are left alone. Speculative decoding gives the same tokens as plain decoding
+  with it. Measured with the 3.8-bit model on the Mac: without the penalty 28–35 % of 54 answers switched; with it,
+  4–5 % of 102 long Korean answers and none of 9 English, Japanese and Chinese answers, while all 20 answers that need
+  another script (translations, quoted text, symbols) still contain it.
 - Support for the formats of earlier model editions is gone (the FP8 and the first trellis n-gram table, the 4-bit
   `lm_head` copy, INT8 and INT4 dense layers, the first expert records). Every published model keeps working. A folder
   of an earlier edition is refused with a message that says to download the model again.
+
+Linux (CUDA):
+
+- The 1.9-bit CUDA model (`Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda`, about 34 GB), the smallest, with the lowest
+  quality. It needs 0.4.0 or later.
 - The 6-bit CUDA model is retired.
-- Mac: the server no longer asks for 32 GB of memory. What decides is whether the model and at least a 32K context fit,
-  and the first run recommends the largest model that does. Without `--max-context` the context is 65536 tokens or the
-  largest size that fits; a size given is never changed. (Not tried on a real Mac with less than 32 GB yet.)
-- Mac app: the context size is a slider from 32K to the most that fits, with a recommended size and the memory it takes.
-- Mac: how much of the model's routed experts stays locked in memory can be chosen, 0 to 100 % (Settings > Context size >
-  Advanced settings, `--lock-experts`, `POST /engine/v1/memory`), without a restart. The rest can make room for other
-  apps between answers; while it answers, the model needs all of its memory.
-- Mac app, fixed: after one restart of the server from the app, later ones (another model, another language mode) were
-  ignored, and stopping the server started it once more.
-- Quick panel: long lines of code wrap.
-- CUDA: with several answers at once, the engine read past the end of a buffer while it started, and kept about 1 GB
-  of GPU memory for data it never used. Both came from the 4-bit `lm_head` copy.
-- Linux: a remembered folder of the retired 6-bit model, or of a custom earlier-edition folder, no longer blocks the start: the
+- With several answers at once, the engine read past the end of a buffer while it started, and kept about 1 GB of GPU
+  memory for data it never used. Both came from the 4-bit `lm_head` copy.
+- A remembered folder of the retired 6-bit model, or of a custom earlier-edition folder, no longer blocks the start: the
   server chooses an installed current model, or asks to download one. A same-name folder of an earlier edition is
   updated in place by `micrinf download`.
-- CUDA tests: the tests that exist for the Resident strategy only report "not applicable" on an Offload GPU (RTX 3080),
-  and `check-cuda.sh` shows the strategy and counts them.
-- CUDA: the 1.9-bit edition (rate codes 10 and 11 of the mul1 expert records, 384-bit dense and `lm_head` tensors) and its
-  entry in the Linux model list (`Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda`).
-- README: RTX 3080 speeds of the 2.5-, 3.8- and 5.2-bit models, measured the way the Mac figures are.
+- Tests that exist for the Resident strategy only report "not applicable" on an Offload GPU (RTX 3080), and
+  `check-cuda.sh` shows the strategy and counts them.
+- README: RTX 3080 speeds of the 1.9-, 2.5-, 3.8- and 5.2-bit models, measured the way the Mac figures are.
+
+After the update on the Mac:
+
+- Installed models keep working. To read images, a model downloaded before 0.4.0 needs its vision part (0.9 GB):
+  "+ images" in Settings › Model, or `micrinf download --vision`.
+- macOS asks again for the Accessibility permission, which the quick panel needs to read the selected text, after every
+  update. Capture asks for the Screen Recording permission at its first use; reopen the app after allowing it.
+- Answers in the global mode can differ from 0.3.3 because of the script penalty; `--foreign-penalty 0` turns it off.
 
 ## 0.3.3 - 2026-12-17
 

@@ -49,7 +49,7 @@ Use Micrinf 0.3.1 or later for the 2.5-bit and 5.2-bit Mac editions, and 0.3.3 o
 memory for 5.2-bit. Update models from 0.2.x in Settings or with `micrinf download --repo` and the repository
 name above. The 3.8-bit model from 0.3.0 still works.
 
-**Images (Mac):** a download includes the vision part (`vision/`, 0.9 GB), which lets the model read images. A model
+**Images (Mac, Micrinf 0.4.0 or later):** a download includes the vision part (`vision/`, 0.9 GB), which lets the model read images. A model
 downloaded without it gets it with `micrinf download --vision [--repo <repo>] [--dir <folder>]` (or from the app, in
 the chat or Settings › Model), then a restart of the server. The command reads, checks and changes nothing else in the
 folder, and a stopped run cannot make the model incomplete: run it again to resume.

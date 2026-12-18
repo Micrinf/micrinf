@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-app"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "block2",
  "micrinf-models",
@@ -2143,11 +2143,11 @@ dependencies = [
 
 [[package]]
 name = "micrinf-engine-common"
-version = "0.3.3"
+version = "0.4.0"
 
 [[package]]
 name = "micrinf-engine-cuda"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cc",
  "libc",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-engine-metal"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "libc",
  "micrinf-engine-common",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-models"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "micrinf-engine-common",
  "serde_json",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "micrinf-server"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-stream",
