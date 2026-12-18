@@ -153,6 +153,10 @@
   // DRY penalty (engine/repeat.rs): when pen[DW] != 0 (DW = PH + 4 + 2FL + 4W), row m < FL has n = pen[DW + 1 + m]
   // (<= 16) entries (index, amount f32 bits) at pen[DW + 1 + FL + 32 m ...]; an entry's index is also shifted by its
   // amount D: s = P (presence hit) + B (Latin) + D. DRY off or no entries: unchanged. Path masks: pen[DW + 1 + 33 FL + m].
+  // Foreign-script penalty (engine/script.rs): F = as_type<float>(pen[XW]) (XW = DW + 1 + 34 FL); when F != 0, row
+  // m < FL has the group mask GM = pen[XW + 3 + m], and entry i whose group g (4 bits at pen[XW + 3 + FL + i / 8],
+  // bits 4 (i % 8) ..) has its bit set in GM is shifted by F too, or by Fw = pen[XW + 1] when bit g of the allowed
+  // groups pen[XW + 2] is set. F == 0 or no bit: unchanged.
   // Grid (NB * TPG, R, 1), threadgroup (TPG, 1, 1), BLOCK % TPG == 0.
   constexpr uint NB = (V + BLOCK - 1) / BLOCK;
   constexpr uint TPG = 256;
@@ -174,6 +178,11 @@
   const uint DW = PH + 4 + 2 * FL + 4 * W, DL = DW + 1 + FL + 32 * m;
   const uint DN = pen[DW] != 0u && m < FL ? min(pen[DW + 1 + m], 16u) : 0u;
   const uint AM = m < FL ? pen[DW + 1 + FL + 32 * FL + m] : 0u;  // the draft rows on row m's path (bit e: row e + 1)
+  const uint XW = DW + 1 + 34 * FL;
+  const float F = as_type<float>(pen[XW]);
+  const uint GM = F != 0.0f && m < FL ? pen[XW + 3 + m] : 0u;
+  const float FW = as_type<float>(pen[XW + 1]);
+  const uint GA = pen[XW + 2];
   uint mine = 0;  // the DRY entries in this thread's slots of the block
   for (uint e = 0; e < DN; ++e) {
     uint di = pen[DL + 2 * e];
@@ -196,6 +205,10 @@
         if (hit) s = P;
       }
       if (SL && ((pen[PH + 2 + FL + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
+      if (GM != 0u) {
+        const uint g = (pen[XW + 3 + FL + (gi >> 3)] >> (4u * (gi & 7u))) & 15u;
+        if (((GM >> g) & 1u) != 0u) s += ((GA >> g) & 1u) != 0u ? FW : F;
+      }
       for (uint q = mine; q != 0u; q &= q - 1u) {
         uint e = ctz(q);
         if (pen[DL + 2 * e] == gi) s += as_type<float>(pen[DL + 2 * e + 1]);
@@ -250,7 +263,8 @@
   // every disallowed entry is set to -inf in place (so the host's sampling never picks it either). The script-switch
   // penalty B (head_penalty_topk) adds to the shift of the Latin entries of the rows whose flag is set:
   // fp16(float(logit) - s). Every banned entry (head_penalty_topk) is set to -inf in place, as a disallowed one. The
-  // DRY entries of row m (head_penalty_topk) add their amounts to the shift.
+  // DRY entries of row m (head_penalty_topk) add their amounts to the shift, and so does the foreign-script penalty F
+  // to the entries of the groups of row m's mask.
   // Grid (1024, R, 1), threadgroup (1024, 1, 1).
   threadgroup half bv[32];
   threadgroup int bix[32];
@@ -268,6 +282,11 @@
   const uint DW = PH + 4 + 2 * FL + 4 * W, DL = DW + 1 + FL + 32 * m;
   const uint DN = pen[DW] != 0u && m < FL ? min(pen[DW + 1 + m], 16u) : 0u;
   const uint AM = m < FL ? pen[DW + 1 + FL + 32 * FL + m] : 0u;  // the draft rows on row m's path (bit e: row e + 1)
+  const uint XW = DW + 1 + 34 * FL;
+  const float F = as_type<float>(pen[XW]);
+  const uint GM = F != 0.0f && m < FL ? pen[XW + 3 + m] : 0u;
+  const float FW = as_type<float>(pen[XW + 1]);
+  const uint GA = pen[XW + 2];
   uint mine = 0;  // the DRY entries among this thread's indices
   for (uint e = 0; e < DN; ++e) {
     if (pen[DL + 2 * e] % 1024u == tid) mine |= 1u << e;
@@ -281,7 +300,7 @@
         (BN && (((pen[PH + 4 + 2 * FL + 3 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u || gi == BO))) {
       c = -INFINITY;
       lg[i] = c;
-    } else if (P != 0.0f || SL || mine != 0u) {
+    } else if (P != 0.0f || SL || GM != 0u || mine != 0u) {
       float s = 0.0f;
       if (P != 0.0f) {
         bool hit = ((pen[PH + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u;
@@ -289,6 +308,10 @@
         if (hit) s = P;
       }
       if (SL && ((pen[PH + 2 + FL + 2 * W + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u) s += B;
+      if (GM != 0u) {
+        const uint g = (pen[XW + 3 + FL + (gi >> 3)] >> (4u * (gi & 7u))) & 15u;
+        if (((GM >> g) & 1u) != 0u) s += ((GA >> g) & 1u) != 0u ? FW : F;
+      }
       for (uint q = mine; q != 0u; q &= q - 1u) {
         uint e = ctz(q);
         if (pen[DL + 2 * e] == gi) s += as_type<float>(pen[DL + 2 * e + 1]);

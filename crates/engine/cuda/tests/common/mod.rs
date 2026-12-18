@@ -184,6 +184,7 @@ pub fn greedy() -> Sampling {
         top_k: 0,
         presence_penalty: 0.0,
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Default::default(),
         repeat: Default::default(),
         seed: None,

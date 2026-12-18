@@ -302,6 +302,8 @@ pub struct PenTopkP {
     pub pen: P,
     pub scr: P,
     pub gd: P,
+    /// the token groups (4 bits per vocabulary-A entry, shared by all rows)
+    pub grp: P,
     pub cand: P,
     pub v: i32,
     /// batched rows: word strides of the rows' pen / scr / gd (0: shared words)
@@ -329,6 +331,8 @@ pub struct PenArgmaxP {
     pub pen: P,
     pub scr: P,
     pub gd: P,
+    /// the token groups (4 bits per vocabulary-A entry, shared by all rows)
+    pub grp: P,
     pub logits: P,
     pub out: P,
     pub v: i32,

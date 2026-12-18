@@ -174,9 +174,12 @@ KERNEL void __launch_bounds__(256) tr_prerot_pairs(QmvP p)
 // (fp16 order key << 16 | 0xFFFF - i, 4-pass radix select). P = pen[0] (float bits); entry i penalized when bit i of
 // pen[8 ...] is set (or i == pen[1 + e], e < row m: verify drafts). Script-switch penalty (micrinf-engine
 // engine/script.rs): B = scr[0] (float bits); when B != 0 and row m < 8 has scr[1 + m] != 0, every entry i with bit i
-// of the Latin bitmap scr[9 ...] set is penalized too: the shift is s = P (presence hit) + B (Latin), applied as
+// of the Latin bitmap scr[20 ...] set is penalized too: the shift is s = P (presence hit) + B (Latin), applied as
 // fp16(float(x) - s), one constant per entry, so the candidate argument of the presence penalty holds unchanged.
-// B == 0: exactly the presence-only kernel.
+// B == 0: exactly the presence-only kernel. Foreign-script penalty (the same file): F = scr[9] (float bits); when
+// F != 0, row m < 8 has the group mask GM = scr[12 + m], and entry i whose group g (4 bits at grp[i / 8], bits
+// 4 (i % 8) ..; the table follows the Latin bitmap of act.scr, one for all rows) has its bit set in GM is shifted
+// by F too, or by Fw = scr[10] when bit g of the allowed groups scr[11] is set. F == 0 or no bit: unchanged.
 // Repetition guard words `gd` (micrinf-engine engine/penalty.rs and engine/repeat.rs; layout in GD_* below):
 // - banned tokens: when gd[GD_BAN] != 0, entry i is banned iff bit i of the ban bitmap gd[GD_BITMAP ...] is set, or
 //   i == gd[GD_ONCE] (the once token) and row m < 8 has gd[GD_ONCE_ROWS + m] != 0; a banned entry is ranked like a
@@ -197,6 +200,7 @@ struct PenTopkP
     const uint32_t* pen;
     const uint32_t* scr;
     const uint32_t* gd;
+    const uint32_t* grp; // the token groups (4 bits per entry, shared by all rows, see above)
     int* cand;
     int V;
     // batched rows: word strides of the rows' pen / scr / gd (0: one set of words, row m = verify row m)
@@ -223,6 +227,11 @@ KERNEL void __launch_bounds__(256) pen_topk(PenTopkP p)
     const float P = __uint_as_float(pen[0]);
     const float B = __uint_as_float(scr[0]);
     const bool SL = B != 0.0f && mf < 8u && scr[1 + mf] != 0u;
+    const float F = __uint_as_float(scr[9]);
+    const unsigned GM = F != 0.0f && mf < 8u ? scr[12 + mf] : 0u;
+    const float FW = __uint_as_float(scr[10]);
+    const unsigned GA = scr[11];
+    const uint32_t* GR = p.grp;
     const bool BN = gd[GD_BAN] != 0u;
     const unsigned BO = BN && mf < 8u && gd[GD_ONCE_ROWS + mf] != 0u ? gd[GD_ONCE] : 0xFFFFFFFFu;
     const unsigned DN = gd[GD_DRY] != 0u && mf < 8u ? min(gd[GD_DRY_N + mf], 16u) : 0u;
@@ -255,8 +264,14 @@ KERNEL void __launch_bounds__(256) pen_topk(PenTopkP p)
                 if (hit)
                     s = P;
             }
-            if (SL && ((scr[9 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u)
+            if (SL && ((scr[20 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u)
                 s += B;
+            if (GM != 0u)
+            {
+                const unsigned g = (GR[gi >> 3] >> (4u * (gi & 7u))) & 15u;
+                if (((GM >> g) & 1u) != 0u)
+                    s += ((GA >> g) & 1u) != 0u ? FW : F;
+            }
             for (unsigned q = mine; q != 0u; q &= q - 1u)
             {
                 const unsigned e = __ffs(q) - 1;
@@ -389,6 +404,7 @@ struct PenArgmaxP
     const uint32_t* pen;
     const uint32_t* scr;
     const uint32_t* gd;
+    const uint32_t* grp; // as PenTopkP
     half* logits;
     int* out;
     int V;
@@ -411,6 +427,11 @@ KERNEL void __launch_bounds__(1024) pen_argmax(PenArgmaxP p)
     const float P = __uint_as_float(pen[0]);
     const float B = __uint_as_float(scr[0]);
     const bool SL = B != 0.0f && mf < 8u && scr[1 + mf] != 0u;
+    const float F = __uint_as_float(scr[9]);
+    const unsigned GM = F != 0.0f && mf < 8u ? scr[12 + mf] : 0u;
+    const float FW = __uint_as_float(scr[10]);
+    const unsigned GA = scr[11];
+    const uint32_t* GR = p.grp;
     const bool BN = gd[GD_BAN] != 0u;
     const unsigned BO = BN && mf < 8u && gd[GD_ONCE_ROWS + mf] != 0u ? gd[GD_ONCE] : 0xFFFFFFFFu;
     const unsigned DN = gd[GD_DRY] != 0u && mf < 8u ? min(gd[GD_DRY_N + mf], 16u) : 0u;
@@ -430,7 +451,7 @@ KERNEL void __launch_bounds__(1024) pen_argmax(PenArgmaxP p)
             c = __float2half(-INFINITY);
             lg[i] = c;
         }
-        else if (P != 0.0f || SL || mine != 0u)
+        else if (P != 0.0f || SL || GM != 0u || mine != 0u)
         {
             float s = 0.0f;
             if (P != 0.0f)
@@ -441,8 +462,14 @@ KERNEL void __launch_bounds__(1024) pen_argmax(PenArgmaxP p)
                 if (hit)
                     s = P;
             }
-            if (SL && ((scr[9 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u)
+            if (SL && ((scr[20 + (gi >> 5)] >> (gi & 31u)) & 1u) != 0u)
                 s += B;
+            if (GM != 0u)
+            {
+                const unsigned g = (GR[gi >> 3] >> (4u * (gi & 7u))) & 15u;
+                if (((GM >> g) & 1u) != 0u)
+                    s += ((GA >> g) & 1u) != 0u ? FW : F;
+            }
             for (unsigned q = mine; q != 0u; q &= q - 1u)
             {
                 const unsigned e = __ffs(q) - 1;

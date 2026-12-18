@@ -63,6 +63,7 @@ fn spec_pick_matches_target() {
         top_k: 4,
         presence_penalty: 0.0,
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Ban::default(),
         repeat: Repeat::default(),
         seed: None,
@@ -100,18 +101,58 @@ fn spec_pick_matches_target() {
 use crate::draft::mtp::cycle::{BusView, Drafter, SpecBase};
 use crate::draft::mtp::SpecStats;
 use crate::run::repeat::History;
-use crate::run::script::Script;
+use crate::run::script::{Foreign, Script};
 
 const V: usize = 5;
 /// token texts: Hangul, a Latin word, punctuation, an opening bracket, a Latin letter
 const TEXT: [&str; V] = ["가", " go", "·", "(", "b"];
+/// the texts of the foreign-script tests: Hangul, a Latin word, punctuation, Han, Cyrillic
+const FOREIGN_TEXT: [&str; V] = ["가", " go", "·", "前", "д"];
+
+thread_local! {
+    /// the foreign-script tests' texts instead of `TEXT`
+    static FOREIGN_TOY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets `FOREIGN_TOY` for one test and clears it when the test ends, so that a later test on the same thread reads
+/// `TEXT` again.
+struct ForeignToy;
+
+impl ForeignToy {
+    fn on() -> Self {
+        FOREIGN_TOY.with(|f| f.set(true));
+        ForeignToy
+    }
+}
+
+impl Drop for ForeignToy {
+    fn drop(&mut self) {
+        FOREIGN_TOY.with(|f| f.set(false));
+    }
+}
+
+fn text(t: u32) -> &'static str {
+    if FOREIGN_TOY.with(|f| f.get()) {
+        FOREIGN_TEXT[t as usize]
+    } else {
+        TEXT[t as usize]
+    }
+}
 
 /// the script-switch penalty `b` on the Latin-initial tokens when `flag` is set
 fn latin(mut l: Vec<f32>, flag: bool, b: f32) -> Vec<f32> {
     for (t, x) in l.iter_mut().enumerate() {
-        if flag && crate::run::script::latin_initial(TEXT[t].as_bytes()) {
+        if flag && crate::run::script::latin_initial(text(t as u32).as_bytes()) {
             *x -= b;
         }
+    }
+    l
+}
+
+/// the foreign-script penalty on the tokens of the groups in `mask` (the kernels' rule, `Foreign::amount`)
+fn foreign(mut l: Vec<f32>, mask: u32, f: &Foreign) -> Vec<f32> {
+    for (t, x) in l.iter_mut().enumerate() {
+        *x -= f.amount(mask, crate::run::script::token_group(text(t as u32).as_bytes()));
     }
     l
 }
@@ -136,13 +177,13 @@ fn dry(mut l: Vec<f32>, list: &[(u32, f32)]) -> Vec<f32> {
 
 fn history_of(seq: &[u32]) -> History {
     let mut h = History::default();
-    seq.iter().for_each(|&t| h.push(t, TEXT[t as usize].as_bytes()));
+    seq.iter().for_each(|&t| h.push(t, text(t).as_bytes()));
     h
 }
 
 fn script_of(seq: &[u32]) -> Script {
     let mut s = Script::default();
-    seq.iter().for_each(|&t| s.push(TEXT[t as usize].as_bytes()));
+    seq.iter().for_each(|&t| s.push(text(t).as_bytes()));
     s
 }
 
@@ -188,6 +229,7 @@ struct Toy {
     rows: Vec<Vec<f32>>,
     /// script-switch penalty and the text state of the emitted tokens
     b: f32,
+    foreign: Foreign,
     script: Script,
     /// banned tokens; the once token was emitted
     ban: Ban,
@@ -199,9 +241,9 @@ struct Toy {
 
 impl Toy {
     fn add(&mut self, t: u32) {
-        self.hist.push(t, TEXT[t as usize].as_bytes());
+        self.hist.push(t, text(t).as_bytes());
         self.gen[t as usize] = true;
-        self.script.push(TEXT[t as usize].as_bytes());
+        self.script.push(text(t).as_bytes());
         self.once_done |= self.ban.once == Some(t);
     }
 
@@ -212,7 +254,7 @@ impl Toy {
 
     /// the DRY list of a row conditioned on `drafts`
     fn dry_list(&self, drafts: &[u32]) -> Vec<(u32, f32)> {
-        let d: Vec<(u32, &[u8])> = drafts.iter().map(|&t| (t, TEXT[t as usize].as_bytes())).collect();
+        let d: Vec<(u32, &[u8])> = drafts.iter().map(|&t| (t, text(t).as_bytes())).collect();
         self.hist.penalties(&self.rep, &d)
     }
 }
@@ -227,15 +269,18 @@ impl SpecBase for Toy {
     fn prefill(&mut self, ids: &[u32], last: bool) -> crate::device::gpu::Result<Option<u32>> {
         // prompt: nothing generated yet
         let l = penalized(*ids.last().unwrap(), &self.gen, &[], self.p);
-        let l = dry(latin(l, self.script.penalize(), self.b), &self.dry_list(&[]));
+        let l = foreign(latin(l, self.script.penalize(), self.b), self.script.foreign(), &self.foreign);
+        let l = dry(l, &self.dry_list(&[]));
         self.rows = vec![banned(l, &self.ban, self.once_done)];
         Ok(last.then(|| argmax(&self.rows[0])))
     }
     fn verify(&mut self, ids: &[u32]) -> crate::device::gpu::Result<Vec<u32>> {
-        let flags: [bool; 8] = self.script.row_flags(ids[1..].iter().map(|&d| TEXT[d as usize].as_bytes()));
+        let flags: [bool; 8] = self.script.row_flags(ids[1..].iter().map(|&d| text(d).as_bytes()));
+        let masks: [u32; 8] = self.script.row_masks(ids[1..].iter().map(|&d| text(d).as_bytes()));
         self.rows = (0..ids.len())
             .map(|m| {
                 let l = latin(penalized(ids[m], &self.gen, &ids[1..=m], self.p), flags[m], self.b);
+                let l = foreign(l, masks[m], &self.foreign);
                 banned(dry(l, &self.dry_list(&ids[1..=m])), &self.ban, self.once_hit(&ids[1..=m]))
             })
             .collect();
@@ -292,7 +337,12 @@ fn toy_generate(s: &Sampling, k: usize, prompt: &[u32], n: usize, rng: &mut Rng)
         gen: [false; V],
         rows: vec![],
         b: s.script_penalty,
-        script: Script::default(),
+        foreign: s.foreign,
+        script: {
+            let mut sc = Script::default();
+            sc.allow(s.foreign.allow);
+            sc
+        },
         ban: s.ban.clone(),
         once_done: false,
         rep: s.repeat,
@@ -311,6 +361,7 @@ fn toy_generate(s: &Sampling, k: usize, prompt: &[u32], n: usize, rng: &mut Rng)
                 return out;
             }
             l = latin(penalized(t, &base.gen, &[], base.p), base.script.penalize(), base.b);
+            l = foreign(l, base.script.foreign(), &base.foreign);
             l = banned(dry(l, &base.dry_list(&[])), &base.ban, base.once_done);
         }
     }
@@ -357,7 +408,10 @@ fn exact_seq_probs(s: &Sampling, prompt: u32, n: usize) -> HashMap<Vec<u32>, f64
             seq.iter().for_each(|&t| gen[t as usize] = true);
             let last = seq.last().copied().unwrap_or(prompt);
             let l = penalized(last, &gen, &[], s.presence_penalty);
-            let l = latin(l, script_of(&seq).penalize(), s.script_penalty);
+            let mut sc = script_of(&seq);
+            sc.allow(s.foreign.allow);
+            let l = latin(l, sc.penalize(), s.script_penalty);
+            let l = foreign(l, sc.foreign(), &s.foreign);
             let l = dry(l, &history_of(&seq).penalties(&s.repeat, &[]));
             let (cand, p) = dist(&banned(l, &s.ban, s.ban.once.is_some_and(|o| seq.contains(&o))), s);
             for (c, q) in cand.iter().zip(&p) {
@@ -409,6 +463,7 @@ fn mtp_sampling_with_presence_penalty_matches_plain() {
             top_k: 20,
             presence_penalty: 1.5,
             script_penalty: 0.0,
+            foreign: Default::default(),
             ban: Ban::default(),
             repeat: Repeat::default(),
             seed: None,
@@ -419,6 +474,7 @@ fn mtp_sampling_with_presence_penalty_matches_plain() {
             top_k: 0,
             presence_penalty: 2.0,
             script_penalty: 0.0,
+            foreign: Default::default(),
             ban: Ban::default(),
             repeat: Repeat::default(),
             seed: None,
@@ -439,6 +495,7 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
             top_k: 20,
             presence_penalty: 0.0,
             script_penalty: 2.0,
+            foreign: Default::default(),
             ban: Ban::default(),
             repeat: Repeat::default(),
             seed: None,
@@ -449,6 +506,7 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
             top_k: 0,
             presence_penalty: 1.5,
             script_penalty: 1.0,
+            foreign: Default::default(),
             ban: Ban::default(),
             repeat: Repeat::default(),
             seed: None,
@@ -458,12 +516,11 @@ fn mtp_sampling_with_script_penalty_matches_plain() {
         assert_mtp_matches_exact(&s, n, 7, &exact, &|q| exact.contains_key(q));
         // and the penalty matters: Latin tokens where the flag is set are rarer than without it (the drafts
         // after "가" are " go": the flag changes inside verify passes)
-        let s0 = Sampling { script_penalty: 0.0, ..s.clone() };
+        let s0 = Sampling { script_penalty: 0.0, foreign: Default::default(), ..s.clone() };
         let switch = |e: &HashMap<Vec<u32>, f64>| -> f64 {
             let hit = |q: &[u32]| {
-                (1..q.len()).any(|i| {
-                    script_of(&q[..i]).penalize() && crate::run::script::latin_initial(TEXT[q[i] as usize].as_bytes())
-                })
+                (1..q.len())
+                    .any(|i| script_of(&q[..i]).penalize() && crate::run::script::latin_initial(text(q[i]).as_bytes()))
             };
             e.iter().filter(|(q, _)| hit(q)).map(|x| x.1).sum()
         };
@@ -483,6 +540,7 @@ fn mtp_greedy_with_script_penalty_matches_plain() {
                 top_k: 0,
                 presence_penalty: p,
                 script_penalty: b,
+                foreign: Default::default(),
                 ban: Ban::default(),
                 repeat: Repeat::default(),
                 seed: None,
@@ -512,6 +570,7 @@ fn mtp_with_banned_tokens_matches_plain() {
             top_k: 20,
             presence_penalty: 0.0,
             script_penalty: 0.0,
+            foreign: Default::default(),
             ban: ban.clone(),
             repeat: Repeat::default(),
             seed: None,
@@ -522,6 +581,7 @@ fn mtp_with_banned_tokens_matches_plain() {
             top_k: 0,
             presence_penalty: 1.5,
             script_penalty: 1.0,
+            foreign: Default::default(),
             ban: ban.clone(),
             repeat: Repeat::default(),
             seed: None,
@@ -542,6 +602,7 @@ fn mtp_with_banned_tokens_matches_plain() {
             top_k: 0,
             presence_penalty: p,
             script_penalty: 0.0,
+            foreign: Default::default(),
             ban: ban.clone(),
             repeat: Repeat::default(),
             seed: None,
@@ -572,6 +633,7 @@ fn mtp_with_dry_penalty_matches_plain() {
         top_k: 0,
         presence_penalty: p,
         script_penalty: b,
+        foreign: Default::default(),
         ban: Ban::default(),
         repeat,
         seed: None,
@@ -585,6 +647,7 @@ fn mtp_with_dry_penalty_matches_plain() {
                 top_k: 20,
                 presence_penalty: 0.0,
                 script_penalty: 0.0,
+                foreign: Default::default(),
                 ban: Ban::default(),
                 repeat: strong,
                 seed: None,
@@ -599,6 +662,7 @@ fn mtp_with_dry_penalty_matches_plain() {
                 top_k: 0,
                 presence_penalty: 0.5,
                 script_penalty: 1.0,
+                foreign: Default::default(),
                 ban: Ban { ids: vec![], once: Some(2) },
                 repeat: dflt,
                 seed: None,
@@ -630,6 +694,7 @@ fn mtp_with_dry_penalty_matches_plain() {
                 top_k: 0,
                 presence_penalty: p,
                 script_penalty: 0.0,
+                foreign: Default::default(),
                 ban: Ban::default(),
                 repeat: r,
                 seed: None,
@@ -645,6 +710,93 @@ fn mtp_with_dry_penalty_matches_plain() {
 }
 
 /// structured outputs: neither the DRY penalty nor the loop stop (`[true, true, ...]` is valid JSON)
+/// The foreign-script penalty (tokens: Hangul, a Latin word, punctuation, Han, Cyrillic; Han allowed by the request:
+/// the weak amount): greedy MTP output equals plain decoding's for every k, with and without P and B, and F changes
+/// the output.
+#[test]
+fn mtp_greedy_with_foreign_penalty_matches_plain() {
+    let _toy = ForeignToy::on();
+    let han = 1u32 << crate::run::script::Group::Cjk as u32;
+    let mut changed = 0;
+    for f in [0.0f32, 1.0, 4.0] {
+        for allow in [0, han] {
+            for (p, b) in [(0.0f32, 0.0f32), (0.5, 2.0), (1.5, 1.0)] {
+                let s = Sampling {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    presence_penalty: p,
+                    script_penalty: b,
+                    foreign: Foreign { penalty: f, weak: f / 4.0, allow },
+                    ban: Ban::default(),
+                    repeat: Repeat::default(),
+                    seed: None,
+                };
+                let off = Sampling { foreign: Foreign::OFF, ..s.clone() };
+                for prompt in [[1u32, 2], [3, 0], [2, 4]] {
+                    let want = toy_generate(&s, 0, &prompt, 12, &mut Rng::new(1));
+                    for k in [1, 2, 3] {
+                        assert_eq!(toy_generate(&s, k, &prompt, 12, &mut Rng::new(1)), want, "f {f} p {p} k={k}");
+                    }
+                    changed += (want != toy_generate(&off, 0, &prompt, 12, &mut Rng::new(1))) as usize;
+                }
+            }
+        }
+    }
+    assert!(changed > 0, "F never changed an output");
+}
+
+/// MTP sequence distributions equal plain decoding's with the foreign-script penalty (the mask of a verify row
+/// follows its drafts), and the penalty matters: fewer switches into a script the request does not allow.
+#[test]
+fn mtp_sampling_with_foreign_penalty_matches_plain() {
+    let _toy = ForeignToy::on();
+    let n = 4;
+    for s in [
+        Sampling {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            presence_penalty: 0.0,
+            script_penalty: 0.0,
+            foreign: Foreign { penalty: 2.0, weak: 0.5, allow: 0 },
+            ban: Ban::default(),
+            repeat: Repeat::default(),
+            seed: None,
+        },
+        Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 1.5,
+            script_penalty: 1.0,
+            foreign: Foreign { penalty: 1.5, weak: 0.4, allow: 1 << crate::run::script::Group::Cjk as u32 },
+            ban: Ban::default(),
+            repeat: Repeat::default(),
+            seed: None,
+        },
+    ] {
+        let exact = exact_seq_probs(&s, 0, n);
+        assert_mtp_matches_exact(&s, n, 11, &exact, &|q| exact.contains_key(q));
+        let s0 = Sampling { foreign: Foreign::OFF, ..s.clone() };
+        // P(a token of a foreign group right after a letter of another one that is not allowed)
+        let switch = |e: &HashMap<Vec<u32>, f64>| -> f64 {
+            let hit = |q: &[u32]| {
+                (1..q.len()).any(|i| {
+                    let mut sc = script_of(&q[..i]);
+                    sc.allow(s.foreign.allow);
+                    let g = crate::run::script::token_group(text(q[i]).as_bytes());
+                    g != 0 && (sc.foreign() >> g) & 1 != 0 && (s.foreign.allow >> g) & 1 == 0
+                })
+            };
+            e.iter().filter(|(q, _)| hit(q)).map(|x| x.1).sum()
+        };
+        let (a, b) = (switch(&exact), switch(&exact_seq_probs(&s0, 0, n)));
+        eprintln!("foreign {}: P(a switch) {a:.4} vs {b:.4} without the penalty", s.foreign.penalty);
+        assert!(b > 0.01 && a < 0.9 * b);
+    }
+}
+
 #[test]
 fn constrained_generations_have_no_repetition_guard() {
     let r = Repeat { multiplier: 0.8, base: 1.75, allowed_len: 2, loop_stop: 8 };
@@ -661,6 +813,7 @@ fn presence_penalty_zero_is_identity() {
         top_k: 3,
         presence_penalty: 0.0,
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Ban::default(),
         repeat: Repeat::default(),
         seed: None,

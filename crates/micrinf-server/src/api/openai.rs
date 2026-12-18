@@ -233,6 +233,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
     }
     let sampling = crate::scheduler::backend::Sampling {
         ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
+        foreign: prepared.foreign(cfg),
         ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), presence)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {

@@ -217,6 +217,19 @@ pub(crate) const PEN_HEAD: usize = 8;
 
 /// rows with a script-switch flag (rows past it: never penalized)
 pub(crate) const SCR_ROWS: usize = 8;
+/// words of the header of act.scr: B, the SCR_ROWS row flags, F, Fw, the allowed groups, the SCR_ROWS row masks
+pub(crate) const SCR_HEAD: usize = 4 + 2 * SCR_ROWS;
+/// word of the first row mask in act.scr
+pub(crate) const SCR_MASKS: usize = 4 + SCR_ROWS;
+/// words of a batch row's scr: the header and the Latin-initial bitmap over vocabulary A (the token groups are
+/// act.scr's, shared by all rows)
+pub(crate) fn scr_row_words(vocab_a: usize) -> usize {
+    SCR_HEAD + vocab_a.div_ceil(32)
+}
+/// words of act.scr: a row's, then the token groups (4 bits each) over vocabulary A
+pub(crate) fn scr_words(vocab_a: usize) -> usize {
+    scr_row_words(vocab_a) + vocab_a.div_ceil(8)
+}
 
 pub(crate) struct LayerState {
     /// DeltaNet state slots (current: Engine::scur) and conv state slots (current: Engine::ccur)
@@ -276,7 +289,9 @@ pub(crate) struct Act {
     pub(crate) inp: DevBuf,
     pub(crate) vmap: DevBuf,
     pub(crate) pen: DevBuf,
-    /// script-switch penalty: B (f32 bits), SCR_ROWS row flags, the Latin-initial bitmap over vocabulary A (static)
+    /// script-switch and foreign-script penalties: B (f32 bits), SCR_ROWS row flags, F and Fw (f32 bits), the allowed
+    /// groups, SCR_ROWS row group masks, then (static) the Latin-initial bitmap and the token groups (4 bits each)
+    /// over vocabulary A
     pub(crate) scr: DevBuf,
     /// banned tokens and DRY penalty lists (ops/head.rs)
     pub(crate) gd: DevBuf,
@@ -389,13 +404,16 @@ pub struct Engine {
     pub(crate) pen_dirty: bool,
     pub(crate) pen_on: bool,
     pub(crate) pen_rev: Vec<i32>,
-    /// script-switch penalty: the header of act.scr (B, row flags) and whether it changed since the last upload
-    pub(crate) scr_h: [u32; 1 + SCR_ROWS],
+    /// script-switch and foreign-script penalties: the header of act.scr (B, row flags, F, Fw, allowed, row masks) and
+    /// whether it changed since the last upload
+    pub(crate) scr_h: [u32; SCR_HEAD],
     pub(crate) scr_dirty: bool,
     /// token id -> text bytes (None: no tokenizer given, the script-switch penalty stays off)
     pub(crate) text: Option<TokenBytes>,
-    /// text state of the response while the script-switch penalty is on
+    /// text state of the response while the script-switch or the foreign-script penalty is on
     pub(crate) script: Option<script::Script>,
+    /// the foreign-script penalty is on
+    pub(crate) foreign: bool,
     /// banned tokens and the repetition guard (ops/head.rs)
     pub(crate) guard: head::Guard,
     pub(crate) ev: (Event, Event),

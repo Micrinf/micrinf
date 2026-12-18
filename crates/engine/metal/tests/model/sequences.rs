@@ -230,6 +230,7 @@ fn sampling(temp: f32) -> Sampling {
         top_k: if temp > 0.0 { 40 } else { 0 },
         presence_penalty: 0.0,
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Default::default(),
         repeat: Default::default(),
         seed: Some(1234),

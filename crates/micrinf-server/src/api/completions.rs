@@ -155,6 +155,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
     // raw text (code completion): no script-switch penalty, no repetition guard (code repeats on purpose)
     let sampling = crate::scheduler::backend::Sampling {
         script_penalty: 0.0,
+        foreign: Default::default(),
         repeat: Default::default(),
         ..sampling_from(cfg, &v, crate::text::sampling::COMPLETION, presence)
     };

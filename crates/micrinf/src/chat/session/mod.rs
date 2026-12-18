@@ -70,6 +70,8 @@ pub struct SessionConfig {
     pub sampling: micrinf_server::text::sampling::Overrides,
     /// script-switch penalty (`--script-penalty`)
     pub script_penalty: f32,
+    /// foreign-script penalty F (`--foreign-penalty`; used in the global mode only)
+    pub foreign_penalty: f32,
     /// repetition guard (`--dry-multiplier` etc.)
     pub repeat: micrinf_server::scheduler::backend::Repeat,
     /// thinking budget per effort (`--think-budget`)
@@ -90,6 +92,7 @@ impl Default for SessionConfig {
             system: None,
             sampling: Default::default(),
             script_penalty: micrinf_server::text::sampling::SCRIPT_PENALTY,
+            foreign_penalty: micrinf_server::text::sampling::FOREIGN_PENALTY,
             repeat: micrinf_server::text::sampling::REPEAT,
             think_budgets: micrinf_server::text::sampling::THINK_BUDGETS,
             max_new: 32768,
@@ -505,6 +508,12 @@ impl Session {
             top_k: p.top_k,
             presence_penalty: p.presence_penalty,
             script_penalty: self.cfg.script_penalty,
+            // the scripts of the conversation so far (system and user messages) are the request's own
+            foreign: if self.mode.as_ref().is_some_and(|m| m.active == micrinf_models::LangMode::Global) {
+                micrinf_server::text::sampling::foreign_of(self.cfg.foreign_penalty, &self.template_messages(), false)
+            } else {
+                Default::default()
+            },
             ban: Default::default(),
             repeat: self.cfg.repeat,
             seed: if p.temperature > 0.0 { Some(rand::random::<u32>() as u64) } else { None },

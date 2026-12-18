@@ -101,6 +101,11 @@ pub struct ServeArgs {
     /// word right after Korean text, outside code and not after "(" (chat requests; not /v1/completions)
     #[arg(long, default_value_t = crate::text::sampling::SCRIPT_PENALTY, value_parser = parse_script)]
     pub script_penalty: f32,
+    /// Foreign-script penalty, 0..10 (0 = off; global mode only): subtracted from the logit of tokens that switch
+    /// into a script (Chinese/Japanese, Cyrillic, Arabic, ...) that the request's messages do not contain, outside code
+    /// and not after "(" (chat requests without images; not /v1/completions)
+    #[arg(long, default_value_t = crate::text::sampling::FOREIGN_PENALTY, value_parser = parse_script)]
+    pub foreign_penalty: f32,
     #[command(flatten)]
     pub repeat: RepeatArgs,
     /// Do not add the built-in hint to the system prompt of chat requests (no Hanja/kana in the output vocabulary;
@@ -605,6 +610,12 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             });
         }
     });
+    if a.mode != micrinf_models::LangMode::Global && a.foreign_penalty != crate::text::sampling::FOREIGN_PENALTY {
+        eprintln!(
+            "--foreign-penalty {} is ignored: it applies in the global mode only (--mode global)",
+            a.foreign_penalty
+        );
+    }
     let cfg = Config {
         model_id: a.model_id.clone(),
         display_name: brand::DISPLAY_NAME.into(),
@@ -620,6 +631,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         },
         force_sampling: a.force_sampling,
         script_penalty: a.script_penalty,
+        foreign_penalty: if a.mode == micrinf_models::LangMode::Global { a.foreign_penalty } else { 0.0 },
         repeat: a.repeat.get(),
         think_budgets: a.repeat.think_budget,
         system_hint: if a.no_system_hint { &[] } else { system_hints(&a) },
@@ -736,7 +748,7 @@ pub fn parse_client_effort(s: &str) -> std::result::Result<String, String> {
 /// `--script-penalty`: a number in 0..=10
 pub fn parse_script(s: &str) -> std::result::Result<f32, String> {
     let b: f32 = s.parse().map_err(|_| format!("expected a number, got {s:?}"))?;
-    crate::text::sampling::check_script_penalty(b)
+    crate::text::sampling::check_script_penalty("penalty", b)
 }
 
 /// The repetition guard's options and the thinking budget (`serve`, `chat`).

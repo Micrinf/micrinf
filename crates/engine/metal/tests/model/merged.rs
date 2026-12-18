@@ -17,6 +17,7 @@ fn sampling(t: f32, seed: u64) -> Sampling {
         top_k: if t > 0.0 { 20 } else { 0 },
         presence_penalty: if t > 0.0 { 1.5 } else { 0.0 },
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Default::default(),
         repeat: Default::default(),
         seed: Some(seed),

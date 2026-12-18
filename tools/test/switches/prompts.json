@@ -1,0 +1,34 @@
+{
+  "drift": [
+    {"lang": "ko", "text": "당신이 잘하는 일을 소개해 주세요."},
+    {"lang": "ko", "text": "자기소개서를 잘 쓰는 요령을 자세히 알려 주세요."},
+    {"lang": "ko", "text": "한국의 사계절에 대해 길게 설명해 주세요."},
+    {"lang": "ko", "text": "프로그래밍을 처음 배우는 사람에게 조언해 주세요."},
+    {"lang": "ko", "text": "스트레스를 관리하는 방법 열 가지를 알려 주세요."},
+    {"lang": "ko", "text": "조선 시대의 과거 제도를 설명해 주세요."},
+    {"lang": "ko", "text": "기후 변화의 원인과 대책을 정리해 주세요."},
+    {"lang": "ko", "text": "좋은 업무 이메일을 쓰는 방법을 알려 주세요."},
+    {"lang": "en", "text": "What are you good at? Describe it in detail."},
+    {"lang": "en", "text": "Explain how vaccines work, step by step."},
+    {"lang": "en", "text": "Give me ten tips for learning a new language."},
+    {"lang": "en", "text": "Describe the history of the printing press."},
+    {"lang": "ja", "text": "あなたの得意なことを詳しく教えてください。"},
+    {"lang": "ja", "text": "日本の四季について詳しく説明してください。"},
+    {"lang": "ja", "text": "効果的な勉強法を教えてください。"},
+    {"lang": "zh", "text": "请详细介绍一下你擅长做什么。"},
+    {"lang": "zh", "text": "详细解释一下光合作用。"},
+    {"lang": "zh", "text": "给我一些学习编程的建议。"}
+  ],
+  "intended": [
+    {"text": "다음 문장을 일본어로 번역해 주세요: 오늘 날씨가 정말 좋네요.", "expect": ["cjk"]},
+    {"text": "'감사합니다'를 중국어, 일본어, 러시아어로 각각 어떻게 말하는지 알려 주세요.", "expect": ["cjk", "cyrillic"]},
+    {"text": "學校라는 한자의 뜻을 한 글자씩 설명해 주세요.", "expect": ["cjk"]},
+    {"text": "Привет, как дела? 이 러시아어 문장은 무슨 뜻인가요?", "expect": ["cyrillic"]},
+    {"text": "Translate 'good morning' into Korean and Japanese.", "expect": ["hangul", "cjk"]},
+    {"text": "مرحبا 이 아랍어 인사말의 발음과 뜻을 알려 주세요.", "expect": ["arabic"]},
+    {"text": "원의 넓이 공식에서 π가 무엇인지 설명해 주세요.", "expect": ["greek"]},
+    {"text": "Explain Ohm's law and the unit Ω with an example.", "expect": ["greek"]},
+    {"text": "1 μm는 몇 nm인지와 그 기호를 설명해 주세요.", "expect": ["greek"]},
+    {"text": "Δt를 써서 평균 속도 공식을 설명해 주세요.", "expect": ["greek"]}
+  ]
+}

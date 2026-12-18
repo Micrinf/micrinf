@@ -8,7 +8,8 @@
 //! script-switch penalty (engine/script.rs): B on the Latin-bitmap entries of the flagged rows, alone and with P. And
 //! banned tokens: the ban bitmap in every row and the once token in the flagged rows get -inf, alone and with P, B
 //! and the mask. And the DRY penalty (engine/repeat.rs): per-row (index, amount) lists added to the shift, alone and
-//! with P, B and the ban.
+//! with P, B and the ban. And the foreign-script penalty (engine/script.rs): F on the entries whose group is in the
+//! row's mask, alone and with P and B.
 // Every unsafe block states its invariant (`// SAFETY:`); see the unsafe audit (v0.2.2). The CUDA crate is not
 // covered yet.
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
@@ -50,6 +51,12 @@ struct Case {
     /// DRY penalty on, and each row's (index, amount) entries (at most 16)
     dry_on: bool,
     dry: [Vec<(usize, f32)>; R],
+    /// foreign-script penalty: F, Fw and the allowed groups, each entry's group (empty: all 0) and each row's mask
+    foreign: f32,
+    weak: f32,
+    allow: u32,
+    groups: Vec<u8>,
+    group_rows: [u32; R],
 }
 
 /// Background logits ~ U(-4, 4) with approximate = exact + U(-0.01, 0.01); 600 "high" tokens per row at distinct
@@ -121,6 +128,11 @@ fn make_case(seed: u64, p: f32) -> Case {
         once_rows: [false; R],
         dry_on: false,
         dry: Default::default(),
+        foreign: 0.0,
+        weak: 0.0,
+        allow: 0,
+        groups: vec![],
+        group_rows: [0; R],
     }
 }
 
@@ -133,6 +145,12 @@ fn amount(c: &Case, m: usize, t: usize) -> f32 {
     }
     if c.beta != 0.0 && c.flags[m] && c.latin.get(t) == Some(&true) {
         s += c.beta;
+    }
+    if c.foreign != 0.0 {
+        let g = c.groups.get(t).copied().unwrap_or(0);
+        if (c.group_rows[m] >> g) & 1 != 0 {
+            s += if (c.allow >> g) & 1 != 0 { c.weak } else { c.foreign };
+        }
     }
     if c.dry_on {
         for &(i, a) in &c.dry[m] {
@@ -241,7 +259,8 @@ fn build(gpu: common::Held) -> Gpus {
 }
 
 fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
-    let mut w = vec![0u32; HEAD + 4 * WORDS + 5 + 4 * FL + 32 * FL];
+    let xw = HEAD + 4 * WORDS + 5 + 4 * FL + 32 * FL;
+    let mut w = vec![0u32; xw + 3 + FL + V.div_ceil(8)];
     w[0] = c.p.to_bits();
     w[1..HEAD].fill(u32::MAX);
     for (e, &d) in c.drafts.iter().enumerate() {
@@ -295,6 +314,15 @@ fn pen_buffer(g: &Gpus, c: &Case) -> Buffer {
     // chain rows: row m penalizes drafts 0..m
     for m in 0..FL {
         w[dw + 1 + 33 * FL + m] = (1u32 << m.min(HEAD - 1)) - 1;
+    }
+    w[xw] = c.foreign.to_bits();
+    w[xw + 1] = c.weak.to_bits();
+    w[xw + 2] = c.allow;
+    for (m, &g) in c.group_rows.iter().enumerate() {
+        w[xw + 3 + m] = g;
+    }
+    for (t, &g) in c.groups.iter().enumerate() {
+        w[xw + 3 + FL + t / 8] |= (g as u32) << (4 * (t % 8));
     }
     g.gpu.buffer_from(&w).unwrap()
 }
@@ -486,6 +514,59 @@ fn script_kernels_match_cpu() {
     }
 }
 
+/// Puts the groups the host table gives to Greek tokens into the cluster block (token_group of the token texts): the
+/// Greek words are group 6, the symbols (a single Greek letter, alone or with Latin, digits, punctuation) group 0.
+fn greek_tokens(groups: &mut [u8]) {
+    use micrinf_engine_common::script::token_group;
+    let words = [" λόγος", "Ελλάδα", " ΔΣ"];
+    let symbols = ["π", " μm", " Δt", "Ω", "α-", " Σ"];
+    for (j, text) in words.iter().chain(&symbols).enumerate() {
+        let g = token_group(text.as_bytes());
+        assert_eq!(g, if j < words.len() { 6 } else { 0 }, "{text}");
+        for t in (5 * BLOCK + 1 + 4 * j..6 * BLOCK).step_by(64) {
+            groups[t] = g;
+        }
+    }
+}
+
+/// The foreign-script penalty, alone and with P and B: candidates, final logits (bit for bit) and pick match the CPU
+/// reference, with rows of different group masks and one of none; the final top-k is the top-k of the full exact
+/// penalized vector.
+#[test]
+fn foreign_kernels_match_cpu() {
+    let Some(g) = setup() else { return };
+    for (seed, p, beta, f) in [(41u64, 0.0f32, 0.0f32, 4.0f32), (42, 1.5, 2.0, 8.0), (43, 0.0, 2.0, 3.0078125)] {
+        let mut c = make_case(seed, p);
+        let mut r = Rng(seed);
+        // groups 0..=10 over the vocabulary; the cluster block mostly group 3 (CJK)
+        c.groups = (0..V)
+            .map(|t| if (5 * BLOCK..6 * BLOCK).contains(&t) && t % 4 != 0 { 3 } else { r.below(11) as u8 })
+            .collect();
+        greek_tokens(&mut c.groups);
+        c.latin = c.groups.iter().map(|&g| g == 2).collect();
+        c.beta = beta;
+        c.flags = [true, true, false];
+        c.foreign = f;
+        // CJK allowed by the request: the weak amount
+        c.weak = f / 4.0;
+        c.allow = 1 << 3;
+        // row 0: after Hangul (all but 1 and 2), row 1: after CJK with Cyrillic allowed, row 2: none
+        c.group_rows = [0b11_1111_1000, 0b11_1110_0010, 0];
+        let rows = check_against_cpu(&g, &c);
+        for (m, fin) in rows.iter().enumerate() {
+            let full: Vec<u16> = (0..V)
+                .map(|t| if penalized(&c, m, t) { shift(&c, m, t, c.exact[m * V + t]) } else { c.exact[m * V + t] })
+                .collect();
+            for k in [1usize, 20, 40] {
+                let want = topk(&full, k);
+                assert_eq!(topk(fin, k), want, "row {m} top-{k}");
+                assert!(want.iter().all(|&t| fin[t] == full[t]), "row {m} top-{k}: approximate logits");
+            }
+        }
+        println!("foreign F {f} (P {p}, B {beta}): candidates, final logits, pick and top-40 match the CPU reference");
+    }
+}
+
 /// Banned tokens, alone and with P, B and the mask: candidates, final logits (-inf where banned, bit for bit) and pick
 /// match the CPU reference; the banned set holds the best tokens of every row (so the unbanned pick differs) and the
 /// once token is banned only in its flagged rows; the final top-k is the top-k of the full exact vector with the
@@ -603,7 +684,7 @@ fn dry_kernels_match_cpu() {
     }
 }
 
-/// P = 0 and B = 0: head_penalty_topk / head_penalty_argmax are exactly head_block_topk / draft_mtp_argmax (same
+/// P = 0, B = 0 and F = 0: head_penalty_topk / head_penalty_argmax are exactly head_block_topk / draft_mtp_argmax (same
 /// candidate sets, logits untouched, same pick), whatever the bitmaps, drafts and row flags hold.
 #[test]
 fn penalty_zero_is_bit_identical() {
@@ -611,7 +692,18 @@ fn penalty_zero_is_bit_identical() {
     let c = make_case(11, 0.0);
     // DRY entries with the DRY flag off: ignored
     let dry = [vec![(5, 3.0), (V - 1, 1.0)], vec![(7, 2.0)], vec![]];
-    let (cv, fin, out) = run_pen(&g, &Case { gen: vec![true; V], latin: vec![true; V], flags: [true; R], dry, ..c });
+    let (cv, fin, out) = run_pen(
+        &g,
+        &Case {
+            gen: vec![true; V],
+            latin: vec![true; V],
+            flags: [true; R],
+            dry,
+            groups: vec![3; V],
+            group_rows: [u32::MAX; R],
+            ..c
+        },
+    );
     let c = make_case(11, 0.0);
     // reference kernels on the same data
     let logits = g.gpu.buffer_from(&c.approx).unwrap();

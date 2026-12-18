@@ -31,7 +31,7 @@ fn lm_head_two_stage() {
     }
     let (pd, cand) = (DevBuf::from_slice(&pen).unwrap(), DevBuf::zeroed(nb * 64 * 4).unwrap());
     // script-switch penalty off (B = 0)
-    let scr = DevBuf::zeroed((9 + v.div_ceil(32)) * 4).unwrap();
+    let scr = DevBuf::zeroed((SCR_HEAD + v.div_ceil(32)) * 4).unwrap();
     // banned tokens and DRY penalty off
     let gd = DevBuf::zeroed((GD_HEAD + v.div_ceil(32)) * 4).unwrap();
     run(
@@ -97,7 +97,9 @@ fn lm_head_two_stage() {
 // ------------------------------------------------------------------------------------------------- script-switch penalty
 // pen_topk / pen_argmax with the script-switch penalty: B on the Latin-bitmap entries of the flagged rows, alone and
 // with the presence penalty (bitmap + verify drafts). The cases are checked in `guard_two_stage` against a CPU reference
-// of the whole two-stage head; B = 0 is bit-identical to the presence-only path (`script_penalty_zero_is_bit_identical`).
+// of the whole two-stage head; B = 0 and F = 0 are bit-identical to the presence-only path
+// (`script_penalty_zero_is_bit_identical`). The foreign-script penalty F (row masks of groups, the token-group table
+// by pointer) is checked in `guard_two_stage` alone and with P, B and the guard.
 const SV: usize = 2048 * 5 + 100;
 
 const SR: usize = 3;
@@ -114,7 +116,17 @@ struct ScriptCase {
     b: f32,
     latin: Vec<bool>,
     flags: [bool; SR],
+    /// foreign-script penalty F, its weak amount Fw and the allowed groups, each entry's group and each row's mask
+    f: f32,
+    fw: f32,
+    allow: u32,
+    groups: Vec<u8>,
+    group_rows: [u32; SR],
 }
+
+/// Words of act.scr before the Latin bitmap (run/mod.rs `SCR_HEAD`): B, the row flags, F, Fw, the allowed groups, the
+/// row masks.
+const SCR_HEAD: usize = 20;
 
 /// Background exact logits ~ U(-4, 4), approximate = exact + U(-0.01, 0.01); 300 high tokens per row at distinct values
 /// 5 + 0.05 j, half of them packed into block 2 (two thirds of that block Latin), the rest spread out.
@@ -143,10 +155,49 @@ fn script_case(seed: u64, p: f32, b: f32) -> ScriptCase {
     let drafts = vec![top[1] as u32, top[4] as u32];
     let latin =
         (0..SV).map(|t| if (2 * 2048..3 * 2048).contains(&t) { t % 3 != 0 } else { r.u().is_multiple_of(4) }).collect();
-    ScriptCase { exact, approx, p, gen, drafts, b, latin, flags: [true, false, true] }
+    ScriptCase {
+        exact,
+        approx,
+        p,
+        gen,
+        drafts,
+        b,
+        latin,
+        flags: [true, false, true],
+        f: 0.0,
+        fw: 0.0,
+        allow: 0,
+        groups: vec![0; SV],
+        group_rows: [0; SR],
+    }
 }
 
-/// the shift of entry t in row m: P if presence-penalized, + B if Latin in a flagged row (the kernels' order)
+/// Turns the foreign-script penalty F on: groups 0..=10 over the vocabulary, the cluster block mostly group 3 (CJK,
+/// allowed by the request: the weak amount F / 4); row 0 after Hangul (all but 1 and 2), row 1 after CJK with
+/// Cyrillic allowed too, row 2 no mask.
+fn with_foreign(k: &mut ScriptCase, f: f32) {
+    let mut r = Rng(k.exact.len() as u64 ^ 0xf0e1);
+    k.groups =
+        (0..SV).map(|t| if (2 * 2048..3 * 2048).contains(&t) && t % 4 != 0 { 3 } else { (r.u() % 11) as u8 }).collect();
+    // the groups the host table gives to Greek tokens (token_group of the token texts) in the cluster block: Greek words
+    // are group 6, symbols (a single Greek letter, alone or with Latin, digits, punctuation) group 0
+    let words = [" λόγος", "Ελλάδα", " ΔΣ"];
+    let symbols = ["π", " μm", " Δt", "Ω", "α-", " Σ"];
+    for (j, text) in words.iter().chain(&symbols).enumerate() {
+        let g = micrinf_engine_common::script::token_group(text.as_bytes());
+        assert_eq!(g, if j < words.len() { 6 } else { 0 }, "{text}");
+        for t in (2 * 2048 + 1 + 4 * j..3 * 2048).step_by(64) {
+            k.groups[t] = g;
+        }
+    }
+    k.f = f;
+    k.fw = f / 4.0;
+    k.allow = 1 << 3;
+    k.group_rows = [0b11_1111_1000, 0b11_1110_0010, 0];
+}
+
+/// the shift of entry t in row m: P if presence-penalized, + B if Latin in a flagged row, + F (Fw if its group is
+/// allowed) if its group is in the row's mask (the kernels' order)
 fn script_amount(c: &ScriptCase, m: usize, t: usize) -> f32 {
     let mut s = 0.0f32;
     if c.p != 0.0 && (c.gen[t] || c.drafts[..m.min(c.drafts.len())].contains(&(t as u32))) {
@@ -154,6 +205,9 @@ fn script_amount(c: &ScriptCase, m: usize, t: usize) -> f32 {
     }
     if c.b != 0.0 && c.flags[m] && c.latin[t] {
         s += c.b;
+    }
+    if c.f != 0.0 && (c.group_rows[m] >> c.groups[t]) & 1 != 0 {
+        s += if (c.allow >> c.groups[t]) & 1 != 0 { c.fw } else { c.f };
     }
     s
 }
@@ -167,8 +221,8 @@ fn script_shift(c: &ScriptCase, m: usize, t: usize, h: u16) -> u16 {
     }
 }
 
-/// pen / scr words of a case
-fn script_words(c: &ScriptCase) -> (Vec<u32>, Vec<u32>) {
+/// pen / scr / grp words of a case: scr as act.scr's row part (header, Latin bitmap), grp the token groups
+fn script_words(c: &ScriptCase) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let w = SV.div_ceil(32);
     let mut pen = vec![0u32; 8 + w];
     pen[0] = c.p.to_bits();
@@ -181,23 +235,31 @@ fn script_words(c: &ScriptCase) -> (Vec<u32>, Vec<u32>) {
             pen[8 + t / 32] |= 1 << (t % 32);
         }
     }
-    let mut scr = vec![0u32; 9 + w];
+    let mut scr = vec![0u32; SCR_HEAD + w];
     scr[0] = c.b.to_bits();
     for (m, &f) in c.flags.iter().enumerate() {
         scr[1 + m] = f as u32;
     }
+    scr[9] = c.f.to_bits();
+    scr[10] = c.fw.to_bits();
+    scr[11] = c.allow;
+    scr[12..12 + SR].copy_from_slice(&c.group_rows);
     for t in 0..SV {
         if c.latin[t] {
-            scr[9 + t / 32] |= 1 << (t % 32);
+            scr[SCR_HEAD + t / 32] |= 1 << (t % 32);
         }
     }
-    (pen, scr)
+    let mut grp = vec![0u32; SV.div_ceil(8)];
+    for (t, &g) in c.groups.iter().enumerate() {
+        grp[t / 8] |= (g as u32) << (4 * (t % 8));
+    }
+    (pen, scr, grp)
 }
 
 /// The two-stage head on the GPU: pen_topk on the approximate logits, the exact values of the candidates written in
 /// (what h_rows_scatter does), pen_argmax. Returns (candidates per row and block, final logits, out).
-fn script_gpu(c: &Cuda, k: &ScriptCase, pen: &[u32], scr: &[u32]) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
-    guard_gpu(c, &k.approx, &k.exact, pen, scr, &vec![0u32; GD_HEAD + SV.div_ceil(32)])
+fn script_gpu(c: &Cuda, k: &ScriptCase, words: &(Vec<u32>, Vec<u32>, Vec<u32>)) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
+    guard_gpu(c, &k.approx, &k.exact, words, &vec![0u32; GD_HEAD + SV.div_ceil(32)])
 }
 
 /// As `script_gpu` with the guard words `gd` (banned tokens, DRY lists).
@@ -205,13 +267,16 @@ fn guard_gpu(
     c: &Cuda,
     approx: &[u16],
     exact: &[u16],
-    pen: &[u32],
-    scr: &[u32],
+    (pen, scr, grp): &(Vec<u32>, Vec<u32>, Vec<u32>),
     gd: &[u32],
 ) -> (Vec<i32>, Vec<u16>, Vec<i32>) {
     let nb = SV.div_ceil(2048);
-    let (pd, sd, gdd) =
-        (DevBuf::from_slice(pen).unwrap(), DevBuf::from_slice(scr).unwrap(), DevBuf::from_slice(gd).unwrap());
+    let (pd, sd, gdd, grd) = (
+        DevBuf::from_slice(pen).unwrap(),
+        DevBuf::from_slice(scr).unwrap(),
+        DevBuf::from_slice(gd).unwrap(),
+        DevBuf::from_slice(grp).unwrap(),
+    );
     let logits = DevBuf::from_slice(approx).unwrap();
     let cand = DevBuf::zeroed(SR * nb * 64 * 4).unwrap();
     let p = PenTopkP {
@@ -219,6 +284,7 @@ fn guard_gpu(
         pen: pd.ptr,
         scr: sd.ptr,
         gd: gdd.ptr,
+        grp: grd.ptr,
         cand: cand.ptr,
         v: SV as i32,
         ..Default::default()
@@ -239,6 +305,7 @@ fn guard_gpu(
         pen: pd.ptr,
         scr: sd.ptr,
         gd: gdd.ptr,
+        grp: grd.ptr,
         logits: logits.ptr,
         out: out.ptr,
         v: SV as i32,
@@ -281,9 +348,13 @@ fn script_penalty_zero_is_bit_identical() {
         let mut k = script_case(41, p, 0.0);
         k.flags = [true; SR];
         k.latin = vec![true; SV];
-        let (pen, scr) = script_words(&k);
-        let a = script_gpu(&c, &k, &pen, &scr);
-        let b = script_gpu(&c, &k, &pen, &vec![0u32; scr.len()]);
+        // and F = 0 with every group in every row's mask (the group table is read only when F is on)
+        with_foreign(&mut k, 0.0);
+        k.group_rows = [u32::MAX; SR];
+        k.allow = 0b101;
+        let words = script_words(&k);
+        let a = script_gpu(&c, &k, &words);
+        let b = script_gpu(&c, &k, &(words.0.clone(), vec![0u32; words.1.len()], vec![0u32; words.2.len()]));
         assert_same_head(&a, &b, &format!("P {p}"));
         if p == 0.0 {
             // nothing penalized: the final logits are the unshifted two-stage values
@@ -420,19 +491,27 @@ fn guard_final(g: &GuardCase, m: usize, t: usize, h: u16) -> u16 {
 fn guard_two_stage() {
     let Some(c) = cuda() else { return };
     let nb = SV.div_ceil(2048);
-    for (seed, p, b, ban_on, dry_on) in [
-        (31u64, 0.0f32, 2.0f32, false, false),
-        (32, 1.5, 2.0, false, false),
-        (33, 0.0, 3.0078125, false, false),
-        (51, 0.0, 0.0, false, true),
-        (52, 1.5, 2.0, true, true),
-        (53, 0.0, 0.0, true, false),
-        (54, 1.5, 0.0, false, true),
+    // (seed, P, B, F, ban, DRY): F alone, with P and B, with the guard
+    for (seed, p, b, f, ban_on, dry_on) in [
+        (31u64, 0.0f32, 2.0f32, 0.0f32, false, false),
+        (32, 1.5, 2.0, 0.0, false, false),
+        (33, 0.0, 3.0078125, 0.0, false, false),
+        (51, 0.0, 0.0, 0.0, false, true),
+        (52, 1.5, 2.0, 0.0, true, true),
+        (53, 0.0, 0.0, 0.0, true, false),
+        (54, 1.5, 0.0, 0.0, false, true),
+        (71, 0.0, 0.0, 4.0, false, false),
+        (72, 1.5, 2.0, 8.0, false, false),
+        (73, 0.0, 2.0, 3.0078125, false, false),
+        (74, 1.5, 2.0, 4.0, true, true),
     ] {
-        let g = guard_case(seed, p, b, ban_on, dry_on);
-        let (pen, scr) = script_words(&g.k);
+        let mut g = guard_case(seed, p, b, ban_on, dry_on);
+        if f != 0.0 {
+            with_foreign(&mut g.k, f);
+        }
+        let words = script_words(&g.k);
         let gd = guard_words(&g);
-        let (cv, fin, out) = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &gd);
+        let (cv, fin, out) = guard_gpu(&c, &g.k.approx, &g.k.exact, &words, &gd);
         let mut changed = 0;
         for m in 0..SR {
             let mut cands = std::collections::HashSet::new();
@@ -497,7 +576,9 @@ fn guard_two_stage() {
             }
         }
         assert!(changed > 0, "seed {seed}: the penalties never changed a top-40");
-        eprintln!("P {p}, B {b}, ban {ban_on}, DRY {dry_on}: candidates, final logits, pick and top-1/20/40 match the CPU reference");
+        eprintln!(
+            "P {p}, B {b}, F {f}, ban {ban_on}, DRY {dry_on}: candidates, final logits, pick and top-1/20/40 match the CPU reference"
+        );
     }
 }
 
@@ -507,13 +588,13 @@ fn guard_off_is_bit_identical() {
     for (p, b) in [(0.0f32, 0.0f32), (1.5, 0.0), (0.0, 2.0), (1.5, 2.0)] {
         // ban and DRY flags off with every other word filled vs an all-zero guard buffer
         let g = guard_case(61, p, b, false, false);
-        let (pen, scr) = script_words(&g.k);
+        let words = script_words(&g.k);
         let mut gd = guard_words(&g);
         for m in 0..SR {
             gd[GD_DRY_N + m] = 16;
         }
-        let a = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &gd);
-        let z = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &vec![0u32; gd.len()]);
+        let a = guard_gpu(&c, &g.k.approx, &g.k.exact, &words, &gd);
+        let z = guard_gpu(&c, &g.k.approx, &g.k.exact, &words, &vec![0u32; gd.len()]);
         assert_same_head(&a, &z, &format!("P {p} B {b}"));
         // DRY on with empty lists, ban on with an empty bitmap and no once token: also unchanged
         let mut e = vec![0u32; gd.len()];
@@ -521,7 +602,7 @@ fn guard_off_is_bit_identical() {
         e[1] = u32::MAX;
         e[GD_ONCE_ROWS..GD_ONCE_ROWS + SR].fill(1);
         e[GD_DRY] = 1;
-        let o = guard_gpu(&c, &g.k.approx, &g.k.exact, &pen, &scr, &e);
+        let o = guard_gpu(&c, &g.k.approx, &g.k.exact, &words, &e);
         assert_same_head(&o, &z, &format!("P {p} B {b}: on but empty"));
     }
 }
