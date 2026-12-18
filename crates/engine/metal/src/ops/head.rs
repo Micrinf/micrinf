@@ -2,7 +2,7 @@
 //! switch, ban, DRY): their state and the inputs of the lm_head kernels.
 use crate::ops::dense::*;
 use crate::run::repeat::{History, Repeat, MAX_ENTRIES};
-use crate::run::script::{latin_initial, Script};
+use crate::run::script::{latin_initial, token_group, Foreign, Script};
 use crate::run::verify::*;
 use crate::run::*;
 use std::mem::swap;
@@ -41,6 +41,11 @@ const _: () = assert!(crate::run::TREE_MAX_ROWS <= FLAGS && crate::run::VERIFY_B
 /// | 53 + 4W ..  | 16 row counts: DRY entries of row m (at most 16)                                           |
 /// | 69 + 4W ..  | 16 rows x 16 entries (vocabulary-A index, amount as f32 bits): subtracted in row m (repeat.rs) |
 /// | 581 + 4W .. | 16 row path masks: row m penalizes the drafts e (words 1 + e) whose bit e is set           |
+/// | 597 + 4W    | foreign-script penalty `F` (f32 bits); 0 = off                                             |
+/// | 598 + 4W    | its weaker amount `Fw` (f32 bits) for the allowed groups                                   |
+/// | 599 + 4W    | the allowed groups (the request's own scripts): they get `Fw` instead of `F`               |
+/// | 600 + 4W .. | 16 row masks: row m penalizes the tokens of the groups whose bit is set (engine/script.rs) |
+/// | 616 + 4W .. | 4 bits per vocabulary-A entry (ceil(V / 8) words): the script group the token starts (static) |
 ///
 /// Row m of a chain pass sees the bitmap plus drafts 1..=m (a decode step is row 0: the bitmap only); a row of a tree
 /// pass (run/tree.rs) the drafts on its path. The bitmap holds the emitted tokens only, so rejected drafts are never
@@ -75,6 +80,10 @@ const _: () = assert!(crate::run::TREE_MAX_ROWS <= FLAGS && crate::run::VERIFY_B
 /// (`</think>`) is allowed until it is generated and banned after it: its row flags are set like the script-switch
 /// flags (row m: generated before the pass or among the drafts 1..=m).
 ///
+/// The foreign-script penalty (engine/script.rs) is another shift of the same kind: `F` (`Fw` for an allowed group) is
+/// added to the shift of every entry whose group (4 bits, from the tokenizer) has its bit set in the row's mask; the
+/// host sets the masks as the script-switch flags.
+///
 /// The DRY penalty (engine/repeat.rs) is a per-token constant of the same kind: row m subtracts the amount of each of
 /// its entries (s += D), computed by the host from the response plus the drafts 1..=m.
 pub(crate) struct Penalty {
@@ -90,8 +99,10 @@ pub(crate) struct Penalty {
     on: bool,
     /// token id -> text bytes (None: no tokenizer given, the script-switch penalty stays off)
     text: Option<TokenBytes>,
-    /// text state of the response while the script-switch penalty is on
+    /// text state of the response while the script-switch or the foreign-script penalty is on
     script: Option<Script>,
+    /// the foreign-script penalty is on
+    foreign: bool,
     /// vocabulary-A indices set in the ban bitmap
     banned: Vec<usize>,
     /// the once token (token id) and whether it was generated in this response
@@ -111,7 +122,8 @@ impl Penalty {
         text: Option<TokenBytes>,
     ) -> Result<Penalty> {
         let words = vocab_map.len().div_ceil(32);
-        let mut init = vec![0u32; HEAD + 4 * words + 5 + 4 * FLAGS + 2 * FLAGS * MAX_ENTRIES];
+        let fw = HEAD + 4 * words + 5 + 4 * FLAGS + 2 * FLAGS * MAX_ENTRIES;
+        let mut init = vec![0u32; fw + 3 + FLAGS + vocab_map.len().div_ceil(8)];
         init[1..HEAD].fill(u32::MAX);
         if let Some(tb) = &text {
             let lat = &mut init[HEAD + 2 * words + 2 + FLAGS..];
@@ -119,6 +131,11 @@ impl Penalty {
                 if tb.0.get(t as usize).is_some_and(|b| latin_initial(b)) {
                     lat[i / 32] |= 1 << (i % 32);
                 }
+            }
+            let groups = &mut init[fw + 3 + FLAGS..];
+            for (i, &t) in vocab_map.iter().enumerate() {
+                let g = tb.0.get(t as usize).map_or(0, |b| token_group(b)) as u32;
+                groups[i / 8] |= g << (4 * (i % 8));
             }
         }
         let mut rev = vec![-1i32; vocab.max(1)];
@@ -137,6 +154,7 @@ impl Penalty {
             on: false,
             text,
             script: None,
+            foreign: false,
             banned: Vec::new(),
             once: None,
             once_done: false,
@@ -159,6 +177,11 @@ impl Penalty {
     /// word of the row path masks (after the DRY entries)
     fn mask_word(&self) -> usize {
         self.dry_word() + 1 + FLAGS + 2 * MAX_ENTRIES * FLAGS
+    }
+
+    /// word of the foreign-script penalty F (then Fw, the allowed groups, the row masks and the token groups)
+    fn foreign_word(&self) -> usize {
+        self.mask_word() + FLAGS
     }
 
     /// vocabulary-A index of `token` (u32::MAX: outside vocabulary A)
@@ -240,13 +263,18 @@ impl Penalty {
         bytes(&self.text, token)
     }
 
-    /// Row flags of a pass whose row m follows `drafts[..m]` (row 0: the text so far).
+    /// Row flags (and foreign-script masks) of a pass whose row m follows `drafts[..m]` (row 0: the text so far).
     fn set_flags(&self, drafts: &[u32]) {
         let Some(s) = &self.script else { return };
         let f0 = self.script_word() + 1;
         let flags: [bool; FLAGS] = s.row_flags(drafts.iter().map(|&d| self.bytes(d)));
         for (w, f) in self.words()[f0..f0 + FLAGS].iter_mut().zip(flags) {
             *w = f as u32;
+        }
+        if self.foreign {
+            let f0 = self.foreign_word() + 3;
+            let masks: [u32; FLAGS] = s.row_masks(drafts.iter().map(|&d| self.bytes(d)));
+            self.words()[f0..f0 + FLAGS].copy_from_slice(&masks);
         }
     }
 
@@ -293,8 +321,27 @@ impl Engine {
         let sw = pen.script_word();
         w[sw] = b.to_bits();
         w[sw + 1..sw + 1 + FLAGS].fill(0);
+        let fw = pen.foreign_word();
+        w[fw..fw + 3 + FLAGS].fill(0);
         pen.on = p != 0.0;
         pen.script = (b != 0.0).then(Script::default);
+        pen.foreign = false;
+    }
+
+    /// Turns on the foreign-script penalty of the response [`Engine::penalty_reset`] started (engine/script.rs; off
+    /// when F is 0 or the engine has no token texts). Call it before the response's first token.
+    pub fn foreign_set(&mut self, f: Foreign) {
+        let pen = &mut self.pen;
+        if !(f.penalty.is_finite() && f.penalty != 0.0 && pen.text.is_some()) {
+            return;
+        }
+        let fw = pen.foreign_word();
+        let w = pen.words();
+        w[fw] = f.penalty.to_bits();
+        w[fw + 1] = f.weak.to_bits();
+        w[fw + 2] = f.allow;
+        pen.script.get_or_insert_with(Script::default).allow(f.allow);
+        pen.foreign = true;
     }
 
     /// Records `token` as generated in this response (no effect when the penalty is off or the token is outside
@@ -452,6 +499,12 @@ impl Engine {
             let w = pen.words();
             for (m, t) in toks.iter().enumerate() {
                 w[f0 + m] = s.flag_after(t.iter().map(|&d| pen.bytes(d))) as u32;
+            }
+            if pen.foreign {
+                let f0 = pen.foreign_word() + 3;
+                for (m, t) in toks.iter().enumerate() {
+                    w[f0 + m] = s.mask_after(t.iter().map(|&d| pen.bytes(d)));
+                }
             }
         }
         if let Some(o) = pen.once {

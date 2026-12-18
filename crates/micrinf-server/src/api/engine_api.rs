@@ -54,6 +54,15 @@ pub struct WireSampling {
     /// script-switch penalty, 0 = off (absent: 0)
     #[serde(default)]
     pub script_penalty: f32,
+    /// foreign-script penalty, 0 = off (absent: 0), and the script groups it does not apply to (bit g: group g of
+    /// micrinf-engine-common's `script::Group`; absent: none)
+    #[serde(default)]
+    pub foreign_penalty: f32,
+    #[serde(default)]
+    pub foreign_allow: u32,
+    /// the amount of the allowed groups (absent: 0)
+    #[serde(default)]
+    pub foreign_weak: f32,
     /// token ids the response may not contain, and one allowed until generated (`backend::Ban`; absent: none)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ban: Vec<u32>,
@@ -88,6 +97,9 @@ impl From<&Sampling> for WireSampling {
             top_k: s.top_k,
             presence_penalty: s.presence_penalty,
             script_penalty: s.script_penalty,
+            foreign_penalty: s.foreign.penalty,
+            foreign_allow: s.foreign.allow,
+            foreign_weak: s.foreign.weak,
             ban: s.ban.ids.clone(),
             ban_once: s.ban.once,
             dry_multiplier: s.repeat.multiplier,
@@ -313,8 +325,12 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
     if let Err(e) = crate::text::sampling::check_presence_penalty(s.presence_penalty) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("sampling.{e}"));
     }
-    if let Err(e) = crate::text::sampling::check_script_penalty(s.script_penalty) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("sampling.{e}"));
+    for (name, v) in
+        [("script_penalty", s.script_penalty), ("foreign_penalty", s.foreign_penalty), ("foreign_weak", s.foreign_weak)]
+    {
+        if let Err(e) = crate::text::sampling::check_script_penalty(&format!("sampling.{name}"), v) {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e);
+        }
     }
     let repeat = crate::scheduler::backend::Repeat {
         multiplier: s.dry_multiplier,
@@ -331,6 +347,11 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         top_k: s.top_k,
         presence_penalty: s.presence_penalty,
         script_penalty: s.script_penalty,
+        foreign: micrinf_engine_common::script::Foreign {
+            penalty: s.foreign_penalty,
+            weak: s.foreign_weak,
+            allow: s.foreign_allow,
+        },
         ban: crate::scheduler::backend::Ban { ids: s.ban.clone(), once: s.ban_once },
         repeat,
         seed: s.seed,

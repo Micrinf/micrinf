@@ -183,6 +183,10 @@ as usual (no special stop reason); the server log has a `thinking budget reached
   glosses. Off: `--no-system-hint`.
 - **Script-switch penalty:** discourages an English word in the middle of a Korean sentence (not in code). Off:
   `--script-penalty 0`.
+- **Foreign-script penalty (global mode):** discourages a word of a script the request does not contain (Chinese
+  characters or Cyrillic in a Korean answer, for example): a token that switches into such a script gets 4 subtracted
+  from its logit, a quarter of that for a script the request does contain or names ("translate into Japanese"). Not
+  in code, not after "(", not for requests with images. Off: `--foreign-penalty 0`.
 - **Repetition guard:** a DRY penalty on loops (text repeating back-to-back; copying earlier text once, and
   numbers and brackets, are free) and a stop for answers stuck in a loop. Both skip recognized code spans and tool calls. Off: `--dry-multiplier 0` and
   `--loop-stop 0`.

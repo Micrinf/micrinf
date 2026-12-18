@@ -44,6 +44,9 @@ pub struct Sampling {
     pub presence_penalty: f32,
     /// subtracted from the logit of Latin-initial tokens after Korean text (micrinf-engine engine/script.rs; 0 = off)
     pub script_penalty: f32,
+    /// subtracted from the logit of tokens that switch into a script the request does not contain (global mode, chat
+    /// requests: `crate::text::sampling::foreign_of`; default: off)
+    pub foreign: micrinf_engine_common::script::Foreign,
     /// tokens the response may not contain (chat: `Tok::chat_ban`; default: none)
     pub ban: Ban,
     /// repetition guard: DRY penalty and loop stop (micrinf-engine engine/repeat.rs; default: off)
@@ -588,6 +591,7 @@ fn mb_sampling(s: &Sampling) -> micrinf_engine::backend::Sampling {
         top_k: s.top_k,
         presence_penalty: s.presence_penalty,
         script_penalty: s.script_penalty,
+        foreign: s.foreign,
         ban: s.ban.clone(),
         repeat: s.repeat,
         seed: s.seed,
@@ -651,6 +655,7 @@ fn cb_sampling(s: &Sampling) -> micrinf_engine_cuda::backend::Sampling {
         top_k: s.top_k,
         presence_penalty: s.presence_penalty,
         script_penalty: s.script_penalty,
+        foreign: s.foreign,
         ban: s.ban.clone(),
         repeat: s.repeat,
         seed: s.seed,

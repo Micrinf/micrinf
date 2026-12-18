@@ -196,19 +196,29 @@ fn backend_greedy_with(
     prompts: &[Vec<u32>],
     n: u32,
 ) -> (Vec<Vec<u32>>, Vec<(usize, usize)>, f64) {
-    use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut};
     let mut o = EngineOpts::new(dir);
-    o.capacity = 4096;
     o.mtp = mtp;
     o.dflash = dflash;
+    backend_run(o, &crate::greedy(), prompts, n).unwrap()
+}
+
+/// replies to every prompt with the options `o` (one sequence after the other; capacity and cache folder set here),
+/// (drafts, accepted) and the wall time of the runs
+fn backend_run(
+    mut o: EngineOpts,
+    sampling: &micrinf_engine_metal::backend::Sampling,
+    prompts: &[Vec<u32>],
+    n: u32,
+) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, f64), String> {
+    use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut};
+    o.capacity = 4096;
     o.cache_dir = None;
-    let mut b = MetalBackend::spawn(o).unwrap();
-    let greedy = crate::greedy();
+    let mut b = MetalBackend::spawn(o).map_err(|e| e.to_string())?;
     let (mut out, mut acc) = (vec![Vec::new(); prompts.len()], vec![(0, 0); prompts.len()]);
     let t0 = std::time::Instant::now();
     for (s, p) in prompts.iter().enumerate() {
         b.release().unwrap();
-        b.start(From::Live, p, n, &greedy, None, vec![]).unwrap();
+        b.start(From::Live, p, n, sampling, None, vec![]).unwrap();
         let r = b
             .run(0, Quota::default(), &mut |ev| {
                 if let GenEvent::Token(x) = ev {
@@ -219,7 +229,7 @@ fn backend_greedy_with(
         let RunOut::Done(end) = r else { panic!("not done") };
         acc[s] = (end.mtp_drafted, end.mtp_accepted);
     }
-    (out, acc, t0.elapsed().as_secs_f64())
+    Ok((out, acc, t0.elapsed().as_secs_f64()))
 }
 
 /// Greedy replies with speculation equal the replies without it, on a model with trellis dense tensors and a trellis
@@ -264,6 +274,71 @@ fn trellis_speculation_greedy_exact() {
         eprintln!("DFlash2 tree {tree}: (drafts, accepted) {acc:?}, {t:.1} s");
         for (s, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g, w, "prompt {s}: DFlash2 (tree {tree}) reply differs from the reply without speculation");
+        }
+    }
+}
+
+/// Token texts that put the vocabulary into the groups of the foreign-script penalty (no tokenizer here: token t is
+/// Hangul, Han, Cyrillic, Arabic or Latin by `t % 8`, the rest no letter), so the penalty acts on the real model.
+fn foreign_texts() -> micrinf_engine_metal::run::TokenBytes {
+    let texts = ["가", "前", "д", "ع", " go", ".", "나", "の"];
+    micrinf_engine_metal::run::TokenBytes(std::sync::Arc::new(
+        (0..262_144usize).map(|t| texts[t % 8].as_bytes().to_vec()).collect(),
+    ))
+}
+
+/// With the foreign-script penalty on (the global mode's head; a Korean request: Hangul allowed, so the weak share on
+/// it), greedy replies with MTP (k = 1, 2) or DFlash2 (chain and trees) equal the replies without speculation: the
+/// row masks of the verify rows and of the tree paths follow their drafts. The penalty is on: the replies differ from
+/// those without it. Skips without the full-vocabulary head in the model.
+#[test]
+fn foreign_penalty_speculation_greedy_exact() {
+    use micrinf_engine_common::script::Foreign;
+    use micrinf_engine_metal::run::{DraftOpts, LmHeadChoice};
+    let Some(model) = crate::model() else { return };
+    let c = model.dir.to_str().unwrap().to_string();
+    let opts = |mtp: usize, dflash: Option<DraftOpts>| {
+        let mut o = EngineOpts::new(&c);
+        o.lm_head = LmHeadChoice::Full;
+        o.token_bytes = Some(foreign_texts());
+        o.mtp = mtp;
+        o.dflash = dflash;
+        o
+    };
+    let prompts = vec![prompt(), (0..600u32).map(|i| 1000 + (i * 104729 + 17) % 20000).collect::<Vec<u32>>()];
+    let n = 64;
+    let korean = Foreign { penalty: 4.0, weak: 1.0, allow: Foreign::groups_of("한국어로 설명해 줘") };
+    let on = micrinf_engine_metal::backend::Sampling { foreign: korean, ..crate::greedy() };
+    let want = match backend_run(opts(0, None), &on, &prompts, n) {
+        Ok((want, _, t)) => {
+            eprintln!("plain with F: {t:.1} s");
+            want
+        }
+        Err(e) if e.contains("no full-vocabulary lm_head") => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let (off, _, _) = backend_run(opts(0, None), &crate::greedy(), &prompts, n).unwrap();
+    assert!(want != off, "F = 4 changed no reply: the penalty is not on");
+    for k in [1, 2] {
+        let (got, acc, t) = backend_run(opts(k, None), &on, &prompts, n).unwrap();
+        eprintln!("MTP {k} with F: (drafts, accepted) {acc:?}, {t:.1} s");
+        for (s, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "prompt {s}: MTP {k} reply with F differs from the reply without MTP");
+        }
+    }
+    let Some(d) = model.file("dflash2") else { return };
+    for tree in [0, 16] {
+        let (got, acc, t) =
+            backend_run(opts(0, Some(DraftOpts { dir: d.clone(), drafts: 0, tree })), &on, &prompts, n).unwrap();
+        eprintln!("DFlash2 tree {tree} with F: (drafts, accepted) {acc:?}, {t:.1} s");
+        for (s, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                g, w,
+                "prompt {s}: DFlash2 (tree {tree}) reply with F differs from the reply without speculation"
+            );
         }
     }
 }

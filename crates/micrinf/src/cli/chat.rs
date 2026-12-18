@@ -80,6 +80,9 @@ pub struct ChatArgs {
     /// Script-switch penalty, 0..10 (0 = off): against English words inserted into Korean text
     #[arg(long, default_value_t = micrinf_server::text::sampling::SCRIPT_PENALTY, value_parser = micrinf_server::run::serve::parse_script)]
     pub script_penalty: f32,
+    /// Foreign-script penalty, 0..10 (0 = off; global mode only): against words of a script the conversation does not use
+    #[arg(long, default_value_t = micrinf_server::text::sampling::FOREIGN_PENALTY, value_parser = micrinf_server::run::serve::parse_script)]
+    pub foreign_penalty: f32,
     #[command(flatten)]
     pub repeat: micrinf_server::run::serve::RepeatArgs,
     /// System prompt
@@ -199,6 +202,7 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
             presence_penalty: a.presence_penalty,
         },
         script_penalty: a.script_penalty,
+        foreign_penalty: a.foreign_penalty,
         repeat: a.repeat.get(),
         think_budgets: a.repeat.think_budget,
         max_new: a.max_tokens,

@@ -63,8 +63,20 @@ impl Engine {
         let nb = v.div_ceil(BLOCK);
         let (pen, scr, gd, rs) = words;
         let rs = rs as i32;
-        let p =
-            PenTopkP { approx: a.logits.ptr, pen, scr, gd, cand: a.cand.ptr, v: v as i32, prs: rs, srs: rs, grs: rs };
+        // the token groups: after the Latin bitmap of act.scr (of vocabulary A, not of the `v` of an MTP draft)
+        let grp = a.scr.at(scr_row_words(self.vocab_a) * 4);
+        let p = PenTopkP {
+            approx: a.logits.ptr,
+            pen,
+            scr,
+            gd,
+            grp,
+            cand: a.cand.ptr,
+            v: v as i32,
+            prs: rs,
+            srs: rs,
+            grs: rs,
+        };
         self.k("pen_topk", [nb as u32, nu, 1], [256, 1, 1], 0, &p)?;
         let l8 = self.lm8;
         if l8.tn != 0 && (!self.lm_same_signs || self.lm1t.is_none()) {
@@ -106,6 +118,7 @@ impl Engine {
             pen,
             scr,
             gd,
+            grp,
             logits: a.logits.ptr,
             out: a.out.ptr,
             v: v as i32,
@@ -150,17 +163,40 @@ impl Engine {
             self.scr_dirty = true;
         }
         self.script = (b != 0.0).then(script::Script::default);
+        self.foreign = false;
     }
 
-    /// Script-switch flags of the next pass: row m follows the texts of `drafts[..m]` after the response so far (row
-    /// 0: the response so far). No effect while the penalty is off.
+    /// Turns on the foreign-script penalty of the response [`Engine::penalty_reset`] started (micrinf-engine
+    /// engine/script.rs; off when F is 0 or the engine has no token texts). Call it before the response's first token.
+    pub fn foreign_set(&mut self, f: script::Foreign) {
+        if !(f.penalty.is_finite() && f.penalty != 0.0 && self.text.is_some()) {
+            return;
+        }
+        self.scr_h[1 + SCR_ROWS] = f.penalty.to_bits();
+        self.scr_h[2 + SCR_ROWS] = f.weak.to_bits();
+        self.scr_h[3 + SCR_ROWS] = f.allow;
+        self.scr_dirty = true;
+        self.script.get_or_insert_with(script::Script::default).allow(f.allow);
+        self.foreign = true;
+        self.script_flags(&[]);
+    }
+
+    /// Script-switch flags (and foreign-script masks) of the next pass: row m follows the texts of `drafts[..m]` after
+    /// the response so far (row 0: the response so far). No effect while the penalty is off.
     pub(crate) fn script_flags(&mut self, drafts: &[u32]) {
         let Some(st) = &self.script else { return };
         let text = &self.text;
         let f: [bool; SCR_ROWS] = st.row_flags(drafts.iter().map(|&d| token_text(text, d)));
-        for (w, f) in self.scr_h[1..].iter_mut().zip(f) {
+        for (w, f) in self.scr_h[1..1 + SCR_ROWS].iter_mut().zip(f) {
             if *w != f as u32 {
                 *w = f as u32;
+                self.scr_dirty = true;
+            }
+        }
+        if self.foreign {
+            let m: [u32; SCR_ROWS] = st.row_masks(drafts.iter().map(|&d| token_text(text, d)));
+            if self.scr_h[SCR_MASKS..] != m {
+                self.scr_h[SCR_MASKS..].copy_from_slice(&m);
                 self.scr_dirty = true;
             }
         }

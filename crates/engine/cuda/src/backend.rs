@@ -4,6 +4,7 @@
 //! one (same names), so the server adapter is the same for both engines. Sampling (temperature / top-k / top-p,
 //! presence and script-switch penalty, banned tokens, the repetition guard, splitmix64) is the Metal backend's, copied;
 //! live context resizing as `MetalBackend::resize`.
+pub use crate::run::script::Foreign;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -33,6 +34,9 @@ pub struct Sampling {
     /// subtracted from the logit of the Latin-initial tokens after Korean text (micrinf-engine engine/script.rs; 0 =
     /// off; needs `EngineOpts::token_bytes`)
     pub script_penalty: f32,
+    /// subtracted from the logit of tokens that switch into another script (micrinf-engine engine/script.rs; default:
+    /// off; needs `EngineOpts::token_bytes`)
+    pub foreign: Foreign,
     /// tokens the response may not contain (ops/head.rs; default: none)
     pub ban: Ban,
     /// repetition guard: DRY penalty and loop stop (micrinf-engine engine/repeat.rs; default: off; needs
@@ -723,6 +727,7 @@ fn start_task(
     // presence / script-switch penalty: a new response, nothing generated yet (the prompt is not penalized). Verify row
     // m of a speculative cycle sees the drafts d1..dm in both (run/verify.rs), so MTP sampling stays exact.
     e.penalty_reset(s.presence_penalty, s.script_penalty);
+    e.foreign_set(s.foreign);
     e.ban_set(&s.ban.ids, s.ban.once);
     e.repeat_reset(repeat_of(s.repeat, false));
     let mut stops: Vec<(usize, String)> = checkpoints.into_iter().filter(|c| c.0 > 0 && c.0 < ids.len()).collect();

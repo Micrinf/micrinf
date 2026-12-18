@@ -11,6 +11,7 @@ use crate::device::gpu::{Error, Gpu, Result};
 use crate::draft::dflash2::DraftModel;
 use crate::draft::mtp::{self, HeadOpts, MtpCache, MtpDrafter, MtpHead, Policy, SpecStats};
 pub use crate::run::repeat::Repeat;
+pub use crate::run::script::Foreign;
 use crate::run::{DraftOpts, EmbTable, Engine, EngineOpts, LoopProbe, SharedHead, Snapshot};
 use micrinf_engine_common::vision::ImageSource;
 
@@ -43,6 +44,8 @@ pub struct Sampling {
     pub presence_penalty: f32,
     /// subtracted from the logit of the Latin-initial tokens after Korean text (engine/script.rs; 0 = off)
     pub script_penalty: f32,
+    /// subtracted from the logit of tokens that switch into another script (engine/script.rs; default: off)
+    pub foreign: Foreign,
     /// tokens the response may not contain (ops/head.rs; default: none)
     pub ban: Ban,
     /// repetition guard: DRY penalty and loop stop (engine/repeat.rs; default: off)
@@ -201,6 +204,7 @@ enum Ev {
 ///         let from = match from { From::Live => mb::From::Live, From::Snap => mb::From::Snap };
 ///         let s = mb::Sampling { temperature: s.temperature, top_p: s.top_p, top_k: s.top_k,
 ///                                presence_penalty: s.presence_penalty, script_penalty: s.script_penalty,
+///                                foreign: s.foreign,
 ///                                ban: s.ban.clone(), repeat: s.repeat, seed: s.seed };
 ///         let e = self.0.generate(from, ids, max_new, &s, None, &mut |ev| on(match ev {
 ///             mb::GenEvent::Token(t) => GenEvent::Token(t),

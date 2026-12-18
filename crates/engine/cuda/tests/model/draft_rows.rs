@@ -21,6 +21,7 @@ fn sampling(t: f32) -> Sampling {
         top_k: 20,
         presence_penalty: 1.5,
         script_penalty: 0.0,
+        foreign: Default::default(),
         ban: Default::default(),
         repeat: Default::default(),
         seed: None,

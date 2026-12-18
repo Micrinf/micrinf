@@ -47,6 +47,8 @@ pub struct Config {
     pub force_sampling: bool,
     /// script-switch penalty of chat requests (`--script-penalty`; no request field)
     pub script_penalty: f32,
+    /// foreign-script penalty of chat requests (`--foreign-penalty` in the global mode; 0 = off)
+    pub foreign_penalty: f32,
     /// repetition guard of chat requests (`--dry-multiplier` etc.; no request field)
     pub repeat: crate::scheduler::backend::Repeat,
     /// thinking budget per effort (`--think-budget`; a request's `thinking.budget_tokens` / `thinking_budget` wins)
@@ -305,6 +307,7 @@ pub fn sampling_from(
         top_k: p.top_k,
         presence_penalty: p.presence_penalty,
         script_penalty: cfg.script_penalty,
+        foreign: Default::default(),
         ban: Default::default(),
         repeat: cfg.repeat,
         seed: if p.temperature > 0.0 { Some(seed.unwrap_or_else(|| rand::random::<u32>() as u64)) } else { None },
@@ -388,6 +391,13 @@ pub struct Prepared {
     pub images: Vec<Arc<crate::vision::PromptImage>>,
     /// the prompt ends inside an open <think>
     pub in_thinking: bool,
+}
+
+impl Prepared {
+    /// The foreign-script penalty of the request (`crate::text::sampling::foreign_of`).
+    pub fn foreign(&self, cfg: &Config) -> micrinf_engine_common::script::Foreign {
+        crate::text::sampling::foreign_of(cfg.foreign_penalty, &self.mapped.messages, !self.images.is_empty())
+    }
 }
 
 /// The priority of a request: the `x-micrinf-priority` header, else `guess` (from the endpoint and the request).
@@ -814,6 +824,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     };
     let sampling = Sampling {
         ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
+        foreign: prepared.foreign(cfg),
         ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), None)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {

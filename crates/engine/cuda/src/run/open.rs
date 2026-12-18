@@ -647,13 +647,17 @@ impl Engine {
             vmap: DevBuf::from_slice(&vocab_map)?,
             pen: DevBuf::zeroed((PEN_HEAD + pen_words) * 4)?,
             scr: {
-                // B = 0, no row flagged, the Latin-initial bitmap from the token texts (all zero without them)
-                let mut w = vec![0u32; 1 + SCR_ROWS + pen_words];
+                // B = F = 0, no row flagged, the Latin-initial bitmap and the token groups from the token texts (all
+                // zero without them)
+                let mut w = vec![0u32; scr_words(vocab_map.len())];
                 if let Some(tb) = &o.token_bytes {
                     for (i, &t) in vocab_map.iter().enumerate() {
-                        if t >= 0 && tb.0.get(t as usize).is_some_and(|b| script::latin_initial(b)) {
-                            w[1 + SCR_ROWS + i / 32] |= 1 << (i % 32);
+                        let b = if t >= 0 { tb.0.get(t as usize) } else { None };
+                        if b.is_some_and(|b| script::latin_initial(b)) {
+                            w[SCR_HEAD + i / 32] |= 1 << (i % 32);
                         }
+                        let g = b.map_or(0, |b| script::token_group(b)) as u32;
+                        w[SCR_HEAD + pen_words + i / 8] |= g << (4 * (i % 8));
                     }
                 }
                 DevBuf::from_slice(&w)?
@@ -771,10 +775,11 @@ impl Engine {
             pen_dirty: true,
             pen_on: false,
             pen_rev,
-            scr_h: [0; 1 + SCR_ROWS],
+            scr_h: [0; SCR_HEAD],
             scr_dirty: false,
             text: o.token_bytes.clone(),
             script: None,
+            foreign: false,
             guard: head::Guard::new(pen_words),
             plan: pplan.clone(),
             policy_in: Some((gpu.clone(), free0, sizes.clone(), req.clone())),

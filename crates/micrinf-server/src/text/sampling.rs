@@ -37,6 +37,12 @@ pub const MAX_PRESENCE_PENALTY: f32 = 2.0;
 /// inserts into Korean answers ("멸치·again 다시마") without changing the English terms it means to write.
 pub const SCRIPT_PENALTY: f32 = 2.0;
 pub const MAX_SCRIPT_PENALTY: f32 = 10.0;
+/// Foreign-script penalty F of chat requests in the global mode (`--foreign-penalty`; engine/script.rs): subtracted
+/// from the logit of tokens that switch into a script the request does not contain (0 = off).
+pub const FOREIGN_PENALTY: f32 = 4.0;
+/// The share of F a script of the request's own text keeps: a request that quotes a word in Han or Cyrillic does not
+/// ask for whole sentences in it, and an answer that should be in it overcomes this much.
+pub const FOREIGN_ALLOWED_SHARE: f32 = 0.25;
 /// Repetition guard of chat requests (`--dry-multiplier` etc.; raw completions: off): the DRY penalty with
 /// llama.cpp / koboldcpp's usual values (multiplier 0.8, base 1.75, allowed length 2) and the loop stop after 8
 /// repeats (micrinf-engine engine/repeat.rs). Against the loops the model falls into in ~1-2 % of answers.
@@ -229,12 +235,181 @@ pub fn check_presence_penalty(p: f32) -> Result<f32, String> {
     }
 }
 
-/// Checks a script-switch penalty value (0..=10).
-pub fn check_script_penalty(b: f32) -> Result<f32, String> {
+/// A system message the server inserted (`template::add_system_hint`): its content is one of the hints.
+fn is_hint(m: &serde_json::Value) -> bool {
+    use crate::text::template::{GLOBAL_HINTS, SYSTEM_HINTS};
+    m.get("role").and_then(|r| r.as_str()) == Some("system")
+        && m.get("content")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| SYSTEM_HINTS.iter().chain(&GLOBAL_HINTS).any(|h| *h == c))
+}
+
+/// The foreign-script penalty of a chat request: `penalty` F, the scripts of the text of its system, user and tool
+/// messages allowed: they get [`FOREIGN_ALLOWED_SHARE`] of F (the assistant's earlier answers do not count: a slip
+/// there would allow the next; neither do the system hints the server added, which name Korean and Hanja); off for a
+/// request with images (a photo of a sign or a page may ask for any script).
+pub fn foreign_of(
+    penalty: f32,
+    messages: &[serde_json::Value],
+    images: bool,
+) -> micrinf_engine_common::script::Foreign {
+    use micrinf_engine_common::script::Foreign;
+    if penalty == 0.0 || images {
+        return Foreign::OFF;
+    }
+    fn text(v: &serde_json::Value, allow: &mut u32) {
+        match v {
+            serde_json::Value::String(s) => *allow |= Foreign::groups_of(s),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| text(x, allow)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| text(x, allow)),
+            _ => {}
+        }
+    }
+    let mut allow = 0;
+    for m in messages {
+        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") && !is_hint(m) {
+            if let Some(c) = m.get("content") {
+                text(c, &mut allow);
+                let mut words = String::new();
+                gather(c, &mut words);
+                allow |= named_groups(&words);
+            }
+        }
+    }
+    fn gather(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::String(s) => {
+                out.push_str(&s.to_lowercase());
+                out.push('\n');
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| gather(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| gather(x, out)),
+            _ => {}
+        }
+    }
+    Foreign { penalty, weak: penalty * FOREIGN_ALLOWED_SHARE, allow }
+}
+
+/// Names of languages (lower case; English, Korean, Japanese and Chinese spellings) and the script group they are
+/// written in: "Translate this into Japanese" asks for kana in a request without any.
+const LANGUAGE_NAMES: &[(&str, micrinf_engine_common::script::Group)] = {
+    use micrinf_engine_common::script::Group::*;
+    &[
+        ("korean", Hangul),
+        ("한국어", Hangul),
+        ("한국말", Hangul),
+        ("한글", Hangul),
+        ("韓国語", Hangul),
+        ("韩语", Hangul),
+        ("韩文", Hangul),
+        ("japanese", Cjk),
+        ("일본어", Cjk),
+        ("일어", Cjk),
+        ("chinese", Cjk),
+        ("mandarin", Cjk),
+        ("cantonese", Cjk),
+        ("중국어", Cjk),
+        ("한자", Cjk),
+        ("hanja", Cjk),
+        ("kanji", Cjk),
+        ("kana", Cjk),
+        ("hiragana", Cjk),
+        ("katakana", Cjk),
+        ("히라가나", Cjk),
+        ("가타카나", Cjk),
+        ("russian", Cyrillic),
+        ("ukrainian", Cyrillic),
+        ("bulgarian", Cyrillic),
+        ("serbian", Cyrillic),
+        ("cyrillic", Cyrillic),
+        ("mongolian", Cyrillic),
+        ("러시아어", Cyrillic),
+        ("우크라이나어", Cyrillic),
+        ("ロシア語", Cyrillic),
+        ("俄语", Cyrillic),
+        ("arabic", Arabic),
+        ("persian", Arabic),
+        ("farsi", Arabic),
+        ("urdu", Arabic),
+        ("아랍어", Arabic),
+        ("페르시아어", Arabic),
+        ("アラビア語", Arabic),
+        ("阿拉伯语", Arabic),
+        ("greek", Greek),
+        ("그리스어", Greek),
+        ("ギリシャ語", Greek),
+        ("希腊语", Greek),
+        ("hebrew", Hebrew),
+        ("히브리어", Hebrew),
+        ("ヘブライ語", Hebrew),
+        ("希伯来语", Hebrew),
+        ("thai", Thai),
+        ("태국어", Thai),
+        ("タイ語", Thai),
+        ("泰语", Thai),
+        ("hindi", Devanagari),
+        ("sanskrit", Devanagari),
+        ("nepali", Devanagari),
+        ("marathi", Devanagari),
+        ("힌디어", Devanagari),
+        ("ヒンディー語", Devanagari),
+        ("印地语", Devanagari),
+    ]
+};
+
+/// Words that may follow a Korean language name ("일본어로", "한자를", "한국어와"): particles of one or two syllables.
+const KOREAN_PARTICLES: &[&str] =
+    &["으로는", "으로", "로는", "로", "를", "을", "는", "은", "가", "이", "와", "과", "의", "도", "만", "에서", "에"];
+
+fn hangul(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7A3}')
+}
+
+/// A name in Hangul stands as a word of its own: no syllable before it ("독일어" is not "일어"), and after it no
+/// syllable but a particle that ends the word ("한자로", not "한자리" or "일어났다").
+fn korean_word(before: Option<char>, after: &str) -> bool {
+    if before.is_some_and(hangul) {
+        return false;
+    }
+    !after.chars().next().is_some_and(hangul)
+        || KOREAN_PARTICLES
+            .iter()
+            .any(|p| after.strip_prefix(p).is_some_and(|rest| !rest.chars().next().is_some_and(hangul)))
+}
+
+/// The groups of the languages `text` (lower case) names; a name in Latin letters counts as a whole word only ("thai",
+/// not "thailand"), a name in Hangul with the rule of [`korean_word`].
+fn named_groups(text: &str) -> u32 {
+    let mut groups = 0;
+    for &(name, g) in LANGUAGE_NAMES {
+        let ascii = name.is_ascii();
+        let korean = name.chars().any(hangul);
+        let mut from = 0;
+        while let Some(i) = text[from..].find(name) {
+            let (a, b) = (from + i, from + i + name.len());
+            let (before, after) = (text[..a].chars().next_back(), &text[b..]);
+            let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphabetic());
+            let whole = if ascii {
+                !letter(before) && !letter(after.chars().next())
+            } else {
+                !korean || korean_word(before, after)
+            };
+            if whole {
+                groups |= 1 << g as u32;
+                break;
+            }
+            from = b;
+        }
+    }
+    groups
+}
+
+/// Checks a script-switch or foreign-script penalty value (0..=10); `name` is the field or flag in the error text.
+pub fn check_script_penalty(name: &str, b: f32) -> Result<f32, String> {
     if b.is_finite() && (0.0..=MAX_SCRIPT_PENALTY).contains(&b) {
         Ok(b)
     } else {
-        Err(format!("script_penalty: must be between 0 and {MAX_SCRIPT_PENALTY}, got {b}"))
+        Err(format!("{name}: must be between 0 and {MAX_SCRIPT_PENALTY}, got {b}"))
     }
 }
 
@@ -264,6 +439,49 @@ pub fn openai_penalties(v: &Value) -> Result<(Option<f32>, Vec<String>), String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn foreign_allows_the_scripts_of_the_request() {
+        use micrinf_engine_common::script::{Foreign, Group};
+        let bit = |g: Group| 1u32 << g as u32;
+        let msgs = vec![
+            json!({"role": "system", "content": "You are helpful."}),
+            json!({"role": "user", "content": [{"type": "text", "text": "學校를 한국어로 설명해"}]}),
+            json!({"role": "assistant", "content": "Это ответ"}),
+        ];
+        let f = foreign_of(4.0, &msgs, false);
+        assert_eq!((f.penalty, f.weak), (4.0, 1.0));
+        assert_eq!(f.allow, bit(Group::Latin) | bit(Group::Hangul) | bit(Group::Cjk), "not the assistant's Cyrillic");
+        assert_eq!(foreign_of(4.0, &msgs, true), Foreign::OFF, "images: everything allowed");
+        assert_eq!(foreign_of(0.0, &msgs, false), Foreign::OFF);
+        let ask = |t: &str| foreign_of(4.0, &[json!({"role": "user", "content": t})], false).allow;
+        assert_eq!(
+            ask("Translate 'good morning' into Korean and Japanese."),
+            bit(Group::Latin) | bit(Group::Hangul) | bit(Group::Cjk)
+        );
+        assert_ne!(ask("이 문장을 러시아어로 옮겨 줘") & bit(Group::Cyrillic), 0);
+        assert_eq!(ask("Thailand travel tips") & bit(Group::Thai), 0, "a whole word only");
+        assert_eq!(ask("What is a Greekish salad?") & bit(Group::Greek), 0);
+        for t in ["무슨 일이 일어났는지 설명해 줘", "독일어로 번역해", "한자리 수의 합", "일어나서 한자리를 찾아"]
+        {
+            assert_eq!(ask(t) & bit(Group::Cjk), 0, "{t}");
+        }
+        for t in ["일본어로 번역해", "한자로 써 줘", "일어로 번역해", "중국어를 알려줘", "한자, 한글"]
+        {
+            assert_ne!(ask(t) & bit(Group::Cjk), 0, "{t}");
+        }
+        // the hints the server inserts name Korean and Hanja, but are not the request's
+        let hinted = vec![
+            json!({"role": "system", "content": crate::text::template::SYSTEM_HINTS[1]}),
+            json!({"role": "user", "content": "hello"}),
+        ];
+        assert_eq!(foreign_of(4.0, &hinted, false).allow, bit(Group::Latin));
+        let mut conv =
+            vec![json!({"role": "assistant", "content": "안녕하세요"}), json!({"role": "user", "content": "hi"})];
+        crate::text::template::add_system_hint(&mut conv, &crate::text::template::SYSTEM_HINTS);
+        assert_eq!(conv.len(), 4);
+        assert_eq!(foreign_of(4.0, &conv, false).allow, bit(Group::Latin), "the hint added for the assistant's Hangul");
+    }
 
     #[test]
     fn defaults_follow_effort_unless_set() {

@@ -300,6 +300,7 @@ impl Engine {
                 }
             }
             w[so + 1] = self.scr_h[(1 + t).min(SCR_ROWS)];
+            w[so + SCR_MASKS] = self.scr_h[SCR_MASKS + t.min(SCR_ROWS - 1)];
             let h = self.guard.head_as_row0(t);
             w[go..go + h.len()].copy_from_slice(&h);
         }

@@ -93,6 +93,9 @@ pub(super) fn start_task(
     // presence / script-switch penalty: a new response, nothing generated yet (the prompt is not penalized); no
     // script-switch penalty in constrained generations (JSON values in English after Korean ones are fine)
     e.penalty_reset(s.presence_penalty, if mask.is_some() { 0.0 } else { s.script_penalty });
+    if mask.is_none() {
+        e.foreign_set(s.foreign);
+    }
     e.ban_set(&s.ban.ids, s.ban.once);
     e.repeat_reset(repeat_of(s.repeat, mask.is_some()));
     let mut stops: Vec<(usize, String)> = checkpoints.into_iter().filter(|c| c.0 > 0 && c.0 < ids.len()).collect();
