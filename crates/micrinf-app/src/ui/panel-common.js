@@ -60,6 +60,26 @@ function syncHeight() {
   });
 }
 
+// the top strip (not its buttons) moves the panel: the window follows the pointer's distance from where it went down
+(() => {
+  const top = document.querySelector('.top');
+  if (!top) return;
+  let from = null;
+  top.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || ev.target.closest('button, input, a')) return;
+    from = [ev.screenX, ev.screenY];
+    top.setPointerCapture(ev.pointerId);
+    post({ cmd: PANEL.drag, step: 'start' });
+    ev.preventDefault();
+  });
+  top.addEventListener('pointermove', (ev) => {
+    if (from) post({ cmd: PANEL.drag, step: 'to', dx: ev.screenX - from[0], dy: ev.screenY - from[1] });
+  });
+  const end = () => { from = null; };
+  top.addEventListener('pointerup', end);
+  top.addEventListener('pointercancel', end);
+})();
+
 function esc(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -164,6 +184,8 @@ function onStream(ev) {
     setBusy(false);
     if (rawOut) draw();
     if (rawOut.trim()) $('ask').placeholder = t('askMore');
+    // the keys stay in sight while a follow-up is typed (the placeholder goes away)
+    $('foot-keys').textContent = rawOut.trim() ? t('askMore') : '';
     const v = ev.tok_s > 0 ? `${ev.tok_s.toFixed(1)} tok/s` : nTok ? speed() : '';
     ctx = { prompt: ev.prompt || (ctx && ctx.prompt), max: ev.max };
     const parts = [v, usage(ev.generated ?? nTok), ev.cancelled && t('stopped'), ev.finish === 'length' && t('truncated')];

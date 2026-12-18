@@ -223,9 +223,9 @@ function onVisionDownload(e, dl) {
 function visionTag(m, onStart) {
   if (!m.downloaded || m.other || !m.vision) return null;
   if (m.vision === 'ready') return el('span', 'tag', tr('images', '이미지'));
-  const b = el('button', 'link vision-add', tr('Add image support', '비전 기능 추가'));
+  const b = el('button', 'link vision-add', tr('+ images', '+ 이미지'));
   b.type = 'button';
-  b.title = tr('Download the vision files (0.9 GB), once', '비전 파일(0.9GB) 받기, 한 번만');
+  b.title = `${VISION_TITLE()}: ` + tr('download the vision files (0.9 GB), once', '비전 파일(0.9GB) 받기, 한 번만');
   b.onclick = (ev) => {
     ev.stopPropagation();
     if (S.dl && S.dl.state === 'running') { setMsg(tr('A download is running.', '다운로드 중입니다.'), true); return; }

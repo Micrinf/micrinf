@@ -11,7 +11,9 @@ const FIELD_LABEL = {
   'sampling.top_k': ['top_k', 'top_k'], 'sampling.presence_penalty': ['presence_penalty', 'presence_penalty'],
 };
 function fieldLabel(f) { return FIELD_LABEL[f] ? tr(FIELD_LABEL[f][0], FIELD_LABEL[f][1]) : f; }
-const SET = { data: null, saved: null, plan: null };
+// `sent`: the settings of the saves not answered yet, oldest first; `closing`: Settings closes when the save asked by
+// closing it has come back well
+const SET = { data: null, saved: null, plan: null, timer: null, restart: null, sent: [], closing: false };
 
 function openSettings() {
   post({ cmd: 'get_settings' });
@@ -20,24 +22,14 @@ function closeSettings() {
   $('settings').classList.add('hidden');
   input.focus();
 }
-// Esc, Close, ⌘,: with edits not saved yet, ask first (save / discard / keep editing)
+// Esc, Done, ⌘,: every change is saved as it is made (as in a Mac settings window); a change still waiting for its
+// save is sent now. Settings stays open (with the marked fields or the error) when that save cannot be made or fails.
 function requestCloseSettings() {
-  const f = changedFields();
-  if (!f.length) return closeSettings();
-  const n = f.length;
-  confirmBox(tr('Unsaved changes', '저장하지 않은 변경'),
-    tr(`${n} setting${n > 1 ? 's' : ''} changed: ${f.map(fieldLabel).join(', ')}.\nSave before closing?`,
-      `변경한 설정 ${n}개: ${f.map(fieldLabel).join(', ')}.\n닫기 전에 저장할까요?`), [
-      [tr('Keep editing', '계속 편집')],
-      [tr('Discard', '버리고 닫기'), () => closeSettings()],
-      [tr('Save', '저장'), saveSettings, 'primary'],
-    ]);
-}
-// back to the saved values (the form is filled again)
-function revertSettings() {
-  if (!SET.data) return;
-  rerenderSettings(true);
-  setMsg('', false);
+  clearTimeout(SET.timer); SET.timer = null;
+  SET.closing = false;
+  const sent = SET.saved ? autoSave() : null;
+  if (sent === false) return;
+  if (sent) SET.closing = true; else closeSettings();
 }
 // A hint is one line; the rest (`long`, HTML of our own) opens under "more".
 function setHint(id, short, long) {
@@ -126,9 +118,7 @@ function showSettings(d) {
   settingsChanged();
   renderEstimate(d.estimate);
   requestEstimate(); // the running server's own figures for the context sizes
-  const pending = (d.restart_pending || []).map(fieldLabel);
-  setMsg(pending.length ? tr(`The running server differs from: ${pending.join(', ')}. Save to restart it with these settings.`,
-    `실행 중인 서버와 다른 항목: ${pending.join(', ')}. 저장하면 이 설정으로 다시 시작합니다.`) : '', false);
+  showRestart(d.restart_pending || [], !!d.can_restart, d.started_by_app !== false);
   renderConnect(d.connect);
   renderStats();
   $('s-about').textContent = imageSupport() === true
@@ -247,8 +237,7 @@ function buildSettings() {
   // max_context is not part of the form: a choice applies at once (setContext)
   s.idle_unlock_minutes = Number($('s-idle').value);
   s.kv_cache = $('s-kv').value;
-  // disabled: the model has one head; the saved choice stays for a model with both
-  if (!$('s-mode').disabled) s.lang_mode = $('s-mode').value;
+  // lang_mode is not part of the form: the choice is saved by set_lang_mode, after the question for a running server
   s.speculate = $('s-spec').value;
   s.max_concurrency = Number($('s-conc').value);
   s.kv_tier = $('s-tier').checked;
@@ -329,22 +318,45 @@ function settingsChanged() {
   const fields = changedFields();
   document.querySelectorAll('#settings .changed').forEach((n) => n.classList.remove('changed'));
   document.querySelectorAll('#settings [data-field]').forEach((n) => { if (fields.includes(n.dataset.field)) n.classList.add('changed'); });
-  const k = fields.length;
-  const pend = $('s-pending');
-  pend.textContent = k ? tr(`${k} change${k > 1 ? 's' : ''}`, `변경 ${k}개`) : '';
-  pend.title = fields.map(fieldLabel).join(', ');
-  pend.classList.toggle('on', k > 0);
-  $('s-revert').disabled = !k;
-  $('s-save').classList.toggle('dirty', k > 0);
-  const changed = SET.data.restart_fields.filter((f) => fields.includes(f));
-  if (changed.length) {
-    setMsg(tr(`Changing ${changed.map(fieldLabel).join(', ')} restarts the server (after you confirm).`,
-      `${changed.map(fieldLabel).join(', ')} 변경 시 확인 후 서버를 다시 시작합니다.`), false);
-  } else {
-    const pending = (SET.data.restart_pending || []).map(fieldLabel);
-    setMsg(pending.length ? tr(`The running server differs from: ${pending.join(', ')}. Save to restart it with these settings.`,
-      `실행 중인 서버와 다른 항목: ${pending.join(', ')}. 저장하면 이 설정으로 다시 시작합니다.`) : '', false);
-  }
+  // a choice (checkbox, menu, button) is saved at once; text being typed waits for its field to be left
+  const typing = document.activeElement && document.activeElement.matches('#settings input[type=text], #settings input[type=number], #settings input[type=password], #settings textarea');
+  if (fields.length && !typing) scheduleSave();
+}
+// a change is saved shortly after it is made (a text field: when it is left or Enter is pressed)
+function scheduleSave() {
+  if (!SET.saved) return;
+  clearTimeout(SET.timer);
+  SET.timer = setTimeout(() => { SET.timer = null; autoSave(); }, 250);
+}
+// Sends the changed settings: true when sent, null when nothing changed, false when a field is invalid (marked).
+function autoSave() {
+  if (!changedFields().length) return null;
+  const { s, bad } = buildSettings();
+  if (bad.length) { showErrors(bad.map(([f, m]) => [f, tr('must be ', '허용 범위: ') + m])); setMsg(tr('Fix the marked fields.', '표시한 항목을 고치세요.'), true); return false; }
+  clearErrors();
+  SET.sent.push(s);
+  post({ cmd: 'save_settings', settings: s });
+  return true;
+}
+// the settings the running server does not use yet: a note and a Restart Server button in the footer
+function showRestart(fields, canRestart, startedByApp) {
+  SET.restart = { fields, canRestart, startedByApp };
+  const names = fields.map(fieldLabel).join(', ');
+  $('s-restart').classList.toggle('hidden', !fields.length || !canRestart);
+  setMsg(fields.length ? tr(`Applies after the server restarts: ${names}.`, `서버를 다시 시작하면 적용: ${names}.`) : '', false);
+}
+function restartForSettings() {
+  const r = SET.restart;
+  if (!r || !r.fields.length) return;
+  const names = r.fields.map(fieldLabel).join(', ');
+  let text = tr(`The server runs with a different ${names}. Restarting unloads the model and loads it again (the conversation stays; the reply in progress is stopped).`,
+    `실행 중인 서버의 ${names} 설정이 다릅니다. 다시 시작하면 모델을 내렸다가 다시 읽습니다 (대화는 그대로, 진행 중인 답변은 멈춤).`);
+  if (!r.startedByApp) text += '\n\n' + tr('This server was started outside the app (micrinf start, the TUI or another client): restarting it affects every client.',
+    '이 서버는 앱 밖에서 시작되었습니다 (micrinf start, TUI 등): 다시 시작하면 모든 클라이언트에 영향이 있습니다.');
+  confirmBox(tr('Restart the server now?', '지금 서버를 다시 시작할까요?'), text, [
+    [tr('Cancel', '취소')],
+    [tr('Restart Server', '서버 다시 시작'), () => { if (S.busy) stopTurn(); post({ cmd: 'restart_server' }); showRestart([], false, true); closeSettings(); }, 'primary'],
+  ]);
 }
 function renderEstimate(e) {
   const box = $('s-mem');
@@ -564,41 +576,27 @@ function onCtxChanged(e) {
   ctxLine();
   pump();
 }
-function saveSettings() {
-  const { s, bad } = buildSettings();
-  if (bad.length) { showErrors(bad.map(([f, m]) => [f, 'must be ' + m])); setMsg('Fix the marked fields.', true); return; }
-  setMsg('Saving…', false);
-  post({ cmd: 'save_settings', settings: s });
-}
 function onSaved(e) {
+  const sent = SET.sent.shift();
   if (!e.ok) {
+    SET.closing = false;
     showErrors(e.errors || []);
     const general = (e.errors || []).filter(([f]) => !f || !document.querySelector(`#settings [data-field="${f}"]`)).map(([, m]) => m);
-    setMsg(general.length ? general.join(' · ') : 'Fix the marked fields.', true);
+    setMsg(general.length ? general.join(' · ') : tr('Fix the marked fields.', '표시한 항목을 고치세요.'), true);
     return;
   }
   clearErrors();
   S.settings = e.settings;
   SET.saved = e.settings;
-  SET.base = buildSettings().s;
+  SET.base = sent || buildSettings().s; // what was sent, not the form as it is now (it may have changed meanwhile)
   settingsChanged();
   ctxLine();
   S.lastEffort = e.settings.last_effort || e.settings.effort;
   if (!S.history.length && !S.busy) { S.effort = S.lastEffort; $('effort').value = S.effort; }
-  const restart = (e.restart || []).map(fieldLabel);
-  if (!restart.length) { setMsg(tr('Saved.', '저장했습니다.'), false); closeSettings(); return; }
-  if (!e.can_restart) {
-    setMsg(tr(`Saved. Restart the server to apply: ${restart.join(', ')}.`, `저장했습니다. 적용하려면 서버를 다시 시작하세요: ${restart.join(', ')}.`), false);
-    return;
-  }
-  let text = tr(`The server runs with a different ${restart.join(', ')}. Restarting unloads the model and loads it again (the conversation stays; the reply in progress is stopped).`,
-    `실행 중인 서버의 ${restart.join(', ')} 설정이 다릅니다. 다시 시작하면 모델을 내렸다가 다시 읽습니다 (대화는 그대로, 진행 중인 답변은 멈춤).`);
-  if (!e.started_by_app) text += '\n\n' + tr('This server was started outside the app (micrinf start, the TUI or another client): restarting it affects every client.',
-    '이 서버는 앱 밖에서 시작되었습니다 (micrinf start, TUI 등): 다시 시작하면 모든 클라이언트에 영향이 있습니다.');
-  confirmBox(tr('Restart the server now?', '지금 서버를 다시 시작할까요?'), text, [
-    [tr('Later', '나중에'), () => setMsg(tr(`Saved. Restart the server to apply: ${restart.join(', ')}.`, `저장했습니다. 적용하려면 서버를 다시 시작하세요: ${restart.join(', ')}.`), false)],
-    [tr('Restart now', '지금 다시 시작'), () => { if (S.busy) stopTurn(); post({ cmd: 'restart_server' }); closeSettings(); }, 'primary'],
-  ]);
+  showRestart(e.restart || [], !!e.can_restart, e.started_by_app !== false);
+  renderTips();
+  if (welcomeVisible()) renderWelcome();
+  if (SET.closing && !SET.sent.length) { SET.closing = false; closeSettings(); }
 }
 // The model table (Settings > Model, and the first run's choice): the published models by bits, then the other model
 // folders in the models folder (named after their folder); name (+ tags), memory at 64K, size on disk, state; the note
@@ -637,7 +635,9 @@ function renderModels(box, models, opts) {
         : m.install_state === 'legacy' ? tr('update required', '업데이트 필요')
         : m.install_state === 'partial' ? tr('incomplete', '이어받기') : tr('not downloaded', '받지 않음');
     const name = el('span', 'model-name');
-    name.append(el('b', null, m.label));
+    const nm = el('b', null, m.label);
+    nm.title = m.label;
+    name.append(nm);
     if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
     if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
     if (m.other) name.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
@@ -662,7 +662,7 @@ function renderModels(box, models, opts) {
     const row = el('div', 'setup-mode');
     const sel = el('select');
     for (const x of ['korean', 'global']) {
-      const o = el('option', null, `${x} — ${modeAbout(x)}`);
+      const o = el('option', null, `${MODE_NAME[x]} — ${modeAbout(x)}`);
       o.value = x;
       sel.append(o);
     }
@@ -710,7 +710,8 @@ function chooseModel(m) {
 // The Settings row "Language mode": the saved choice; disabled with a hint when the model has one output head.
 // `modes`: what the selected model offers (null: not known, e.g. no model yet)
 // speculative decoding: the setting, and what the running server uses (its status)
-const SPEC_NAME = { dflash2: 'DFlash2', mtp: 'MTP', off: 'off' };
+const SPEC_NAME = { dflash2: 'DFlash2', mtp: 'MTP', off: 'Off' };
+const MODE_NAME = { korean: 'Korean', global: 'Global' };
 const SPEC_ABOUT = {
   dflash2: ['the DFlash2 draft model inside the model folder (dflash2/) proposes several tokens; the model checks them in one pass', '모델 폴더 안의 DFlash2 드래프트 모델(dflash2/)이 여러 토큰을 제안하고 모델이 한 번에 확인'],
   mtp: ['the model\'s own MTP head proposes the next tokens', '모델 자체의 MTP 헤드가 다음 토큰을 제안'],
@@ -739,9 +740,9 @@ function renderSpecBadge() {
 // these settings would use (auto: DFlash2 when the model folder has the draft)
 function renderSpecRow(spec) {
   const sel = $('s-spec');
-  sel.querySelector('option[value=auto]').textContent = tr('auto — the DFlash2 draft when the model has one, else MTP', 'auto — 모델에 DFlash2 드래프트가 있으면 그것, 없으면 MTP');
-  sel.querySelector('option[value=mtp]').textContent = tr('mtp — the model\'s own MTP head', 'mtp — 모델의 MTP 헤드');
-  sel.querySelector('option[value=off]').textContent = tr('off — no drafts (slower)', 'off — 드래프트 없음 (느림)');
+  sel.querySelector('option[value=auto]').textContent = tr('Automatic — the DFlash2 draft when the model has one, else MTP', '자동 — 모델에 DFlash2 드래프트가 있으면 그것, 없으면 MTP');
+  sel.querySelector('option[value=mtp]').textContent = tr('MTP — the model\'s own MTP head', 'MTP — 모델의 MTP 헤드');
+  sel.querySelector('option[value=off]').textContent = tr('Off — no drafts (slower)', '끔 — 드래프트 없음 (느림)');
   sel.value = spec || 'auto';
   $('s-spec-label').textContent = tr('Speculative decoding', '추측 디코딩');
   renderSpecNow();
@@ -768,8 +769,8 @@ function renderSpecNow() {
 function renderModeRow(mode, modes) {
   const two = !modes || modes.includes('global');
   const sel = $('s-mode');
-  sel.querySelector('option[value=korean]').textContent = `korean — ${modeAbout('korean')}`;
-  sel.querySelector('option[value=global]').textContent = `global — ${modeAbout('global')}`;
+  sel.querySelector('option[value=korean]').textContent = `${MODE_NAME.korean} — ${modeAbout('korean')}`;
+  sel.querySelector('option[value=global]').textContent = `${MODE_NAME.global} — ${modeAbout('global')}`;
   sel.value = two ? (mode || 'korean') : 'korean';
   sel.disabled = !two;
   $('s-mode-label').textContent = tr('Language mode', '언어 모드');
@@ -842,20 +843,23 @@ function onModelSelected(e) {
 function onPicked(e) {
   if (e.field === 'models_dir') $('s-modelsdir').value = e.path;
   settingsChanged();
+  scheduleSave();
   requestEstimate();
 }
 
-document.querySelectorAll('#settings input:not(#s-search), #settings select').forEach((i) => {
-  i.addEventListener('change', () => { settingsChanged(); requestEstimate(); });
+document.querySelectorAll('#settings input:not(#s-search), #settings select:not(#s-mode)').forEach((i) => {
+  i.addEventListener('change', () => { settingsChanged(); requestEstimate(); scheduleSave(); });
   i.addEventListener('input', settingsChanged);
 });
+// the buttons' names and request texts of the quick panel and capture lists are made later: their change (leaving the
+// field) is caught here
+$('settings').addEventListener('change', (e) => { if (e.target.matches('textarea, .qa-item input')) scheduleSave(); });
 document.querySelectorAll('#settings [data-pick]').forEach((b) => {
   b.onclick = () => post({ cmd: 'pick_folder', field: b.dataset.pick, prompt: tr('Choose the folder with the Micrinf models', 'Micrinf 모델이 있는 폴더를 선택하세요') });
 });
 $('s-spec').addEventListener('change', renderSpecNow);
 $('s-cancel').onclick = requestCloseSettings;
-$('s-save').onclick = saveSettings;
-$('s-revert').onclick = revertSettings;
+$('s-restart').onclick = restartForSettings;
 
 // the section tabs (jump; the one in view is marked) and the search box (hides the settings that do not match)
 document.querySelectorAll('#s-tabs button').forEach((b) => {

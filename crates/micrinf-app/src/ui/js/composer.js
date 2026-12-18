@@ -404,13 +404,18 @@ $('effort').onchange = (e) => {
   post({ cmd: 'set_effort', effort: S.effort });
   input.focus();
 };
+function cancelQuit() {
+  $('modal').classList.add('hidden');
+  input.focus();
+  post({ cmd: 'quit', action: 'cancel' });
+}
 $('q-stop').onclick = () => post({ cmd: 'quit', action: 'stop', remember: $('q-remember').checked });
 $('q-keep').onclick = () => post({ cmd: 'quit', action: 'keep', remember: $('q-remember').checked });
 $('gear').onclick = openSettings;
-$('q-cancel').onclick = () => { $('modal').classList.add('hidden'); input.focus(); };
+$('q-cancel').onclick = cancelQuit;
 $('confirm').addEventListener('mousedown', (e) => { if (e.target === $('confirm')) closeConfirm(true); });
 $('modal').addEventListener('mousedown', (e) => {
-  if (e.target === $('modal') && !$('q-stop').disabled) { $('modal').classList.add('hidden'); input.focus(); }
+  if (e.target === $('modal') && !$('q-stop').disabled) cancelQuit();
 });
 logEl.addEventListener('click', (e) => {
   const btn = e.target.closest && e.target.closest('button.copy-code');
@@ -425,7 +430,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (!$('modal').classList.contains('hidden')) {
-    if (e.key === 'Escape' && !$('q-stop').disabled) { e.preventDefault(); $('modal').classList.add('hidden'); input.focus(); }
+    if (e.key === 'Escape' && !$('q-stop').disabled) { e.preventDefault(); cancelQuit(); }
     return;
   }
   if (!$('settings').classList.contains('hidden')) {
@@ -433,7 +438,6 @@ document.addEventListener('keydown', (e) => {
     else if (e.key === 'Escape') { e.preventDefault(); requestCloseSettings(); }
     else if (e.metaKey && e.key === ',') { e.preventDefault(); requestCloseSettings(); }
     else if (e.metaKey && e.key === 'f') { e.preventDefault(); $('s-search').focus(); }
-    else if (e.metaKey && e.key === 's') { e.preventDefault(); saveSettings(); }
     return;
   }
   if (e.metaKey && e.key === ',') { e.preventDefault(); openSettings(); }

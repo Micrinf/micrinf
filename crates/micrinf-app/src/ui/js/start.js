@@ -12,14 +12,16 @@ function loc(node, prop, ko) {
 const opt = (sel, val) => $(sel).querySelector(`option[value=${val}]`);
 function applyLocale() {
   document.documentElement.lang = KO ? 'ko' : 'en';
-  loc($('histbtn'), 'textContent', '기록');
+  loc($('histbtn-text'), 'textContent', '기록');
   loc($('histbtn'), 'title', '저장된 대화 (⌘Y)');
   loc($('hist-title'), 'textContent', '기록');
-  loc($('newchat'), 'textContent', '새 대화');
+  loc($('newchat-text'), 'textContent', '새 대화');
   loc($('newchat'), 'title', '새 대화 (⌘N)');
   loc($('gear'), 'title', '설정 (⌘,)');
   loc($('gear'), 'aria-label', '설정');
-  loc(input, 'placeholder', 'Micrinf에 메시지 보내기 — Enter 전송, Shift+Enter 줄바꿈, ↑ 이전 메시지');
+  loc(input, 'placeholder', 'Micrinf에 메시지 보내기');
+  loc(input, 'title', 'Enter 전송 · Shift+Enter 줄바꿈 · ↑ 이전 메시지');
+  loc($('keys'), 'innerHTML', '<span><kbd>⏎</kbd> 보내기</span><span><kbd>⇧⏎</kbd> 줄바꿈</span><span><kbd>↑</kbd> 이전 메시지</span>');
   loc($('effort-label'), 'textContent', '추론');
   loc($('effort'), 'title', '이 대화와 다음 대화의 추론 강도 (괄호 안은 최대 생각 토큰 수)');
   loc($('lightbox'), 'aria-label', '이미지');
@@ -31,6 +33,10 @@ function applyLocale() {
   loc($('settings'), 'aria-label', '설정');
   loc($('s-title'), 'textContent', '설정');
   loc($('s-uilang-label'), 'textContent', '언어');
+  loc($('s-theme-label'), 'textContent', '화면 모드');
+  loc($('s-theme-auto'), 'textContent', '자동');
+  loc($('s-theme-light'), 'textContent', '라이트');
+  loc($('s-theme-dark'), 'textContent', '다크');
   loc($('s-sec-models'), 'textContent', '모델');
   loc($('s-sec-server'), 'textContent', '서버');
   loc($('s-sec-adv'), 'textContent', '고급');
@@ -43,7 +49,7 @@ function applyLocale() {
   loc($('s-tab-about'), 'textContent', '정보');
   loc($('s-search'), 'placeholder', '설정 검색…');
   loc($('s-search'), 'aria-label', '설정 검색');
-  loc($('s-legend'), 'innerHTML', '<span class="rtag">재시작</span> 서버를 다시 시작할 때 적용 · <span class="atag">즉시 적용</span> 바로 적용됨 · 나머지: 저장 필요');
+  loc($('s-legend'), 'innerHTML', '바꾸는 즉시 저장됩니다. <span class="rtag">재시작</span> 서버를 다시 시작할 때 적용');
   loc($('s-nomatch'), 'textContent', '일치하는 설정이 없습니다.');
   document.querySelectorAll('#settings .rtag').forEach((t) => loc(t, 'textContent', '재시작'));
   document.querySelectorAll('#settings .atag').forEach((t) => loc(t, 'textContent', '즉시 적용'));
@@ -71,7 +77,7 @@ function applyLocale() {
   loc($('s-updates-text'), 'textContent', '하루에 한 번 새 버전 확인');
   loc($('s-sec-replies'), 'textContent', '답변');
   loc($('s-effort-label'), 'textContent', '기본 추론 강도');
-  loc(opt('s-effort', 'off'), 'textContent', 'off (추천)');
+  loc(opt('s-effort', 'off'), 'textContent', '끔 (추천)');
   loc($('s-samp-label'), 'textContent', '생성 방식');
   loc(opt('s-samp', 'auto'), 'textContent', '자동');
   loc(opt('s-samp', 'greedy'), 'textContent', '그리디');
@@ -82,9 +88,8 @@ function applyLocale() {
   loc($('s-custom-help'), 'textContent', '답변 탭에서 사용자 지정을 선택하면 아래 값을 조절할 수 있습니다.');
   loc($('s-maxtok-label'), 'textContent', '최대 답변 토큰');
   loc($('s-connect-h'), 'textContent', '다른 앱 연결');
-  loc($('s-cancel'), 'textContent', '닫기');
-  loc($('s-save'), 'textContent', '저장');
-  loc($('s-revert'), 'textContent', '되돌리기');
+  loc($('s-cancel'), 'textContent', '완료');
+  loc($('s-restart'), 'textContent', '서버 다시 시작');
   loc($('q-remember-text'), 'textContent', '선택 기억하기 (설정에서 변경 가능)');
   loc($('q-cancel'), 'textContent', '취소');
   loc($('q-keep'), 'textContent', '계속 실행');
@@ -106,6 +111,8 @@ function setUiLang(lang, save) {
   if (ko === KO && LOCALE_ORIG.has($('s-title'))) { applyLocale(); return; }
   KO = ko;
   applyLocale();
+  if (welcomeVisible()) renderWelcome();
+  renderTips();
   if (SET.data && !$('settings').classList.contains('hidden')) rerenderSettings();
   renderSrv();
   ctxLine();
@@ -133,6 +140,18 @@ function rerenderSettings(discard) {
 }
 document.querySelectorAll('#s-uilang button').forEach((b) => {
   b.onclick = () => setUiLang(b.dataset.lang, true);
+});
+// Settings › Appearance (top): '' = this Mac's, 'light' or 'dark'. The app sets it for all its windows at once
+// (`set_theme`, no Save needed); the pages follow through prefers-color-scheme.
+function setTheme(theme, save) {
+  document.querySelectorAll('#s-theme button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === theme)));
+  if (!save) return;
+  post({ cmd: 'set_theme', theme });
+  if (SET.saved) SET.saved.theme = theme;
+  if (S.settings) S.settings.theme = theme;
+}
+document.querySelectorAll('#s-theme button').forEach((b) => {
+  b.onclick = () => setTheme(b.dataset.theme, true);
 });
 
 applyLocale();

@@ -14,6 +14,16 @@ use crate::server::daemon;
 use crate::settings::{self, Settings};
 
 impl App {
+    fn emit_permissions(&self) {
+        self.emit(json!({
+            "ev": "permissions",
+            "accessibility": selection::has_accessibility(),
+            "screen": quick::capture::has_permission(),
+            "screen_asked": *self.screen_asked.lock().unwrap(),
+            "bundled": quick::permission::is_bundled_app(),
+        }));
+    }
+
     pub(super) fn on_ipc(self: &Arc<Self>, msg: &str) {
         let Ok(v) = serde_json::from_str::<Value>(msg) else { return };
         let me = self.clone();
@@ -72,6 +82,13 @@ impl App {
             "set_ui_lang" => {
                 if let Some(l) = v["lang"].as_str().filter(|l| settings::UI_LANGS.contains(l)) {
                     settings::update(|s| s.ui_lang = l.to_string());
+                }
+            }
+            // the appearance (Settings, top): applies at once, to every window of the app
+            "set_theme" => {
+                if let Some(t) = v["theme"].as_str().filter(|t| settings::THEMES.contains(t)) {
+                    settings::update(|s| s.theme = t.to_string());
+                    crate::menu::set_appearance(t);
                 }
             }
             "restart_server" => me.restart_server(),
@@ -262,6 +279,8 @@ impl App {
                     self.state.lock().unwrap().quit_decided = true;
                     let _ = self.proxy.send_event(UserEvent::Exit);
                 }
+                // the question was cancelled: a "Reopen Micrinf" waiting for the end of the app is off
+                "cancel" => self.relaunch.store(false, Ordering::SeqCst),
                 _ => {}
             },
             "open_url" => {
@@ -342,6 +361,11 @@ impl App {
                     let _ = self.proxy.send_event(UserEvent::QuickResize(h));
                 }
             }
+            "quick_drag" => {
+                if let Some(d) = super::capture::drag_of(&v) {
+                    let _ = self.proxy.send_event(UserEvent::QuickDrag(d));
+                }
+            }
             "quick_close" => {
                 let _ = self.proxy.send_event(UserEvent::QuickClose);
             }
@@ -350,6 +374,54 @@ impl App {
                 std::thread::spawn(|| {
                     selection::prompt_accessibility();
                 });
+            }
+            // the permissions card of the chat window: their state (asked again while it is shown), macOS's request,
+            // System Settings, and opening the app again (Screen Recording counts only from the next start)
+            "permissions" => self.emit_permissions(),
+            "perm_allow" => {
+                match v["which"].as_str() {
+                    Some("accessibility") => {
+                        // a stale entry of an earlier version is forgotten first, so that the request lists this one;
+                        // never an entry that works (the card can be a moment behind System Settings)
+                        if !selection::has_accessibility() {
+                            std::thread::spawn(selection::prompt_accessibility);
+                        }
+                    }
+                    Some("screen") => {
+                        let asked = std::mem::replace(&mut *self.screen_asked.lock().unwrap(), true);
+                        // macOS shows its request once; after that (or from a development build) the settings page.
+                        // Never forget an entry that works: that would take the permission away.
+                        if !quick::capture::has_permission() {
+                            if asked || !quick::permission::is_bundled_app() {
+                                quick::capture::open_settings();
+                            } else {
+                                // (`tccutil` takes a moment: not on the thread of the page)
+                                std::thread::spawn(|| {
+                                    quick::permission::forget("ScreenCapture");
+                                    quick::capture::request_permission();
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.emit_permissions();
+            }
+            "perm_settings" => match v["which"].as_str() {
+                Some("accessibility") => quick::permission::open_settings(quick::permission::ACCESSIBILITY_URL),
+                Some("screen") => {
+                    // System Settings is where it gets allowed: from now on Allow… opens it again, never resets the entry
+                    *self.screen_asked.lock().unwrap() = true;
+                    quick::capture::open_settings();
+                }
+                _ => {}
+            },
+            "perm_relaunch" => {
+                // (the app opens again when the loop ends, which the quit question may still cancel)
+                if quick::permission::is_bundled_app() {
+                    self.relaunch.store(true, Ordering::SeqCst);
+                    let _ = self.proxy.send_event(UserEvent::Menu(crate::menu::Action::Quit));
+                }
             }
             c if c.starts_with("capture_") && self.capture_ipc(c, &v) => {}
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),

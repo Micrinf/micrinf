@@ -69,6 +69,7 @@
   </div>
   <div id="foot" class="foot hidden">
     <span id="status" class="status"></span>
+    <span id="foot-keys" class="foot-keys"></span>
     <div class="row"><button id="aschat" class="copy-btn hidden"></button><button id="copy" class="copy-btn hidden"></button></div>
   </div>
 </div>
@@ -82,9 +83,7 @@ const I18N = {
     tooLong: (n, max) => `요청이 문맥 한도를 넘었습니다: ${n}토큰 (문맥 한도 ${max}). 설정에서 문맥 크기를 늘려 주세요.`,
     tokens: '입력 + 출력 / 문맥 한도 (토큰)', asChat: '대화로 열기', asChatTip: '그림과 대화를 앱의 대화로 옮깁니다',
     title: '화면 캡처', pixels: (w, h) => `${w} × ${h} 픽셀`, saveFailed: (m) => `저장하지 못했어요: ${m}`,
-    noPermTitle: '화면 기록 권한이 필요합니다',
-    noPermBody: '시스템 설정의 “개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록”에서 Micrinf를 켜 주세요. macOS는 실행 중인 앱에는 허용을 바로 적용하지 않으니, 켠 뒤 Micrinf를 종료하고 다시 열어 주세요.',
-    openSettings: '설정 열기', errTitle: '캡처하지 못했습니다',
+    errTitle: '캡처하지 못했습니다',
     notRunning: '모델 서버가 실행 중이지 않습니다. Micrinf 앱에서 시작하면 이 그림에 대해 물어볼 수 있어요.', openApp: '앱 열기',
     noImages: '지금 불러온 모델은 그림을 읽지 못합니다.',
     visionDownload: '그림을 읽으려면 비전 파일(0.9GB)이 필요해요. 앱에서 한 번만 받으면 됩니다.',
@@ -99,9 +98,7 @@ const I18N = {
     tooLong: (n, max) => `The request is too long: ${n} tokens (the context holds ${max}). Raise the context size in Settings.`,
     tokens: 'input + output / context size (tokens)', asChat: 'Open as chat', asChatTip: 'Move the picture and the conversation to a chat in the app',
     title: 'Screen capture', pixels: (w, h) => `${w} × ${h} px`, saveFailed: (m) => `Could not save: ${m}`,
-    noPermTitle: 'Screen Recording permission needed',
-    noPermBody: 'Turn on Micrinf in System Settings under “Privacy & Security > Screen & System Audio Recording”. macOS does not apply the permission to an app that is running, so after turning it on, quit Micrinf and open it again.',
-    openSettings: 'Open Settings', errTitle: 'Could not capture',
+    errTitle: 'Could not capture',
     notRunning: 'The model server is not running. Start it in the Micrinf app, then you can ask about this picture.', openApp: 'Open app',
     noImages: 'The loaded model cannot read pictures.',
     visionDownload: 'Reading pictures needs the vision files (0.9 GB), downloaded once in the app.',
@@ -114,7 +111,7 @@ let currentText = ''; // (the shared code of the panels reads it; a capture has 
 let model = { ready: false, images: false, vision: null };
 let picture = null; // the capture as a data URL
 let encoded = false; // its copy for the model went to the app
-const PANEL = { resize: 'capture_resize', maxHeight: 660 };
+const PANEL = { resize: 'capture_resize', drag: 'capture_drag', maxHeight: 660 };
 function t(k) { return (I18N[lang] || I18N.ko)[k]; }
 
 /*COMMON_JS*/
@@ -275,8 +272,6 @@ window.quickPanel = (events) => {
         $('notice').classList.add('hidden');
         showModel();
         $('ask').focus();
-      } else if (ev.state === 'no_permission') {
-        showProblem(t('noPermTitle'), t('noPermBody'), [t('openSettings'), 'capture_open_settings']);
       } else {
         showProblem(t('errTitle'), ev.msg || t('errDefault'), null);
       }

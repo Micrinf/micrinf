@@ -22,7 +22,15 @@ pub enum Action {
     Connect,
     Update,
     Quit,
+    /// "Capture and Ask": the same as its global shortcut
+    Capture,
+    /// a command of the chat page ([`PAGE_COMMANDS`]): the page does it as for its own shortcut; `permissions` (the
+    /// getting-started card) is not a menu item, the capture sends it when the permission is missing
+    Page(&'static str),
 }
+
+/// The chat page's commands in the File and Chat menus, by the menu item's tag.
+pub const PAGE_COMMANDS: &[&str] = &["new_chat", "history", "attach", "stop"];
 
 static HANDLER: OnceLock<Box<dyn Fn(Action) + Send + Sync>> = OnceLock::new();
 
@@ -65,6 +73,21 @@ define_class!(
         #[unsafe(method(openUpdate:))]
         fn open_update(&self, _sender: Option<&AnyObject>) {
             fire(Action::Update);
+        }
+
+        #[unsafe(method(captureAsk:))]
+        fn capture_ask(&self, _sender: Option<&AnyObject>) {
+            fire(Action::Capture);
+        }
+
+        #[unsafe(method(pageCommand:))]
+        fn page_command(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            // SAFETY: only NSMenuItems send this action, and `tag` is an NSMenuItem method returning NSInteger
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            if let Some(c) = usize::try_from(tag).ok().and_then(|i| PAGE_COMMANDS.get(i)) {
+                fire(Action::Page(c));
+            }
         }
 
         #[unsafe(method(quitApp:))]
@@ -184,6 +207,25 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
             targeted(mtm, &target, "Quit Micrinf", sel!(quitApp:), "q", cmd),
         ],
     );
+    // a page command: its tag is its index in PAGE_COMMANDS
+    let page = |title: &str, cmd: &str, key: &str, mods: NSEventModifierFlags| {
+        let it = targeted(mtm, &target, title, sel!(pageCommand:), key, mods);
+        it.setTag(PAGE_COMMANDS.iter().position(|c| *c == cmd).expect("a page command") as isize);
+        it
+    };
+    submenu(
+        mtm,
+        &bar,
+        "File",
+        vec![
+            page("New Chat", "new_chat", "n", cmd),
+            page("Show History", "history", "y", cmd),
+            sep(),
+            page("Attach Images…", "attach", "o", cmd),
+            sep(),
+            item(mtm, "Close", Some(sel!(performClose:)), "w", cmd),
+        ],
+    );
     submenu(
         mtm,
         &bar,
@@ -198,6 +240,16 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
             item(mtm, "Select All", Some(sel!(selectAll:)), "a", cmd),
         ],
     );
+    submenu(
+        mtm,
+        &bar,
+        "Chat",
+        vec![
+            page("Stop Reply", "stop", ".", cmd),
+            sep(),
+            targeted(mtm, &target, "Capture and Ask", sel!(captureAsk:), "", none),
+        ],
+    );
     let window = submenu(
         mtm,
         &bar,
@@ -205,7 +257,6 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
         vec![
             item(mtm, "Minimize", Some(sel!(performMiniaturize:)), "m", cmd),
             item(mtm, "Zoom", Some(sel!(performZoom:)), "", none),
-            item(mtm, "Close", Some(sel!(performClose:)), "w", cmd),
             NSMenuItem::separatorItem(mtm),
             targeted(mtm, &target, "Chat Window", sel!(openChat:), "0", cmd),
         ],
@@ -307,4 +358,21 @@ fn state_title(kind: &str, line: &str) -> Retained<NSAttributedString> {
     let text = NSString::from_str(line);
     // SAFETY: the attributes are a valid foreground-colour dictionary
     unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &text, Some(&attrs)) }
+}
+
+/// The app's appearance: "light" or "dark" for every window (the pages follow through `prefers-color-scheme`), anything
+/// else the system's. Main thread only; elsewhere it does nothing.
+pub fn set_appearance(theme: &str) {
+    use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: the two names are AppKit's own constants, valid for the life of the process
+    let name = unsafe {
+        match theme {
+            "light" => Some(NSAppearanceNameAqua),
+            "dark" => Some(NSAppearanceNameDarkAqua),
+            _ => None,
+        }
+    };
+    let appearance = name.and_then(NSAppearance::appearanceNamed);
+    NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }

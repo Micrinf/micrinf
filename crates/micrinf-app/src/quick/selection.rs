@@ -128,6 +128,12 @@ pub fn after_update(seen: &str) -> bool {
     super::permission::after_update("Accessibility", seen, || unsafe { AXIsProcessTrusted() }, true)
 }
 
+/// Whether the app may read the selection now (asks nothing).
+pub fn has_accessibility() -> bool {
+    // SAFETY: AXIsProcessTrusted takes no pointers and is thread-safe.
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// Shows macOS's own Accessibility request, whose button opens the settings page with this app in the list.
 pub fn prompt_accessibility() -> bool {
     super::permission::forget("Accessibility");

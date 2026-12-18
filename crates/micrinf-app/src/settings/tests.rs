@@ -85,6 +85,17 @@ fn ui_lang() {
     assert_eq!(validate(&Settings { ui_lang: "fr".into(), ..Settings::default() })[0].0, "ui_lang");
 }
 
+/// The appearance: the system's (empty) unless light or dark was chosen; anything else reads as empty.
+#[test]
+fn theme() {
+    let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+    assert_eq!(read("{}").theme, "");
+    assert_eq!(read(r#"{"theme": "light"}"#).theme, "light");
+    assert_eq!(read(r#"{"theme": "dark"}"#).theme, "dark");
+    assert_eq!(read(r#"{"theme": "sepia"}"#).theme, "");
+    assert_eq!(validate(&Settings { theme: "sepia".into(), ..Settings::default() })[0].0, "theme");
+}
+
 /// The language mode: korean unless chosen; global only for a model with both output heads (a server for a model
 /// with one starts in korean, and that is no restart difference).
 #[test]

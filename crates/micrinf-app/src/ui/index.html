@@ -11,9 +11,9 @@
 <header>
   <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><span id="spec" class="spec hidden"></span><span id="heat" class="hidden"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
   <div class="tools">
-    <button id="histbtn" title="Saved chats">History</button>
-    <button id="newchat" title="New chat (⌘N)">New chat</button>
-    <button id="gear" class="icon" title="Settings (⌘,)" aria-label="Settings">⚙</button>
+    <button id="histbtn" title="Saved chats (⌘Y)"><span id="histbtn-text">History</span><span class="key">⌘Y</span></button>
+    <button id="newchat" title="New chat (⌘N)"><span id="newchat-text">New Chat</span><span class="key">⌘N</span></button>
+    <button id="gear" class="icon" title="Settings (⌘,)" aria-label="Settings"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M10.0 4.7L10.3 1.9L13.7 1.9L14.0 4.7L15.7 5.4L17.9 3.7L20.3 6.1L18.6 8.3L19.3 10.0L22.1 10.3L22.1 13.7L19.3 14.0L18.6 15.7L20.3 17.9L17.9 20.3L15.7 18.6L14.0 19.3L13.7 22.1L10.3 22.1L10.0 19.3L8.3 18.6L6.1 20.3L3.7 17.9L5.4 15.7L4.7 14.0L1.9 13.7L1.9 10.3L4.7 10.0L5.4 8.3L3.7 6.1L6.1 3.7L8.3 5.4Z"/><circle cx="12" cy="12" r="3.3"/></svg></button>
   </div>
 </header>
 
@@ -33,6 +33,7 @@
     <pre id="panel-log" class="panel-log hidden"></pre>
     <div id="panel-buttons" class="panel-buttons"></div>
   </div>
+  <div id="welcome" class="welcome hidden"></div>
 </main>
 
 <footer>
@@ -41,20 +42,21 @@
   <div id="ctxline" class="ctxline hidden"></div>
   <div class="composer">
     <div id="thumbs" class="thumbs hidden"></div>
-    <textarea id="input" rows="1" placeholder="Message Micrinf — Enter to send, Shift+Enter for a new line, ↑ for earlier messages" autofocus></textarea>
+    <textarea id="input" rows="1" placeholder="Message Micrinf" title="Enter to send · Shift+Enter for a new line · ↑ for earlier messages" autofocus></textarea>
     <div class="composer-bar">
       <div class="composer-tools">
         <button id="attach" type="button" class="icon hidden" title="Add images" aria-label="Add images"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><circle cx="5.6" cy="6.4" r="1.2"/><path d="M2.4 12.4l3.6-3.6 2.4 2.4 2-2 3.2 3.2"/></svg></button>
         <input id="file" type="file" accept="image/*" multiple hidden>
-        <label class="dim" for="effort" id="effort-label">effort</label>
+        <label class="dim" for="effort" id="effort-label">Effort</label>
         <select id="effort" title="Thinking effort for this chat and the next ones (max thinking tokens in brackets)">
-          <option value="off">off</option>
-          <option value="low">low (2K)</option>
-          <option value="high">high (16K)</option>
-          <option value="xhigh">xhigh (32K)</option>
-          <option value="max">max (∞)</option>
+          <option value="off">Off</option>
+          <option value="low">Low (2K)</option>
+          <option value="high">High (16K)</option>
+          <option value="xhigh">Extra High (32K)</option>
+          <option value="max">Max (∞)</option>
         </select>
       </div>
+      <div class="keys" id="keys" aria-hidden="true"><span><kbd>⏎</kbd> Send</span><span><kbd>⇧⏎</kbd> New line</span><span><kbd>↑</kbd> Earlier messages</span></div>
       <div class="composer-send">
         <button id="send" class="primary" title="Send (Enter)">Send</button>
         <button id="stop" class="danger hidden" title="Stop the reply (⌘.)">Stop</button>
@@ -71,10 +73,18 @@
   <div class="set-inner" id="s-inner">
     <div class="set-head">
       <h2 id="s-title">Settings</h2>
+      <div class="set-head-ctl">
+      <div class="seg" id="s-theme" role="group" aria-labelledby="s-theme-label">
+        <span id="s-theme-label" class="seg-label">Appearance</span>
+        <button type="button" data-theme="" aria-pressed="false" id="s-theme-auto">Auto</button>
+        <button type="button" data-theme="light" aria-pressed="false" id="s-theme-light">Light</button>
+        <button type="button" data-theme="dark" aria-pressed="false" id="s-theme-dark">Dark</button>
+      </div>
       <div class="seg" id="s-uilang" role="group" aria-labelledby="s-uilang-label">
-        <span id="s-uilang-label" class="seg-label">Language</span><span class="atag">applies now</span>
+        <span id="s-uilang-label" class="seg-label">Language</span>
         <button type="button" data-lang="ko" aria-pressed="false" lang="ko">한국어</button>
         <button type="button" data-lang="en" aria-pressed="false" lang="en">English</button>
+      </div>
       </div>
     </div>
 
@@ -89,7 +99,7 @@
       </div>
       <input id="s-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search settings…" aria-label="Search settings">
     </div>
-    <div class="legend dim" id="s-legend"><span class="rtag">restart</span> applies when the server restarts · <span class="atag">applies now</span> takes effect at once · the others: Save</div>
+    <div class="legend dim" id="s-legend">Changes are saved as you make them. <span class="rtag">restart</span> applies when the server restarts.</div>
     <div id="s-nomatch" class="nomatch dim hidden">No setting matches.</div>
 
     <section class="sec" id="sec-models">
@@ -106,7 +116,7 @@
       </div>
       <div class="row" data-field="lang_mode" id="s-mode-row" data-kw="language mode korean global 언어 모드 한국어 어휘 vocabulary">
         <label for="s-mode"><span id="s-mode-label">Language mode</span> <span class="rtag">restart</span></label>
-        <div class="ctl"><select id="s-mode"><option value="korean">korean</option><option value="global">global</option></select></div>
+        <div class="ctl"><select id="s-mode"><option value="korean">Korean</option><option value="global">Global</option></select></div>
         <div class="hint" id="s-mode-hint"></div>
       </div>
       <div class="row" data-field="max_context" id="s-ctx-row" data-kw="context size memory 64K 128K 256K 문맥 크기 메모리 토큰 tokens">
@@ -137,7 +147,7 @@
       </div>
       <div class="row" data-field="speculate" data-kw="speculative decoding dflash2 mtp draft 추측 디코딩 드래프트 속도 speed">
         <label for="s-spec"><span id="s-spec-label">Speculative decoding</span> <span class="rtag">restart</span></label>
-        <div class="ctl"><select id="s-spec"><option value="auto">auto</option><option value="mtp">mtp</option><option value="off">off</option></select>
+        <div class="ctl"><select id="s-spec"><option value="auto">Automatic</option><option value="mtp">MTP</option><option value="off">Off</option></select>
           <span id="s-spec-now" class="spec-now"></span></div>
         <div class="hint" id="s-spec-hint"></div>
       </div>
@@ -152,7 +162,7 @@
       </div>
       <div class="row" data-field="menubar_with_cli" data-kw="menu bar status item terminal micrinf start 메뉴 막대 터미널">
         <label for="s-menubar" id="s-menubar-label">Menu bar</label>
-        <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> <span id="s-menubar-text">show the status item when the server is started in a terminal (<code>micrinf start</code>)</span></label></div>
+        <div class="ctl"><label class="check"><input id="s-menubar" type="checkbox"> <span id="s-menubar-text">Show the status item when the server is started in a terminal (<code>micrinf start</code>)</span></label></div>
         <div class="hint" id="s-menubar-hint"></div>
       </div>
       <div class="row" data-field="quick_shortcut" data-kw="quick panel shortcut hotkey translate explain rewrite grammar selection 빠른 실행 단축키 번역 설명 재작성 문법 선택">
@@ -185,7 +195,7 @@
       </div>
       <div class="row" data-field="check_updates" data-kw="updates version github 업데이트 새 버전">
         <label for="s-updates" id="s-updates-label">Updates</label>
-        <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> <span id="s-updates-text">check for a newer Micrinf once a day</span></label></div>
+        <div class="ctl"><label class="check"><input id="s-updates" type="checkbox"> <span id="s-updates-text">Check for a newer Micrinf once a day</span></label></div>
         <div class="hint" id="s-updates-hint"></div>
       </div>
     </section>
@@ -207,7 +217,7 @@
       </div>
       <div class="row" data-field="effort" data-kw="effort thinking reasoning 추론 강도 생각">
         <label for="s-effort" id="s-effort-label">Default effort</label>
-        <div class="ctl"><select id="s-effort"><option value="off">off (recommended)</option><option value="low">low (2K)</option><option value="high">high (16K)</option><option value="xhigh">xhigh (32K)</option><option value="max">max (∞)</option></select></div>
+        <div class="ctl"><select id="s-effort"><option value="off">Off (Recommended)</option><option value="low">Low (2K)</option><option value="high">High (16K)</option><option value="xhigh">Extra High (32K)</option><option value="max">Max (∞)</option></select></div>
         <div class="hint" id="s-effort-hint"></div>
       </div>
       <div class="row" data-field="max_tokens" data-kw="max reply tokens length 최대 답변 토큰 길이">
@@ -224,7 +234,7 @@
       <summary><h3 id="s-sec-adv">Advanced</h3><span class="dim small" id="s-adv-sum"></span></summary>
       <div class="row" data-field="kv_cache" data-kw="kv cache int8 f16 memory 캐시 메모리">
         <label for="s-kv"><span id="s-kv-label">KV cache</span> <span class="rtag">restart</span></label>
-        <div class="ctl"><select id="s-kv"><option value="int8">int8 (half the context memory)</option><option value="f16">f16 (bit-exact reference)</option></select></div>
+        <div class="ctl"><select id="s-kv"><option value="int8">Int8 (half the context memory)</option><option value="f16">F16 (bit-exact reference)</option></select></div>
       </div>
       <div class="row" data-field="max_concurrency" data-kw="concurrency requests at once parallel 동시 요청 병렬">
         <label for="s-conc"><span id="s-conc-label">Requests at once</span> <span class="rtag">restart</span></label>
@@ -271,11 +281,9 @@
     </section>
   </div>
   <div class="set-foot">
-    <span id="s-pending" class="pending" aria-live="polite"></span>
-    <div id="s-msg" class="set-msg"></div>
-    <button id="s-revert">Revert</button>
-    <button id="s-cancel">Close</button>
-    <button id="s-save" class="primary">Save</button>
+    <div id="s-msg" class="set-msg" aria-live="polite"></div>
+    <button id="s-restart" class="hidden">Restart Server</button>
+    <button id="s-cancel" class="primary">Done</button>
   </div>
 </section>
 
@@ -295,8 +303,8 @@
     <label class="check remember"><input id="q-remember" type="checkbox"> <span id="q-remember-text">Remember my choice (change it in Settings)</span></label>
     <div class="dialog-buttons">
       <button id="q-cancel">Cancel</button>
-      <button id="q-keep">Keep running</button>
-      <button id="q-stop" class="primary">Stop server and quit</button>
+      <button id="q-keep">Keep Running</button>
+      <button id="q-stop" class="primary">Stop Server and Quit</button>
     </div>
   </div>
 </div>
