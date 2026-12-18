@@ -41,7 +41,7 @@
 
 ### Mac
 
-**Requirements** · Apple M5+ · macOS 26 · 32 GB of memory and about 46 GB of free disk space for the default model. Versions after v0.3.3 also start with less memory when a smaller model fits (not yet tried on a real Mac with less than 32 GB).
+**Requirements** · Apple M5+ · macOS 26 · 32 GB of memory and about 46 GB of free disk space for the default model. v0.4.0 and later also start with less memory when a smaller model fits (not yet tried on a real Mac with less than 32 GB).
 
 1. **Install the app** — run the commands below, or download **Micrinf.dmg** from [Releases](https://github.com/Micrinf/micrinf/releases).
    ```sh
@@ -249,7 +249,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 <details>
 <summary><b>Good to know (scope · thinking · requests at once · saved conversations · SSD mode · how it is made)</b></summary>
 
-- **Scope:** Korean and English text. On Mac also images: drag, paste or attach them in the app, or send them through the API.
+- **Scope:** Korean and English text. On Mac also images (v0.4.0 and later): drag, paste or attach them in the app, or send them through the API.
 - **Thinking mode:** the default is fast, with thinking off. Hard questions are more accurate with thinking on (the app menu, or `/effort high` in the terminal).
 - **Up to 4 at once** — Adjust the number of requests from the app, Zed and Claude Code in **Settings › Requests at once**.
 - **Saved conversations:** a conversation pushed out by others is moved to the SSD instead of dropped, and recent conversations are saved in `~/.micrinf/kvcache` (up to 4 GB) when the server stops, so they resume after a restart without being read again. Start the server with `MICRINF_PERSIST_KV_GB=0` to turn the saving off.
