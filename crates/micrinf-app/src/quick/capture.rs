@@ -156,7 +156,7 @@ pub fn after_update(seen: &str, used_before: bool) -> bool {
 
 /// Opens System Settings at Screen Recording.
 pub fn open_settings() {
-    let _ = std::process::Command::new("/usr/bin/open").arg(SETTINGS_URL).spawn();
+    super::permission::open_settings(SETTINGS_URL);
 }
 
 // ---------------------------------------------------------------- saving
@@ -243,6 +243,30 @@ pub(super) const BUILT_IN: &[BuiltIn] = &[
             "Extract text",
             "Write out the text in the picture exactly as it is written. Keep the line breaks and the order, add no explanation or heading, and output only the text. If there is no text, write only: No text.",
         ),
+    },
+];
+
+/// The examples Settings offers to add (not buttons of a new installation); added unchanged, they follow the language.
+pub(super) const EXAMPLES: &[BuiltIn] = &[
+    BuiltIn {
+        id: "summary",
+        ko: ("요약", "그림의 내용을 세 줄로 요약하세요. 요약만 출력하세요."),
+        en: ("Summary", "Sum up what the picture shows in three lines. Output only the summary."),
+    },
+    BuiltIn {
+        id: "code",
+        ko: ("코드", "그림 안의 코드를 코드 블록의 글로 옮기세요. 코드만 출력하세요."),
+        en: ("Code", "Write out the code in the picture as text in a code block. Output only the code."),
+    },
+    BuiltIn {
+        id: "table",
+        ko: ("표로", "그림 안의 자료를 마크다운 표로 옮기세요. 표만 출력하세요."),
+        en: ("Table", "Write the data in the picture as a Markdown table. Output only the table."),
+    },
+    BuiltIn {
+        id: "japanese",
+        ko: ("일본어로", "그림 안의 글을 자연스러운 일본어로 번역하세요. 번역문만 출력하세요."),
+        en: ("To Japanese", "Translate the text in the picture into natural Japanese. Output only the translation."),
     },
 ];
 

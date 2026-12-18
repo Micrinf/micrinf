@@ -41,12 +41,14 @@ html, body {
   max-height: 520px;
 }
 .close {
-  flex-shrink: 0; width: 18px; height: 18px; padding: 0;
+  flex-shrink: 0; width: 22px; height: 22px; padding: 0;
   border: none; border-radius: 6px; background: transparent;
-  color: var(--dim); font-size: 14px; line-height: 18px; text-align: center; cursor: pointer;
+  color: var(--dim); font-size: 15px; line-height: 22px; text-align: center; cursor: pointer;
 }
-.close svg { width: 13px; height: 13px; display: block; margin: 2.5px auto; }
-.top-btns { display: flex; gap: 1px; }
+.close svg { width: 13px; height: 13px; display: block; margin: 4.5px auto; }
+.top { cursor: grab; user-select: none; -webkit-user-select: none; }
+.top:active { cursor: grabbing; }
+.top-btns { display: flex; gap: 4px; }
 .close:hover { background: var(--pill); color: var(--fg); }
 .act {
   border: 1px solid var(--line); border-radius: 7px;
@@ -120,6 +122,7 @@ html, body {
   margin-top: 6px; padding-top: 4px;
 }
 .status { font-size: 11px; color: var(--dim); }
+.foot-keys { flex: 1; text-align: right; font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .copy-btn {
   font: inherit; font-size: 10.5px; line-height: 1.2;
   padding: 2px 7px; border-radius: 5px;
@@ -128,3 +131,18 @@ html, body {
 }
 .copy-btn:hover { background: var(--pill-hover); color: var(--fg); }
 .hidden { display: none !important; }
+
+/* Reduce Transparency: an opaque card; Increase Contrast: darker secondary text and stronger lines */
+@media (prefers-reduced-transparency: reduce) {
+  :root { --bg: #ffffff; }
+}
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
+  :root { --bg: #222226; }
+}
+@media (prefers-contrast: more) {
+  :root { --dim: #3a3a3e; --line: rgba(0, 0, 0, 0.45); --pill: rgba(0, 0, 0, 0.08); }
+  .act, .ask input, .copy-btn { border-color: var(--line); }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root { --dim: #d0d0d6; --line: rgba(255, 255, 255, 0.5); --pill: rgba(255, 255, 255, 0.12); }
+}

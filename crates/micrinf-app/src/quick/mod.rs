@@ -95,6 +95,31 @@ const SELECTION: &[BuiltIn] = &[
     },
 ];
 
+/// The quick panel's examples in Settings (not buttons of a new installation); added unchanged, they follow the
+/// language.
+const SELECTION_EXAMPLES: &[BuiltIn] = &[
+    BuiltIn {
+        id: "summary",
+        ko: ("요약", "글을 세 줄로 요약하세요. 요약만 출력하세요."),
+        en: ("Summary", "Sum the text up in three lines. Output only the summary."),
+    },
+    BuiltIn {
+        id: "polite",
+        ko: ("존댓말로", "글을 동료나 고객에게 보내는 정중한 존댓말로 바꾸세요. 결과만 출력하세요."),
+        en: ("Polite", "Rewrite the text politely, as for a colleague or customer. Output only the result."),
+    },
+    BuiltIn {
+        id: "reply",
+        ko: ("답장 쓰기", "이 메시지에 보낼 짧고 친절한 답장을 같은 언어로 쓰세요."),
+        en: ("Reply", "Write a short, friendly reply to this message in its language."),
+    },
+    BuiltIn {
+        id: "japanese",
+        ko: ("일본어로", "글을 자연스러운 일본어로 번역하세요. 번역문만 출력하세요."),
+        en: ("To Japanese", "Translate the text into natural Japanese. Output only the translation."),
+    },
+];
+
 impl BuiltIn {
     fn text(&self, lang: &str) -> (&'static str, &'static str) {
         if lang == "en" {
@@ -121,6 +146,29 @@ impl Kind {
             Kind::Capture => capture::BUILT_IN,
         }
     }
+
+    fn examples(self) -> &'static [BuiltIn] {
+        match self {
+            Kind::Selection => SELECTION_EXAMPLES,
+            Kind::Capture => capture::EXAMPLES,
+        }
+    }
+
+    /// a built-in button or an example, by its id
+    fn find(self, id: &str) -> Option<&'static BuiltIn> {
+        self.built_in().iter().chain(self.examples()).find(|b| b.id == id)
+    }
+}
+
+/// A button saved with its own name and request that are exactly those of a built-in one or an example, in either
+/// language (an example added before examples had ids), becomes that one: it then follows the app's language.
+pub fn adopt_built_in(kind: Kind, actions: &mut [Action]) {
+    for a in actions.iter_mut().filter(|a| a.id.is_empty()) {
+        let same = |b: &&BuiltIn| [b.ko, b.en].iter().any(|(n, p)| a.name.trim() == *n && a.prompt.trim() == *p);
+        if let Some(b) = kind.built_in().iter().chain(kind.examples()).find(same) {
+            *a = Action { id: b.id.into(), ..Action::default() };
+        }
+    }
 }
 
 /// The buttons of a new installation: the built-in ones.
@@ -131,13 +179,12 @@ pub fn default_actions(kind: Kind) -> Vec<Action> {
 /// The built-in names and requests by language, for Settings.
 pub fn catalog(kind: Kind) -> Value {
     let of = |lang: &str| -> Vec<Value> {
-        kind.built_in()
-            .iter()
-            .map(|b| {
-                let (name, prompt) = b.text(lang);
-                json!({"id": b.id, "name": name, "prompt": prompt})
-            })
-            .collect()
+        let entry = |b: &BuiltIn, example: bool| {
+            let (name, prompt) = b.text(lang);
+            json!({"id": b.id, "name": name, "prompt": prompt, "example": example})
+        };
+        let built_in = kind.built_in().iter().map(|b| entry(b, false));
+        built_in.chain(kind.examples().iter().map(|b| entry(b, true))).collect()
     };
     json!({"ko": of("ko"), "en": of("en")})
 }
@@ -149,8 +196,7 @@ pub fn buttons(kind: Kind, actions: &[Action], lang: &str) -> Vec<(String, Strin
     actions
         .iter()
         .map(|a| {
-            let (name, prompt) =
-                kind.built_in().iter().find(|b| b.id == a.id).map(|b| b.text(lang)).unwrap_or_default();
+            let (name, prompt) = kind.find(&a.id).map(|b| b.text(lang)).unwrap_or_default();
             (or(&a.name, name), or(&a.prompt, prompt))
         })
         .filter(|(name, prompt)| !name.is_empty() && !prompt.is_empty())
@@ -327,6 +373,22 @@ mod tests {
             assert!(button_request(prompt, "오늘 회의 정리해줘", lang).contains(en));
             assert!(button_request(prompt, "Summarize today's meeting", lang).contains(ko));
         }
+    }
+
+    #[test]
+    fn an_example_saved_as_text_follows_the_language() {
+        let mut a = vec![Action {
+            id: String::new(),
+            name: "답장 쓰기".into(),
+            prompt: "이 메시지에 보낼 짧고 친절한 답장을 같은 언어로 쓰세요.".into(),
+        }];
+        adopt_built_in(Kind::Selection, &mut a);
+        assert_eq!(a[0], Action { id: "reply".into(), ..Action::default() });
+        assert_eq!(buttons(Kind::Selection, &a, "en")[0].0, "Reply");
+        // text of one's own stays as it is
+        let mut own = vec![Action { id: String::new(), name: "답장 쓰기".into(), prompt: "짧게".into() }];
+        adopt_built_in(Kind::Selection, &mut own);
+        assert!(own[0].id.is_empty());
     }
 
     #[test]

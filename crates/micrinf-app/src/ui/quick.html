@@ -44,6 +44,7 @@
   </div>
   <div id="foot" class="foot hidden">
     <span id="status" class="status"></span>
+    <span id="foot-keys" class="foot-keys"></span>
     <button id="copy" class="copy-btn hidden">복사</button>
   </div>
 </div>
@@ -96,7 +97,7 @@ let lang = 'ko';
 let currentText = '';
 
 function t(k) { return (I18N[lang] || I18N.ko)[k]; }
-const PANEL = { resize: 'quick_resize', maxHeight: 520 }; // the command that sizes the window, and its greatest height
+const PANEL = { resize: 'quick_resize', drag: 'quick_drag', maxHeight: 520 }; // the command that sizes the window, and its greatest height
 
 /*COMMON_JS*/
 

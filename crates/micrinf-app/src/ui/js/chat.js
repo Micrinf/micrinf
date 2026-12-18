@@ -222,8 +222,8 @@ function serverMode(st) {
   return st && st.lang_mode && (st.lang_modes || []).length > 1 ? st.lang_mode : null;
 }
 const MODE_ABOUT = {
-  korean: ['vocabulary tuned for Korean, English and code, slightly faster', '한국어·영어·코드에 맞춘 어휘, 조금 더 빠름'],
-  global: ['all languages, ~3-5 % slower', '모든 언어, 약 3-5 % 느림'],
+  korean: ['vocabulary tuned for Korean, English and code', '한국어·영어·코드에 맞춘 어휘'],
+  global: ['all languages', '모든 언어'],
 };
 function modeAbout(m) { return MODE_ABOUT[m] ? tr(MODE_ABOUT[m][0], MODE_ABOUT[m][1]) : ''; }
 function pillState() {
@@ -350,11 +350,13 @@ function endTurn(t) {
 function onEvent(e) {
   switch (e.ev) {
     case 'settings':
-      if (e.settings) setUiLang(e.settings.ui_lang || '', false);
+      S.settings = e.settings;
+      if (e.settings) { setUiLang(e.settings.ui_lang || '', false); setTheme(e.settings.theme || '', false); }
+      if (welcomeVisible()) renderWelcome();
+      checkPermissionsAtStart();
       S.effort = e.effort || 'off';
       S.lastEffort = S.effort;
       $('effort').value = S.effort;
-      S.settings = e.settings;
       if (e.levels) S.levels = e.levels;
       return;
     case 'settings_data': return showSettings(e);
@@ -368,6 +370,21 @@ function onEvent(e) {
     case 'model_selected': return onModelSelected(e);
     case 'lang_mode_saved': return onLangModeSaved(e);
     case 'conn': return onConn(e);
+    // File and Chat in the menu bar: the same as the page's own shortcuts
+    case 'permissions': return onPermissions(e);
+    case 'menu':
+      // not behind a dialog (a question, the quit question, the stopping note)
+      if (e.what !== 'permissions' && (!$('confirm').classList.contains('hidden') || !$('modal').classList.contains('hidden'))) return;
+      if (e.what !== 'stop' && !$('settings').classList.contains('hidden')) {
+        requestCloseSettings();
+        if (!$('settings').classList.contains('hidden')) return; // it stays open: a field is invalid, or the save is on its way
+      }
+      if (e.what === 'new_chat') newChat();
+      else if (e.what === 'history') { if ($('hist').classList.contains('hidden')) openHistory(); else closeHistory(); }
+      else if (e.what === 'attach') $('attach').click();
+      else if (e.what === 'stop') stopTurn();
+      else if (e.what === 'permissions') showPermissions();
+      return;
     case 'open_settings':
       S.settingsSection = e.section || null;
       if ($('settings').classList.contains('hidden')) openSettings();
@@ -560,7 +577,13 @@ function panel(title, text, log, buttons, progress) {
   $('panel-title').textContent = title;
   $('panel-text').textContent = text || '';
   const lg = $('panel-log');
-  if (log && log.length) { lg.textContent = log.join('\n'); lg.classList.remove('hidden'); lg.scrollTop = lg.scrollHeight; }
+  if (log && log.length) {
+    // follow the newest line unless the reader scrolled up
+    const atEnd = lg.classList.contains('hidden') || lg.scrollHeight - lg.scrollTop - lg.clientHeight < 8;
+    lg.textContent = log.join('\n');
+    lg.classList.remove('hidden');
+    if (atEnd) lg.scrollTop = lg.scrollHeight;
+  }
   else lg.classList.add('hidden');
   const b = $('panel-buttons');
   const sig = (buttons || []).map((x) => x[0]).join('|');
@@ -594,7 +617,11 @@ function onConn(c) {
     case 'ready':
       if (!dlPanel()) $('panel').classList.add('hidden');
       if (!wasReady) {
-        if (!logEl.children.length) divider(tr('Ready. Ask anything — 한국어로도 물어보세요.', '준비되었습니다. 무엇이든 물어보세요.'));
+        if (!logEl.children.length) {
+          divider('', 'ready');
+          divider('', 'tips');
+          renderTips();
+        }
         if (S.resend) resendAfterRestart(c.status || {});
         pump();
         input.focus();

@@ -46,6 +46,7 @@ enum UserEvent {
     QuickWake,
     /// quick panel content height changed
     QuickResize(f64),
+    QuickDrag(panel::Drag),
     /// the quick panel's gear: close it and open its settings
     QuickSettings,
     /// dismiss the quick panel
@@ -55,6 +56,7 @@ enum UserEvent {
     /// events are waiting in the capture outbox
     CaptureWake,
     CaptureResize(f64),
+    CaptureDrag(panel::Drag),
     /// close the capture panel; the picture is gone
     CaptureClose,
     /// the save dialog for the picture
@@ -80,6 +82,11 @@ struct State {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// macOS's Screen Recording request was shown in this run: allowing it then needs the app opened again
+    screen_asked: Mutex<bool>,
+    /// "Reopen Micrinf" was chosen: the app opens again once it has ended (not before the quit is decided: the quit
+    /// question can be cancelled)
+    relaunch: AtomicBool,
     outbox: Mutex<Vec<Value>>,
     state: Mutex<State>,
     active: Mutex<chat::Active>,
@@ -278,6 +285,8 @@ pub(crate) fn run(menubar_only: bool) {
     }
     let app = Arc::new(App {
         proxy: event_loop.create_proxy(),
+        screen_asked: Mutex::new(false),
+        relaunch: AtomicBool::new(false),
         outbox: Mutex::new(vec![]),
         state: Mutex::new(State::default()),
         active: Mutex::new(chat::Active::default()),
@@ -335,6 +344,7 @@ pub(crate) fn run(menubar_only: bool) {
     });
 
     let s = settings::load();
+    crate::menu::set_appearance(&s.theme);
     if selection::after_update(&s.accessibility_version) {
         settings::update(|s| s.accessibility_version = env!("CARGO_PKG_VERSION").into());
     }
@@ -535,6 +545,16 @@ pub(crate) fn run(menubar_only: bool) {
                     p.resize(mtm, h);
                 }
             }
+            Event::UserEvent(UserEvent::QuickDrag(d)) => {
+                if let (Some(mtm), Some(p)) = (objc2::MainThreadMarker::new(), quick_panel.as_mut()) {
+                    p.drag(mtm, d);
+                }
+            }
+            Event::UserEvent(UserEvent::CaptureDrag(d)) => {
+                if let (Some(mtm), Some(p)) = (objc2::MainThreadMarker::new(), capture_panel.as_mut()) {
+                    p.drag(mtm, d);
+                }
+            }
             Event::UserEvent(UserEvent::QuickSettings) => {
                 quick::cancel(&app.quick_active);
                 if let Some(p) = quick_panel.as_mut() {
@@ -577,6 +597,18 @@ pub(crate) fn run(menubar_only: bool) {
                         std::thread::spawn(move || me.connect(true));
                     }
                 }
+                menu::Action::Capture => {
+                    let _ = app.proxy.send_event(UserEvent::CaptureToggle);
+                }
+                menu::Action::Page(what) => {
+                    // a panel in front has its own keys: ⌘N, ⌘Y, ⌘O, ⌘. of the menu do not act on the chat behind it
+                    // (the permissions card is not a menu command: the capture asks for it)
+                    let panel_open = [&quick_panel, &capture_panel].iter().any(|p| p.as_ref().is_some_and(|p| p.is_visible()));
+                    if what == "permissions" || !panel_open {
+                        show(&window, target);
+                        app.emit(json!({"ev": "menu", "what": what}));
+                    }
+                }
                 menu::Action::Quit => {
                     if app.may_close() {
                         *control_flow = ControlFlow::Exit;
@@ -595,8 +627,15 @@ pub(crate) fn run(menubar_only: bool) {
             }
             Event::UserEvent(UserEvent::Exit) => *control_flow = ControlFlow::Exit,
             // closing the window only hides it: the app stays in the menu bar (Quit is in its menu and Cmd+Q)
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => window.set_visible(false),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                // a quit question left open behind the hidden window must not relaunch a later quit
+                app.relaunch.store(false, Ordering::SeqCst);
+                window.set_visible(false);
+            }
             Event::LoopDestroyed => {
+                if app.relaunch.load(Ordering::SeqCst) {
+                    quick::permission::relaunch_after_exit();
+                }
                 // quit without the question (e.g. from the Dock): do not leave our server holding ~23 GB, unless the
                 // settings say to keep it
                 let st = app.state.lock().unwrap();
@@ -682,6 +721,7 @@ const JS: &str = concat!(
     include_str!("../ui/js/encode.js"),
     include_str!("../ui/js/images.js"),
     include_str!("../ui/js/composer.js"),
+    include_str!("../ui/js/welcome.js"),
     include_str!("../ui/js/start.js"),
 );
 

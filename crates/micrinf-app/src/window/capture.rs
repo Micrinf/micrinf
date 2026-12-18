@@ -16,6 +16,16 @@ use crate::settings;
 /// The panel's width and greatest height in points.
 pub const WIDTH: f64 = 400.0;
 pub const MAX_HEIGHT: f64 = 660.0;
+
+/// The step of a drag a panel's page reports (`step`: `start`, or `to` with `dx`, `dy`); the same for both panels.
+pub fn drag_of(v: &Value) -> Option<crate::quick::panel::Drag> {
+    use crate::quick::panel::Drag;
+    match v["step"].as_str()? {
+        "start" => Some(Drag::Start),
+        "to" => Some(Drag::To(v["dx"].as_f64()?, v["dy"].as_f64()?)),
+        _ => None,
+    }
+}
 /// The panel is closed before the picture is taken, and the window server needs a moment to draw without it.
 const SETTLE: Duration = Duration::from_millis(180);
 
@@ -100,11 +110,12 @@ impl App {
     pub(super) fn capture_press(self: &Arc<Self>) {
         let Some(running) = self.capture.busy.start() else { return };
         if !cap::has_permission() {
-            // macOS shows its own request only the first time; later this is silent and the panel explains
-            cap::request_permission();
+            // no floating panel over macOS's request or System Settings: the chat window (an ordinary window) shows
+            // the permissions, one at a time, and macOS's own request comes first
             drop(running);
-            let ev = self.capture_open_event(json!({"state": "no_permission"}));
-            let _ = self.proxy.send_event(UserEvent::CaptureShow(ev));
+            *self.screen_asked.lock().unwrap() = true;
+            cap::request_permission();
+            let _ = self.proxy.send_event(UserEvent::Menu(crate::menu::Action::Page("permissions")));
             return;
         }
         settings::update(|s| s.capture_used = true);
@@ -154,10 +165,14 @@ impl App {
                     let _ = self.proxy.send_event(UserEvent::CaptureResize(h));
                 }
             }
+            "capture_drag" => {
+                if let Some(d) = drag_of(v) {
+                    let _ = self.proxy.send_event(UserEvent::CaptureDrag(d));
+                }
+            }
             "capture_close" => {
                 let _ = self.proxy.send_event(UserEvent::CaptureClose);
             }
-            "capture_open_settings" => cap::open_settings(),
             "capture_open_app" => {
                 let _ = self.proxy.send_event(UserEvent::CaptureMain(json!({"ev": "noop"})));
             }

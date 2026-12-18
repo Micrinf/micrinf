@@ -169,6 +169,9 @@ impl App {
         s.last_effort = if s.effort != prev.effort { s.effort.clone() } else { prev.last_effort.clone() };
         // the display language is set on its own (`set_ui_lang`, at once): the form's copy may be older
         s.ui_lang = prev.ui_lang.clone();
+        s.theme = prev.theme.clone();
+        // the language mode too (`set_lang_mode`, with its restart question): a save on its way must not undo it
+        s.lang_mode = prev.lang_mode.clone();
         s.accessibility_version = prev.accessibility_version.clone();
         s.screen_recording_version = prev.screen_recording_version.clone();
         s.capture_used = prev.capture_used;

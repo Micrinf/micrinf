@@ -69,6 +69,19 @@ pub fn frame_beside(anchor: Rect, screens: &[Screen], width: f64, height: f64) -
     Rect::new(x, y, width, height)
 }
 
+/// A frame of `width` x `height` with its top-left corner at `(x, top)` (AppKit y up), moved by the user, kept inside the
+/// usable area of the screen that holds its centre; the screen it was on may be gone (a display unplugged), then the first.
+pub fn clamp_frame(screens: &[Screen], x: f64, top: f64, width: f64, height: f64) -> Rect {
+    let vis = visible_at(screens, x + width / 2.0, top - height / 2.0);
+    let width = width.min((vis.w - EDGE_MARGIN * 2.0).max(1.0));
+    let height = height.min((vis.h - EDGE_MARGIN * 2.0).max(1.0));
+    let min_x = vis.x + EDGE_MARGIN;
+    let max_x = (vis.x + vis.w - width - EDGE_MARGIN).max(min_x);
+    let min_y = vis.y + EDGE_MARGIN;
+    let max_y = (vis.y + vis.h - height - EDGE_MARGIN).max(min_y);
+    Rect::new(x.clamp(min_x, max_x), (top - height).clamp(min_y, max_y), width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +137,22 @@ mod tests {
         assert!(inside(f, SIDE.visible), "{f:?}");
         // a point outside every display falls back to the first
         assert_eq!(visible_at(&both, -500.0, 100.0), MAIN.visible);
+    }
+
+    #[test]
+    fn a_moved_panel_stays_on_a_screen() {
+        let both = [MAIN, SIDE];
+        // inside: unchanged (top 600, height 300: bottom 300)
+        let f = clamp_frame(&both, 100.0, 600.0, 356.0, 300.0);
+        assert_eq!((f.x, f.y), (100.0, 300.0));
+        // dragged off every edge: pulled back
+        for (x, top) in [(-500.0, 600.0), (5000.0, 600.0), (100.0, 5000.0), (100.0, -900.0)] {
+            let f = clamp_frame(&both, x, top, 356.0, 300.0);
+            assert!(inside(f, MAIN.visible) || inside(f, SIDE.visible), "{f:?}");
+        }
+        // on the second display it stays there; when that display is gone it comes back to the first
+        assert!(clamp_frame(&both, 2000.0, 500.0, 356.0, 300.0).x >= 1440.0);
+        assert!(inside(clamp_frame(&[MAIN], 2000.0, 500.0, 356.0, 300.0), MAIN.visible));
     }
 
     #[test]

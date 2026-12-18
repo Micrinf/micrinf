@@ -22,6 +22,25 @@ pub fn forget(service: &str) {
     }
 }
 
+/// System Settings at the Accessibility list.
+pub const ACCESSIBILITY_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// Opens System Settings at a page (`x-apple.systempreferences:` URL).
+pub fn open_settings(url: &str) {
+    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+}
+
+/// Opens the app again once this process has ended (Screen Recording applies only to an app started after it was
+/// allowed); called when the app is ending for sure. Nothing outside the bundle: a development build is started by hand.
+pub fn relaunch_after_exit() -> bool {
+    if !is_bundled_app() {
+        return false;
+    }
+    let bundle = NSBundle::mainBundle().bundlePath().to_string();
+    let wait = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"", std::process::id());
+    std::process::Command::new("/bin/sh").args(["-c", &wait, &bundle]).spawn().is_ok()
+}
+
 /// Whether a stale entry is forgotten: at the first start of another version, when the permission does not count now,
 /// from the bundled app, and when the permission was used before (nobody is bothered by one never needed).
 pub fn should_forget(new_version: bool, valid: bool, bundled: bool, used_before: bool) -> bool {

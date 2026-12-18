@@ -37,6 +37,8 @@ pub const LANG_MODES: &[&str] = &["korean", "global"];
 pub const SPECULATE: &[&str] = &["auto", "mtp", "off"];
 /// The app's display language (Settings, top right): "" = this Mac's preferred language, "ko" or "en"
 pub const UI_LANGS: &[&str] = &["", "ko", "en"];
+/// the app's appearance: "" follows the system, else always light or always dark
+pub const THEMES: &[&str] = &["", "light", "dark"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -88,6 +90,8 @@ pub struct Settings {
     pub thinking_view: String,
     /// the app's display language ([`UI_LANGS`]; empty: this Mac's preferred language)
     pub ui_lang: String,
+    /// the app's appearance ([`THEMES`]; empty: the system's)
+    pub theme: String,
     pub sampling: Sampling,
     pub max_tokens: u32,
     /// "int8" or "f16"
@@ -148,6 +152,7 @@ impl Default for Settings {
             last_effort: String::new(),
             thinking_view: "hide".into(),
             ui_lang: String::new(),
+            theme: String::new(),
             sampling: Sampling::default(),
             max_tokens: 32768,
             kv_cache: "int8".into(),
@@ -244,6 +249,11 @@ fn from_json_with(v: &Value, system_mode: &str) -> Settings {
     if !UI_LANGS.contains(&s.ui_lang.as_str()) {
         s.ui_lang.clear();
     }
+    if !THEMES.contains(&s.theme.as_str()) {
+        s.theme.clear();
+    }
+    crate::quick::adopt_built_in(crate::quick::Kind::Selection, &mut s.quick_actions);
+    crate::quick::adopt_built_in(crate::quick::Kind::Capture, &mut s.capture_actions);
     let chosen = v.get("lang_mode").and_then(|m| m.as_str()).filter(|m| LANG_MODES.contains(m));
     s.lang_mode = chosen.unwrap_or(system_mode).to_string();
     if !SPECULATE.contains(&s.speculate.as_str()) {
@@ -352,6 +362,9 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
     }
     if !UI_LANGS.contains(&s.ui_lang.as_str()) {
         err("ui_lang", "must be ko or en".into());
+    }
+    if !THEMES.contains(&s.theme.as_str()) {
+        err("theme", "must be light or dark".into());
     }
     let sm = &s.sampling;
     if !["auto", "greedy", "manual"].contains(&sm.mode.as_str()) {

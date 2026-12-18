@@ -17,7 +17,7 @@ use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWin
 use serde_json::Value;
 use wry::WebViewBuilder;
 
-use super::place::{frame_beside, visible_at, Rect, Screen, EDGE_MARGIN};
+use super::place::{clamp_frame, frame_beside, visible_at, Rect, Screen, EDGE_MARGIN};
 
 const INITIAL_HEIGHT: f64 = 120.0;
 const KEY_ESCAPE: u16 = 53;
@@ -69,6 +69,13 @@ impl HasWindowHandle for ViewHandle {
     }
 }
 
+/// One step of the user dragging a panel.
+#[derive(Clone, Copy, Debug)]
+pub enum Drag {
+    Start,
+    To(f64, f64),
+}
+
 pub struct Panel {
     width: f64,
     max_height: f64,
@@ -80,6 +87,8 @@ pub struct Panel {
     on_dismiss: Rc<dyn Fn()>,
     /// event monitors of the open panel (`watch`), removed when it closes
     monitors: Vec<Retained<AnyObject>>,
+    /// the panel's left and top edges when the running drag began
+    drag_from: Option<(f64, f64)>,
 }
 
 impl Panel {
@@ -138,6 +147,7 @@ impl Panel {
             click_away_closes: true,
             on_dismiss: Rc::new(on_dismiss),
             monitors: vec![],
+            drag_from: None,
         }
     }
 
@@ -226,6 +236,23 @@ impl Panel {
         let next = NSRect::new(NSPoint::new(cur.origin.x, y), NSSize::new(self.width, h));
         self.panel.setFrame_display(next, true);
         self.sync_webview_bounds(h);
+    }
+
+    /// The page drags the panel by its top strip: `Start` when the button goes down, then `To` with how far the pointer
+    /// moved since (in points, y down as the page counts). Kept on a screen; only the open panel moves, the next opening goes beside its anchor again.
+    pub fn drag(&mut self, mtm: MainThreadMarker, step: Drag) {
+        if !self.is_visible() {
+            return;
+        }
+        let cur = self.panel.frame();
+        match step {
+            Drag::Start => self.drag_from = Some((cur.origin.x, cur.origin.y + cur.size.height)),
+            Drag::To(dx, dy) => {
+                let Some((x, top)) = self.drag_from else { return };
+                let f = clamp_frame(&screens(mtm), x + dx, top - dy, cur.size.width, cur.size.height);
+                self.panel.setFrameOrigin(NSPoint::new(f.x, f.y));
+            }
+        }
     }
 
     pub fn hide(&mut self) {
