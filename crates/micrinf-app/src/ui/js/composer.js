@@ -138,6 +138,7 @@ function saveChat() {
     ctx: S.ctx, parent: S.parent, messages: S.history } });
 }
 function openHistory() {
+  closePanel(); // (History and Documents do not overlap; a document in review stays until a chat is chosen)
   $('hist-title').textContent = tr('History', '대화 기록');
   $('hist-where').textContent = '~/.micrinf/chats';
   $('hist').classList.remove('hidden');
@@ -210,7 +211,7 @@ function renderStatic(m, parentId) {
 }
 // open a saved chat in the window; the next message sends it whole (the server reads it in once)
 function restoreChat(c) {
-  newChat(true);
+  newChat(true); // (it leaves a document in review too)
   S.chatId = c.id; S.chatCreated = c.created; S.chatTitle = c.title; S.parent = c.parent || null;
   S.effort = EFFORT_VALUES.includes(c.effort) ? c.effort : S.effort;
   $('effort').value = S.effort;
@@ -371,6 +372,7 @@ function onCompacted(t, e) {
 // ---------------------------------------------------------------- buttons and keys
 
 function newChat(quiet) {
+  closeDocs();
   if (S.busy) { post({ cmd: 'stop' }); endTurn(S.busy); saveChat(); } // keeps the message that was being answered
   if (S.hold) { clearTimeout(S.hold); S.hold = null; }
   // a message held for Compact goes back into the input box (not when Compact itself starts the new chat)

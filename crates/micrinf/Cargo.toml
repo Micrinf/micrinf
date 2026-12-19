@@ -16,7 +16,9 @@ micrinf-engine = { package = "micrinf-engine-metal", path = "../engine/metal" }
 micrinf-engine-cuda = { path = "../engine/cuda" }
 
 [dependencies]
+micrinf-engine-common = { path = "../engine/common" }
 micrinf-models = { path = "../micrinf-models" }
+micrinf-ocr = { path = "../micrinf-ocr" }
 micrinf-server = { path = "../micrinf-server" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -27,6 +29,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "stream"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.10"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-width = "0.2"

@@ -294,6 +294,35 @@
       o[size_t(q[1]) * N + q[0]] = half(c[i]);
     }
 
+// ===== dense_matmul_int8_prefill_nax
+  // y[M, N] = (xq[M, K] wq[N, K]^T) * xs[row] * ws[column]: INT8 x INT8 on the matrix units with exact INT32 sums, the row
+  // scale of the activations and the column scale of the weights applied to the sum, fp16 out (the image tower of the OCR
+  // model; its inputs come from vision_rotate_quant). Tiles and grid as dense_matmul_prefill_nax: K and N multiples of 128,
+  // rows rounded up to 64 (xq, xs and y must have them). Grid (N / 128 * 128, ceil(M / 64), 1), threadgroup (128, 1, 1).
+  using E = metal::dextents<int32_t, 2>;
+  using S = metal::array<int32_t, 2>;
+  using Tn = metal::tensor<device int8_t, E, metal::tensor_inline>;
+  const int mo = int(threadgroup_position_in_grid.y) * 64, no = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 32;
+  Tn a((device int8_t*)x + size_t(mo) * K, E(K, 64), S{1, K}), b((device int8_t*)w + size_t(no) * K, E(K, 32), S{1, K});
+  constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(
+      64, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d, metal::execution_simdgroup> op;
+  using A = decltype(a.template slice<64, 64>(0, 0));
+  using B = decltype(b.template slice<64, 32>(0, 0));
+  auto c = op.template get_destination_cooperative_tensor<A, B, int32_t>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++) c[i] = 0;
+  for (int k = 0; k < K; k += 64) {
+    auto s = a.template slice<64, 64>(k, 0);
+    auto t = b.template slice<64, 32>(k, 0);
+    op.run(s, t, c);
+  }
+  device half* o = y + size_t(mo) * N + no;
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto q = c.get_multidimensional_index(i);
+      o[size_t(q[1]) * N + q[0]] = half(float(c[i]) * xs[mo + q[1]] * ws[no + q[0]]);
+    }
+
 // ===== dense_matmul_down_prefill_nax
   // A hyper-connection's down projection with hyper_act_prefill: a = silu(y / 4) (fp16 steps). Grid and threadgroup as
   // dense_matmul_prefill_nax.

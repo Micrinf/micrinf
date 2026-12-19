@@ -50,7 +50,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             } else {
                 heads.clone()
             };
-            json!({"repo": m.repo, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
+            json!({"repo": m.repo, "family": m.family, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
                    "available": m.available, "recommended": m.is_recommended(), "heads": heads, "modes": modes,
                    "downloaded": complete, "install_state":state, "vision": micrinf_models::vision_state(&dir),
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
@@ -78,6 +78,11 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
         Some(m) => m.label.to_string(),
         None => p.file_name()?.to_string_lossy().into_owned(),
     })
+}
+
+/// The family of the published model a server runs ("Qwen4-35B-A3B"), None for any other folder.
+pub fn model_family(model_dir: Option<&str>) -> Option<&'static str> {
+    known_model(Path::new(model_dir?)).map(|m| m.family)
 }
 
 /// The vision part of the folder a server runs, `{state: ready | partial | missing, repo}`, when that is a published
@@ -604,6 +609,8 @@ mod tests {
         assert!(super::known_model(Path::new("/x/my-model")).is_none());
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
+        assert_eq!(super::model_family(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")), Some("Qwen4-35B-A3B"));
+        assert_eq!(super::model_family(Some("/x/my-model")), None);
         // the chosen folder is shown where it is; the other model where the download would put it
         let c = super::model_choices_in(Path::new("/nonexistent/models"), Some(small));
         assert_eq!((c[0]["selected"].as_bool(), c[1]["selected"].as_bool()), (Some(false), Some(true)));

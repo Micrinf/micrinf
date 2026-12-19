@@ -55,7 +55,8 @@ function showSettings(d) {
   setHint('s-modelsdir-hint', tr('Where the models are; downloads go here.', '모델이 있는 폴더 (다운로드도 여기에 저장).'),
     tr('The table below lists the models in it. A model folder in it may be a link (symlink) to the files elsewhere.',
       '아래 표는 이 폴더의 모델을 보여 줍니다. 그 안의 모델 폴더는 다른 곳의 파일을 가리키는 링크(심볼릭 링크)여도 됩니다.'));
-  $('s-models-label').textContent = tr('Model', '모델');
+  renderOcrModels(d.ocr_models);
+  $('s-models-label').textContent = tr('VLM / LLM models', 'VLM / LLM 모델');
   renderModels($('s-models'), d.models, { onPick: chooseModel });
   $('s-ctx-label').textContent = tr('Context size', '문맥 크기');
   if (!S.ctxChanging) ctxStatus('');
@@ -129,7 +130,8 @@ function showSettings(d) {
   $('s-adv-sum').textContent = tr('KV cache · requests at once · SSD · port · API key · sampling', 'KV 캐시 · 동시 요청 · SSD · 포트 · API 키 · 샘플링');
   $('settings').classList.remove('hidden');
   applySearch();
-  if (S.settingsSection === 'connect') { S.settingsSection = null; $('sec-connect').scrollIntoView({ block: 'start' }); }
+  if (S.settingsSection === 'ocr') { S.settingsSection = null; $('s-ocrm-row').scrollIntoView({ block: 'center' }); }
+  else if (S.settingsSection === 'connect') { S.settingsSection = null; $('sec-connect').scrollIntoView({ block: 'start' }); }
   else if (S.settingsSection === 'quick') { S.settingsSection = null; $('s-quick-label').scrollIntoView({ block: 'center' }); }
   else if (S.settingsSection === 'context') {
     S.settingsSection = null;
@@ -621,7 +623,7 @@ function renderModels(box, models, opts) {
   const modesOf = (m) => m.modes || m.heads || ['korean'];
   const modeNote = (m) => (modesOf(m).includes('global') ? tr('language modes korean and global', '언어 모드 korean·global')
     : tr('korean only (one output head)', 'korean만 (출력 헤드 하나)'));
-  const noteOf = (m) => `${m.label} · ${tr(m.note[0], m.note[1])} · ${modeNote(m)} · ${m.dir}`;
+  const noteOf = (m) => `${modelName(m)} · ${tr(m.note[0], m.note[1])} · ${modeNote(m)} · ${m.dir}`;
   const base = sorted.find(isSel) || sorted.find((m) => m.repo === rec) || sorted[0];
   if (base) hint.textContent = noteOf(base);
   for (const m of sorted) {
@@ -634,15 +636,19 @@ function renderModels(box, models, opts) {
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
         : m.install_state === 'legacy' ? tr('update required', '업데이트 필요')
         : m.install_state === 'partial' ? tr('incomplete', '이어받기') : tr('not downloaded', '받지 않음');
-    const name = el('span', 'model-name');
-    const nm = el('b', null, m.label);
-    nm.title = m.label;
-    name.append(nm);
-    if (m.repo === rec) name.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
-    if (m.memory_gb > 25) name.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
-    if (m.other) name.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
+    // the bits come first and are never cut: the family is a line of its own under them, the tags follow the bits
+    const name = el('span', 'model-name stack');
+    const main = el('span', 'mn-main');
+    const nm = el('b', null, m.family ? m.label : modelName(m));
+    nm.title = modelName(m);
+    main.append(nm);
+    if (m.repo === rec) main.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
+    if (m.memory_gb > 25) main.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
+    if (m.other) main.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
     const vt = visionTag(m);
-    if (vt) name.append(vt);
+    if (vt) main.append(vt);
+    name.append(main);
+    if (m.family) name.append(el('span', 'mn-fam', m.family));
     const st = soon ? el('span', 'num state') : el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state);
     if (soon) st.append(el('span', 'tag', tr('coming soon', '곧 공개')));
     b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
@@ -685,7 +691,7 @@ function chooseModel(m) {
     if (m.free_bytes != null) text += tr(` · ${gbs(m.free_bytes)} free`, ` · 남은 공간 ${gbs(m.free_bytes)}`);
     if (partial || legacy) text += '\n' + UPDATE_NOTE();
     if (running) text += '\n' + tr('The current model keeps running while it downloads.', '받는 동안 지금 모델은 그대로 씁니다.');
-    confirmBox(tr(`Download the ${m.label} model?`, `${m.label} 모델을 다운로드할까요?`), text, [
+    confirmBox(tr(`Download the ${modelName(m)} model?`, `${modelName(m)} 모델을 다운로드할까요?`), text, [
       [tr('Cancel', '취소')],
       [legacy ? tr('Update model', '모델 업데이트') : partial ? tr('Resume download', '이어서 다운로드') : tr('Download', '다운로드'), () => {
         S.dl = { state: 'running', t0: now(), b0: null, first_run: false };
@@ -699,7 +705,7 @@ function chooseModel(m) {
     let text = tr('The server restarts with it: the model is unloaded and loaded again (the conversation stays; the reply in progress is stopped). Other apps using the API lose it meanwhile.',
       '서버를 이 모델로 다시 시작합니다: 모델을 내렸다가 다시 읽습니다 (대화는 그대로, 진행 중인 답변은 멈춤). 그동안 API를 쓰는 다른 앱도 연결이 끊깁니다.');
     if (!d.started_by_app) text += '\n\n' + tr('This server was started outside the app (micrinf start, the TUI or another client).', '이 서버는 앱 밖에서 시작되었습니다 (micrinf start, TUI 등).');
-    confirmBox(tr(`Switch to the ${m.label} model?`, `${m.label} 모델로 바꿀까요?`), text, [
+    confirmBox(tr(`Switch to the ${modelName(m)} model?`, `${modelName(m)} 모델로 바꿀까요?`), text, [
       [tr('Cancel', '취소')],
       [tr('Switch and restart', '바꾸고 다시 시작'), () => { if (S.busy) stopTurn(); post({ cmd: 'select_model', repo: m.repo, restart: true }); closeSettings(); }, 'primary'],
     ]);
@@ -838,7 +844,9 @@ function onModelSelected(e) {
   settingsChanged();
   requestEstimate();
   const inUse = S.conn && S.conn.model_label === e.label;
-  setMsg(inUse ? tr('Saved.', '저장했습니다.') : tr(`Saved: the next server start uses the ${e.label} model.`, `저장했습니다: 다음 서버 시작부터 ${e.label} 모델을 씁니다.`), false);
+  const named = (e.models || []).find((m) => m.selected);
+  const N = named ? modelName(named) : e.label;
+  setMsg(inUse ? tr('Saved.', '저장했습니다.') : tr(`Saved: the next server start uses the ${N} model.`, `저장했습니다: 다음 서버 시작부터 ${N} 모델을 씁니다.`), false);
 }
 function onPicked(e) {
   if (e.field === 'models_dir') $('s-modelsdir').value = e.path;
@@ -915,4 +923,3 @@ function applySearch() {
   markTab();
 }
 $('s-search').addEventListener('input', applySearch);
-

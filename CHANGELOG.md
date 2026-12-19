@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Mac:
+
+- Document OCR: `micrinf ocr` turns PDF, PNG and JPEG files into Markdown or JSON, with their text, tables, formulas
+  and pictures. The models (PaddleOCR-VL-1.8 with INT8 weights and PP-DocLayoutV4, about 1.2 GB) are a separate
+  download and use about 3 GB of memory, only while converting.
+- App: a Documents panel (⌘D) that converts dropped or chosen files, shows each page next to its result and keeps Markdown
+  files as they are. Settings has the OCR model with a switch, and the models are listed with their family.
+
 ## 0.4.0 - 2026-12-18
 
 Images on the Mac, in the app, through the API and with a shortcut that asks about a part of the screen. A redesigned

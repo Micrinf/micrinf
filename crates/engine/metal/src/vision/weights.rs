@@ -26,10 +26,31 @@ pub(crate) struct Block {
     pub fc2: Pair,
 }
 
+/// An INT8 x INT8 product's weight: q [rows][cols] (int8, rotated as vision_rotate_quant rotates the input) and one f32 scale
+/// per row.
+pub(crate) type Q8 = [Buffer; 2];
+
+pub(crate) struct BlockQ8 {
+    pub qkv: Q8,
+    pub proj: Q8,
+    pub fc1: Q8,
+    pub fc2: Q8,
+}
+
+/// The products as INT8 x INT8 (the OCR tower's option); the patch product stays fp16.
+pub(crate) struct Int8 {
+    pub blocks: Vec<BlockQ8>,
+    pub merger_fc1: Q8,
+    pub merger_fc2: Q8,
+}
+
 pub(crate) struct Weights {
+    pub int8: Option<Int8>,
     pub patch: Pair,
     pub pos: Buffer,
     pub blocks: Vec<Block>,
+    /// a LayerNorm over the blocks' output before the merger (the OCR tower has one; Qwen4's has none)
+    pub post_ln: Option<Pair>,
     pub merger_ln: Pair,
     pub merger_fc1: Pair,
     pub merger_fc2: Pair,
@@ -88,6 +109,8 @@ pub(crate) fn load(gpu: &Gpu, dir: &Path) -> Result<Weights> {
         patch: r.pair("patch", VIS_H, PATCH_LEN)?,
         pos: r.tensor("pos", &[VIS_GRID * VIS_GRID, VIS_H])?,
         blocks,
+        int8: None,
+        post_ln: None,
         merger_ln: r.norm("merger.ln")?,
         merger_fc1: r.pair("merger.fc1", MERGE_IN, MERGE_IN)?,
         merger_fc2: r.pair("merger.fc2", OUT_H, MERGE_IN)?,

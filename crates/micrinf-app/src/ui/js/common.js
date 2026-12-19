@@ -13,6 +13,9 @@ const UPDATE_NOTE = () => SYS_MAC
   : tr('Existing files are checked before the download. Older files no longer needed are deleted after the update is verified.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 업데이트를 확인한 뒤 삭제합니다.');
 let KO = SYS_KO;
 const tr = (en, ko) => (KO ? ko : en);
+// A model by name: its family and the bits ("Qwen4-35B-A3B 3.8-bit"); a model folder without a family: its label alone.
+// (`label`, the bits, is what the server's status is compared with.)
+const modelName = (m) => (m && m.family ? `${m.family} ${m.label}` : (m && m.label) || '');
 const post = (o) => window.ipc.postMessage(JSON.stringify(o));
 const now = () => performance.now() / 1000;
 

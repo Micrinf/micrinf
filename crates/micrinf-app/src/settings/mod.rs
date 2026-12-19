@@ -113,6 +113,9 @@ pub struct Settings {
     pub on_quit: String,
     /// `micrinf start` in a terminal opens this app as a menu bar item only (read by the CLI too)
     pub menubar_with_cli: bool,
+    /// Settings › Models › OCR models: documents can be converted (on), or the app leaves the OCR model alone (off: the
+    /// files stay on disk, a running conversion finishes, nothing new starts). Set on its own (`ocr_enable`).
+    pub ocr_enabled: bool,
     /// the quick panel's global shortcut ([`crate::quick::hotkey`]); empty: off
     pub quick_shortcut: String,
     /// the capture panel's global shortcut (capture an area, then ask about it); empty: off
@@ -165,6 +168,7 @@ impl Default for Settings {
             lock_experts: None,
             on_quit: "ask".into(),
             menubar_with_cli: true,
+            ocr_enabled: true,
             quick_shortcut: crate::quick::hotkey::DEFAULT.into(),
             capture_shortcut: crate::quick::hotkey::DEFAULT_CAPTURE.into(),
             quick_actions: crate::quick::default_actions(crate::quick::Kind::Selection),

@@ -26,6 +26,7 @@ function applyLocale() {
   loc($('effort'), 'title', '이 대화와 다음 대화의 추론 강도 (괄호 안은 최대 생각 토큰 수)');
   loc($('lightbox'), 'aria-label', '이미지');
   renderAttach();
+  docsLabels();
   loc($('send'), 'textContent', '전송');
   loc($('send'), 'title', '전송 (Enter)');
   loc($('stop'), 'textContent', '중지');
@@ -115,6 +116,8 @@ function setUiLang(lang, save) {
   renderTips();
   if (SET.data && !$('settings').classList.contains('hidden')) rerenderSettings();
   renderSrv();
+  renderDocs();
+  if (OCR.open && OCR.id != null) renderReview();
   ctxLine();
   renderQueue();
   tick();

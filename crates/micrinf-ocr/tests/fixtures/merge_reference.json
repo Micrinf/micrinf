@@ -1,0 +1,78 @@
+[
+ {
+  "src": 0,
+  "label": "paragraph_title",
+  "group_id": 0,
+  "has_image": true,
+  "merge_aligns": []
+ },
+ {
+  "src": 1,
+  "label": "text",
+  "group_id": 1,
+  "has_image": true,
+  "merge_aligns": [
+   "center"
+  ],
+  "merged_png": "merge_ref_1.png"
+ },
+ {
+  "src": 2,
+  "label": "text",
+  "group_id": 1,
+  "has_image": false,
+  "merge_aligns": null
+ },
+ {
+  "src": 3,
+  "label": "text",
+  "group_id": 3,
+  "has_image": true,
+  "merge_aligns": [
+   "left"
+  ],
+  "merged_png": "merge_ref_3.png"
+ },
+ {
+  "src": 5,
+  "label": "text",
+  "group_id": 3,
+  "has_image": false,
+  "merge_aligns": null
+ },
+ {
+  "src": 4,
+  "label": "image",
+  "group_id": null,
+  "has_image": true,
+  "merge_aligns": null
+ },
+ {
+  "src": 6,
+  "label": "table",
+  "group_id": null,
+  "has_image": true,
+  "merge_aligns": null
+ },
+ {
+  "src": 7,
+  "label": "text",
+  "group_id": null,
+  "has_image": true,
+  "merge_aligns": null
+ },
+ {
+  "src": 8,
+  "label": "text",
+  "group_id": null,
+  "has_image": true,
+  "merge_aligns": null
+ },
+ {
+  "src": 9,
+  "label": "text",
+  "group_id": 9,
+  "has_image": true,
+  "merge_aligns": []
+ }
+]
