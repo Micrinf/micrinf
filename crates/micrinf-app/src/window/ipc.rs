@@ -424,6 +424,7 @@ impl App {
                 }
             }
             c if c.starts_with("capture_") && self.capture_ipc(c, &v) => {}
+            c if c.starts_with("ocr_") && self.ocr_ipc(c, &v) => {}
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
             _ => {}
         }

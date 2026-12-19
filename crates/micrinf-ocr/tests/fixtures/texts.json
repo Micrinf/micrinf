@@ -1,0 +1,9 @@
+{
+ "texts": {
+  "paragraph_title": "Document Parsing on a Laptop",
+  "english": "Reliable inference on a laptop depends on memory bandwidth more than on raw compute. Each generated token has to read the whole set of active weights once, so a smaller format means faster answers. The cache of past keys and values grows with the length of the conversation and is kept in pages that can be moved to disk when memory runs short.",
+  "table": "<fcel>Model<fcel>Bits<fcel>Speed<nl><fcel>Small<fcel>4<fcel>62 tok/s<nl><fcel>Large<fcel>8<fcel>31 tok/s<nl><fcel>Mixed<fcel>6<fcel>44 tok/s<nl>",
+  "formula": "\\[\\mathrm{E}=\\mathrm{mc}^{2}\\quad\\mathrm{a}_{\\mathrm{n}}=\\mathrm{a}_{\\mathrm{n}-1}+2\\]",
+  "korean": "문서 인식 모델은 한 장의 이미지에서 글자와 표, 수식을 읽어 낸다.\n먼저 페이지의 영역을 나누고, 각 영역을 읽는 순서대로 하나씩 인식한다.\n마지막으로 결과를 모아 마크다운 문서로 만든다."
+ }
+}

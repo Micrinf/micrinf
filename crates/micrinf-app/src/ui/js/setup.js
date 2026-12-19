@@ -25,14 +25,14 @@ function setupPanel(extra) {
   const need = m.size_bytes;
   let text = tr('Choose the model to download. Fewer bits need less memory; more bits stay closer to the original. You can switch later in Settings.',
     '다운로드할 모델을 고르세요. 비트가 적을수록 메모리를 덜 쓰고, 많을수록 원본에 가깝습니다. 나중에 설정에서 바꿀 수 있습니다.');
-  text += '\n\n' + tr(`${m.label}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
-    `${m.label}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
+  text += '\n\n' + tr(`${modelName(m)}: about ${Math.round(m.size_bytes / 1e9)} GB, saved to ${m.dir || '~/.micrinf/models'} · ${free} free`,
+    `${modelName(m)}: 약 ${Math.round(m.size_bytes / 1e9)} GB, 위치 ${m.dir || '~/.micrinf/models'} · 남은 공간 ${free}`);
   if (partial || legacy) text += '\n' + UPDATE_NOTE();
   if (!partial && !legacy && m.free_bytes != null && m.free_bytes < need) text += '\n' + tr(`Not enough free space: about ${gbs(need)} more is needed.`, `공간이 부족합니다: 약 ${gbs(need)}가 더 필요합니다.`);
   extra = extra || (S.dl && S.dl.note);
   if (extra) text += '\n\n' + extra;
   panel(tr('Choose a model', '모델 선택'), text, S.dl && S.dl.log,
-    [[legacy ? tr(`Update ${m.label}`, `${m.label} 업데이트`) : partial ? tr(`Resume ${m.label} download`, `${m.label} 이어서 다운로드`) : tr(`Download ${m.label}`, `${m.label} 다운로드`), setupDownload, 'primary'],
+    [[legacy ? tr(`Update ${modelName(m)}`, `${modelName(m)} 업데이트`) : partial ? tr(`Resume ${modelName(m)} download`, `${modelName(m)} 이어서 다운로드`) : tr(`Download ${modelName(m)}`, `${modelName(m)} 다운로드`), setupDownload, 'primary'],
       BTN_CHOOSE(), BTN_QUIT()]);
   const box = $('panel-models');
   const mode = (S.settings && S.settings.lang_mode) || (KO ? 'korean' : 'global');
@@ -82,22 +82,22 @@ function setupPartial(e) {
 
 // the download of a model chosen in Settings (the server, if any, keeps running meanwhile)
 function onChoiceDownload(e, dl) {
-  const L = e.label;
+  const L = e.label, N = modelName(e);
   if (e.state === 'running') {
     if (dl.b0 == null) { dl.b0 = e.done; dl.t0 = now(); }
     const dt = now() - dl.t0, rate = dt > 2 ? (e.done - dl.b0) / dt : 0;
     let t = `${gbs(e.done)} / ${gbs(e.total)}`;
     if (rate > 0) t += ` · ${(rate / 1e6).toFixed(0)} MB/s · ${tr('about', '약')} ${secs((e.total - e.done) / rate)} ${tr('left', '남음')}`;
     if (e.file) t += ` · ${e.file}`;
-    panel(tr(`Downloading the ${L} model`, `${L} 모델 다운로드 중`), tr(`to ${e.dest}`, `저장 위치 ${e.dest}`), null,
+    panel(tr(`Downloading the ${N} model`, `${N} 모델 다운로드 중`), tr(`to ${e.dest}`, `저장 위치 ${e.dest}`), null,
       [[tr('Pause', '일시 정지'), () => post({ cmd: 'cancel_download' })]], { frac: e.total ? e.done / e.total : 0, text: t });
   } else if (e.state === 'done') {
     const running = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading');
     if (running && S.conn.model_label === L) return closeDl();
     panel(tr('Download complete', '다운로드 완료'),
-      running ? tr(`The ${L} model is selected. Restart the server with it now? The model is unloaded and loaded again; other apps using the API lose it meanwhile.`,
-        `${L} 모델을 선택했습니다. 지금 이 모델로 서버를 다시 시작할까요? 모델을 내렸다가 다시 읽으며, 그동안 API를 쓰는 다른 앱도 연결이 끊깁니다.`)
-        : tr(`The ${L} model is selected; the next server start uses it.`, `${L} 모델을 선택했습니다. 다음 서버 시작부터 씁니다.`),
+      running ? tr(`The ${N} model is selected. Restart the server with it now? The model is unloaded and loaded again; other apps using the API lose it meanwhile.`,
+        `${N} 모델을 선택했습니다. 지금 이 모델로 서버를 다시 시작할까요? 모델을 내렸다가 다시 읽으며, 그동안 API를 쓰는 다른 앱도 연결이 끊깁니다.`)
+        : tr(`The ${N} model is selected; the next server start uses it.`, `${N} 모델을 선택했습니다. 다음 서버 시작부터 씁니다.`),
       null,
       running ? [[tr('Later', '나중에'), closeDl], [tr('Restart now', '지금 다시 시작'), () => { closeDl(); if (S.busy) stopTurn(); post({ cmd: 'restart_server' }); }, 'primary']]
         : [[tr('Close', '닫기'), closeDl], [tr('Start server', '서버 시작'), () => { closeDl(); post({ cmd: 'start_server' }); }, 'primary']],

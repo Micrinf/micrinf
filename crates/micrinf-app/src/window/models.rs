@@ -34,6 +34,7 @@ impl App {
             "ev": "settings_data",
             "settings": s,
             "model_dir_effective": model,
+            "ocr_models": self.ocr_model_rows(),
             "models_dir_effective": settings::models_dir(&s),
             "models_dir_default": micrinf_models::default_models_dir(),
             // the speculative decoding a server started now gets (auto: DFlash2 when the model has a draft)
@@ -176,6 +177,8 @@ impl App {
         s.screen_recording_version = prev.screen_recording_version.clone();
         s.capture_used = prev.capture_used;
         s.capture_dir = prev.capture_dir.clone();
+        // the OCR switch is set on its own (`ocr_enable`, at once): the form's copy may be older
+        s.ocr_enabled = prev.ocr_enabled;
         let errors = settings::validate(&s);
         if !errors.is_empty() {
             return self.emit(json!({"ev": "settings_saved", "ok": false, "errors": errors}));
@@ -260,7 +263,7 @@ impl App {
         let dest = if vision { model_folder(model) } else { model.dir() };
         let _ = std::fs::create_dir_all(&dest);
         let ev = |state: &str, extra: Value| {
-            let mut v = json!({"ev": "download", "state": state, "repo": model.repo, "label": model.label,
+            let mut v = json!({"ev": "download", "state": state, "repo": model.repo, "family": model.family, "label": model.label,
                                "first_run": first_run, "vision": vision});
             if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
                 o.extend(e);

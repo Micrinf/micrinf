@@ -456,6 +456,16 @@ pub static DENSE_MATMUL_PREFILL_NAX: PfSpec = PfSpec {
     constant: &[],
     launch: "grid (N, ceil(M / 64), 1) tg (128, 1, 1)",
 };
+/// INT8 x INT8 products with the scales applied to the INT32 sums (the OCR image tower, with vision_rotate_quant).
+pub static DENSE_MATMUL_INT8_PREFILL_NAX: PfSpec = PfSpec {
+    name: "dense_matmul_int8_prefill_nax",
+    inputs: &[("x", I8), ("w", I8), ("xs", F32), ("ws", F32)],
+    outputs: &[("y", F16)],
+    tparams: &["K", "N"],
+    body: kernels::dense_matmul_int8_prefill_nax,
+    constant: &[],
+    launch: "grid (N / 128 * 128, ceil(M / 64), 1) tg (128, 1, 1)",
+};
 /// The two products of a hyper-connection with what follows them, on dense_matmul_prefill_nax's tiles.
 pub static DENSE_MATMUL_DOWN_PREFILL_NAX: PfSpec = PfSpec {
     name: "dense_matmul_down_prefill_nax",
@@ -627,10 +637,19 @@ pub static VISION_LAYERNORM: PfSpec = PfSpec {
     name: "vision_layernorm",
     inputs: &[("h", F32), ("g", F16), ("b", F16), ("prm", I32)],
     outputs: &[("x", F16)],
-    tparams: &[],
+    tparams: &["EPS_E"],
     body: kernels::vision_layernorm,
     constant: &["prm"],
     launch: "grid (128, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_WIDEN: PfSpec = PfSpec {
+    name: "vision_widen",
+    inputs: &[("x", F16), ("prm", I32)],
+    outputs: &[("h", F32)],
+    tparams: &[],
+    body: kernels::vision_widen,
+    constant: &["prm"],
+    launch: "grid (1152, rows, 1) tg (128, 1, 1)",
 };
 pub static VISION_QKV_ROPE: PfSpec = PfSpec {
     name: "vision_qkv_rope",
@@ -658,6 +677,74 @@ pub static VISION_ATTENTION_FLASH_NAX: PfSpec = PfSpec {
     body: kernels::vision_attention_flash_nax,
     constant: &["prm"],
     launch: "grid (NP / 64 * 192, 16, 1) tg (192, 1, 1)",
+};
+pub static VISION_ATTENTION_PAD80_NAX: PfSpec = PfSpec {
+    name: "vision_attention_pad80_nax",
+    body: kernels::vision_attention_pad80_nax,
+    ..VISION_ATTENTION_FLASH_NAX
+};
+pub static VISION_CAPTURE: PfSpec = PfSpec {
+    name: "vision_capture",
+    inputs: &[("src", F16), ("prm", I32)],
+    outputs: &[("dst", F16)],
+    tparams: &[],
+    body: kernels::vision_capture,
+    constant: &["prm"],
+    launch: "grid (K, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_ROTATE_QUANT: PfSpec = PfSpec {
+    name: "vision_rotate_quant",
+    inputs: &[("x", F16)],
+    outputs: &[("xq", I8), ("xs", F32)],
+    tparams: &["K"],
+    body: kernels::vision_rotate_quant,
+    constant: &[],
+    launch: "grid (128, rows, 1) tg (128, 1, 1)",
+};
+pub static VISION_QK_QUANTIZE: PfSpec = PfSpec {
+    name: "vision_qk_quantize",
+    inputs: &[("q", F16), ("k", F16), ("prm", I32)],
+    outputs: &[("q8", I8), ("k8", I8), ("qs", F32), ("ks", F32)],
+    tparams: &["LD"],
+    body: kernels::vision_qk_quantize,
+    constant: &["prm"],
+    launch: "grid (NP, 16, 1) tg (64, 1, 1)",
+};
+pub static VISION_ATTENTION_Q8K_NAX: PfSpec = PfSpec {
+    name: "vision_attention_q8k_nax",
+    inputs: &[("q8", I8), ("k8", I8), ("qs", F32), ("ks", F32), ("v", F16), ("prm", I32)],
+    outputs: &[("attn", F16)],
+    tparams: &["LD"],
+    body: kernels::vision_attention_q8k_nax,
+    constant: &["prm"],
+    launch: "grid (NP / 64 * 192, 16, 1) tg (192, 1, 1)",
+};
+pub static VISION_ATTENTION_PV8_NAX: PfSpec = PfSpec {
+    name: "vision_attention_pv8_nax",
+    inputs: &[("q8", I8), ("k8", I8), ("qs", F32), ("ks", F32), ("v8", I8), ("vs", F32), ("prm", I32)],
+    outputs: &[("attn", F16)],
+    tparams: &["LD"],
+    body: kernels::vision_attention_pv8_nax,
+    constant: &["prm"],
+    launch: "grid (NP / 64 * 192, 16, 1) tg (192, 1, 1)",
+};
+pub static VISION_VALUES_SCALE: PfSpec = PfSpec {
+    name: "vision_values_scale",
+    inputs: &[("v", F16), ("prm", I32)],
+    outputs: &[("vs", F32)],
+    tparams: &["LD"],
+    body: kernels::vision_values_scale,
+    constant: &["prm"],
+    launch: "grid (576, 16, 1) tg (576, 1, 1)",
+};
+pub static VISION_VALUES_QUANTIZE: PfSpec = PfSpec {
+    name: "vision_values_quantize",
+    inputs: &[("v", F16), ("vs", F32), ("prm", I32)],
+    outputs: &[("v8", I8)],
+    tparams: &["LD"],
+    body: kernels::vision_values_quantize,
+    constant: &["prm"],
+    launch: "grid (LD, NP, 16) tg (LD, 1, 1)",
 };
 pub static VISION_RESIDUAL_ADD: PfSpec = PfSpec {
     name: "vision_residual_add",

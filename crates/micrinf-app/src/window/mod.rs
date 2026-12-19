@@ -4,6 +4,8 @@
 mod capture;
 mod ipc;
 mod models;
+mod ocr;
+mod ocr_model;
 mod server;
 
 use std::collections::HashMap;
@@ -120,6 +122,8 @@ struct App {
     capturing: AtomicBool,
     /// the capture panel: its picture, the requests about it, its events
     capture: capture::State,
+    /// Documents (OCR): the read in progress and whether the view is in front
+    ocr: ocr::State,
     /// `vision` of the last ready connection (the capture panel offers the vision files when the model has none)
     last_vision: Mutex<Value>,
     /// the shortcut that macOS refused at start (the page asks when it has loaded)
@@ -307,6 +311,7 @@ pub(crate) fn run(menubar_only: bool) {
         quick_seq: AtomicU64::new(0),
         capturing: AtomicBool::new(false),
         capture: capture::State::default(),
+        ocr: ocr::State::default(),
         last_vision: Mutex::new(Value::Null),
         hotkey_failed: Mutex::new(Vec::new()),
     });
@@ -321,9 +326,11 @@ pub(crate) fn run(menubar_only: bool) {
     let mark = format!("data:image/png;base64,{}", base64(include_bytes!("../ui/mark.png")));
     let html = INDEX.replace("/*STYLE*/", CSS).replace("/*SCRIPT*/", JS).replace("/*MARK*/", &mark);
     let ipc_app = app.clone();
+    let drop_app = app.clone();
     let webview = WebViewBuilder::new()
         .with_html(html)
         .with_ipc_handler(move |req: wry::http::Request<String>| ipc_app.on_ipc(req.body()))
+        .with_drag_drop_handler(move |e| drop_app.ocr_drop(e))
         .with_accept_first_mouse(true)
         .build(&window)
         .expect("creating the web view");
@@ -710,17 +717,20 @@ impl Restarts {
 }
 
 const INDEX: &str = include_str!("../ui/index.html");
-const CSS: &str = include_str!("../ui/style.css");
+const CSS: &str = concat!(include_str!("../ui/style.css"), include_str!("../ui/docs.css"));
 const JS: &str = concat!(
     include_str!("../ui/js/common.js"),
     include_str!("../ui/js/chat.js"),
     include_str!("../ui/js/settings.js"),
+    include_str!("../ui/js/ocrmodels.js"),
     include_str!("../ui/js/actions.js"),
     include_str!("../ui/js/shortcuts.js"),
     include_str!("../ui/js/setup.js"),
     include_str!("../ui/js/encode.js"),
     include_str!("../ui/js/images.js"),
     include_str!("../ui/js/composer.js"),
+    include_str!("../ui/js/docs.js"),
+    include_str!("../ui/js/review.js"),
     include_str!("../ui/js/welcome.js"),
     include_str!("../ui/js/start.js"),
 );

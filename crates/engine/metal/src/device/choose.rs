@@ -48,7 +48,7 @@ pub(crate) fn units() -> bool {
 }
 
 /// Whether the vision tower's attention runs on the matrix units (vision_attention_flash_nax), else on simdgroup
-/// matrices (vision_attention_flash); MICRINF_VISION_ATTENTION=flash takes the second on any GPU. The tower's products
+/// matrices (vision_attention_flash); MICRINF_VISION_ATTENTION=flash takes the second on any GPU, =nax96 the OCR tower's older head width of 96 (its own: 80). The tower's products
 /// (dense_matmul_prefill_nax) have no other route yet.
 pub(crate) fn vision_attention_nax(gpu: &Gpu) -> bool {
     matrix_units(gpu) && std::env::var("MICRINF_VISION_ATTENTION").as_deref() != Ok("flash")

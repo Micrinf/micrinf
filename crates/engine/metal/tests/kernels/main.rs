@@ -8,9 +8,13 @@ mod dense;
 mod experts;
 mod kv_paged;
 mod kv_quantized;
+mod layout;
+mod ocr;
+mod ocr_q8;
 mod penalty;
 mod prefill;
 mod vision;
+mod vision_q8;
 
 use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
 

@@ -8,6 +8,7 @@ use std::fmt;
 pub mod format;
 pub mod kv;
 pub mod model;
+pub mod ocr;
 pub mod repeat;
 pub mod script;
 pub mod stats;
