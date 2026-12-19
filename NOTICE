@@ -110,6 +110,20 @@ with int8 activations a dot product reduces to byte sums (vpmaddubsw / vpmaddwd 
 quantize too coarsely are carried as two int8 rows. The kernels are written for Micrinf's record layout.
 
 --------------------------------------------------------------------------------------------------------------------
+PaddleOCR and PaddleX (Apache License 2.0)
+--------------------------------------------------------------------------------------------------------------------
+
+`micrinf ocr` (Mac) runs two models of the PaddlePaddle team, both under the Apache License 2.0: the recognizer
+PaddleOCR-VL-1.8 and the layout model PP-DocLayoutV4. Their weights are not part of this repository.
+
+The CPU side of the pipeline (crates/micrinf-ocr) follows PaddleX (https://github.com/PaddlePaddle/PaddleX, Apache
+License 2.0) and contains functions ported to Rust from it: the layout post-processing and reading order, the page
+rectification and crops, the stitching of split text boxes, the table parsing, and the Markdown and JSON output. Each
+file names the functions it follows and where it differs. The preparation of the layout model's input and the decoding
+of its output follow PPDocLayoutV4ImageProcessor of Hugging Face Transformers
+(https://github.com/huggingface/transformers, Apache License 2.0).
+
+--------------------------------------------------------------------------------------------------------------------
 Model
 --------------------------------------------------------------------------------------------------------------------
 

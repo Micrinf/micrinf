@@ -8,6 +8,7 @@
 mod chat;
 mod connect;
 mod menu;
+mod ocr;
 mod quick;
 mod server;
 mod settings;

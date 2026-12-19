@@ -30,7 +30,7 @@ pub enum Action {
 }
 
 /// The chat page's commands in the File and Chat menus, by the menu item's tag.
-pub const PAGE_COMMANDS: &[&str] = &["new_chat", "history", "attach", "stop"];
+pub const PAGE_COMMANDS: &[&str] = &["new_chat", "history", "attach", "stop", "documents", "read_document"];
 
 static HANDLER: OnceLock<Box<dyn Fn(Action) + Send + Sync>> = OnceLock::new();
 
@@ -222,6 +222,7 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
             page("Show History", "history", "y", cmd),
             sep(),
             page("Attach Images…", "attach", "o", cmd),
+            page("Add Document…", "read_document", "o", cmd_shift),
             sep(),
             item(mtm, "Close", Some(sel!(performClose:)), "w", cmd),
         ],
@@ -240,6 +241,7 @@ pub fn install(handler: impl Fn(Action) + Send + Sync + 'static) -> Option<Menus
             item(mtm, "Select All", Some(sel!(selectAll:)), "a", cmd),
         ],
     );
+    submenu(mtm, &bar, "View", vec![page("Documents", "documents", "d", cmd)]);
     submenu(
         mtm,
         &bar,

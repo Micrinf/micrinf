@@ -48,7 +48,7 @@ fn kernel_sources() -> BTreeMap<String, String> {
         let inst = s.instance(&targs);
         add("mtp", inst.host_name.clone(), mtp_specs::source(&[inst]));
     }
-    let pf: Vec<&'static K::PfSpec> = vec![
+    let mut pf: Vec<&'static K::PfSpec> = vec![
         &*K::EXPERTS_GROUPED_INT8_PREFILL_NAX,
         &K::EXPERTS_ROWS_INT8_PREFILL,
         &K::DENSE_TRELLIS_DECODE_PREFILL,
@@ -99,13 +99,40 @@ fn kernel_sources() -> BTreeMap<String, String> {
         &K::ATTENTION_PER_QUERY_GATHER_PREFILL,
         &K::VISION_EMBED_ADD,
         &K::VISION_LAYERNORM,
+        &K::VISION_WIDEN,
         &K::VISION_QKV_ROPE,
         &K::VISION_ATTENTION_FLASH,
         &K::VISION_ATTENTION_FLASH_NAX,
+        &K::VISION_ATTENTION_PAD80_NAX,
+        &K::VISION_CAPTURE,
+        &K::VISION_ROTATE_QUANT,
+        &K::DENSE_MATMUL_INT8_PREFILL_NAX,
+        &K::VISION_QK_QUANTIZE,
+        &K::VISION_ATTENTION_Q8K_NAX,
+        &K::VISION_ATTENTION_PV8_NAX,
+        &K::VISION_VALUES_SCALE,
+        &K::VISION_VALUES_QUANTIZE,
         &K::VISION_RESIDUAL_ADD,
         &K::VISION_BIAS_GELU,
         &K::VISION_BIAS_ADD,
+        &micrinf_engine_metal::specs::ocr::OCR_RMS_NORM,
+        &micrinf_engine_metal::specs::ocr::OCR_QKV_ROPE_CACHE,
+        &micrinf_engine_metal::specs::ocr::OCR_ATTENTION_PREFILL,
+        &micrinf_engine_metal::specs::ocr::OCR_ATTENTION_DECODE,
+        &micrinf_engine_metal::specs::ocr::OCR_ATTENTION_MERGE,
+        &micrinf_engine_metal::specs::ocr::OCR_MATMUL_ROWS_INT8,
+        &micrinf_engine_metal::specs::ocr::OCR_DEQUANT_INT8,
+        &micrinf_engine_metal::specs::ocr::OCR_MATMUL_INT8_PREFILL_NAX,
+        &micrinf_engine_metal::specs::ocr::OCR_RESIDUAL_ADD,
+        &micrinf_engine_metal::specs::ocr::OCR_SWIGLU,
+        &micrinf_engine_metal::specs::ocr::OCR_HEAD_ARGMAX,
+        &micrinf_engine_metal::specs::ocr::OCR_MATMUL_ROWS,
+        &micrinf_engine_metal::specs::ocr::OCR_LM_ROTATE_QUANT,
+        &micrinf_engine_metal::specs::ocr::OCR_LM_MATMUL_ROWS_Q8,
+        &micrinf_engine_metal::specs::ocr::OCR_LM_MATMUL_Q8_PREFILL_NAX,
+        &micrinf_engine_metal::specs::ocr::OCR_LM_COPY_ROWS,
     ];
+    pf.extend(micrinf_engine_metal::specs::layout::all());
     for s in pf {
         let inst = s.instance(&vec![64; s.tparams.len()]);
         add("prefill", inst.host_name.clone(), K::source(&[inst]));

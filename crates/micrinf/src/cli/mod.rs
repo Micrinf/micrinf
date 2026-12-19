@@ -10,12 +10,15 @@
 //!                     conversation; without N: the sizes this Mac can take
 //!   download          download a model from Hugging Face (resumable; `--repo` picks another published model)
 //!   stats             usage statistics of a server started with `--stats` (`--reset` drops them)
+//!   ocr FILE          read an image (a crop of one text block, table or formula) with the document OCR model
 //!   connect           Linux: settings for Claude Code (`connect claude-code`; on the Mac the app does this)
 //! `micrinf-server` (crates/micrinf-server) = `micrinf serve`.
 pub mod chat;
 pub mod choose;
 #[cfg(not(target_os = "macos"))]
 pub mod connect;
+#[cfg(target_os = "macos")]
+pub mod ocr;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -101,6 +104,9 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Read the text, table or formula of an image with the document OCR model (PaddleOCR-VL); Mac only
+    #[cfg(target_os = "macos")]
+    Ocr(ocr::OcrArgs),
     /// Write the settings that point another app at the server: `connect claude-code` writes
     /// ~/.micrinf/claude-code.json for `claude --settings ~/.micrinf/claude-code.json` (`--print-env`: shell exports)
     #[cfg(not(target_os = "macos"))]
@@ -153,6 +159,8 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Download(a)) => crate::download::run(a),
+        #[cfg(target_os = "macos")]
+        Some(Cmd::Ocr(a)) => ocr::run(a),
         Some(Cmd::UpdateCheck) => {
             crate::update::run_json();
             Ok(())

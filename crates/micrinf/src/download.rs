@@ -76,7 +76,11 @@ impl DownloadArgs {
 
 fn known_repos() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(
-        micrinf_models::by_bits().into_iter().map(|m| clap::builder::PossibleValue::new(m.repo).help(m.about())),
+        micrinf_models::by_bits()
+            .into_iter()
+            .map(|m| clap::builder::PossibleValue::new(m.repo).help(m.about()))
+            .chain([clap::builder::PossibleValue::new(micrinf_models::ocr::REPO)
+                .help("the models of `micrinf ocr` (PaddleOCR-VL and the layout model); not a chat model")]),
     )
 }
 
@@ -152,11 +156,9 @@ impl Hf {
             let r = self.get(&url).send().await.with_context(|| format!("listing {}", self.repo))?;
             match r.status().as_u16() {
                 200 => {}
-                401 | 403 | 404 => bail!(
-                    "{} is not accessible ({}): if it is private, set HF_TOKEN or log in with `hf auth login`",
-                    self.repo,
-                    r.status()
-                ),
+                401 | 403 | 404 => {
+                    return Err(NotAccessible { repo: self.repo.clone(), status: r.status().as_u16() }.into())
+                }
                 _ => bail!("listing {}: {}", self.repo, r.status()),
             }
             let next = r.headers().get("link").and_then(|l| l.to_str().ok()).and_then(next_link);
@@ -321,6 +323,26 @@ impl Progress {
         }
     }
 }
+
+/// The repository cannot be read: 401 / 403 (not signed in, or not allowed) or 404 (private, or not published yet).
+#[derive(Debug)]
+struct NotAccessible {
+    repo: String,
+    status: u16,
+}
+
+impl std::fmt::Display for NotAccessible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = reqwest::StatusCode::from_u16(self.status).map(|s| s.to_string()).unwrap_or_default();
+        write!(
+            f,
+            "{} is not accessible ({status}): if it is private, set HF_TOKEN or log in with `hf auth login`",
+            self.repo
+        )
+    }
+}
+
+impl std::error::Error for NotAccessible {}
 
 /// An HTTP status of a file download.
 #[derive(Debug)]
@@ -543,7 +565,9 @@ async fn download(mut a: DownloadArgs) -> Result<()> {
         None => download_into(&hf, &dir, &a, &prog).await,
     };
     if let Err(e) = &r {
-        prog.event(json!({"event": "error", "message": format!("{e:#}")}));
+        // `status`: the HTTP status of a repository that cannot be read (401 / 403 / 404), for a caller that words it
+        let status = e.downcast_ref::<NotAccessible>().map(|n| n.status);
+        prog.event(json!({"event": "error", "message": format!("{e:#}"), "status": status}));
     }
     r
 }
@@ -681,7 +705,16 @@ async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progres
                 println!("  ... and {} more", extra.len() - 20);
             }
         }
-        let report = micrinf_server::run::model::check_model(dir);
+        // (the OCR models are not a chat model: they have their own check)
+        let report = if a.repo == micrinf_models::ocr::REPO {
+            let errors: Vec<String> = micrinf_models::ocr::check(dir)
+                .err()
+                .map(|m| m.iter().map(|f| format!("{f} is missing")).collect())
+                .unwrap_or_default();
+            micrinf_server::run::model::Report { errors, ..Default::default() }
+        } else {
+            micrinf_server::run::model::check_model(dir)
+        };
         for w in &report.warnings {
             eprintln!("warning: {w}");
         }
@@ -772,6 +805,25 @@ mod tests {
         assert!([429, 500, 503].into_iter().all(|c| retryable(&status(c))));
         assert!([400, 403, 404].into_iter().all(|c| !retryable(&status(c))));
         assert!(retryable(&anyhow::Error::new(ShortBody)));
+    }
+
+    /// 401 / 403 / 404 of the file list are told apart from other failures (the app words them), with the text of
+    /// before; the OCR models are a repository `download` accepts, in a folder named after it.
+    #[test]
+    fn a_repository_that_cannot_be_read_is_a_typed_error() {
+        for status in [401, 403, 404] {
+            let e = anyhow::Error::new(NotAccessible { repo: "Micrinf/x".into(), status });
+            assert_eq!(e.downcast_ref::<NotAccessible>().map(|n| n.status), Some(status));
+            let text = format!("{e:#}");
+            assert!(text.starts_with("Micrinf/x is not accessible (") && text.contains(&status.to_string()), "{text}");
+            assert!(!retryable(&e));
+        }
+        assert!(anyhow::anyhow!("boom").downcast_ref::<NotAccessible>().is_none());
+        assert_eq!(default_dir(micrinf_models::ocr::REPO).file_name().unwrap(), micrinf_models::ocr::FOLDER);
+        assert_eq!(
+            format!("/{}/resolve/main/{}", micrinf_models::ocr::REPO, url_path(micrinf_models::ocr::FILES[0])),
+            "/Micrinf/PaddleOCR-VL-1.8-Mac/resolve/main/vl/model.safetensors"
+        );
     }
 
     /// A file with the listed size counts as here only with the listed SHA-256 (remembered while unchanged); a

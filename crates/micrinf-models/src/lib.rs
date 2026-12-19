@@ -9,6 +9,7 @@
 //!      says how to download one. Nothing is downloaded without that choice.
 use std::path::{Path, PathBuf};
 
+pub mod ocr;
 pub mod update;
 
 /// Micrinf's home directory (`$MICRINF_HOME`, else `~/.micrinf`): models/, the app's settings, the server's state.
@@ -25,6 +26,8 @@ pub const MODELS_DIR_ENV: &str = "MICRINF_MODELS_DIR";
 #[derive(Debug, PartialEq)]
 pub struct Model {
     pub repo: &'static str,
+    /// the model family the lists and dialogs name it by, e.g. "Qwen4-35B-A3B" (the bits are `label`)
+    pub family: &'static str,
     /// e.g. "3.8-bit": in the model lists, the menu bar item and the status line
     pub label: &'static str,
     /// about the memory it needs at a 64K context (GB); 0 = not stated
@@ -234,10 +237,14 @@ pub fn effective_mode(want: LangMode, dir: &Path) -> LangMode {
     }
 }
 
+/// The family of the published Qwen4 models.
+const FAMILY_QWEN4: &str = "Qwen4-35B-A3B";
+
 /// The published models; the first is the default and the recommended one. Lists show them by bits.
 #[cfg(target_os = "macos")]
 pub const MODELS: &[Model] = &[
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac",
         label: "3.8-bit",
         memory_gb: 22.0,
@@ -248,6 +255,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
         memory_gb: 15.0,
@@ -258,6 +266,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Mac",
         label: "1.9-bit",
         memory_gb: 13.0,
@@ -268,6 +277,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Mac",
         label: "5.2-bit",
         memory_gb: 27.5,
@@ -282,6 +292,7 @@ pub const MODELS: &[Model] = &[
 #[cfg(not(target_os = "macos"))]
 pub const MODELS: &[Model] = &[
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda",
         label: "3.8-bit",
         memory_gb: 0.0,
@@ -292,6 +303,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Cuda",
         label: "2.5-bit",
         memory_gb: 0.0,
@@ -302,6 +314,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-1.9bit-Cuda",
         label: "1.9-bit",
         memory_gb: 0.0,
@@ -312,6 +325,7 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
     },
     Model {
+        family: FAMILY_QWEN4,
         repo: "Micrinf/Qwen4-35B-A3B-Trellis-5.2bit-Cuda",
         label: "5.2-bit",
         memory_gb: 0.0,
@@ -366,6 +380,10 @@ impl Model {
     /// Is this the model to recommend on this machine ([`recommended`])?
     pub fn is_recommended(&self) -> bool {
         self.repo == recommended().repo
+    }
+    /// The name lists and dialogs show: the family and the bits, "Qwen4-35B-A3B 3.8-bit".
+    pub fn display_name(&self) -> String {
+        format!("{} {}", self.family, self.label)
     }
     /// The download size in whole GB.
     pub fn disk_gb(&self) -> u64 {
@@ -663,7 +681,8 @@ pub fn pending(dir: &Path) -> bool {
 
 /// A complete model folder: the main files are there and no download is half done (`.part` files).
 pub fn is_complete(dir: &Path) -> bool {
-    if retired(dir) {
+    // (the OCR models are not a chat model)
+    if retired(dir) || ocr::is_folder(dir) {
         return false;
     }
     if let Some(m) = known(dir) {
@@ -971,6 +990,14 @@ mod tests {
         std::fs::remove_file(root.join("blob")).unwrap();
         assert!(draft_in(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The family is a field of its own: `label` stays the bits (the CLI, the server status and the app compare it).
+    #[test]
+    fn family_and_bits_are_separate_fields() {
+        assert!(MODELS.iter().all(|m| m.family == "Qwen4-35B-A3B" && m.label.ends_with("-bit")));
+        assert!(MODELS.iter().all(|m| !m.family.contains("bit")));
+        assert_eq!(DEFAULT.display_name(), "Qwen4-35B-A3B 3.8-bit");
     }
 
     #[test]

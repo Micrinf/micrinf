@@ -9,6 +9,7 @@ pub mod backend;
 pub mod context;
 pub mod device;
 pub mod draft;
+pub mod ocr;
 pub mod ops;
 pub mod run;
 pub mod specs;

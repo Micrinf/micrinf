@@ -114,6 +114,7 @@ impl App {
                 Some(mut st) => {
                     misses = 0;
                     let label = daemon::model_label(st.get("model_dir").and_then(|m| m.as_str()));
+                    let family = daemon::model_family(st.get("model_dir").and_then(|m| m.as_str()));
                     match st.get("state").and_then(|s| s.as_str()).unwrap_or("") {
                         "failed" => {
                             let err = st.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error").to_string();
@@ -139,7 +140,7 @@ impl App {
                             let by_app = self.state.lock().unwrap().started_by_app;
                             self.conn(
                                 "ready",
-                                json!({"status": st, "url": server.url, "started_by_app": by_app, "model_label": label,
+                                json!({"status": st, "url": server.url, "started_by_app": by_app, "model_label": label, "model_family": family,
                                        "vision": daemon::vision_part(st.get("model_dir").and_then(|m| m.as_str()))}),
                             );
                         }
@@ -153,7 +154,7 @@ impl App {
                             self.conn(
                                 "loading",
                                 json!({"elapsed": t0.elapsed().as_secs_f64(), "status": st, "log": log_lines(self, 6),
-                                       "model_label": label, "memory_users": users.as_ref().map(|u| &u.1)}),
+                                       "model_label": label, "model_family": family, "memory_users": users.as_ref().map(|u| &u.1)}),
                             )
                         }
                     }

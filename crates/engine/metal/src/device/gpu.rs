@@ -137,6 +137,11 @@ impl Gpu {
         self.residency.as_ref().map(|s| s.allocatedSize()).unwrap_or(0)
     }
 
+    /// Bytes the device has allocated for this process (buffers, textures, pipelines).
+    pub fn allocated_bytes(&self) -> u64 {
+        self.device.currentAllocatedSize() as u64
+    }
+
     /// The device name, e.g. "Apple M5".
     pub fn name(&self) -> String {
         self.device.name().to_string()
@@ -151,6 +156,22 @@ impl Gpu {
             residency: self.residency.clone(),
             resid_dirty: self.resid_dirty.clone(),
         }
+    }
+
+    /// A handle on the same device and residency set with a command queue of its own: its command buffers may run at
+    /// the same time as those of the other queue (the GPU interleaves them; no order between the queues).
+    pub fn share_new_queue(&self) -> Result<Gpu> {
+        let queue = self.device.newCommandQueue().ok_or_else(|| Error("newCommandQueue failed".into()))?;
+        if let Some(set) = &self.residency {
+            queue.addResidencySet(set);
+        }
+        Ok(Gpu {
+            device: self.device.clone(),
+            queue,
+            icb_pipelines: std::cell::Cell::new(self.icb_pipelines.get()),
+            residency: self.residency.clone(),
+            resid_dirty: self.resid_dirty.clone(),
+        })
     }
 
     /// Buffer-to-buffer copies `(src, dst, bytes)` in one blit command buffer; waits for completion.
@@ -403,6 +424,11 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Whether the command buffer has finished (without waiting).
+    pub fn is_done(&self) -> bool {
+        matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+    }
+
     /// Waits for completion; returns the GPU execution time.
     pub fn wait(self) -> Result<GpuTime> {
         let cb = self.cb;

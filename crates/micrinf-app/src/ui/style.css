@@ -266,7 +266,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .models .state { font-size: 11.5px; color: var(--dim); }
 .models .state.ok { color: var(--fg); }
 .models .model.sel .state { color: var(--accent); }
-.models .model-name { display: flex; gap: 6px; align-items: center; white-space: nowrap; overflow: hidden; }
+.models .model-name { display: flex; gap: 2px 6px; align-items: center; flex-wrap: wrap; overflow: hidden; }
 .models .model-name > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .models .tag { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line);
   color: var(--dim); }
@@ -432,3 +432,4 @@ details.summary button { margin-left: 8px; padding: 0 8px; font-size: 11.5px; }
 .model-name button.vision-add:hover { color: var(--accent); border-color: var(--accent); }
 .welcome .w-close { position: absolute; top: 10px; right: 10px; border: 0; background: transparent; color: var(--dim); }
 .divider.tips { margin-top: -10px; font-size: 11.5px; }
+

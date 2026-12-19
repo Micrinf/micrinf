@@ -1,0 +1,28 @@
+[package]
+name = "micrinf-ocr"
+description = "CPU side of the document OCR pipeline: layout post-processing, region tasks and crops, recognizer text to Markdown and JSON"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+jpeg-encoder = "0.7"
+micrinf-engine-common = { path = "../engine/common" }
+png = "0.18.1"
+regex = "1.13.2"
+sha2 = "0.10"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+zune-core = "0.5.5"
+zune-jpeg = "0.5.17"
+
+# PDF pages are drawn by the system's PDF engine (CoreGraphics); other systems have no PDF input.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGAffineTransform", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPDFDocument", "CGPDFPage"] }
+
+[lints]
+workspace = true

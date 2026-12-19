@@ -504,3 +504,48 @@ fn the_capture_buttons_are_a_list_of_their_own() {
     a.remove(1);
     assert_eq!(crate::quick::capture::request_of(&turn).as_deref(), Some("한 줄로."));
 }
+
+/// There is no OCR model folder setting: the models live in the models folder. A key of an earlier build in app.json
+/// is ignored without an error and is not written again.
+#[test]
+fn an_old_ocr_dir_key_is_ignored() {
+    let old = json!({"port": 9000, "ocr_dir": "/nonexistent-micrinf-ocr"});
+    let s = from_json_with(&old, "korean");
+    assert_eq!(s.port, 9000);
+    assert!(validate(&s).is_empty(), "{:?}", validate(&s));
+    assert!(serde_json::to_value(&s).unwrap().get("ocr_dir").is_none());
+    assert!(serde_json::from_value::<Settings>(old).is_ok());
+}
+
+/// The OCR model folder in the models directory is not a chat model: the model table's "other models" and the model
+/// choices of a models folder (a temporary one, never the user's) do not list it, however complete it looks.
+#[test]
+fn the_ocr_folder_is_not_listed_as_a_chat_model() {
+    let models = std::env::temp_dir().join(format!("micrinf-ocr-listing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&models);
+    let ocr = models.join(micrinf_models::ocr::FOLDER);
+    for f in ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"]
+        .iter()
+        .chain(micrinf_models::ocr::FILES)
+    {
+        std::fs::create_dir_all(ocr.join(f).parent().unwrap()).unwrap();
+        std::fs::write(ocr.join(f), b"x").unwrap();
+    }
+    assert!(other_models(&models).is_empty());
+    assert_eq!(model_in(&models, None), None);
+    let choices = crate::server::daemon::model_choices_in(&models, None).to_string();
+    assert!(!choices.contains(micrinf_models::ocr::FOLDER), "{choices}");
+    let _ = std::fs::remove_dir_all(&models);
+}
+
+/// The OCR switch: on by default and in a file without it; off is kept; the form's save does not undo it.
+#[test]
+fn ocr_switch() {
+    assert!(Settings::default().ocr_enabled);
+    let read = |text: &str| from_json(&serde_json::from_str(text).unwrap());
+    assert!(read(r#"{"port": 9000}"#).ocr_enabled);
+    assert!(!read(r#"{"ocr_enabled": false}"#).ocr_enabled);
+    let off = Settings { ocr_enabled: false, ..Settings::default() };
+    let text = serde_json::to_string(&off).unwrap();
+    assert!(!read(&text).ocr_enabled);
+}

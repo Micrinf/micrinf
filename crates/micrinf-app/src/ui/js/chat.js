@@ -379,7 +379,9 @@ function onEvent(e) {
         requestCloseSettings();
         if (!$('settings').classList.contains('hidden')) return; // it stays open: a field is invalid, or the save is on its way
       }
-      if (e.what === 'new_chat') newChat();
+      if (e.what === 'documents') toggleDocs();
+      else if (e.what === 'read_document') readDocument();
+      else if (e.what === 'new_chat') newChat();
       else if (e.what === 'history') { if ($('hist').classList.contains('hidden')) openHistory(); else closeHistory(); }
       else if (e.what === 'attach') $('attach').click();
       else if (e.what === 'stop') stopTurn();
@@ -425,6 +427,7 @@ function onEvent(e) {
       else if (e.id === S.chatId) { S.chatCreated = e.created; S.chatTitle = e.title; }
       return;
   }
+  if (e.ev.startsWith('ocr_')) return onOcrEvent(e);
   const t = S.busy;
   if (!t || e.id !== t.id) return; // a turn that was dropped (New chat)
   const g = t.seg;
@@ -610,7 +613,7 @@ function onConn(c) {
   if (c.status && c.status.model_id) {
     // model · bits · language mode (korean / global, for a model with both output heads)
     const mode = serverMode(c.status);
-    $('model').textContent = c.status.model_id + (c.model_label ? ' · ' + c.model_label : '') +
+    $('model').textContent = (c.model_family || c.status.model_id) + (c.model_label ? ' · ' + c.model_label : '') +
       (mode ? ' · ' + mode : '') + (c.status.engine === 'fake' ? ' · fake engine' : '');
   }
   switch (c.state) {

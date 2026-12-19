@@ -11,6 +11,7 @@
 <header>
   <div class="brand"><img id="mark" src="/*MARK*/" alt="">Micrinf <span id="pill" class="pill"></span><span id="spec" class="spec hidden"></span><span id="heat" class="hidden"></span><button id="srv" class="mini hidden"></button> <span id="model" class="dim"></span></div>
   <div class="tools">
+    <button id="docsbtn" title="Documents (⌘D)"><span id="docsbtn-text">Documents</span><span class="key">⌘D</span></button>
     <button id="histbtn" title="Saved chats (⌘Y)"><span id="histbtn-text">History</span><span class="key">⌘Y</span></button>
     <button id="newchat" title="New chat (⌘N)"><span id="newchat-text">New Chat</span><span class="key">⌘N</span></button>
     <button id="gear" class="icon" title="Settings (⌘,)" aria-label="Settings"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M10.0 4.7L10.3 1.9L13.7 1.9L14.0 4.7L15.7 5.4L17.9 3.7L20.3 6.1L18.6 8.3L19.3 10.0L22.1 10.3L22.1 13.7L19.3 14.0L18.6 15.7L20.3 17.9L17.9 20.3L15.7 18.6L14.0 19.3L13.7 22.1L10.3 22.1L10.0 19.3L8.3 18.6L6.1 20.3L3.7 17.9L5.4 15.7L4.7 14.0L1.9 13.7L1.9 10.3L4.7 10.0L5.4 8.3L3.7 6.1L6.1 3.7L8.3 5.4Z"/><circle cx="12" cy="12" r="3.3"/></svg></button>
@@ -22,6 +23,21 @@
   <div id="hist-list" class="hist-list"></div>
 </div>
 
+<div id="body-row" class="body-row">
+<aside id="docs-panel" class="dpanel" aria-label="Documents" aria-hidden="true">
+  <div class="dpanel-in">
+    <div class="hist-head"><b id="docs-title">Documents</b><span id="docs-where" class="dim"></span><button id="docs-close" class="icon" aria-label="Close">✕</button></div>
+    <div class="dpanel-body">
+      <button id="docs-read" class="primary">Add document…</button>
+      <div id="docs-about" class="docs-about"></div>
+      <div id="docs-banner" class="docs-banner hidden" role="status"></div>
+      <div id="docs-models" class="docs-banner hidden" role="status"><div id="docs-models-text"></div><div class="docs-models-btns"><button id="docs-models-dl" class="primary"></button><button id="docs-models-set"></button></div></div>
+      <div id="docs-rows"></div>
+      <div id="docs-empty" class="docs-empty hidden"></div>
+    </div>
+  </div>
+</aside>
+<div id="stage" class="stage">
 <main id="scroll">
   <div id="update" class="update hidden"></div>
   <div id="log"></div>
@@ -35,7 +51,19 @@
   </div>
   <div id="welcome" class="welcome hidden"></div>
 </main>
-
+<section id="docs-review" class="docs-review hidden" aria-label="Document">
+  <div class="rv-bar">
+    <button id="rv-back">‹ Chat</button>
+    <b id="rv-name" class="rv-name"></b>
+    <span id="rv-nav" class="rv-nav hidden"><button id="rv-prev" class="icon" aria-label="Previous page">‹</button><span id="rv-pos"></span><button id="rv-next" class="icon" aria-label="Next page">›</button></span>
+    <span class="rv-actions"><button id="rv-copy">Copy Markdown</button><button id="rv-reveal">Show in Finder</button><button id="rv-delete" class="danger-text">Delete…</button></span>
+  </div>
+  <div id="rv-info" class="rv-info"></div>
+  <div class="rv-split">
+    <div id="rv-left" class="rv-left"><div id="rv-stage" class="rv-stage"><img id="rv-img" alt=""><div id="rv-boxes"></div></div></div>
+    <div id="rv-right" class="rv-right answer"></div>
+  </div>
+</section>
 <footer>
   <div id="queue" class="queue hidden"></div>
   <div id="notice" class="notice hidden"></div>
@@ -68,6 +96,8 @@
     <span id="server" class="dim"></span>
   </div>
 </footer>
+</div>
+</div>
 
 <section id="settings" class="settings hidden" aria-label="Settings">
   <div class="set-inner" id="s-inner">
@@ -110,8 +140,12 @@
           <button data-pick="models_dir" id="s-modelsdir-pick">Choose…</button></div>
         <div class="hint" id="s-modelsdir-hint"></div>
       </div>
-      <div class="row" data-field="model_dir" data-kw="model bits 3.8 3bit 모델 비트 download 다운로드">
-        <label><span id="s-models-label">Model</span> <span class="rtag">restart</span></label>
+      <div class="row" data-field="ocr_models" id="s-ocrm-row" data-kw="ocr models documents convert markdown pdf png jpeg paddleocr paddleocr-vl pp-doclayoutv4 layout download memory 문서 변환 마크다운 모델 다운로드 메모리">
+        <label><span id="s-ocrm-label">OCR models</span></label>
+        <div id="s-ocrm" class="models"></div>
+      </div>
+      <div class="row" data-field="model_dir" data-kw="vlm llm qwen qwen4 model bits 3.8 3bit 모델 비트 download 다운로드">
+        <label><span id="s-models-label">VLM / LLM models</span> <span class="rtag">restart</span></label>
         <div id="s-models" class="models"></div>
       </div>
       <div class="row" data-field="lang_mode" id="s-mode-row" data-kw="language mode korean global 언어 모드 한국어 어휘 vocabulary">

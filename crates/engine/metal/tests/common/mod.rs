@@ -21,6 +21,7 @@
 //! runs alone. Never two models at once.
 #![allow(dead_code)]
 pub mod attn;
+pub mod attn_q8;
 pub mod scores;
 
 use std::ops::Deref;
