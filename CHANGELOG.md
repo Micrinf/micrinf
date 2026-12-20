@@ -9,6 +9,11 @@ Mac:
   download and use about 3 GB of memory, only while converting.
 - App: a Documents panel (⌘D) that converts dropped or chosen files, shows each page next to its result and keeps Markdown
   files as they are. Settings has the OCR model with a switch, and the models are listed with their family.
+- App: chats can search and read the converted documents that are switched on, and answer with the document and page. The
+  text is read by a helper process that the macOS sandbox limits to these documents. Web addresses in chats and
+  documents are plain text that can be copied, and remote pictures are not loaded.
+- Server: `cache_control` on a message of `/v1/chat/completions` keeps the state at the end of that message, so another
+  conversation with the same start reads only what follows.
 
 ## 0.4.0 - 2026-12-18
 

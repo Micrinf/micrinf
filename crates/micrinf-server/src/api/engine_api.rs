@@ -373,6 +373,7 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
             crate::scheduler::ThinkBudget::new(&st.tok, b, &t.effort)
         }),
         reasoning_end: crate::api::server::reasoning_end(&st.tok, req.thinking),
+        mark: None,
         events: tx,
         enqueued: Instant::now(),
     };

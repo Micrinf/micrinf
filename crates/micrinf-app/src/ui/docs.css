@@ -23,11 +23,11 @@ body.drag-docs.dragging .composer { border-color: var(--line); box-shadow: none;
 .docs-models-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .docs-empty { margin: 28px 4px; text-align: center; color: var(--dim); font-size: 13px; }
 .docs-empty-title { font-weight: 600; color: var(--fg); margin-bottom: 4px; }
-.doc-row { display: grid; grid-template-columns: 1fr auto auto; gap: 1px 8px; align-items: center; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; cursor: default; }
+.doc-row { display: grid; grid-template-columns: auto 1fr auto auto; gap: 1px 8px; align-items: center; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; cursor: default; }
 .doc-row.openable { cursor: pointer; }
 .doc-row.replaced .dname { color: var(--dim); }
-.doc-row .dmeta { grid-column: 1 / -1; white-space: normal; }
-.doc-row .derr { grid-column: 1 / -1; font-size: 12px; color: var(--danger); white-space: pre-wrap; word-break: break-word; }
+.doc-row .dmeta { grid-column: 2 / -1; white-space: normal; }
+.doc-row .derr { grid-column: 2 / -1; font-size: 12px; color: var(--danger); white-space: pre-wrap; word-break: break-word; }
 .doc-row .ddel { padding: 0 6px; min-width: 22px; }
 .doc-row:hover .ddel, .doc-row:focus-within .ddel { visibility: visible; }
 @media (max-width: 760px) {
@@ -109,3 +109,28 @@ button:disabled { opacity: .45; }
 .rv-mdonly .rv-left { display: none; }
 .rv-mdonly .rv-right { border-left: 0; padding: 16px max(16px, calc((100% - 820px) / 2)); }
 .rv-mdonly .rv-info { display: none; }
+
+/* documents in the chat: the switch of a document, the line by the composer, the steps and the sources */
+.sw.sm { width: 24px; height: 14px; border-radius: 7px; flex: none; }
+.sw.sm .knob { width: 10px; height: 10px; }
+.sw.sm.on .knob { transform: translateX(10px); }
+.sw.ph { visibility: hidden; display: inline-block; }
+.doc-row .sw.sm { margin-right: 2px; }
+.docs-sw { display: flex; align-items: center; gap: 6px; margin: 8px 0 4px; font-size: 12px; color: var(--dim); }
+.docs-sw span { flex: 1; }
+.docs-sw button { font-size: 11.5px; padding: 2px 8px; }
+.docsline { max-width: 860px; margin: 0 auto 4px; font-size: 12px; min-height: 0; }
+.docsline button.quiet { border: 0; background: none; padding: 0; color: var(--dim); cursor: pointer; font-size: 12px; }
+.docsline button.quiet:hover { color: var(--accent); }
+details.step { margin: 6px 0; font-size: 12.5px; color: var(--dim); }
+details.step summary { cursor: pointer; list-style: none; }
+details.step summary::before { content: '▸ '; }
+details.step[open] summary::before { content: '▾ '; }
+details.step.bad summary { color: var(--danger); }
+.step-body { margin: 4px 0 4px 14px; max-width: 760px; }
+.step-body .hit { margin: 4px 0; }
+.step-body .snip { white-space: pre-wrap; color: var(--fg); font-size: 12px; margin: 2px 0 0; max-height: 220px; overflow: auto; font-family: inherit; }
+.src { color: var(--accent); cursor: pointer; border-bottom: 1px dotted var(--accent); }
+.src:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.url { color: var(--dim); user-select: text; word-break: break-all; }
+.doc-row button.sw { visibility: visible; padding: 0; border-radius: 7px; }

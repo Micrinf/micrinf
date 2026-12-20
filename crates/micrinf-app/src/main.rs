@@ -7,6 +7,7 @@
 #![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod chat;
 mod connect;
+mod docsearch;
 mod menu;
 mod ocr;
 mod quick;
@@ -29,6 +30,10 @@ fn parse_args() -> (bool, Option<String>) {
 }
 
 fn main() {
+    // the reading helper (see ocr/helper.rs): the first thing, before the app does anything
+    if std::env::args().nth(1).as_deref() == Some("--read-documents") {
+        std::process::exit(ocr::helper::child::main());
+    }
     let (menubar_only, state_dir) = parse_args();
     if let Some(d) = state_dir.filter(|d| !d.is_empty()) {
         // before any thread starts: the state file, the log and the CLI runs all follow it

@@ -261,6 +261,14 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         sampling.temperature,
         crate::api::server::think_label(&think),
     );
+    let mark = crate::api::cache_mark::find(&v).and_then(|m| {
+        let boundary = st.tok.token_id("<|im_start|>")?;
+        let role = st.tok.encode(&m.next_role).ok()?.first().copied()?;
+        crate::api::cache_mark::position(&prepared.ids, boundary, role, &m)
+    });
+    if let Some(p) = mark {
+        tracing::info!("req#{req_id} [openai] cache_control mark at token {p}");
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     // the app's chat (and other chat clients) are interactive; agents send tools
     let guess = if prepared.mapped.tools.is_empty() { Priority::Interactive } else { Priority::Main };
@@ -276,6 +284,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         mask,
         think,
         reasoning_end: crate::api::server::reasoning_end(&st.tok, prepared.in_thinking),
+        mark,
         events: tx,
         enqueued: Instant::now(),
     };

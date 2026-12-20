@@ -49,7 +49,12 @@ function closeReview() {
 }
 function onDocLoaded(e) {
   if (e.id !== OCR.id) return;
-  if (e.error) OCR.failed = e.error; else { OCR.doc = e.doc; OCR.md = e.markdown || ''; OCR.failed = null; }
+  if (e.error) OCR.failed = tr('The document cannot be read (it may have been deleted): ', '문서를 읽을 수 없습니다 (삭제되었을 수 있습니다): ') + e.error;
+  else {
+    OCR.doc = e.doc; OCR.md = e.markdown || ''; OCR.failed = null;
+    if (OCR.pendingPage && OCR.doc.pages.length) OCR.page = Math.min(OCR.pendingPage, OCR.doc.pages.length) - 1;
+    OCR.pendingPage = 0;
+  }
   renderReview();
 }
 const reviewEntry = () => OCR.list.find((d) => d.id === OCR.id) || {};

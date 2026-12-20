@@ -194,9 +194,10 @@ fn a_symbolic_link_out_of_the_document_is_not_followed() {
     let doc = d.join("docs").join(ID);
     std::os::unix::fs::symlink(&secret, doc.join("pages/p0002.jpg")).unwrap();
     assert!(image_url(&d, ID, "pages/p0002.jpg").is_err());
-    // a link to a file inside the document is fine
+    // no link is followed, not even one to a file inside the document (the sandbox opens with O_NOFOLLOW)
     std::os::unix::fs::symlink(doc.join("pages/p0001.jpg"), doc.join("pages/p0003.jpg")).unwrap();
-    assert!(image_url(&d, ID, "pages/p0003.jpg").is_ok());
+    assert!(image_url(&d, ID, "pages/p0003.jpg").is_err());
+    assert!(image_url(&d, ID, "pages/p0001.jpg").is_ok());
 }
 
 #[test]
@@ -366,6 +367,21 @@ fn a_run_that_nothing_locks_any_more_is_stopped() {
     );
     // locked: goes on; not locked or gone: stopped; an entry without a run says nothing
     assert_eq!(stopped(&d, &list(&d).unwrap()), [".run-2-0.lock", ".run-3-0.lock"]);
-    drop(held);
+    // (unlocked, not only closed: a test that starts a process at this moment holds a copy of the handle until it runs)
+    held.unlock().unwrap();
     assert_eq!(stopped(&d, &list(&d).unwrap()).len(), 3);
+}
+
+#[test]
+fn a_damaged_run_name_counts_as_a_run_that_is_over() {
+    let d = ocr_dir("damaged-run");
+    // a file with such a name exists and is locked, but it is not a name the CLI makes: the run is over
+    let held = std::fs::File::create(d.join(".run-abc.lock")).unwrap();
+    held.try_lock().unwrap();
+    let mut e = entry("000000000001", "a.pdf", "2026-12-18T12:00:00Z", "running", None);
+    for bad in [".run-abc.lock", ".run-.lock", ".run-1/../x.lock", "other.lock"] {
+        e["run"] = serde_json::json!(bad);
+        write_index(&d, &[e.clone()]);
+        assert_eq!(stopped(&d, &list(&d).unwrap()), [bad], "{bad}");
+    }
 }

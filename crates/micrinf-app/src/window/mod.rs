@@ -92,6 +92,9 @@ struct App {
     outbox: Mutex<Vec<Value>>,
     state: Mutex<State>,
     active: Mutex<chat::Active>,
+    /// the warm-up request of the chat documents (see chat/docs.rs `warm`), and what it was for
+    warm_active: Mutex<chat::Active>,
+    warm_key: Mutex<String>,
     /// bumped on every (re)connect; the status poller of an older connection stops
     epoch: AtomicU64,
     /// show the server log from this offset (the start of a server this app started)
@@ -294,6 +297,8 @@ pub(crate) fn run(menubar_only: bool) {
         outbox: Mutex::new(vec![]),
         state: Mutex::new(State::default()),
         active: Mutex::new(chat::Active::default()),
+        warm_active: Mutex::new(chat::Active::default()),
+        warm_key: Mutex::new(String::new()),
         epoch: AtomicU64::new(0),
         log_from: AtomicU64::new(0),
         cli: daemon::find_cli(),
@@ -331,6 +336,9 @@ pub(crate) fn run(menubar_only: bool) {
         .with_html(html)
         .with_ipc_handler(move |req: wry::http::Request<String>| ipc_app.on_ipc(req.body()))
         .with_drag_drop_handler(move |e| drop_app.ocr_drop(e))
+        // the web view shows the app's own page and nothing else: no navigation to an address, no new window
+        .with_navigation_handler(|url| allowed_navigation(&url))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_accept_first_mouse(true)
         .build(&window)
         .expect("creating the web view");
@@ -731,6 +739,7 @@ const JS: &str = concat!(
     include_str!("../ui/js/composer.js"),
     include_str!("../ui/js/docs.js"),
     include_str!("../ui/js/review.js"),
+    include_str!("../ui/js/docchat.js"),
     include_str!("../ui/js/welcome.js"),
     include_str!("../ui/js/start.js"),
 );
@@ -758,5 +767,66 @@ mod tests {
         });
         assert_eq!(done.get(), 5);
         assert!(r.ask());
+    }
+}
+
+/// The only addresses the web view may show: its own page (`about:blank` for HTML given to it, and `data:` / `blob:`
+/// documents the page makes). Anything else (`http`, `https`, `file`, `mailto`, …) is not navigated to.
+fn allowed_navigation(url: &str) -> bool {
+    ["about:", "data:", "blob:"].iter().any(|p| url.starts_with(p))
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::allowed_navigation;
+
+    #[test]
+    fn only_the_apps_own_page_may_be_shown() {
+        for ok in ["about:blank", "data:text/html,x", "blob:null/1"] {
+            assert!(allowed_navigation(ok), "{ok}");
+        }
+        for bad in [
+            "https://example.com/?data=secret",
+            "http://127.0.0.1:8484/",
+            "file:///etc/passwd",
+            "mailto:a@b.c",
+            "tel:1",
+            "javascript:alert(1)",
+            "itms-apps://x",
+            "ABOUT:blank",
+            "",
+        ] {
+            assert!(!allowed_navigation(bad), "{bad}");
+        }
+    }
+
+    /// The page's content policy forbids remote images, fonts, frames, connections and form targets, and no script of the
+    /// page makes a link, opens a window or sets an address.
+    #[test]
+    fn the_page_cannot_load_or_open_anything_remote() {
+        let csp = super::INDEX
+            .split("Content-Security-Policy\" content=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .unwrap();
+        for need in ["default-src 'none'", "img-src data:", "form-action 'none'", "base-uri 'none'"] {
+            assert!(csp.contains(need), "{need} is in {csp}");
+        }
+        for never in ["http", "connect-src", "frame-src", "font-src", "img-src *", "'unsafe-eval'"] {
+            assert!(!csp.contains(never), "{never} is not in {csp}");
+        }
+        let js = super::JS;
+        for never in [
+            "<a href",
+            "window.open",
+            "location.href",
+            "location.assign",
+            "open_url",
+            "createElement('a')",
+            "createElement(\"a\")",
+        ] {
+            assert!(!js.contains(never), "the page's scripts contain {never}");
+        }
+        assert!(!super::INDEX.contains("<a ") && !super::INDEX.contains("<iframe") && !super::INDEX.contains("<form"));
     }
 }

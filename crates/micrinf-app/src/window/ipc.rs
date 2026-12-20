@@ -186,7 +186,14 @@ impl App {
                     }
                 });
             }
+            // The page asks for the documents' list and rules to be read in advance: only when nothing runs anywhere.
+            "docs_warm" => {
+                let effort = v["effort"].as_str().unwrap_or("off").to_string();
+                std::thread::spawn(move || me.docs_warm(&effort));
+            }
             "send" => {
+                // (a warm-up that is still running is cancelled: the user's message comes first)
+                chat::stop(&self.warm_active);
                 let Some(server) = self.state.lock().unwrap().server.clone() else {
                     return self.emit(json!({"ev": "error", "id": v["id"], "msg": "not connected to the server", "refused": true, "messages": []}));
                 };
@@ -199,8 +206,18 @@ impl App {
                 if set.auto_compact && chat::compact_due(&history, used, self.server_context()) {
                     return self.emit(json!({"ev": "auto_compact", "id": id}));
                 }
+                let vision = v["vision"].as_bool() == Some(true);
+                let max_images = v["max_images"].as_u64().unwrap_or(32) as usize;
                 std::thread::spawn(move || {
-                    let turn = chat::Turn { server, id, history, effort, settings: set };
+                    // the documents that are ON are loaded here, before the request (a tool call never opens a file)
+                    let docs = match chat::docs::context(&history, vision, max_images) {
+                        Ok(d) => d,
+                        Err(why) => {
+                            let msg = format!("The documents cannot be read, so nothing was sent: {why}. Turn the documents off in the Documents list and the chat goes on without them.");
+                            return me.emit(json!({"ev": "error", "id": id, "status": 0, "msg": msg, "messages": [], "refused": true}));
+                        }
+                    };
+                    let turn = chat::Turn { server, id, history, effort, settings: set, docs };
                     me.generating.store(true, Ordering::SeqCst);
                     me.update_tray();
                     chat::turn(turn, &me.active, &|mut e| {
@@ -283,9 +300,11 @@ impl App {
                 "cancel" => self.relaunch.store(false, Ordering::SeqCst),
                 _ => {}
             },
-            "open_url" => {
-                let url = v["url"].as_str().unwrap_or("");
-                if url.starts_with("https://") || url.starts_with("http://") {
+            // The page names a link; the address is the app's own. A document or an answer cannot name one:
+            // the only link is the update's page, whose address came from the update check.
+            "open_link" => {
+                if let Some(url) = link_address(v["name"].as_str().unwrap_or(""), self.update.lock().unwrap().as_ref())
+                {
                     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
                 }
             }
@@ -427,6 +446,69 @@ impl App {
             c if c.starts_with("ocr_") && self.ocr_ipc(c, &v) => {}
             "log" => eprintln!("[page] {}", v["text"].as_str().unwrap_or("")),
             _ => {}
+        }
+    }
+}
+
+/// The addresses the app itself opens in the browser, by the name the page sends: `update_notes` (the release or download
+/// page of a newer version, from the update check). Nothing else; a name the app does not know opens nothing.
+pub(super) fn link_address(name: &str, update: Option<&Value>) -> Option<String> {
+    match name {
+        "update_notes" => {
+            let url = update?["url"].as_str()?;
+            url.starts_with("https://").then(|| url.to_string())
+        }
+        _ => None,
+    }
+}
+
+impl App {
+    /// Reads the constant start of a chat with documents (rules, tools, list) into the server's cache before the first
+    /// chat, so that its first message is as quick as a later one. Only when documents are ON, this app is not
+    /// generating and the server is idle with no conversation in memory (`live_tokens` 0: nothing is pushed out), once per
+    /// server, documents and effort; a message of the user cancels it.
+    pub(super) fn docs_warm(&self, effort: &str) {
+        let Some(server) = self.state.lock().unwrap().server.clone() else { return };
+        // (before anything that takes time: a message sent from now on stops it)
+        let stopped = chat::begin(&self.warm_active, 0);
+        if self.generating.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(st) = daemon::probe(&server) else { return };
+        let idle = st["state"] == "ready" && st["busy"] == false && st["queued"].as_u64() == Some(0);
+        if !idle || st["live_tokens"].as_u64() != Some(0) {
+            return;
+        }
+        let Ok(Some(ctx)) = chat::docs::context(&[], false, 0) else { return };
+        let mut on: Vec<String> = (ctx.scope)().into_iter().collect();
+        on.sort();
+        let key = format!("{}|{}|{}|{effort}", server.url, st["pid"], on.join(","));
+        {
+            let mut k = self.warm_key.lock().unwrap();
+            if *k == key {
+                return;
+            }
+            *k = key;
+        }
+        if !self.generating.load(Ordering::SeqCst) {
+            chat::docs::warm(&server, effort, &settings::load(), &ctx, &self.warm_active, &stopped);
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::link_address;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_apps_own_links_have_an_address() {
+        let u = json!({"url": "https://github.com/x/y/releases/tag/v1", "latest": "1"});
+        assert_eq!(link_address("update_notes", Some(&u)).as_deref(), Some("https://github.com/x/y/releases/tag/v1"));
+        assert_eq!(link_address("update_notes", None), None);
+        assert_eq!(link_address("update_notes", Some(&json!({"url": "file:///etc/passwd"}))), None);
+        for name in ["", "https://evil.example/", "open_url", "../update_notes", "update_notes "] {
+            assert_eq!(link_address(name, Some(&u)), None, "{name}");
         }
     }
 }

@@ -143,8 +143,9 @@ function fmtText(t) {
   t = esc(t).replace(/\u0000/g, '');
   // links are set aside while the emphasis rules run: a URL may contain * _ ~ (https://x/__init__)
   const links = [];
+  // (a link is never made clickable: its text and its whole address are plain, selectable text)
   t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text, url) => {
-    links.push(`<a href="${url}">${emph(text)}</a>`);
+    links.push(`${emph(text)} <span class="url">(${url})</span>`);
     return `\u0000${links.length - 1}\u0000`;
   });
   return emph(t).replace(/\u0000(\d+)\u0000/g, (_, i) => links[+i]);

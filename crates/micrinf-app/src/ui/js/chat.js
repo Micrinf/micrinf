@@ -320,7 +320,7 @@ function startTurn(msg, resend) {
   setBusy(true);
   scroller.scrollTop = scroller.scrollHeight;
   // ctx: the server's token count after the last turn (the app compacts first when this message would pass 90 %)
-  post({ cmd: 'send', id: t.id, effort: S.effort, messages: S.history, ctx: S.ctx });
+  post({ cmd: 'send', id: t.id, effort: S.effort, messages: S.history, ctx: S.ctx, vision: imageSupport() === true, max_images: imgMax() });
   tick();
 }
 
@@ -453,6 +453,10 @@ function onEvent(e) {
       t.text += e.t;
       t.dirty = true;
       break;
+    // a turn that looked into documents: the notice to keep with the user message, a step, a further model call
+    case 'docs_note': { const um = lastUserMessage(); if (um) um.docs_note = e.note; return; }
+    case 'doc_step': addStep(t, e); return;
+    case 'round': renderSeg(g); newSeg(t); return;
     case 'done': {
       t.tEnd = now();
       if (!g.tEnd) g.tEnd = now();
@@ -460,6 +464,7 @@ function onEvent(e) {
       for (const m of e.messages || []) S.history.push(m);
       S.lastAsstEl = t.el;
       renderTurn(t);
+      linkifySources(t.seg.answerEl);
       if (t.copyBtn && t.seg.text && !t.compact) t.copyBtn.classList.remove('hidden');
       if (e.cancelled) {
         t.statsEl.textContent = `⏹ interrupted at ${secs(t.tEnd - t.t0)} · ${t.nThink + t.nText} tok`;
@@ -610,6 +615,7 @@ function onConn(c) {
   if (!$('settings').classList.contains('hidden')) { renderStats(); renderSpecNow(); renderLocked(); }
   const wasReady = S.ready;
   S.ready = c.state === 'ready';
+  if (S.ready && !wasReady && typeof maybeWarm === 'function') maybeWarm();
   if (c.status && c.status.model_id) {
     // model · bits · language mode (korean / global, for a model with both output heads)
     const mode = serverMode(c.status);
@@ -711,3 +717,12 @@ function confirmBox(title, text, buttons) {
   if (focusBtn) focusBtn.focus();
 }
 
+
+// the user's own last message (not what the app added after a read)
+function lastUserMessage() {
+  for (let i = S.history.length - 1; i >= 0; i--) {
+    const m = S.history[i];
+    if (m.role === 'user' && !m.doc_pictures && !m.hidden) return m;
+  }
+  return null;
+}

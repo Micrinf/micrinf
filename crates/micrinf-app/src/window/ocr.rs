@@ -52,6 +52,16 @@ impl App {
             Err(e) => (vec![], Some(e)),
         };
         self.ocr_recover(&docs);
+        // each finished document that is not replaced carries its chat switch (`chat_on`); the others have none
+        let on = ocr::switch::on_ids(&ocr::home(), &docs).unwrap_or_default();
+        let docs: Vec<Value> = docs
+            .iter()
+            .map(|d| {
+                let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
+                v["chat_on"] = if ocr::switch::eligible(d) { json!(on.contains(&d.id)) } else { Value::Null };
+                v
+            })
+            .collect();
         let run = self.ocr.last.lock().unwrap().clone();
         let names = |v: &[PathBuf]| v.iter().map(|p| queue::name(p)).collect::<Vec<_>>();
         let (waiting, running) = {
@@ -202,6 +212,7 @@ impl App {
     pub(super) fn ocr_ipc(self: &Arc<Self>, cmd: &str, v: &Value) -> bool {
         let me = self.clone();
         let id = v["id"].as_str().unwrap_or("").to_string();
+        let cmd_is_all = cmd == "ocr_chat_all";
         match cmd {
             "ocr_view" => {
                 let panel = v["panel"].as_u64().unwrap_or(0).min(4000) as u32;
@@ -213,6 +224,18 @@ impl App {
             }
             "ocr_models" => self.emit(json!({"ev": "ocr_models", "rows": self.ocr_model_rows()})),
             "ocr_list" => self.emit_ocr_list(),
+            "ocr_chat_switch" | "ocr_chat_all" => {
+                let on = v["on"].as_bool() == Some(true);
+                std::thread::spawn(move || {
+                    let home = ocr::home();
+                    if let Ok(entries) = ocr::list(&home) {
+                        let ids: Vec<String> =
+                            if cmd_is_all { entries.iter().map(|e| e.id.clone()).collect() } else { vec![id] };
+                        let _ = ocr::switch::set(&home, &entries, &ids, on);
+                    }
+                    me.emit_ocr_list();
+                });
+            }
             "ocr_enable" => self.ocr_enable(v["on"].as_bool() != Some(false)),
             "ocr_model_download" => self.ocr_model_download(v["id"].as_str().unwrap_or("")),
             "ocr_model_remove" => self.ocr_model_remove(v["id"].as_str().unwrap_or("")),

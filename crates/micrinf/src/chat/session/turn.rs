@@ -201,6 +201,7 @@ impl Session {
             mask: None,
             think,
             reasoning_end,
+            mark: None,
             events: tx,
             enqueued: Instant::now(),
         };

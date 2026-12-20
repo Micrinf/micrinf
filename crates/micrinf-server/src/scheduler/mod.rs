@@ -185,6 +185,8 @@ pub struct Job {
     pub think: Option<ThinkBudget>,
     /// `</think>` when the response starts in the reasoning: it ends the thinking time (`crate::scheduler::timing`)
     pub reasoning_end: Option<u32>,
+    /// a position in `ids` (the start of a message) the client marked: a checkpoint there (`api::cache_mark`)
+    pub mark: Option<usize>,
     pub events: mpsc::UnboundedSender<WorkerEvent>,
     pub enqueued: Instant,
 }

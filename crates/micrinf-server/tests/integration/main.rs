@@ -3,6 +3,7 @@
 mod common;
 
 mod api;
+mod cache_mark;
 mod engine;
 mod reuse;
 mod thinking;

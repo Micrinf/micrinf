@@ -7,21 +7,23 @@
 //! The page asks for a document by its id and for a file in it by a relative path; nothing else of the disk is read.
 //! An id is 12 hex characters and a file is `pages/*` or `imgs/*` inside `docs/<id>` (checked again after symbolic links
 //! are resolved), so a damaged index or document can send the app nowhere else.
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub mod chatdocs;
+pub mod helper;
 pub mod models;
 pub mod queue;
 pub mod run;
+pub mod sandbox;
+pub mod switch;
 #[cfg(test)]
 mod tests;
 
 /// The only version of `index.json` and `document.json` this app reads.
 const VERSION: u32 = 1;
-/// A picture sent to the page is at most this large (a page is a JPEG of at most 2000 px).
-const MAX_IMAGE_BYTES: u64 = 24 << 20;
 /// `document.json` and `document.md` are read up to this size.
 const MAX_TEXT_BYTES: u64 = 64 << 20;
 /// How long a delete waits for the CLI to let go of `index.lock`.
@@ -81,6 +83,14 @@ pub struct Entry {
     pub run: Option<String>,
 }
 
+/// A lock file's name as the converting CLI makes it (`.run-<digits and '-'>.lock`, the same check as its own): a damaged
+/// `run` value is not a name, so it counts as a run that is over and is recovered like one.
+fn run_name_ok(name: &str) -> bool {
+    name.strip_prefix(".run-")
+        .and_then(|n| n.strip_suffix(".lock"))
+        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+}
+
 /// The runs of `entries` that are over although their documents are still `running` (the CLI was killed): nothing holds
 /// the lock of the file named in `run`. `micrinf ocr --recover` ends their documents.
 pub fn stopped(home: &Path, entries: &[Entry]) -> Vec<String> {
@@ -89,12 +99,17 @@ pub fn stopped(home: &Path, entries: &[Entry]) -> Vec<String> {
     runs.sort();
     runs.dedup();
     runs.retain(|r| {
-        if !(r.starts_with(".run-") && r.ends_with(".lock") && !r.contains('/')) {
+        if !run_name_ok(r) {
             return true;
         }
         // (when it cannot be found out, the run counts as going on)
         match std::fs::File::open(home.join(r)) {
-            Ok(f) => f.try_lock().is_ok(),
+            Ok(f) => {
+                let over = f.try_lock().is_ok();
+                // (let go here: a process being started at this moment holds a copy of the handle a little longer)
+                let _ = f.unlock();
+                over
+            }
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     });
@@ -204,42 +219,24 @@ pub fn parse_document(text: &str) -> Result<Document, String> {
     Ok(d)
 }
 
-/// What the review needs: the regions and the whole Markdown (to copy).
+/// What the review needs: the regions and the whole Markdown (to copy). Read through [`sandbox`].
 pub fn load(home: &Path, id: &str) -> Result<(Document, String), String> {
-    let dir = doc_dir(home, id)?;
-    let doc = read_text(&dir.join("document.json")).map_err(|e| format!("cannot read the document: {e}"))?;
-    let md = read_text(&dir.join("document.md")).unwrap_or_default();
+    let sb = sandbox::Sandbox::new(home)?;
+    let doc = sb.read_text(id, sandbox::Text::Json).map_err(|e| format!("cannot read the document: {e}"))?;
+    let md = sb.read_text(id, sandbox::Text::Markdown).unwrap_or_default();
     Ok((parse_document(&doc)?, md))
 }
 
-/// A file of the document (`pages/p0001.jpg`, `imgs/…`) as a `data:` URL for the page, which has no other way to see
-/// the disk. Only `pages/` and `imgs/`, one name each, a picture's extension, and the real file must be inside
-/// `docs/<id>` (a symbolic link leading out is refused).
+/// A picture of the document (`pages/p0001.jpg`, `imgs/…`) as a `data:` URL for the page, which has no other way to see
+/// the disk. Only `pages/` and `imgs/`, one plain name each, read through [`sandbox`] (no link is followed).
 pub fn image_url(home: &Path, id: &str, rel: &str) -> Result<String, String> {
-    let dir = doc_dir(home, id)?;
-    let parts: Vec<&str> = rel.split('/').collect();
-    let ok = parts.len() == 2
-        && matches!(parts[0], "pages" | "imgs")
-        && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.') && Path::new(p).components().count() == 1)
-        && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)));
-    let mime = match Path::new(rel).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        _ => "",
+    let (dir, name) = rel.split_once('/').ok_or_else(|| format!("not a file of the document: {rel:?}"))?;
+    let from = match dir {
+        "imgs" => sandbox::Pictures::Imgs,
+        "pages" => sandbox::Pictures::Pages,
+        _ => return Err(format!("not a file of the document: {rel:?}")),
     };
-    if !ok || mime.is_empty() {
-        return Err(format!("not a file of the document: {rel:?}"));
-    }
-    let root = dir.canonicalize().map_err(|e| format!("cannot open the document: {e}"))?;
-    let file = root.join(rel).canonicalize().map_err(|e| format!("cannot read {rel}: {e}"))?;
-    if !file.starts_with(&root) {
-        return Err(format!("not a file of the document: {rel:?}"));
-    }
-    let len = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
-    if len > MAX_IMAGE_BYTES {
-        return Err(format!("{rel} is too large to show"));
-    }
-    let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {rel}: {e}"))?;
+    let (mime, bytes) = sandbox::Sandbox::new(home)?.read_picture(id, from, name)?;
     Ok(format!("data:{mime};base64,{}", crate::base64(&bytes)))
 }
 
@@ -247,7 +244,7 @@ pub fn image_url(home: &Path, id: &str, rel: &str) -> Result<String, String> {
 /// then its folder. A running one is refused; an entry that named it as its successor forgets that.
 pub fn delete(home: &Path, id: &str) -> Result<(), String> {
     let dir = doc_dir(home, id)?;
-    let _lock = lock(home)?;
+    let index_lock = lock(home)?;
     let docs = read_index(home)?;
     match docs.iter().find(|d| d.id == id) {
         Some(d) if d.status == Status::Running => return Err("the document is still being converted".into()),
@@ -257,10 +254,11 @@ pub fn delete(home: &Path, id: &str) -> Result<(), String> {
     }
     // (the index is edited as JSON, not re-made from `Entry`: fields the app does not know stay as the CLI wrote them)
     write_index_without(home, id)?;
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
-    }
-    Ok(())
+    // (the folder goes under the lock too: the same file converted again at this moment gets the same id)
+    let removed = if dir.exists() { std::fs::remove_dir_all(&dir) } else { Ok(()) };
+    drop(index_lock);
+    switch::forget(home, id);
+    removed.map_err(|e| format!("cannot remove {}: {e}", dir.display()))
 }
 
 /// `index.json` again, without the entry `id`, and without the `replaced_by` that pointed at it. The rest of the file

@@ -5,6 +5,7 @@
 //! the partial answer kept is all the text the server generated: the next turn continues from the server's live state
 //! instead of prefilling the answer again (closing the connection loses the tokens in flight, which live holds).
 //! Closing is the fallback (no job number, no answer, or no end within `STOP_GRACE`).
+pub mod docs;
 pub(crate) mod history;
 #[cfg(test)]
 mod tests;
@@ -258,13 +259,35 @@ pub fn api_messages(history: &[Value]) -> Vec<Value> {
 /// and a user message that has images keeps them in `images` (`[{mime, data (base64), w, h}]`), which is how the
 /// page stores them. A chat without images is the same either way.
 fn plain_messages(history: &[Value]) -> Vec<Value> {
+    // whether documents are on at this point of the chat: from the notice that lists them to the one that says none is on
+    let mut docs_on = false;
     history
         .iter()
-        .filter(|m| matches!(m["role"].as_str(), Some("system" | "user" | "assistant")) && m["content"].is_string())
-        .map(|m| {
+        .filter(|m| {
+            matches!(m["role"].as_str(), Some("system" | "user" | "assistant" | "tool")) && m["content"].is_string()
+        })
+        .flat_map(|m| {
             let mut o = Map::new();
             o.insert("role".into(), m["role"].clone());
-            o.insert("content".into(), m["content"].clone());
+            if let (true, Some(ids)) = (m["role"] == "user", m["docs_note"]["ids"].as_array()) {
+                docs_on = !ids.is_empty();
+            }
+            // the reminder after the question while documents are on (always the same words, so the start of a chat
+            // is the same bytes in every request, see docs::REMINDER)
+            // (only after what the user wrote: not on the pictures of a read or on the app's request to answer now)
+            let asked = m["role"] == "user" && m["doc_pictures"] != true && m["hidden"] != true;
+            match (asked && docs_on, m["content"].as_str()) {
+                (true, Some(text)) => o.insert("content".into(), json!(format!("{text}\n\n{}", docs::reminder()))),
+                _ => o.insert("content".into(), m["content"].clone()),
+            };
+            if m["role"] == "tool" {
+                o.insert("tool_call_id".into(), m["tool_call_id"].clone());
+            }
+            if let (true, Some(calls)) =
+                (m["role"] == "assistant", m["tool_calls"].as_array().filter(|c| !c.is_empty()))
+            {
+                o.insert("tool_calls".into(), Value::Array(calls.clone()));
+            }
             if let Some(r) = m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
                 o.insert("reasoning_content".into(), json!(r));
             }
@@ -272,7 +295,19 @@ fn plain_messages(history: &[Value]) -> Vec<Value> {
             if !images.is_empty() {
                 o.insert("images".into(), Value::Array(images));
             }
-            Value::Object(o)
+            // (the notice about the documents that came with this user message is a user message of its own right before
+            // it, kept with it: so it is in the same place in every chat with the same documents, see chat/docs.rs)
+            let note = m["docs_note"]["text"].as_str().filter(|_| m["role"] == "user");
+            #[cfg(test)]
+            if let (true, Some(n)) = (docs::LIST_IN_QUESTION.load(std::sync::atomic::Ordering::Relaxed), note) {
+                // (the measurement of the layout before: the list after the question in the same message)
+                o.insert("content".into(), json!(format!("{}\n\n{n}", m["content"].as_str().unwrap_or(""))));
+                return vec![Value::Object(o)];
+            }
+            note.map(|n| json!({"role": "user", "content": n}))
+                .into_iter()
+                .chain([Value::Object(o)])
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -552,22 +587,37 @@ pub struct Turn {
     pub history: Vec<Value>,
     pub effort: String,
     pub settings: Settings,
+    /// the documents the chat may look into (none: the turn is as it was without documents)
+    pub docs: Option<docs::DocCtx>,
+}
+
+/// The request of a chat call: the messages, the reply streamed, the effort and the settings' fields; `tools` only for a
+/// chat with documents.
+pub fn body_for(settings: &Settings, effort: &str, messages: Vec<Value>, tools: Option<Value>) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), json!("micrinf"));
+    body.insert("messages".into(), Value::Array(messages));
+    body.insert("stream".into(), json!(true));
+    body.insert("stream_options".into(), json!({"include_usage": true}));
+    body.insert("reasoning_effort".into(), json!(reasoning_effort(effort)));
+    if let Some(t) = tools {
+        body.insert("tools".into(), t);
+    }
+    body.extend(crate::settings::request_fields(settings));
+    Value::Object(body)
 }
 
 /// Runs one chat turn: a single streamed reply. Events to the page (all with the turn `id`): `start` / `think` /
 /// `text` (from [`stream`]), then `done` (`{finish, usage, cancelled, messages}`) or `error` (`{msg, messages,
 /// refused}`). `messages` holds the assistant message this turn added; the page appends it to its history.
 pub fn turn(t: Turn, active: &Mutex<Active>, emit: &dyn Fn(Value)) {
+    if let Some(ctx) = &t.docs {
+        return docs::turn_with(&t, ctx, active, emit);
+    }
     let id = t.id;
     let stopped = begin(active, id);
-    let mut body = Map::new();
-    body.insert("model".into(), json!("micrinf"));
-    body.insert("messages".into(), Value::Array(api_messages(&t.history)));
-    body.insert("stream".into(), json!(true));
-    body.insert("stream_options".into(), json!({"include_usage": true}));
-    body.insert("reasoning_effort".into(), json!(reasoning_effort(&t.effort)));
-    body.extend(crate::settings::request_fields(&t.settings));
-    let r = stream(&t.server, id, &Value::Object(body), active, &stopped, emit);
+    let body = body_for(&t.settings, &t.effort, api_messages(&t.history), None);
+    let r = stream(&t.server, id, &body, active, &stopped, emit);
     let mut content = r.content.clone();
     // no tools are offered, but show a tool call the model writes anyway as text
     for c in &r.tool_calls {
