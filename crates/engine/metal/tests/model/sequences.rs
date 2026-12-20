@@ -392,3 +392,41 @@ fn run_one(b: &mut MetalBackend, seq: usize, quota: &Quota, out: &mut Vec<u32>) 
         RunOut::Blocked { need } => panic!("sequence {seq} blocked ({need} rows)"),
     }
 }
+
+/// A conversation whose rows are on the SSD is saved to a slot: they come back first (the engine ended here), and the
+/// slot continues as the conversation would have.
+#[test]
+fn a_swapped_out_conversation_can_be_saved() {
+    let Some(model) = crate::model() else { return };
+    let mut o = EngineOpts::new(&model.dir);
+    o.capacity = 4096;
+    o.mtp = 1;
+    o.seqs = 2;
+    let mut b = MetalBackend::spawn(o).unwrap();
+    let (p, follow, n) = (prompt(900, 1), prompt(120, 4), 16u32);
+    let all = Quota::default();
+    let mut want = Vec::new();
+    for swap in [false, true] {
+        b.select(0).unwrap();
+        b.release().unwrap();
+        b.start(From::Live, &p, n, &greedy(), None, vec![]).unwrap();
+        let mut out = Vec::new();
+        finish(&mut b, 0, &all, &mut out);
+        if swap {
+            assert!(b.swap_out().unwrap(), "swap out refused");
+            b.save("kept").unwrap();
+            b.release().unwrap();
+            b.select(1).unwrap();
+            b.load("kept").unwrap();
+        }
+        let mut next = vec![*out.last().unwrap()];
+        next.extend(&follow);
+        b.start(From::Live, &next, n, &greedy(), None, vec![]).unwrap();
+        finish(&mut b, swap as usize, &all, &mut out);
+        if swap {
+            assert_eq!(out, want);
+        } else {
+            want = out;
+        }
+    }
+}

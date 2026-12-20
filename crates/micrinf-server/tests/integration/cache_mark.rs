@@ -60,3 +60,42 @@ async fn the_anthropic_endpoint_ignores_marks() {
     assert_eq!(r["type"], "message", "{r}");
     assert!(checkpoints(&s).is_empty());
 }
+
+/// The start marked by one chat is put over another conversation whose rows are on the SSD: that conversation comes back
+/// first, so that it can be kept (its rows are not in the pool: the engine ended here).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_start_over_a_swapped_out_conversation_keeps_that_conversation() {
+    let s = Server::start(
+        "mark-swap",
+        &["--checkpoint-min-tokens", "100000", "--max-concurrency", "2"],
+        &[("MICRINF_FAKE_KV_TOKENS", "8000"), ("MICRINF_FAKE_SWAP", "1")],
+    );
+    let ask = |list: &str, rest: &[(&str, &str)], mark: bool| {
+        let mut note = json!({"role": "user", "content": list});
+        if mark {
+            note["cache_control"] = json!({"type": "ephemeral"});
+        }
+        let mut msgs = vec![note];
+        msgs.extend(rest.iter().map(|(role, text)| json!({"role": role, "content": text})));
+        let body =
+            json!({"model": "m", "max_tokens": 50, "stream": false, "reasoning_effort": "none", "messages": msgs});
+        let r = futures_block(client().post(s.url("/v1/chat/completions")).json(&body).send());
+        r["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    };
+    let (list, other) = ("document ".repeat(4400), "another thing ".repeat(2200));
+    let a = ask(&list, &[("user", "First")], true);
+    let b = ask(&other, &[("user", "Second")], false);
+    // the first chat goes on: the second conversation makes room for it
+    ask(&list, &[("user", "First"), ("assistant", &a), ("user", "More")], true);
+    let swapped = |s: &Server| s.runner_log().iter().filter(|c| c["cmd"] == "swap_out").count();
+    assert!(swapped(&s) >= 2, "{:?}", s.runner_log());
+    // a new chat with the same start takes the second one's place
+    ask(&list, &[("user", "New chat")], true);
+    let log = s.runner_log();
+    let save = log.iter().rposition(|c| c["cmd"] == "save").unwrap_or_else(|| panic!("not kept: {log:?}"));
+    assert!(log[..save].iter().any(|c| c["cmd"] == "swap_in"), "{log:?}");
+    // and the second conversation goes on from what was kept
+    ask(&other, &[("user", "Second"), ("assistant", &b), ("user", "More")], false);
+    let g = s.last_gen();
+    assert!(g["n_ids"].as_u64().unwrap() < 100, "{g}");
+}
