@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-20
+
+Documents on the Mac: PDFs and pictures become Markdown, and chats search and read the documents that are switched on.
 
 Mac:
 
@@ -9,21 +11,22 @@ Mac:
   download and use about 3 GB of memory, only while converting.
 - App: a Documents panel (⌘D) that converts dropped or chosen files, shows each page next to its result and keeps Markdown
   files as they are. Settings has the OCR model with a switch, and the models are listed with their family.
-- App: chats can search and read the converted documents that are switched on, and answer with the document and page. The
-  text is read by a helper process that the macOS sandbox limits to these documents. Web addresses in chats and
-  documents are plain text that can be copied, and remote pictures are not loaded.
-- App: reading a document gives whole pages and as many as fit, says which pages were not read yet, and the chat shows the
-  pages that were really read. Asked about a document, the model searches before it answers. With documents on, the line
-  above the input recommends a model of 2.5 bits or more.
-- Server: `cache_control` on a message of `/v1/chat/completions` keeps the state at the end of that message, so another
-  conversation with the same start reads only what follows.
-- Fixed: a long conversation with images could stop with "image rows fall into the last tokens" when a saved position
-  (every 16,384 tokens) or the end of a chunk was inside an image.
-- Fixed: with several long conversations the engine could end when a new chat took the place of a conversation that had
-  been moved to the SSD.
+- App: chats can search and read the converted documents that are switched on, and answer with the document and page.
+  - The model searches before it answers, reads whole pages and as many as fit, and is told which pages it has not read
+    yet. The chat shows the pages that were read.
+  - The text is read by a helper process that the macOS sandbox limits to these documents.
+  - The line above the input recommends a model of 2.5 bits or more for documents.
+- App: web addresses in chats and documents are plain text that can be copied, and remote pictures are not loaded.
 - One model in memory at a time: a second server or chat that would not fit beside the first one no longer starts, also
   with another port or state directory. The app offers to stop the other server, and asks before a start when other
   programs leave too little memory.
+- Fixed: a long conversation with images could stop with "image rows fall into the last tokens" when a saved position
+  (every 16,384 tokens) or the end of a chunk was inside an image.
+
+Mac and Linux:
+
+- Server: `cache_control` on a message of `/v1/chat/completions` keeps the state at the end of that message, so another
+  conversation with the same start reads only what follows. (Not tried on a CUDA GPU yet.)
 
 ## 0.4.0 - 2026-12-18
 
