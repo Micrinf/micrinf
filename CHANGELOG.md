@@ -16,6 +16,8 @@ Mac:
   conversation with the same start reads only what follows.
 - Fixed: a long conversation with images could stop with "image rows fall into the last tokens" when a saved position
   (every 16,384 tokens) or the end of a chunk was inside an image.
+- Fixed: with several long conversations the engine could end when a new chat took the place of a conversation that had
+  been moved to the SSD.
 - One model in memory at a time: a second server or chat that would not fit beside the first one no longer starts, also
   with another port or state directory. The app offers to stop the other server, and asks before a start when other
   programs leave too little memory.

@@ -761,6 +761,13 @@ impl Backend for FakeBackend {
         })
     }
     fn save(&mut self, name: &str) -> Result<()> {
+        if self.swapped[self.sel] {
+            // its rows come back first (as in the Metal and CUDA engines)
+            let rows = self.live.len() + 1;
+            if !self.grow(rows) {
+                bail!("save {name}: no room for the swapped-out sequence {}", self.sel);
+            }
+        }
         self.log(json!({"cmd": "save", "name": name, "live": self.live.len()}));
         self.slots.insert(name.to_string(), self.live.clone());
         Ok(())

@@ -228,8 +228,15 @@ pub(super) fn worker(mut e: Engine, mut m: Option<Mtp>, d: Option<Dfl>, rx: Rece
                     let _ = tx.send(Ok(()));
                     continue;
                 }
-                slots.insert(n, snapshot(&e, &m));
-                let _ = tx.send(Ok(()));
+                // (a conversation swapped out comes back first: the slot copies its rows)
+                let pos = e.pos;
+                let here = !e.swapped(e.selected()) || reserve(&mut e, &mut m, pos + 1).unwrap_or(false);
+                let _ = tx.send(if here {
+                    slots.insert(n, snapshot(&e, &m));
+                    Ok(())
+                } else {
+                    Err(Error("KV pool full: the swapped-out conversation does not fit".into()))
+                });
             }
             Cmd::Load(n, tx) => {
                 if e.long().is_some() {
