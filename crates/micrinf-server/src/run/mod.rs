@@ -4,5 +4,7 @@ pub mod brand;
 pub mod daemon;
 pub mod memory;
 pub mod model;
+#[cfg(target_os = "macos")]
+pub mod one_model;
 pub mod serve;
 pub mod stats;
