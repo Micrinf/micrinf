@@ -122,6 +122,7 @@ button:disabled { opacity: .45; }
 .docsline { max-width: 860px; margin: 0 auto 4px; font-size: 12px; min-height: 0; }
 .docsline button.quiet { border: 0; background: none; padding: 0; color: var(--dim); cursor: pointer; font-size: 12px; }
 .docsline button.quiet:hover { color: var(--accent); }
+.docsline #docs-rec { color: var(--dim); }
 details.step { margin: 6px 0; font-size: 12.5px; color: var(--dim); }
 details.step summary { cursor: pointer; list-style: none; }
 details.step summary::before { content: '▸ '; }

@@ -81,7 +81,7 @@ fn a_long_result_comes_in_parts_that_say_how_to_go_on() {
     let mut joined = String::new();
     for k in 1..=n {
         let o = ix.run_tool("read", &json!({"document": "cccccccccccc", "part": k}), &scope);
-        assert!(o.text.chars().count() < MAX_READ + 400);
+        assert!(tokens(&o.text) < READ_TOKENS.0 + 130);
         joined.push_str(&o.text);
     }
     for i in 0..40 {
@@ -307,4 +307,75 @@ fn a_snippet_cannot_close_the_search_results() {
     let out = ix.run_tool("search", &json!({"query": "zebra"}), &HashSet::from(["aaaaaaaaaaaa".to_string()])).text;
     assert!(out.contains("zebra facts"), "{out}");
     assert_eq!(out.matches("</search-results").count(), 1, "{out}");
+}
+
+/// A paper read by its pages: parts are whole pages, the rest is named by its pages, and the step says what was read.
+#[test]
+fn a_read_of_many_pages_gives_whole_pages_and_names_the_others() {
+    let pages = (1..=9).map(|i| format!("first of {i} {}last of {i}", "word ".repeat(700))).collect();
+    let doc = Doc { id: "dddddddddddd".into(), name: "p.pdf".into(), pages, paged: true, pictures: vec![] };
+    let ix = Index::new(vec![doc]);
+    let scope: HashSet<String> = ["dddddddddddd".to_string()].into();
+    let read = |args: Value, max: usize| {
+        let mut args = args;
+        args["document"] = json!("dddddddddddd");
+        ix.run_tool_within("read", &args, &scope, max)
+    };
+    let a = read(json!({"pages": "3-8"}), READ_TOKENS.0);
+    assert_eq!(
+        (&a.step["pages"], &a.step["what"], &a.step["ended"]),
+        (&json!("3-5"), &json!("pages 3-5"), &json!([3, 4, 5]))
+    );
+    assert!(a.text.contains("last of 5") && !a.text.contains("first of 6"), "{}", a.text);
+    assert!(a.text.ends_with("Not in this result: page(s) 6-8. Read them next with pages=\"6-8\"."), "{}", a.text);
+    // with room for all of it, all of it
+    let all = read(json!({"pages": "1-9"}), READ_TOKENS.1);
+    assert_eq!((&all.step["parts"], &all.step["pages"], &all.step["total"]), (&json!(1), &json!("1-9"), &json!(9)));
+    assert!(all.text.contains("last of 9") && !all.text.contains("Not in this result"));
+    // a chat without room reads nothing, and is told so
+    let none = read(json!({"pages": "1"}), READ_TOKENS.0 - 1);
+    assert!(none.error && none.text.contains("no room") && none.step["ended"].is_null(), "{}", none.text);
+}
+
+/// Part numbers mean the same text whatever room a call has: going on with the part a result names gives every word once,
+/// and a page counts as read only when its end was given.
+#[test]
+fn the_parts_of_a_long_page_go_on_where_the_last_call_ended() {
+    let long: String = (0..9000).map(|i| format!("w{i} ")).collect();
+    let pages = vec!["short first page".to_string(), long.clone(), "short last page".to_string()];
+    let doc = Doc { id: "eeeeeeeeeeee".into(), name: "t.pdf".into(), pages, paged: true, pictures: vec![] };
+    let ix = Index::new(vec![doc]);
+    let scope: HashSet<String> = ["eeeeeeeeeeee".to_string()].into();
+    let read = |pages: &str, part: usize, max: usize| {
+        ix.run_tool_within("read", &json!({"document": "eeeeeeeeeeee", "pages": pages, "part": part}), &scope, max)
+    };
+    // whole pages first: the long page does not start in the result of the first one
+    let a = read("1-3", 1, 9_000);
+    assert_eq!((&a.step["pages"], &a.step["parts"]), (&json!("1"), &json!(1)));
+    assert!(a.text.ends_with("pages=\"2-3\"."), "{}", a.text);
+    let (mut part, mut seen, mut ended) = (1, String::new(), json!([]));
+    for max in [9_000, 4_000, 13_000, 32_000, 32_000] {
+        let o = read("2", part, max);
+        assert_eq!(ended, json!([]), "not read to the end before the last call");
+        ended = o.step["ended"].clone();
+        let body = o.text.split_once(">\n").unwrap().1.split_once("\n</document>").unwrap().0;
+        seen.push_str(body);
+        match o.text.split_once("with part=") {
+            Some((_, n)) => part = n.trim_end_matches('.').parse().unwrap(),
+            None => break,
+        }
+    }
+    assert_eq!(ended, json!([2]));
+    assert_eq!(seen.trim_start_matches("--- page 2 ---\n"), long);
+}
+
+#[test]
+fn no_part_is_larger_than_allowed_and_nothing_is_lost() {
+    for text in ["가나다라 ".repeat(3000), "word ".repeat(9000), format!("a\n\n{}\n\nb", "표|".repeat(5000))] {
+        for max in [50, 1000, 4000] {
+            let parts = chunks(&text, max);
+            assert!(parts.iter().all(|p| tokens(p) <= max), "{max}");
+            assert_eq!(parts.concat(), text);
+        }
+    }
 }

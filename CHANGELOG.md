@@ -12,6 +12,9 @@ Mac:
 - App: chats can search and read the converted documents that are switched on, and answer with the document and page. The
   text is read by a helper process that the macOS sandbox limits to these documents. Web addresses in chats and
   documents are plain text that can be copied, and remote pictures are not loaded.
+- App: reading a document gives whole pages and as many as fit, says which pages were not read yet, and the chat shows the
+  pages that were really read. Asked about a document, the model searches before it answers. With documents on, the line
+  above the input recommends a model of 2.5 bits or more.
 - Server: `cache_control` on a message of `/v1/chat/completions` keeps the state at the end of that message, so another
   conversation with the same start reads only what follows.
 - Fixed: a long conversation with images could stop with "image rows fall into the last tokens" when a saved position

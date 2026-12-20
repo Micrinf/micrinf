@@ -261,6 +261,7 @@ pub fn api_messages(history: &[Value]) -> Vec<Value> {
 fn plain_messages(history: &[Value]) -> Vec<Value> {
     // whether documents are on at this point of the chat: from the notice that lists them to the one that says none is on
     let mut docs_on = false;
+    let mut docs_read = false;
     history
         .iter()
         .filter(|m| {
@@ -277,10 +278,14 @@ fn plain_messages(history: &[Value]) -> Vec<Value> {
             // (only after what the user wrote: not on the pictures of a read or on the app's request to answer now)
             let asked = m["role"] == "user" && m["doc_pictures"] != true && m["hidden"] != true;
             match (asked && docs_on, m["content"].as_str()) {
-                (true, Some(text)) => o.insert("content".into(), json!(format!("{text}\n\n{}", docs::reminder()))),
+                (true, Some(text)) => {
+                    let more = if docs_read { format!(" {}", docs::MORE) } else { String::new() };
+                    o.insert("content".into(), json!(format!("{text}\n\n{}{more}", docs::reminder())))
+                }
                 _ => o.insert("content".into(), m["content"].clone()),
             };
             if m["role"] == "tool" {
+                docs_read |= m["step"]["tool"] == "read" && m["step"]["error"].is_null();
                 o.insert("tool_call_id".into(), m["tool_call_id"].clone());
             }
             if let (true, Some(calls)) =

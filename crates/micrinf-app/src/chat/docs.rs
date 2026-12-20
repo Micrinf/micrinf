@@ -29,6 +29,8 @@ const CATALOGUE_BUDGET: usize = 3000;
 /// Pictures attached after one round, and their bytes (base64) together.
 const PICTURES_PER_ROUND: usize = 6;
 const PICTURE_BYTES: usize = 12 << 20;
+/// The most tokens of a picture (the server scales it to 1,572,864 pixels, 1,024 a token).
+const PICTURE_TOKENS: usize = 1_536;
 
 /// What a turn needs of the documents.
 pub struct DocCtx {
@@ -96,11 +98,19 @@ pub fn with_rules(mut msgs: Vec<Value>) -> Vec<Value> {
     msgs
 }
 
-/// The reminder after the question of every turn while documents are on: on Korean questions about a document whose name
-/// is in the list the model answered from memory without searching, with invented pages (8 of 10 with 50 documents), when
-/// only the rules and the list said to search. With this line after the question it searched in 30 of 30 runs (5
-/// documents) and made no call on 20 of 20 unrelated questions.
-pub const REMINDER: &str = "(Documents are on: if this may be about them, search first; never answer it from memory.)";
+/// The reminder after the question of every turn while documents are on. With only the rules and the list, or with a shorter
+/// line ("search first; never answer it from memory"), the 3.8-bit model answered questions that name a listed document
+/// without searching, with invented facts and pages, or said that the document does not have it (docs/ocr-documents.md).
+pub const REMINDER: &str =
+    "(Documents are on. You know only their names, not what they say. For anything that could be \
+in them, your reply must begin with a call of search: say what they contain, or that they do not contain it, only from \
+what the tools returned. For small talk or other tasks, answer without the tools.)";
+
+/// Added to [`REMINDER`] once the chat has read something of a document: asked for more detail, the model wrote its earlier
+/// answer again word for word, from the pages it had read so far.
+pub const MORE: &str =
+    "(For more detail or a longer answer, first read the pages not read yet, then write a new and fuller \
+answer instead of repeating an earlier one.)";
 
 /// [`REMINDER`] (in the measurements the words can be changed with `MICRINF_EVAL_REMINDER`).
 pub fn reminder() -> String {
@@ -292,6 +302,7 @@ pub fn turn_with(t: &Turn, ctx: &DocCtx, active: &Mutex<Active>, emit: &dyn Fn(V
         assistant.insert("tool_calls".into(), Value::Array(r.tool_calls.clone()));
         added.push(Value::Object(assistant));
         let mut images: Vec<ImageRef> = Vec::new();
+        let mut used = r.usage["total_tokens"].as_u64().unwrap_or(0) as usize;
         for (call_id, name, args) in &calls {
             let out = if stopped.load(Ordering::SeqCst) {
                 tools::Output {
@@ -303,7 +314,16 @@ pub fn turn_with(t: &Turn, ctx: &DocCtx, active: &Mutex<Active>, emit: &dyn Fn(V
             } else {
                 match args {
                     // (the scope is asked again for every call)
-                    Ok(a) => ctx.index.run_tool(name, a, &(ctx.scope)()),
+                    Ok(a) => {
+                        let room = read_room(t.settings.max_context, used);
+                        let mut out = ctx.index.run_tool_within(name, a, &(ctx.scope)(), room);
+                        let pictures = if ctx.vision { out.images.len().min(PICTURES_PER_ROUND) } else { 0 };
+                        used += tools::tokens(&out.text) + pictures * PICTURE_TOKENS;
+                        if let Some(n) = unread(&[&history[..], &added[..]].concat(), &out.step) {
+                            out.text.push_str(&n);
+                        }
+                        out
+                    }
                     Err(e) => tools::Output {
                         text: format!("Error: {e}"),
                         step: json!({"tool": name, "error": e}),
@@ -336,6 +356,36 @@ pub fn turn_with(t: &Turn, ctx: &DocCtx, active: &Mutex<Active>, emit: &dyn Fn(V
         }
         emit(json!({"ev": "round", "id": id, "n": round + 1}));
     }
+}
+
+/// About how many tokens the next `read` may give with `used` tokens in the chat: half of what the context has left beside
+/// the answer, within [`tools::READ_TOKENS`]; 0 when not even the least fits.
+fn read_room(context: usize, used: usize) -> usize {
+    let answer = (context / 4).min(16_000);
+    let left = context.saturating_sub(used + answer);
+    let (least, most) = tools::READ_TOKENS;
+    if left < least {
+        0
+    } else {
+        (left / 2).clamp(least, most)
+    }
+}
+
+/// After a read of pages (its `step`): which pages of that document the chat `msgs` has not read to the end yet. Told only
+/// "there is more", the model took the first part of a long result for all of it.
+fn unread(msgs: &[Value], step: &Value) -> Option<String> {
+    let total = step["total"].as_u64()? as usize;
+    let ended = |s: &Value| -> Vec<usize> {
+        s["ended"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().map(|p| p as usize)).collect()
+    };
+    let mut read = ended(step);
+    read.extend(msgs.iter().filter(|m| m["step"]["document"] == step["document"]).flat_map(|m| ended(&m["step"])));
+    let left: Vec<usize> = (1..=total).filter(|p| !read.contains(p)).collect();
+    Some(if left.is_empty() {
+        format!("\n[All {total} pages of this document have been read.]")
+    } else {
+        format!("\n[Of the {total} pages of this document you have not read: {}.]", tools::range_text(&left))
+    })
 }
 
 /// The last reply of a turn: the same events as the turn without documents.

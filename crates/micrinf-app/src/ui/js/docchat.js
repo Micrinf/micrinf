@@ -23,12 +23,15 @@ function maybeWarm() {
   }, 1500);
 }
 
-// "Documents: 3 on" under the composer; a click opens the Documents list
+// "Documents: 3 on" above the input, with the models to use for documents (the 1.9-bit model tends to give an earlier
+// answer again when asked for more); a click opens the Documents list
 function renderDocsInd() {
   DC.on = OCR.list.filter((d) => d.chat_on === true).length;
   const b = $('docs-ind');
   b.classList.toggle('hidden', DC.on === 0);
   b.textContent = tr(`Documents: ${DC.on} on`, `문서 ${DC.on}개 켜짐`);
+  $('docs-rec').classList.toggle('hidden', DC.on === 0);
+  $('docs-rec').textContent = tr(' · 2.5-bit or higher recommended for documents', ' · 문서 채팅은 2.5비트 이상 모델 권장');
   maybeWarm();
   b.title = tr('The chat may search and read these documents. Click to change.', '대화에서 이 문서들을 검색하고 읽을 수 있습니다. 눌러서 바꿉니다.');
 }

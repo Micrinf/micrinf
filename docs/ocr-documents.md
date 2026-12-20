@@ -98,7 +98,8 @@ only, at the full width.
   the same for all chats. ON: a chat may search and read it; OFF: a chat does not know of it. The state is the app's own file
   `chat-docs.json` in the OCR home (`{"version": 1, "off": [id, …]}`), written atomically under `index.lock`, so the CLI rewriting
   an entry cannot lose it. A document that is not listed is ON: documents added later start ON; the documents that exist when
-  the file is first made start OFF. A line by the composer says how many are on ("Documents: 3 on"); a click opens the list.
+  the file is first made start OFF. A line by the composer says how many are on ("Documents: 3 on") and recommends a
+  model of 2.5 bits or more (the 1.9-bit model tends to repeat an earlier answer when asked for a longer one); a click opens the list.
 - With no document ON the request is exactly the chat's request without documents. With documents ON the model is offered
   two read-only tools and a short fixed rule text, which is added to the system message (after the user's own system text) in
   every turn that offers the tools: use the tools only when the question is about the documents, name document and page, say
@@ -122,16 +123,23 @@ only, at the full width.
   2.0 s for 50): the app reads it in advance once, in the background, with a request for one token of the same bytes
   (`docs_warm`, 0.8 to 1.9 s), only when documents are ON, nothing is asked or running in this app and the server is idle with no
   conversation in memory (`live_tokens` 0), once per server, documents and effort; a message of the user stops it at once.
-- After each question of a turn that has documents ON the request carries one line: "(Documents are on: if this may be about
-  them, search first; never answer it from memory.)" (the same words in every question while they are on, so the start of a
-  chat does not change; it is not shown in the chat). Without it the model answered a Korean question about a document whose
-  name is in the list from memory, with invented pages, 8 of 10 times (50 documents) when the list stood before the question;
-  with it 30 of 30 runs searched and were right (5 documents), and 20 of 20 unrelated questions made no call.
-- `search(query, documents?)` ranks the passages of the ON documents (BM25 over Latin words and numbers, Korean without its
-  particles, character pairs for Han and kana; passages are cut at headings and paragraphs, tables whole) and returns document,
-  page, heading and a short snippet. `read(document, pages | section, part?)` returns that part's Markdown (a short document
-  whole in one call; a long result in parts, saying how to go on) with its pictures as images after it where the model takes
-  images. A turn takes at most 8 model calls; the last is asked to answer.
+- After each question of a turn that has documents ON the request carries one line (`REMINDER` in `chat/docs.rs`): the model
+  knows only the names of the documents, a reply about anything that could be in them begins with a search, and what they
+  contain or lack is said only from what the tools returned. It is the same in every question while they are on, so the start
+  of a chat does not change; it is not shown in the chat. Its words matter: with a shorter line ("search first; never answer it
+  from memory") the 3.8-bit model never searched for "who founded …?" about a listed document and was wrong in 20 of 20
+  runs, mostly with an invented name; with this one it searched and was right in 12 of 12, and made no call on an unrelated
+  task in 12 of 12.
+- `search(query, documents?)` ranks the passages of the ON documents (BM25 over Latin words and numbers, Korean without
+  its particles, character pairs for Han and kana; passages are cut at headings and paragraphs, tables whole) and returns
+  document, page, heading and a short snippet. `read(document, pages | section, part?)` returns that part's Markdown (a
+  short document whole in one call) with its pictures as images after it where the model takes images. A result holds
+  whole pages, as many as the context has room for (4,000 to 32,000 tokens), names the pages that did not fit, and says
+  which pages of the document this chat has not read yet; only a page larger than a result is cut inside. Its parts, and
+  those of a section, have a fixed size of 4,000 tokens, so a part number means the same text in every call. With less
+  than 4,000 tokens left beside the answer nothing is read, and the model is told so. The step in the chat shows the pages
+  that were really read. After a read, the line sent with each question also asks to read the missing pages before a
+  longer answer. A turn takes at most 8 model calls; the last is asked to answer.
 - Reading is done by a short-lived helper process (the app's own binary with `--read-documents`; `ocr/helper.rs`). It gets one
   request on stdin (the OCR home, the ids to load, the pictures wanted), a cleared environment and no inherited files, locks
   itself with `sandbox_init` (`(deny default)`, reading allowed only inside `docs/<id>` of the documents asked for, their real
