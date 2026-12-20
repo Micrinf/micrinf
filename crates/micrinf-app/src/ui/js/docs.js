@@ -11,6 +11,7 @@ const OCR = {
   run: null,         // files of the last call that failed with no entry of their own: {state: failed, file, error}
   queue: { waiting: [], running: [] }, // names of the files in the app's queue and of those the running call reads
   enabled: true,     // the OCR switch of Settings (off: nothing new is converted; Markdown files are still added)
+  pendingPage: 0,    // the page to show when the document being opened arrives (a source clicked in the chat)
   models: null,      // why the OCR models cannot be used (null: they can): {kind: not_folder | missing, ...}
   note: null,        // a passing message (a drop that was refused)
   listJson: '',      // what the list was drawn from (not drawn again when the poll brings the same)
@@ -127,6 +128,7 @@ function renderDocs() {
   docsLabels();
   if (!OCR.open) return;
   renderBanner();
+  renderDocsSwitchBar();
   const rows = $('docs-rows');
   rows.textContent = '';
   const empty = $('docs-empty');
@@ -151,6 +153,8 @@ function docRow(d) {
   const when = Date.parse(d.created);
   const meta = [when ? fmtDate(when) : '', docPages(d),
     d.replaced_by ? tr('replaced by a newer conversion', '더 새로 변환한 문서로 대체됨') : ''].filter(Boolean).join(' · ');
+  // (a finished document that is not replaced has the switch for chats; the others have none)
+  row.append(d.chat_on === true || d.chat_on === false ? docSwitch(d) : el('span', 'sw sm ph'));
   row.append(el('span', 'htitle dname', d.name || d.id), el('span', 'pill ' + cls, label));
   if (d.id && d.status !== 'running') {
     const del = el('button', 'ddel', '✕');
@@ -254,6 +258,7 @@ function onOcrEvent(e) {
       OCR.error = e.error || null;
       if (OCR.id != null && !OCR.list.some((d) => d.id === OCR.id)) closeReview(); // deleted elsewhere
       if (!$('settings').classList.contains('hidden')) renderOcrModels(); // "in use" while a conversion runs
+      renderDocsInd();
       if (json !== OCR.listJson) { OCR.listJson = json; renderDocs(); }
       return;
     }

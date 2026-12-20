@@ -31,6 +31,17 @@ the rest wait in a queue. The header `x-micrinf-priority: interactive | main | s
 ([server.md](server.md#several-requests-at-once)). Recent conversations are cached (and kept on disk across restarts,
 [server.md](server.md#conversations-on-disk)), so switching between clients does not re-read them from the start. On Mac, chat messages may hold images ([Images](#images)). Audio is not supported.
 
+**Marking a shared start** (`/v1/chat/completions` only): a message may carry `"cache_control": {"type": "ephemeral"}`
+(on the message, or on one of its content parts). The end of that message, which is the start of the next one, becomes a
+checkpoint position whatever `--checkpoint-min-tokens` says, so a later request that begins with the same messages reads
+only what follows. At most one per request, the last mark; it is found from the tokens (the message starts counted from
+the end), and nothing is saved when it cannot be (for example tool results after the mark, or a continued last
+message). The same position again makes no second copy. A sequence keeps at most two marked checkpoints (about 64 MB each, whatever the length of the prompt), which are outside the `--checkpoint-mb` cap (they neither push out other
+checkpoints nor are pushed out by them), and at most two saved conversations that continue a mark, which go before any other
+saved conversation, so a mark never pushes out the state of a long chat (also when a new request copies the marked prefix from
+another sequence, the conversation that sequence held is kept first). A request without a mark is served as before; the
+Anthropic endpoint ignores marks (its clients send many).
+
 ## Zed
 
 The app's **Settings › Connect other apps** applies this for you. By hand, in `~/.config/zed/settings.json` (Zed asks

@@ -63,7 +63,7 @@ pub(super) fn prepare_job(
     let queue_s = job.enqueued.elapsed().as_secs_f64();
     // the prompt length as the client counted it
     let n_prompt = job.ids.len();
-    let mut plan = cache.plan(&job.ids);
+    let mut plan = cache.plan_marked(&job.ids, job.mark);
     let text = plan.text_ids.is_some();
     if let Some(ids) = plan.text_ids.take() {
         // a non-canonical prefix may be longer (the plan keeps it below the KV capacity): fewer new tokens only when

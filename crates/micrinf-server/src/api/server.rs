@@ -879,6 +879,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         mask,
         think,
         reasoning_end: reasoning_end(&st.tok, prepared.in_thinking),
+        mark: None,
         events: tx,
         enqueued: Instant::now(),
     };

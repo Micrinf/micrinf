@@ -127,7 +127,7 @@ function renderUpdate(u) {
     box.append(copy);
   }
   const notes = el('button', null, u.brew ? tr('Release notes', '릴리스 노트') : tr('Download page', '다운로드 페이지'));
-  notes.onclick = () => post({ cmd: 'open_url', url: u.url });
+  notes.onclick = () => post({ cmd: 'open_link', name: 'update_notes' });
   const later = el('button', null, tr("Don't remind me for this version", '이 버전은 다시 알리지 않기'));
   later.onclick = () => post({ cmd: 'dismiss_update', version: u.latest });
   const x = el('button', 'x', '×');

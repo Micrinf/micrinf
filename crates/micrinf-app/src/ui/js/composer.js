@@ -192,17 +192,26 @@ function addSummary(m, parentId) {
   d.append(sm, body);
   logEl.append(d);
 }
+// the bubble that the steps of a turn with documents and the answer after them belong to
+let staticTurn = null;
 function renderStatic(m, parentId) {
   if (m.role === 'user' && m.summary) return addSummary(m, parentId);
-  if (m.role === 'user') return addUser(m.content, m.images);
+  if (m.role === 'user') {
+    staticTurn = null;
+    if (m.doc_pictures || m.hidden) return; // (what the app sent along after a read, not something the user wrote)
+    return addUser(m.content, m.images);
+  }
+  if (m.role === 'tool') { (staticTurn ? staticTurn.body : logEl).append(stepFromMessage(m)); return; }
   if (m.role !== 'assistant') return;
-  const t = {};
-  addAssistant(t);
+  let t = staticTurn;
+  if (t) newSeg(t); else { t = {}; addAssistant(t); }
+  staticTurn = m.tool_calls && m.tool_calls.length ? t : null;
   const g = t.seg;
   g.think = m.reasoning_content || '';
   g.text = m.content || '';
   g.tEnd = 1;
   renderSeg(g);
+  if (!staticTurn) linkifySources(g.answerEl);
   const th = m.timing && m.timing.thinking_s;
   g.thinkSum.textContent = th != null ? `thinking (${th.toFixed(1)} s)` : tr('thinking', '생각');
   t.statsEl.textContent = m.stats || '';
@@ -217,6 +226,7 @@ function restoreChat(c) {
   $('effort').value = S.effort;
   S.ctx = c.ctx || 0;
   S.history = c.messages || [];
+  staticTurn = null;
   for (const m of S.history) renderStatic(m, c.parent);
   divider(tr(`Restored · ${fmtDate(c.updated)} · the next message reads the conversation in again`,
     `불러옴 · ${fmtDate(c.updated)} · 다음 메시지에서 대화를 다시 읽습니다`));
@@ -404,6 +414,7 @@ $('effort').onchange = (e) => {
   S.effort = e.target.value; // this chat, and the next ones (remembered by the app)
   S.lastEffort = S.effort;
   post({ cmd: 'set_effort', effort: S.effort });
+  maybeWarm();
   input.focus();
 };
 function cancelQuit() {
@@ -453,8 +464,10 @@ document.addEventListener('mousedown', (e) => {
   if (!$('hist').classList.contains('hidden') && !e.target.closest('#hist') && !e.target.closest('#histbtn') &&
     $('confirm').classList.contains('hidden')) closeHistory();
 });
+// nothing in the page is a link that opens anything: if an address ever got into an <a>, a click does nothing
 document.addEventListener('click', (e) => {
-  const a = e.target.closest && e.target.closest('a[href]');
-  if (a) { e.preventDefault(); post({ cmd: 'open_url', url: a.getAttribute('href') }); }
+  const a = e.target.closest && e.target.closest('a');
+  if (a) e.preventDefault();
 });
+document.addEventListener('auxclick', (e) => { if (e.target.closest && e.target.closest('a')) e.preventDefault(); });
 

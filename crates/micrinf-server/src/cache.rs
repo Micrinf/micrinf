@@ -204,6 +204,8 @@ impl TextMatch {
 struct Slot {
     name: String,
     ids: Vec<u32>,
+    /// the chat continues a marked checkpoint: cheap to rebuild from it, so it may not push out another chat's slot
+    marked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -211,7 +213,13 @@ struct Checkpoint {
     name: String,
     ids: Vec<u32>,
     bytes: u64,
+    /// taken at the end of a message the client marked (`cache_control`), not by the server's own rules
+    marked: bool,
 }
+
+/// Marked checkpoints (and slots that continue a mark) kept at most, per sequence. Marked checkpoints are outside the
+/// memory cap and marked slots go before the others, so a client's mark never pushes out the state of another chat.
+pub const MAX_MARKED: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct StateCache {
@@ -232,6 +240,11 @@ pub struct StateCache {
     cp_counter: u64,
     /// checkpoints requested by the last plan: (absolute position, name)
     pending: Vec<(usize, String)>,
+    /// the name in `pending` that is the client's mark
+    pending_mark: Option<String>,
+    /// the prefixes of the client's marks this sequence has seen (its own checkpoints, or one copied from another
+    /// sequence), the last few: a conversation that continues one is cheap to rebuild
+    marked_prefixes: Vec<Vec<u32>>,
     decoder: Option<Decoder>,
     /// quote the prompt text around a divergence in the miss diagnostics (else positions and roles only)
     log_prompts: bool,
@@ -282,6 +295,8 @@ impl StateCache {
             cp: None,
             cp_counter: 0,
             pending: vec![],
+            pending_mark: None,
+            marked_prefixes: vec![],
             decoder: None,
             log_prompts: false,
             text: None,
@@ -353,7 +368,11 @@ impl StateCache {
     pub fn checkpoint_saved_now(&mut self, ids: &[u32], name: &str, bytes: u64) {
         let Some(&(at, _)) = self.pending.iter().find(|p| p.1 == name) else { return };
         if at < ids.len() && self.cp.is_some() && !self.checkpoints.iter().any(|c| c.name == name) {
-            self.checkpoints.push(Checkpoint { name: name.to_string(), ids: ids[..at].to_vec(), bytes });
+            let marked = self.pending_mark.as_deref() == Some(name);
+            if marked {
+                self.note_marked(&ids[..at]);
+            }
+            self.checkpoints.push(Checkpoint { name: name.to_string(), ids: ids[..at].to_vec(), bytes, marked });
         }
     }
 
@@ -415,6 +434,11 @@ impl StateCache {
         self.live.as_deref()
     }
 
+    #[cfg(test)]
+    pub fn slot_ids(&self) -> Vec<Vec<u32>> {
+        self.slots.iter().map(|s| s.ids.clone()).collect()
+    }
+
     pub fn slot_names(&self) -> Vec<String> {
         self.slots.iter().map(|s| s.name.clone()).collect()
     }
@@ -458,6 +482,13 @@ impl StateCache {
     /// Decide how to serve `ids` and update the bookkeeping as if all ops succeed (on failure call `lost_all`
     /// or `invalidate`).
     pub fn plan(&mut self, ids: &[u32]) -> Plan {
+        self.plan_marked(ids, None)
+    }
+
+    /// [`plan`](Self::plan) with the client's mark: `mark` is a position in `ids` (the start of a message, the end of
+    /// the one the client marked) that gets a checkpoint whatever `min_tokens` says. Not used when the text match
+    /// rewrites the prompt (the position would be in other tokens).
+    pub fn plan_marked(&mut self, ids: &[u32], mark: Option<usize>) -> Plan {
         let mut best: (usize, Base) = (0, Base::Reset);
         if let Some(l) = &self.live {
             if !l.is_empty() && is_proper_prefix(l, ids) {
@@ -496,30 +527,14 @@ impl StateCache {
         // Keep the conversation we are switching away from. Not when continuing from snap: then live is the
         // same conversation with a non-canonical generated tail, which the client has already replaced.
         let switching = matches!(best.1, Base::Slot(_) | Base::Checkpoint(_) | Base::Reset);
-        if switching && self.max_slots > 0 {
-            if let Some(live) = self.live.clone() {
-                let dup = self.slots.iter().any(|s| s.ids == live);
-                if live.len() >= self.save_min_tokens && !dup {
-                    // slots this plan reads from
-                    let keep: Vec<String> = match (&best.1, &cp_src) {
-                        (Base::Slot(n), _) => vec![n.clone()],
-                        (_, Some(KvSource::Slot(n))) => vec![n.clone()],
-                        _ => vec![],
-                    };
-                    while self.slots.len() >= self.max_slots {
-                        // evict the least recently used slot that we are not about to read
-                        let Some(pos) = self.slots.iter().position(|s| !keep.contains(&s.name)) else { break };
-                        let old = self.slots.remove(pos);
-                        ops.push(Op::Drop(old.name));
-                    }
-                    if self.slots.len() < self.max_slots {
-                        self.counter += 1;
-                        let name = format!("{}s{}", self.prefix, self.counter);
-                        ops.push(Op::Save(name.clone()));
-                        self.slots.push(Slot { name, ids: live });
-                    }
-                }
-            }
+        if switching {
+            // slots this plan reads from
+            let keep: Vec<String> = match (&best.1, &cp_src) {
+                (Base::Slot(n), _) => vec![n.clone()],
+                (_, Some(KvSource::Slot(n))) => vec![n.clone()],
+                _ => vec![],
+            };
+            ops.extend(self.keep_live(&keep));
         }
 
         let (reused, base) = best.clone();
@@ -563,8 +578,63 @@ impl StateCache {
         if base == Base::Reset {
             self.snap = None;
         }
-        let checkpoints = self.choose_checkpoints(ids, reused);
+        let checkpoints = self.choose_checkpoints(ids, reused, mark.filter(|_| text_ids.is_none()));
         Plan { ops, base, from, reused, checkpoints, miss, text_ids }
+    }
+
+    /// Keeps the conversation `live` holds as a slot, before another state is put over its rows (a request that
+    /// switches to another conversation, or a prefix borrowed from another sequence): the backend ops to run first.
+    /// `keep`: slots that are about to be read. A conversation that continues a marked checkpoint is cheap to rebuild:
+    /// two such slots at most, they go first, and one never takes the place of another conversation's slot.
+    pub fn keep_live(&mut self, keep: &[String]) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if self.max_slots == 0 {
+            return ops;
+        }
+        let Some(live) = self.live.clone() else { return ops };
+        if live.len() < self.save_min_tokens || self.slots.iter().any(|s| s.ids == live) {
+            return ops;
+        }
+        let marked = self.marked_prefixes.iter().any(|p| starts_with(&live, p));
+        let oldest = |slots: &[Slot], marked: Option<bool>| {
+            slots.iter().position(|s| !keep.contains(&s.name) && marked.is_none_or(|m| s.marked == m))
+        };
+        while marked && self.slots.iter().filter(|s| s.marked).count() >= MAX_MARKED {
+            let Some(pos) = oldest(&self.slots, Some(true)) else { break };
+            ops.push(Op::Drop(self.slots.remove(pos).name));
+        }
+        while self.slots.len() >= self.max_slots {
+            // evict the least recently used slot that we are not about to read, marked ones first
+            let pos = oldest(&self.slots, Some(true)).or_else(|| if marked { None } else { oldest(&self.slots, None) });
+            let Some(pos) = pos else { break };
+            ops.push(Op::Drop(self.slots.remove(pos).name));
+        }
+        if self.slots.len() < self.max_slots {
+            self.counter += 1;
+            let name = format!("{}s{}", self.prefix, self.counter);
+            ops.push(Op::Save(name.clone()));
+            self.slots.push(Slot { name, ids: live, marked });
+        }
+        ops
+    }
+
+    /// `prefix` is where a client marked its messages (a checkpoint of this sequence, or one copied from another).
+    pub fn note_marked(&mut self, prefix: &[u32]) {
+        self.marked_prefixes.retain(|p| p != prefix);
+        self.marked_prefixes.push(prefix.to_vec());
+        if self.marked_prefixes.len() > 4 {
+            self.marked_prefixes.remove(0);
+        }
+    }
+
+    /// Whether checkpoint `name` was made at a client's mark.
+    pub fn is_marked(&self, name: &str) -> bool {
+        self.checkpoints.iter().any(|c| c.name == name && c.marked)
+    }
+
+    /// A slot the backend could not save: forget it.
+    pub fn forget_slot(&mut self, name: &str) {
+        self.slots.retain(|s| s.name != name);
     }
 
     /// The longest cached state longer than `exact` tokens whose bytes are a proper prefix of the prompt's (text
@@ -614,8 +684,9 @@ impl StateCache {
     }
 
     /// Positions in `ids` (past `reused`) to save checkpoints at.
-    fn choose_checkpoints(&mut self, ids: &[u32], reused: usize) -> Vec<(usize, String)> {
+    fn choose_checkpoints(&mut self, ids: &[u32], reused: usize, mark: Option<usize>) -> Vec<(usize, String)> {
         self.pending.clear();
+        self.pending_mark = None;
         let Some(cfg) = &self.cp else { return vec![] };
         let mut at: Vec<usize> = Vec::new();
         if let Some(b) = cfg.boundary {
@@ -630,11 +701,14 @@ impl StateCache {
                 (1..).map(|k| k * cfg.every).take_while(|&p| p < ids.len()).filter(|&p| !near(p)).collect();
             at.extend(periodic);
         }
+        // the client's mark: whatever `min_tokens` says, and next to a boundary too (it is the one the client asked for)
+        let mark = mark.filter(|&p| p > 0 && p < ids.len());
+        at.extend(mark);
         at.sort_unstable();
         at.dedup();
         let mut out = Vec::new();
         for p in at {
-            if p <= reused || p >= ids.len() || p < cfg.min_tokens {
+            if p <= reused || p >= ids.len() || (p < cfg.min_tokens && Some(p) != mark) {
                 continue;
             }
             if self.checkpoints.iter().any(|c| c.ids.len() == p && starts_with(ids, &c.ids)) {
@@ -643,6 +717,9 @@ impl StateCache {
             self.cp_counter += 1;
             let name = format!("{}c{}", self.prefix, self.cp_counter);
             out.push((p - reused, name.clone()));
+            if Some(p) == mark {
+                self.pending_mark = Some(name.clone());
+            }
             self.pending.push((p, name));
         }
         out
@@ -654,12 +731,22 @@ impl StateCache {
     pub fn checkpoints_saved(&mut self, ids: &[u32], saved: &[(String, u64)]) -> Vec<String> {
         let mut drop = Vec::new();
         let pending = std::mem::take(&mut self.pending);
+        let mark = self.pending_mark.take();
         for (name, bytes) in saved {
             match pending.iter().find(|p| p.1 == *name) {
                 Some(&(at, _)) if at < ids.len() && self.cp.is_some() => {
                     // (already recorded when it was saved: `checkpoint_saved_now`)
                     if !self.checkpoints.iter().any(|c| c.name == *name) {
-                        self.checkpoints.push(Checkpoint { name: name.clone(), ids: ids[..at].to_vec(), bytes: *bytes })
+                        let marked = mark.as_deref() == Some(name.as_str());
+                        if marked {
+                            self.note_marked(&ids[..at]);
+                        }
+                        self.checkpoints.push(Checkpoint {
+                            name: name.clone(),
+                            ids: ids[..at].to_vec(),
+                            bytes: *bytes,
+                            marked,
+                        })
                     }
                 }
                 _ => drop.push(name.clone()),
@@ -681,9 +768,19 @@ impl StateCache {
                 i += 1;
             }
         }
+        // at most MAX_MARKED marked ones (the oldest go)
+        while self.checkpoints.iter().filter(|c| c.marked).count() > MAX_MARKED {
+            let pos = self.checkpoints.iter().position(|c| c.marked).unwrap();
+            drop.push(self.checkpoints.remove(pos).name);
+        }
+        // over the memory cap: the oldest use first. The marked ones (two at most) are not counted: they neither push out
+        // the others nor are pushed out by them (measured: the chat that made the mark lost it to its own checkpoints
+        // two turns later, and the next new chat read the whole list again).
         let cap = self.cp.as_ref().map(|c| c.max_bytes).unwrap_or(0);
-        while !self.checkpoints.is_empty() && self.checkpoint_bytes() > cap {
-            drop.push(self.checkpoints.remove(0).name);
+        let unmarked = |s: &Self| s.checkpoints.iter().filter(|c| !c.marked).map(|c| c.bytes).sum::<u64>();
+        while unmarked(self) > cap {
+            let Some(pos) = self.checkpoints.iter().position(|c| !c.marked) else { break };
+            drop.push(self.checkpoints.remove(pos).name);
         }
         drop
     }
@@ -1172,3 +1269,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cache_mark_tests.rs"]
+mod mark_tests;

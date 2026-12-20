@@ -244,6 +244,7 @@ fn chat_turn_against_the_fake_server() {
         history: vec![json!({"role": "user", "content": "FAKE_REPLY<<think</think>Hello there.>>"})],
         effort: "high".into(),
         settings: crate::settings::Settings::default(),
+        docs: None,
     };
     turn(t, &active, &|e| events.lock().unwrap().push(e));
     let events = events.into_inner().unwrap();
@@ -272,8 +273,14 @@ fn stopped_answer_continues_from_live() {
     let mut history = vec![json!({"role": "user", "content": format!("FAKE_REPLY<<{reply}>>")})];
     let events = Mutex::new(vec![]);
     let active = Mutex::new(Active::default());
-    let t =
-        Turn { server: server(), id: 1, history: history.clone(), effort: "off".into(), settings: Settings::default() };
+    let t = Turn {
+        server: server(),
+        id: 1,
+        history: history.clone(),
+        effort: "off".into(),
+        settings: Settings::default(),
+        docs: None,
+    };
     turn(t, &active, &|e| {
         let n = events.lock().unwrap().iter().filter(|e: &&Value| e["ev"] == "text").count();
         if e["ev"] == "text" && n == 20 {
@@ -294,7 +301,11 @@ fn stopped_answer_continues_from_live() {
     history.extend(done["messages"].as_array().unwrap().iter().cloned());
     history.push(json!({"role": "user", "content": "go on"}));
     let ev = run(|a, emit| {
-        turn(Turn { server: server(), id: 2, history, effort: "off".into(), settings: Settings::default() }, a, emit)
+        turn(
+            Turn { server: server(), id: 2, history, effort: "off".into(), settings: Settings::default(), docs: None },
+            a,
+            emit,
+        )
     });
     let done = ev.iter().find(|e| e["ev"] == "done").expect("no done event");
     // closing the connection instead: live holds tokens the app never got, so the server continues from the
@@ -339,6 +350,7 @@ fn active_requests_in_the_status() {
             history: vec![json!({"role": "user", "content": long.clone()})],
             effort: "off".into(),
             settings: Settings::default(),
+            docs: None,
         };
         let a = &active;
         sc.spawn(move || turn(t, a, &|_| {}));
@@ -410,6 +422,7 @@ fn full_context_and_compact_against_the_fake_server() {
                 history: history.clone(),
                 effort: "off".into(),
                 settings: Settings::default(),
+                docs: None,
             },
             a,
             emit,
@@ -435,7 +448,14 @@ fn full_context_and_compact_against_the_fake_server() {
     // shows one line with "summarize and continue" and "increase context")
     let ev = run(|a, emit| {
         turn(
-            Turn { server: server(), id: 2, history: next, effort: "off".into(), settings: Settings::default() },
+            Turn {
+                server: server(),
+                id: 2,
+                history: next,
+                effort: "off".into(),
+                settings: Settings::default(),
+                docs: None,
+            },
             a,
             emit,
         )
@@ -466,7 +486,14 @@ fn full_context_and_compact_against_the_fake_server() {
         ];
         let ev = run(|a, emit| {
             turn(
-                Turn { server: server(), id: 9, history: cont, effort: "off".into(), settings: Settings::default() },
+                Turn {
+                    server: server(),
+                    id: 9,
+                    history: cont,
+                    effort: "off".into(),
+                    settings: Settings::default(),
+                    docs: None,
+                },
                 a,
                 emit,
             )
@@ -587,7 +614,11 @@ fn images_against_the_fake_server() {
     assert_eq!(st["images"], true);
     let ask = |id: u64, history: Vec<Value>| {
         let ev = run(|a, emit| {
-            turn(Turn { server: server(), id, history, effort: "off".into(), settings: Settings::default() }, a, emit)
+            turn(
+                Turn { server: server(), id, history, effort: "off".into(), settings: Settings::default(), docs: None },
+                a,
+                emit,
+            )
         });
         ev.into_iter().find(|e| e["ev"] == "done" || e["ev"] == "error").expect("no end event")
     };

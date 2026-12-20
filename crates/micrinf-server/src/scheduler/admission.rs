@@ -357,6 +357,10 @@ impl Sched {
             .filter_map(|j| self.shared_from(j, ids).map(|(name, cp)| (j, name, cp)))
             .max_by_key(|c| c.2.len());
         let Some((j, name, cp)) = best.filter(|c| c.2.len() >= local + MIN_GAIN) else { return };
+        let marked = self.caches[j].is_marked(&name);
+        if marked && !self.keep_displaced(slot, req_id) {
+            return;
+        }
         let r = self
             .select(slot)
             .and_then(|_| self.backend.load_checkpoint(&name, crate::scheduler::backend::KvSource::Seq(j)));
@@ -367,12 +371,39 @@ impl Sched {
                     cp.len()
                 );
                 self.caches[slot].adopt(&cp);
+                if marked {
+                    self.caches[slot].note_marked(&cp);
+                }
             }
             Err(e) => {
                 tracing::warn!("req#{req_id} sequence {slot}: prefix copy from sequence {j} failed: {e:#}");
                 self.caches[slot].invalidate();
             }
         }
+    }
+
+    /// A prefix is about to be put over the conversation sequence `slot` holds: keep that as a slot first (the plan of a
+    /// request does the same when it switches). Only for a prefix at a client's mark: other prefix copies are served as
+    /// before. False when the backend failed (the copy is not made then).
+    fn keep_displaced(&mut self, slot: usize, req_id: u64) -> bool {
+        let ops = self.caches[slot].keep_live(&[]);
+        for op in ops {
+            let r = self.select(slot).and_then(|_| match &op {
+                Op::Save(n) => self.backend.save(n),
+                Op::Drop(n) => self.backend.drop_slot(n),
+                _ => Ok(()),
+            });
+            if let Err(e) = r {
+                tracing::warn!(
+                    "req#{req_id} sequence {slot}: keeping the conversation before the prefix copy failed: {e:#}"
+                );
+                if let Op::Save(n) = &op {
+                    self.caches[slot].forget_slot(n);
+                }
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn start(&mut self, slot: usize, q: Queued) {
