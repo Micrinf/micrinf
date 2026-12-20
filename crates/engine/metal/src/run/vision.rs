@@ -84,6 +84,6 @@ impl Engine {
 
     /// Whether image rows are due at one of `pos .. pos + s` (those tokens cannot run as decode steps).
     pub(crate) fn images_in(&self, pos: usize, s: usize) -> bool {
-        self.vis.iter().any(|(start, rows)| *start < pos + s && start + rows.rows > pos)
+        self.vis.iter().any(|(start, rows)| micrinf_engine_common::vision::rows_in(*start, rows.rows, pos, s))
     }
 }

@@ -14,8 +14,8 @@ pub use image::{
     MAX_IMAGE_PIXELS, MIN_IMAGE_PIXELS,
 };
 pub use prompt::{
-    decode_position, keep_stops, mrope_angles, plan_chunks, prompt_positions, segment_positions, ImageSpan, ImageSpans,
-    PromptPositions, Segment,
+    chunk_end, decode_position, keep_stops, mrope_angles, plan_chunks, prompt_positions, rows_in, segment_positions,
+    ImageSpan, ImageSpans, PromptPositions, Segment,
 };
 pub use tables::{patch_positions, position_taps, vision_inv_freq, vision_rope, PositionTaps, VisionRope};
 

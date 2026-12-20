@@ -296,6 +296,26 @@ pub fn keep_stops(stops: &[usize], n: usize, pads: &[(usize, usize)]) -> Vec<usi
     }
 }
 
+/// Whether an image's rows, `rows` of them from index `start`, are due at one of `pos .. pos + s` (never when `s` is 0,
+/// also with `pos` inside the image: a chunk may end there).
+pub fn rows_in(start: usize, rows: usize, pos: usize, s: usize) -> bool {
+    s > 0 && start < pos + s && start + rows > pos
+}
+
+/// Where the chunk of at most `rows` tokens from `at` ends in a prompt of `n` tokens: at the next of `stops`
+/// (ascending), and 5 tokens before that stop or the end when it would leave 1 to 4 tokens with an image pad (`pads`:
+/// index ranges), which would run as decode steps. With images `rows` counts as at least 9, or no such cut exists.
+pub fn chunk_end(at: usize, rows: usize, n: usize, stops: &[usize], pads: &[(usize, usize)]) -> usize {
+    let rows = if pads.is_empty() { rows } else { rows.max(9) };
+    let goal = stops.iter().copied().find(|&p| p > at && p < n).unwrap_or(n);
+    let cap = (at + rows).min(goal);
+    let rest = goal - cap;
+    if rest <= 4 && goal > at + 5 && pads.iter().any(|&(s, e)| rows_in(s, e - s, cap, rest)) {
+        return goal - 5;
+    }
+    cap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +388,35 @@ mod tests {
         // a chunk and its tail that fit one chunk are one chunk
         assert_eq!(plan_chunks(34, 64, Some(33)), (vec![(0, 34)], 34));
         assert_eq!(plan_chunks(3, 32, Some(1)), (vec![], 0));
+    }
+
+    /// Every way to cut a prompt with two images: chunk by chunk and in one go, with a stop anywhere (also inside an
+    /// image). No pad is left to a decode step, every stop is met.
+    #[test]
+    fn no_cut_leaves_a_pad_to_a_decode_step() {
+        let pads = [(23usize, 61usize), (63, 90)];
+        let in_pads = |a: usize, s: usize| pads.iter().any(|&(p, e)| rows_in(p, e - p, a, s));
+        for n in 90..=100 {
+            for stop in 1..n {
+                let stops = keep_stops(&[stop], n, &pads);
+                for rows in [1usize, 8, 9, 16, 17, 32, 200] {
+                    let (mut at, mut met) = (0, 0);
+                    while at < n {
+                        let end = chunk_end(at, rows, n, &stops, &pads);
+                        assert!(end > at && end - at <= rows.max(9), "n {n} stop {stop} rows {rows}: {at} to {end}");
+                        let last_pad = (at..end).rev().find(|&i| in_pads(i, 1)).map(|i| i - at);
+                        let (_, done) = plan_chunks(end - at, rows.max(9), last_pad);
+                        assert!(!in_pads(at + done, end - at - done), "n {n} stop {stop} rows {rows}: {at} to {end}");
+                        met += usize::from(stops.contains(&end));
+                        at = end;
+                    }
+                    assert_eq!(met, stops.len(), "n {n} stop {stop} rows {rows}");
+                }
+            }
+        }
+        // a chunk that ends inside an image leaves nothing
+        assert!(!rows_in(10, 10, 15, 0));
+        assert!(rows_in(10, 10, 19, 1) && !rows_in(10, 10, 20, 1) && !rows_in(10, 10, 9, 1));
     }
 
     #[test]
