@@ -238,6 +238,10 @@ too) or `MICRINF_NO_UPDATE_CHECK=1`.
   `micrinf download --repo <repo>` (it resumes and completes a download).
 - **The server does not start:** read `~/.micrinf/server.log`. It needs an Apple M5 or later, macOS 26 and
   enough memory for the model and its context (32 GB for the default model); `--skip-checks` starts anyway.
+- **"already has a model in memory" (Mac):** a server, or a `micrinf chat` that loads the model itself, holds
+  `~/.micrinf/model.lock` while it runs. A second one, also with another port, `--state-dir` or `MICRINF_HOME`, starts
+  only if both models fit in memory (it then holds a lock file of its own, `model-2.lock`, so a third one counts both). Stop
+  the first one as the message says, or connect to it: any number of chats and programs can use one server.
 - **Out of memory:** use a smaller context (`micrinf context 64K`) or close other apps.
 - **Slow answers after a long session:** the Mac is hot; `micrinf status` shows the thermal state.
 - **A client waits:** all request slots are busy (`--max-concurrency`; `micrinf status` lists the active requests),

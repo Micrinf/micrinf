@@ -454,7 +454,11 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             if !a.skip_checks {
                 model::check_all(&paths.model_dir)?;
             }
-            model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, false)?;
+            let e = model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, false)?;
+            #[cfg(target_os = "macos")]
+            micrinf_server::run::one_model::take(e.total(), &model::memory_limits(), None, None, a.skip_checks)?;
+            #[cfg(not(target_os = "macos"))]
+            let _ = e;
             let mut opts = model::engine_opts(&paths, max_context, a.mtp, &state_dir);
             #[cfg(not(target_os = "macos"))]
             {

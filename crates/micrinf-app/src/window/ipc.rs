@@ -104,6 +104,11 @@ impl App {
             "retry" | "start_server" => {
                 std::thread::spawn(move || me.connect(true));
             }
+            "start_anyway" => {
+                self.low_memory_ok.store(true, Ordering::SeqCst);
+                std::thread::spawn(move || me.connect(true));
+            }
+            "stop_other" => self.stop_other(),
             "stop_server" => self.stop_and_report(),
             "download" => {
                 // only a model the user clicked, and only one that is published

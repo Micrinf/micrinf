@@ -195,6 +195,33 @@ fn memory_users_in(ps: &str) -> Vec<(String, u64)> {
     v
 }
 
+/// Who has a chat model in memory now, whatever its state directory.
+pub fn other_models() -> Vec<micrinf_models::one_model::Holder> {
+    micrinf_models::one_model::path().map(|p| micrinf_models::one_model::holders(&p)).unwrap_or_default()
+}
+
+/// Memory macOS cannot move out now, of all programs together.
+pub fn wired() -> Option<u64> {
+    let out = Command::new("/usr/bin/vm_stat").output().ok()?;
+    wired_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn wired_in(vm_stat: &str) -> Option<u64> {
+    let number = |s: &str| s.trim().trim_end_matches('.').parse::<u64>().ok();
+    let page = vm_stat.split_once("page size of ")?.1.split_whitespace().next().and_then(number)?;
+    let pages = vm_stat.lines().find_map(|l| l.strip_prefix("Pages wired down:")).and_then(number)?;
+    Some(page * pages)
+}
+
+/// `micrinf stop` for the server of another state directory.
+pub fn stop_in(cli: Option<&Path>, dir: &Path) -> String {
+    let Some(cli) = cli else { return format!("`{CLI}` not found") };
+    match Command::new(cli).arg("stop").arg("--state-dir").arg(dir).stdin(Stdio::null()).output() {
+        Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().into(),
+        Err(e) => format!("could not run {}: {e}", cli.display()),
+    }
+}
+
 /// Requests the server answers at once (`sequences` of the status: one per request slot); `None` for a server
 /// without it (before v0.2).
 pub fn concurrency(st: &Value) -> Option<u16> {
@@ -822,6 +849,15 @@ mod tests {
     #[test]
     fn strips_ansi() {
         assert_eq!(super::strip_ansi("\u{1b}[2mINFO\u{1b}[0m ready"), "INFO ready");
+    }
+
+    #[test]
+    fn reads_the_wired_memory() {
+        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:            3924.\n\
+                   Pages wired down:                           1805936.\nPages purgeable:     12.\n";
+        assert_eq!(super::wired_in(out), Some(1_805_936 * 16384));
+        assert_eq!(super::wired_in("something else"), None);
+        assert!(super::wired().is_some_and(|b| b > 0));
     }
 
     #[test]

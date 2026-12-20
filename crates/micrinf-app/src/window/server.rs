@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use micrinf_models::one_model;
 use serde_json::{json, Value};
 
 use super::models::setup_info;
@@ -49,6 +50,10 @@ impl App {
                 };
                 self.log_from.store(daemon::log_len(), Ordering::SeqCst);
                 let set = settings::load();
+                if let Some(why) = self.no_room(&set, &model) {
+                    self.conn("error", why);
+                    return None;
+                }
                 self.conn("starting", json!({"model": model, "elapsed": 0.0, "log": []}));
                 // `micrinf start` returns once the server listens; show the server log meanwhile
                 let done = Arc::new(AtomicBool::new(false));
@@ -100,6 +105,41 @@ impl App {
             st.server = Some(server.clone());
         }
         Some((server, epoch))
+    }
+
+    /// Why no model should be loaded now, for the page: another one is in memory (one at a time, micrinf-models
+    /// `one_model`; the page offers to stop it when it is a server), or other programs lock too much memory (the page
+    /// asks whether to start anyway).
+    fn no_room(&self, set: &Settings, model: &std::path::Path) -> Option<Value> {
+        // (the "start anyway" counts for this start only, also when another model stops it)
+        let asked = self.low_memory_ok.swap(false, Ordering::SeqCst);
+        let est = settings::estimate(set, Some(model));
+        let need = est["total_bytes"].as_u64().unwrap_or(0);
+        let wired = daemon::wired().unwrap_or(0);
+        let others = daemon::other_models();
+        if let Some(h) = one_model::first_to_stop(&others) {
+            if !one_model::fits(&others, need, wired, settings::working_set().unwrap_or(0)) {
+                return Some(json!({"other": {"pid": h.pid, "url": h.url, "can_stop": h.state_dir.is_some()}}));
+            }
+        }
+        let physical = est["physical_bytes"].as_u64().unwrap_or(0);
+        (!asked && one_model::too_little(need, wired, physical)).then(|| {
+            json!({"low_memory": {"wired": wired, "physical": physical, "need": need},
+                   "memory_users": daemon::memory_users()})
+        })
+    }
+
+    /// The page's "Stop it and start": stops the server that has the other model, then starts ours.
+    pub(super) fn stop_other(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            me.conn("stopping", json!({}));
+            if let Some(dir) = daemon::other_models().into_iter().find_map(|h| h.state_dir) {
+                eprintln!("{}", daemon::stop_in(me.cli.as_deref(), &dir));
+            }
+            // (still there: the page says so again)
+            me.connect(true);
+        });
     }
 
     /// Polls the server's status for the page until another connection or a stop begins a new epoch.

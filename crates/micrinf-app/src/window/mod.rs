@@ -116,6 +116,8 @@ struct App {
     applied_files: Mutex<HashMap<String, apply::Applied>>,
     /// a newer release found by the update check and not dismissed (`micrinf update-check`'s answer)
     update: Mutex<Option<Value>>,
+    /// "Start anyway" was chosen although other programs lock too much memory: the next start does not ask
+    low_memory_ok: AtomicBool,
     /// a server restart runs (`restart_server`); asked again meanwhile: one more after it
     restarts: Restarts,
     quick_outbox: Mutex<Vec<Value>>,
@@ -310,6 +312,7 @@ pub(crate) fn run(menubar_only: bool) {
         menubar_only: AtomicBool::new(menubar_only),
         applied_files: Mutex::new(HashMap::new()),
         update: Mutex::new(None),
+        low_memory_ok: AtomicBool::new(false),
         restarts: Restarts::default(),
         quick_outbox: Mutex::new(vec![]),
         quick_active: Arc::new(Mutex::new(chat::Active::default())),

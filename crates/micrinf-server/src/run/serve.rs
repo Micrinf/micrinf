@@ -510,6 +510,14 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(need) = estimate {
+        // (--port 0: the port is not known yet)
+        let port = if a.port == 0 { String::new() } else { format!(":{}", a.port) };
+        let url = Some(format!("http://{}{port}", a.host));
+        let dir = (!a.no_state_file).then_some(state_dir.as_path());
+        crate::run::one_model::take(need, &model::memory_limits(), url, dir, a.skip_checks)?;
+    }
     let tok = Arc::new(Tok::load(&paths.tokenizer_json())?);
     let tpl = Arc::new(ChatTemplate::load(&paths.chat_template())?);
     let label = crate::run::brand::engine_label(kind);

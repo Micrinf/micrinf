@@ -671,6 +671,8 @@ function onConn(c) {
         [[tr('Start server', '서버 시작'), () => post({ cmd: 'start_server' }), 'primary'], BTN_LOG()]);
       break;
     case 'error':
+      if (c.other) { otherModelPanel(c.other); break; }
+      if (c.low_memory) { lowMemoryPanel(c); break; }
       if (/Insufficient Memory/.test(c.text || '')) {
         panel(tr('Not enough memory for the model', '모델을 올릴 메모리가 부족합니다'),
           tr('Other apps hold too much memory. Close some and try again.', '다른 앱이 메모리를 많이 쓰고 있습니다. 몇 개를 닫고 다시 시도해 주세요.') + usersLine(c.memory_users), c.log, [BTN_RETRY(), BTN_LOG()]);
@@ -681,6 +683,23 @@ function onConn(c) {
       break;
   }
   renderQueue();
+}
+
+// another process has a model in memory: one at a time
+function otherModelPanel(o) {
+  const who = o.url ? tr(`The server at ${o.url}`, `${o.url} 서버`) : o.pid ? tr(`A chat in a terminal (process ${o.pid})`, `터미널의 채팅(프로세스 ${o.pid})`) : tr('Another Micrinf process', '다른 Micrinf 프로세스');
+  panel(tr('Another model is already in memory', '다른 모델이 이미 올라가 있습니다'),
+    tr(`${who} is using it. A second model does not fit and could make the Mac stop responding.`, `${who}에서 쓰고 있습니다. 하나를 더 올리면 메모리가 부족해 Mac이 멈출 수 있습니다.`)
+      + '\n' + (o.can_stop ? tr('Stopping it ends the answers it is writing.', '그쪽을 끄면 작성 중이던 답변은 중단됩니다.') : tr('End it there, then try again.', '그쪽을 종료한 뒤 다시 시도해 주세요.')), null,
+    o.can_stop ? [[tr('Stop it and start', '그쪽을 끄고 시작'), () => post({ cmd: 'stop_other' }), 'primary'], [tr('Retry', '다시 시도'), () => post({ cmd: 'retry' })]] : [BTN_RETRY()]);
+}
+
+// other programs lock so much memory that the model cannot fit
+function lowMemoryPanel(c) {
+  const m = c.low_memory;
+  panel(tr('Not enough memory for the model', '모델을 올릴 메모리가 부족합니다'),
+    tr(`Other programs hold ${gb(m.wired)} of ${gb(m.physical)}, and the model needs about ${gb(m.need)}. The Mac could stop responding.`, `다른 프로그램이 ${gb(m.physical)} 중 ${gb(m.wired)}를 쓰고 있고, 모델에는 약 ${gb(m.need)}가 필요합니다. 그대로 시작하면 Mac이 멈출 수 있습니다.`)
+      + usersLine(c.memory_users), null, [BTN_RETRY(), [tr('Start anyway', '그래도 시작'), () => post({ cmd: 'start_anyway' })]]);
 }
 
 // "\nUsing the most: Chrome 6.1 GB, …"

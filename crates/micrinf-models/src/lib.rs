@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod ocr;
+pub mod one_model;
 pub mod update;
 
 /// Micrinf's home directory (`$MICRINF_HOME`, else `~/.micrinf`): models/, the app's settings, the server's state.
