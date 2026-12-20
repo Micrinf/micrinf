@@ -8,6 +8,8 @@
 //! - `MICRINF_EVAL_ONLY` (kinds), `MICRINF_EVAL_IDX` (question numbers), `MICRINF_EVAL_SCOPE` (document ids) limit the run.
 //! - `MICRINF_EVAL_SEQ`: `chat:question,chat:question,...` runs the questions in that order, a new chat label starting a
 //!   new conversation, an old one continuing it (the figures of each turn tell what the server reused).
+//! - `MICRINF_EVAL_HISTORY`: a file with the messages (JSON array) every chat starts with.
+//! - `MICRINF_EVAL_EFFORT` (default `off`), `MICRINF_EVAL_GREEDY` (any value: temperature 0).
 //!
 //! One JSON line per question goes to `$MICRINF_EVAL_OUT`.
 use std::io::Write;
@@ -86,12 +88,19 @@ fn eval() {
         );
         eprintln!("warm-up: {:.2} s", t0.elapsed().as_secs_f64());
     }
+    let mut settings = Settings::default();
+    if env("MICRINF_EVAL_GREEDY").is_some() {
+        settings.sampling.mode = "greedy".into();
+    }
+    let start: Vec<Value> = env("MICRINF_EVAL_HISTORY")
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .unwrap_or_default();
     let mut chats: std::collections::HashMap<String, Vec<Value>> = Default::default();
     let mut turn_no: std::collections::HashMap<String, usize> = Default::default();
     for (label, n) in plan {
         let q = &qs[n];
         let (kind, question) = (q["kind"].as_str().unwrap(), q["q"].as_str().unwrap());
-        let hist = chats.entry(label.clone()).or_default();
+        let hist = chats.entry(label.clone()).or_insert_with(|| start.clone());
         let content = if mode == "whole" && hist.is_empty() {
             format!("{whole_text}\n\n{question}")
         } else {
@@ -119,8 +128,8 @@ fn eval() {
             server: super::super::Server { url: url.clone(), api_key: None },
             id: 1,
             history,
-            effort: "off".into(),
-            settings: Settings::default(),
+            effort: env("MICRINF_EVAL_EFFORT").unwrap_or_else(|| "off".into()),
+            settings: settings.clone(),
             docs: ctx,
         };
         let t0 = Instant::now();

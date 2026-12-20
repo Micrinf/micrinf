@@ -662,3 +662,42 @@ fn the_reminder_is_not_on_what_the_app_itself_sends() {
     assert_eq!(texts[1], format!("q\n\n{REMINDER}"));
     assert_eq!(texts[2..], ["pictures", "answer now"]);
 }
+
+#[test]
+fn a_read_says_which_pages_the_chat_has_not_read() {
+    let step = |doc: &str, ended: &[usize]| json!({"tool": "read", "document": doc, "ended": ended, "total": 6});
+    let tool = |s: Value| json!({"role": "tool", "content": "x", "step": s});
+    let before = [tool(step("a", &[1, 2])), tool(step("b", &[4])), json!({"role": "user", "content": "q"})];
+    let left = unread(&before, &step("a", &[5])).unwrap();
+    assert!(left.contains("Of the 6 pages of this document you have not read: 3-4, 6."), "{left}");
+    let all = unread(&before, &step("a", &[3, 4, 5, 6])).unwrap();
+    assert!(all.contains("All 6 pages"), "{all}");
+    // a search or an error has no pages
+    assert_eq!(unread(&before, &json!({"tool": "search"})), None);
+}
+
+#[test]
+fn a_read_leaves_room_for_the_answer() {
+    assert_eq!(read_room(131_072, 5_000), 32_000);
+    assert_eq!(read_room(65_536, 20_000), 14_768);
+    assert_eq!(read_room(16_384, 3_000), 4_644);
+    // (a small rest is given whole, and with less than the least nothing is read)
+    assert_eq!(read_room(32_768, 20_000), 4_000);
+    assert_eq!(read_room(32_768, 20_577), 0);
+    assert_eq!(read_room(4_096, 100_000), 0);
+}
+
+#[test]
+fn after_a_read_the_next_question_asks_for_more_than_the_last_answer() {
+    let note = json!({"ids": ["a"], "text": "list"});
+    let read = json!({"role": "tool", "tool_call_id": "1", "content": "t", "step": {"tool": "read", "document": "a"}});
+    let h = [
+        json!({"role": "user", "content": "one", "docs_note": note}),
+        read,
+        json!({"role": "assistant", "content": "answer"}),
+        json!({"role": "user", "content": "two"}),
+    ];
+    let m = crate::chat::api_messages(&h);
+    assert_eq!(m[1]["content"], format!("one\n\n{REMINDER}"));
+    assert_eq!(m.last().unwrap()["content"], format!("two\n\n{REMINDER} {MORE}"));
+}

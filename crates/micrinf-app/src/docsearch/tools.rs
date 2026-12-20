@@ -9,8 +9,14 @@ use serde_json::{json, Value};
 use super::passages::heading_of;
 use super::{cut, Doc, Index};
 
-/// The most a `read` call returns of text (characters); more comes in parts.
-pub const MAX_READ: usize = 12_000;
+/// About the most tokens a `read` call returns: the least and the most the caller may allow (nothing is read with less). On
+/// an M5, 32,000 tokens are read in about 25 s.
+pub const READ_TOKENS: (usize, usize) = (4_000, 32_000);
+/// The size of the numbered parts of a long text. Always the same, so part 3 is the same text in every call; a call gives
+/// as many parts as it has room for.
+const PART: usize = READ_TOKENS.0;
+/// A document longer than this (characters) read without pages gives its outline.
+const OUTLINE_FROM: usize = 12_000;
 /// Results of a `search` call.
 pub const SEARCH_RESULTS: usize = 8;
 const MAX_QUERY: usize = 500;
@@ -48,12 +54,12 @@ pub fn definitions() -> Value {
             }, "required": ["query"]}}},
         {"type": "function", "function": {
             "name": "read",
-            "description": "Read part of a document: pages (e.g. \"3\", \"3-4\", \"2,5-6\") or a section by its heading. A long result comes in parts; ask for the next with `part`.",
+            "description": "Read part of a document: pages (e.g. \"3\", \"3-4\", \"2,5-6\") or a section by its heading. To explain or sum up a whole document, read all its pages. A long result comes in parts; ask for the rest.",
             "parameters": {"type": "object", "properties": {
                 "document": {"type": "string", "description": "document id"},
                 "pages": {"type": "string", "description": "pages to read, e.g. 3-4"},
                 "section": {"type": "string", "description": "a heading (or part of it) of the section to read"},
-                "part": {"type": "integer", "description": "which part of a long result (default 1)"}
+                "part": {"type": "integer", "description": "the part to go on from, as the last result said (default 1)"}
             }, "required": ["document"]}}}
     ])
 }
@@ -191,7 +197,7 @@ pub fn parse_pages(spec: &str, pages: usize) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-fn range_text(pages: &[usize]) -> String {
+pub fn range_text(pages: &[usize]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < pages.len() {
@@ -205,27 +211,29 @@ fn range_text(pages: &[usize]) -> String {
     parts.join(", ")
 }
 
-/// `text` in parts of at most [`MAX_READ`] characters, cut between paragraphs (a table or a very long paragraph is cut
-/// by size only when it is longer than a part).
-fn chunks(text: &str) -> Vec<String> {
+/// About how many tokens `text` is, rather more than less: 3 characters of plain ASCII or 1.5 others.
+pub fn tokens(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>().div_ceil(3)
+}
+
+/// `text` in pieces of at most `max` tokens, together the same text: cut between paragraphs (inside a paragraph or a table
+/// only when it is longer than a piece).
+fn chunks(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for para in text.split("\n\n") {
-        let n = cur.chars().count();
-        if n > 0 && n + para.chars().count() + 2 > MAX_READ {
+    for mut para in text.split_inclusive("\n\n") {
+        if !cur.is_empty() && tokens(&cur) + tokens(para) > max {
             out.push(std::mem::take(&mut cur));
         }
-        let mut para = para;
-        while para.chars().count() > MAX_READ {
-            let at = para.char_indices().nth(MAX_READ).map_or(para.len(), |(i, _)| i);
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
+        while tokens(para) > max {
+            let mut n = 0;
+            let at = para.char_indices().find(|(_, c)| {
+                n += if c.is_ascii() { 1 } else { 2 };
+                n > 3 * max
+            });
+            let at = at.map_or(para.len(), |(i, _)| i);
             out.push(para[..at].to_string());
             para = &para[at..];
-        }
-        if !cur.is_empty() {
-            cur.push_str("\n\n");
         }
         cur.push_str(para);
     }
@@ -233,6 +241,36 @@ fn chunks(text: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// A part of a long text. Of a document with pages: the page it belongs to, and whether it starts and ends that page.
+struct Part {
+    text: String,
+    page: usize,
+    starts: bool,
+    ends: bool,
+}
+
+/// `text` (of `page`, 0: not by pages) in parts of [`PART`] tokens.
+fn parts_of(text: &str, page: usize) -> Vec<Part> {
+    let pieces = chunks(text, PART);
+    let n = pieces.len();
+    pieces.into_iter().enumerate().map(|(i, text)| Part { text, page, starts: i == 0, ends: i + 1 == n }).collect()
+}
+
+/// Where a result that starts with part `from` ends when it may have `max` tokens: as many parts as fit (at least one), back
+/// to the end of a page when it holds one.
+fn end_of(parts: &[Part], from: usize, max: usize) -> usize {
+    let mut n = tokens(&parts[from].text);
+    let mut end = from + 1;
+    while end < parts.len() {
+        n += tokens(&parts[end].text) + 1;
+        if n > max {
+            break;
+        }
+        end += 1;
+    }
+    (from + 1..=end).rev().find(|&e| parts[e - 1].ends).unwrap_or(end)
 }
 
 /// The pictures `text` refers to, in order, as `imgs/<name>` (Markdown `![…](imgs/x.jpg)` or HTML `src="imgs/x.jpg"`).
@@ -285,11 +323,18 @@ fn section(doc: &Doc, query: &str) -> Option<(String, usize, usize)> {
 }
 
 impl Index {
-    /// Run the tool `name` with the model's `args`; only documents in `scope` can be looked into.
+    /// [`Index::run_tool_within`] with the smallest size of a read.
+    #[cfg(test)]
     pub fn run_tool(&self, name: &str, args: &Value, scope: &HashSet<String>) -> Output {
+        self.run_tool_within(name, args, scope, READ_TOKENS.0)
+    }
+
+    /// Run the tool `name` with the model's `args`; only documents in `scope` can be looked into. A `read` gives at most
+    /// about `max` tokens, and nothing when that is less than [`READ_TOKENS`]`.0`.
+    pub fn run_tool_within(&self, name: &str, args: &Value, scope: &HashSet<String>, max: usize) -> Output {
         match name {
             "search" => self.tool_search(args, scope),
-            "read" => self.tool_read(args, scope),
+            "read" => self.tool_read(args, scope, max),
             other => fail(
                 format!("unknown tool \"{}\"; the tools are search and read", cut(other, 40)),
                 json!({"tool": other}),
@@ -357,27 +402,32 @@ impl Index {
         }
     }
 
-    fn tool_read(&self, args: &Value, scope: &HashSet<String>) -> Output {
+    fn tool_read(&self, args: &Value, scope: &HashSet<String>, max: usize) -> Output {
         let id = args["document"].as_str().unwrap_or("");
         let doc = match self.in_scope(id, scope) {
             Ok(d) => d,
             Err(e) => return fail(e, json!({"tool": "read", "document": cut(id, 40)})),
         };
-        let part = args["part"].as_u64().unwrap_or(1).max(1) as usize;
         let step = |what: &str| json!({"tool": "read", "document": doc.id, "name": doc.name, "what": what});
+        if max < PART {
+            return fail("this chat has no room for more text: answer with what you have read so far".into(), step(""));
+        }
+        let from = args["part"].as_u64().unwrap_or(1).max(1) as usize - 1;
         let mut meta = json!({});
-        let (body, what, label) = if let Some(sec) = args["section"].as_str().filter(|s| !s.trim().is_empty()) {
+        let by_page = |nums: &[usize]| -> Vec<Part> {
+            nums.iter().flat_map(|&p| parts_of(&format!("--- page {p} ---\n{}", doc.pages[p - 1]), p)).collect()
+        };
+        let (parts, what, label) = if let Some(sec) = args["section"].as_str().filter(|s| !s.trim().is_empty()) {
             match section(doc, sec.trim()) {
                 Some((t, a, b)) if !t.is_empty() => {
-                    let span = if !doc.paged {
-                        String::new()
-                    } else if a == b {
-                        format!(", page {a}")
-                    } else {
-                        format!(", pages {a}-{b}")
+                    let pages = if !doc.paged { String::new() } else { range_text(&(a..=b).collect::<Vec<_>>()) };
+                    let span = match pages.as_str() {
+                        "" => String::new(),
+                        p if a == b => format!(", page {p}"),
+                        p => format!(", pages {p}"),
                     };
-                    meta = json!({"section": cut(sec.trim(), 60), "pages": if doc.paged && a > 0 { if a == b { a.to_string() } else { format!("{a}-{b}") } } else { String::new() }});
-                    (t, format!("section \"{}\"{span}", cut(sec.trim(), 60)), "section".to_string())
+                    meta = json!({"section": cut(sec.trim(), 60), "pages": pages});
+                    (parts_of(&t, 0), format!("section \"{}\"{span}", cut(sec.trim(), 60)), "section")
                 }
                 _ => {
                     return fail(
@@ -388,13 +438,13 @@ impl Index {
             }
         } else if doc.paged
             && args["pages"].is_null()
-            && doc.pages.iter().map(|p| p.chars().count()).sum::<usize>() > MAX_READ
+            && doc.pages.iter().map(|p| p.chars().count()).sum::<usize>() > OUTLINE_FROM
         {
             // a long document read without pages: its outline, to choose pages or a section from
             let o = outline(doc, 3000);
-            let body = format!("The document is long. Outline (heading, page): {o}\nRead pages with `pages`, or a part with `section`.");
+            let body = format!("The document is long. Outline (heading, page): {o}\nRead pages with `pages` (1-{}), or a part with `section`.", doc.pages.len());
             meta = json!({"pages": ""});
-            (body, "the outline".to_string(), "outline".to_string())
+            (parts_of(&body, 0), "the outline".to_string(), "outline")
         } else if doc.paged && !args["pages"].is_null() {
             // (a model may write the pages as a number or a list of numbers)
             let one = |v: &Value| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string()));
@@ -407,47 +457,53 @@ impl Index {
                 Ok(p) => p,
                 Err(e) => return fail(e, step("")),
             };
-            let body = pages
-                .iter()
-                .map(|&p| format!("--- page {p} ---\n{}", doc.pages[p - 1]))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let r = range_text(&pages);
-            meta = json!({"pages": r});
-            (body, format!("page{} {r}", if pages.len() > 1 { "s" } else { "" }), format!("pages {r}"))
+            let what = format!("page{} {}", if pages.len() > 1 { "s" } else { "" }, range_text(&pages));
+            (by_page(&pages), what, "")
+        } else if doc.paged && !doc.pages.is_empty() {
+            (by_page(&(1..=doc.pages.len()).collect::<Vec<_>>()), "the whole text".to_string(), "")
         } else {
-            let body = if doc.paged {
-                doc.pages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| format!("--- page {} ---\n{p}", i + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
+            (parts_of(&doc.pages.join("\n\n"), 0), "the whole text".to_string(), "all")
+        };
+        let n = parts.len();
+        if from >= n {
+            let s = if n == 1 { "" } else { "s" };
+            return fail(format!("part {}: this result has {n} part{s}", from + 1), step(&what));
+        }
+        let end = end_of(&parts, from, max);
+        let given = &parts[from..end];
+        let mut body = String::new();
+        for (i, p) in given.iter().enumerate() {
+            if i > 0 && p.starts {
+                body.push_str("\n\n");
+            }
+            body.push_str(&p.text);
+        }
+        let pages_of = |parts: &[Part], which: &dyn Fn(&Part) -> bool| -> Vec<usize> {
+            let mut v: Vec<usize> = parts.iter().filter(|p| p.page > 0 && which(p)).map(|p| p.page).collect();
+            v.dedup();
+            v
+        };
+        let pages = pages_of(given, &|_| true);
+        // (whole pages are named by their numbers; a part number is needed only inside a page or a text without pages)
+        let inside = !given[0].starts || !given[given.len() - 1].ends;
+        let nth = if given.len() == 1 { json!(from + 1) } else { json!(format!("{}-{end}", from + 1)) };
+        let label = if pages.is_empty() {
+            label.to_string()
+        } else {
+            format!("page{} {}", if pages.len() > 1 { "s" } else { "" }, range_text(&pages))
+        };
+        let of = if inside { format!(", part {} of {n}", nth.to_string().replace('"', "")) } else { String::new() };
+        let mut text = delimit(doc, &format!("({label}{of})"), &body);
+        if end < n {
+            if !given[given.len() - 1].ends {
+                text.push_str(&format!("\nThere is more: read the same again with part={}.", end + 1));
             } else {
-                doc.pages.join("\n\n")
-            };
-            (body, "the whole text".to_string(), "all".to_string())
-        };
-        let parts = chunks(&body);
-        let Some(chunk) = parts.get(part - 1) else {
-            return fail(
-                format!("part {part}: this result has {} part{}", parts.len(), if parts.len() == 1 { "" } else { "s" }),
-                step(&what),
-            );
-        };
-        let mut text = delimit(
-            doc,
-            &format!(
-                "({label}{})",
-                if parts.len() > 1 { format!(", part {part} of {}", parts.len()) } else { String::new() }
-            ),
-            chunk,
-        );
-        if part < parts.len() {
-            text.push_str(&format!("\nThere is more: read the same again with part={}.", part + 1));
+                let r = range_text(&pages_of(&parts[end..], &|_| true)).replace(", ", ",");
+                text.push_str(&format!("\nNot in this result: page(s) {r}. Read them next with pages=\"{r}\"."));
+            }
         }
         // (only pictures the app listed for this document: a link to anything else in the text is not one)
-        let images = image_paths(chunk)
+        let images = image_paths(&body)
             .into_iter()
             .filter_map(|p| doc.pictures.iter().position(|n| p.strip_prefix("imgs/") == Some(n.as_str())))
             .map(|index| ImageRef { doc: doc.id.clone(), index })
@@ -456,8 +512,16 @@ impl Index {
         if let (Some(m), Some(o)) = (meta.as_object(), st.as_object_mut()) {
             o.extend(m.clone());
         }
-        st["part"] = json!(part);
-        st["parts"] = json!(parts.len());
+        if !pages.is_empty() {
+            // what the chat shows is what was read, not what was asked for
+            st["what"] = json!(label);
+            st["pages"] = json!(range_text(&pages));
+            st["total"] = json!(doc.pages.len());
+            // read to the end: here, or the last part of a page whose start an earlier result gave
+            st["ended"] = json!(pages_of(given, &|p| p.ends));
+        }
+        st["part"] = if inside { nth } else { json!(1) };
+        st["parts"] = json!(if inside { n } else { 1 });
         Output { text, images, step: st, error: false }
     }
 }
