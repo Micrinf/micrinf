@@ -150,4 +150,20 @@ fn the_tower_is_work_units_that_can_be_stopped_shared_and_fail() {
     b.release().unwrap();
     start(&mut b, vec![(image(1, false), 0), (image(2, false), 0)], &ids).unwrap();
     assert_eq!(finish(&mut b, 0, &Quota::default()).0, want_img, "the images after an error");
+
+    // checkpoints inside an image, right after its first pad, and two tokens after its last one: alone (one chunk up to
+    // the checkpoint) and in small chunks, as beside another request
+    let first = 10 + GRID.pads() / 2;
+    let second = 10 + GRID.pads() + 8;
+    for (at, quota) in [(first, Quota::default()), (second + 1, unit.clone()), (second + GRID.pads() + 2, unit.clone())]
+    {
+        let quota = Quota { prefill_rows: if quota.units == 1 { GRID.pads() / 3 } else { 0 }, ..quota };
+        b.release().unwrap();
+        b.set_images(vec![(image(1, false), 0), (image(2, false), 0)]);
+        b.start(From::Live, &ids, n, &greedy(), None, vec![(at, "cut".into())]).unwrap();
+        let (got, r) = finish(&mut b, 0, &quota);
+        let RunOut::Done(end) = r else { panic!("{r:?}") };
+        assert_eq!(got.len(), n as usize, "checkpoint at {at}");
+        assert_eq!(end.checkpoints.len(), 1, "checkpoint at {at}");
+    }
 }

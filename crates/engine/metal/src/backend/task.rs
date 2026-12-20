@@ -394,20 +394,13 @@ pub(super) fn prefill_unit(
     let rows = if rows > 0 { rows.min(e.spec_chunk()) } else { e.spec_chunk() };
     let spec = t.mtp || t.dflash;
     let whole = whole.filter(|_| !spec);
-    // a chunk of up to `rows` rows from `at` ends early at a checkpoint position
-    let base = e.pos as isize - s0 as isize;
-    let end = |at: usize, rows: usize| {
-        let cap = (at + rows).min(n);
-        if let Some(p) = t.stops.iter().map(|c| c.0).find(|&p| p > at && p < cap) {
-            return p;
-        }
-        // a rest of 1 to 4 tokens with image rows would run as decode steps: this chunk ends 5 tokens before the end
-        let seq = |i: usize| (base + i as isize) as usize;
-        if cap < n && n - cap <= 4 && t.vis.iter().any(|(st, r)| *st < seq(n) && st + r.rows > seq(cap)) && n - 5 > at {
-            return n - 5;
-        }
-        cap
-    };
+    // a chunk of up to `rows` rows from `at` ends early at a checkpoint position, and where the rest before it would
+    // hold image rows but run as decode steps
+    let base = e.pos.checked_sub(s0).ok_or_else(|| Error("the prompt does not match the position".into()))?;
+    let stops: Vec<usize> = t.stops.iter().map(|c| c.0).collect();
+    let pads: Vec<_> =
+        t.vis.iter().map(|(st, r)| (st.saturating_sub(base), (st + r.rows).saturating_sub(base))).collect();
+    let end = |at: usize, rows: usize| micrinf_engine_common::vision::chunk_end(at, rows, n, &stops, &pads);
     let s1 = end(s0, if whole.is_some() { n } else { rows });
     if !reserve(e, m, e.pos + (s1 - s0) + UNIT_MARGIN)? {
         return Ok(Unit::Blocked(e.pos + (s1 - s0) + UNIT_MARGIN));

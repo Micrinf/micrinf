@@ -14,6 +14,8 @@ Mac:
   documents are plain text that can be copied, and remote pictures are not loaded.
 - Server: `cache_control` on a message of `/v1/chat/completions` keeps the state at the end of that message, so another
   conversation with the same start reads only what follows.
+- Fixed: a long conversation with images could stop with "image rows fall into the last tokens" when a saved position
+  (every 16,384 tokens) or the end of a chunk was inside an image.
 
 ## 0.4.0 - 2026-12-18
 
