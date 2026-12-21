@@ -31,8 +31,8 @@ impl Model {
         }
         let chip = self.gpu.name();
         let path = match self.kv_mode() {
-            super::KvMode::Int8 => "muse-ane",
-            super::KvMode::Bf16 => "muse-ane-bf16",
+            super::KvMode::Int8 => "muse-ane-xw256",
+            super::KvMode::Bf16 => "muse-ane-xw256-bf16",
         };
         let key = measured::key(path, &edition(dir));
         let (costs, how) = if std::env::var("MICRINF_MUSE_ANE").as_deref() == Ok("1") {

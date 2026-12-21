@@ -6,9 +6,9 @@
         "hasShapeFlexibility" : "0",
         "isOptional" : "0",
         "dataType" : "Float16",
-        "formattedType" : "MultiArray (Float16 1 × 6656 × 1 × 256)",
+        "formattedType" : "MultiArray (Float16 1 × 256 × 1 × 6656)",
         "shortDescription" : "",
-        "shape" : "[1, 6656, 1, 256]",
+        "shape" : "[1, 256, 1, 6656]",
         "name" : "y0",
         "type" : "MultiArray"
       },
@@ -16,9 +16,9 @@
         "hasShapeFlexibility" : "0",
         "isOptional" : "0",
         "dataType" : "Float16",
-        "formattedType" : "MultiArray (Float16 1 × 6656 × 1 × 256)",
+        "formattedType" : "MultiArray (Float16 1 × 256 × 1 × 6656)",
         "shortDescription" : "",
-        "shape" : "[1, 6656, 1, 256]",
+        "shape" : "[1, 256, 1, 6656]",
         "name" : "y1",
         "type" : "MultiArray"
       }
@@ -52,8 +52,8 @@
     },
     "userDefinedMetadata" : {
       "com.github.apple.coremltools.version" : "9.0",
-      "com.github.apple.coremltools.conversion_date" : "2026-12-20",
-      "com.github.apple.coremltools.source" : "milinternal"
+      "com.github.apple.coremltools.source" : "milinternal",
+      "com.github.apple.coremltools.conversion_date" : "2026-12-21"
     },
     "inputSchema" : [
       {
@@ -70,9 +70,9 @@
         "hasShapeFlexibility" : "0",
         "isOptional" : "0",
         "dataType" : "Int8",
-        "formattedType" : "MultiArray (Int8 1 × 6656 × 1 × 4096)",
+        "formattedType" : "MultiArray (Int8 1 × 4096 × 1 × 6656)",
         "shortDescription" : "",
-        "shape" : "[1, 6656, 1, 4096]",
+        "shape" : "[1, 4096, 1, 6656]",
         "name" : "w0",
         "type" : "MultiArray"
       }

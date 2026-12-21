@@ -36,6 +36,11 @@ impl Shape {
 /// Rows of the graphs: a pass of fewer tokens is padded to the next one.
 pub const ROWS: [usize; 4] = [256, 512, 1024, 2048];
 
+/// The 256-row graphs multiply X by W[K,N] and return Y[rows,N]. Longer graphs multiply W[N,K] by X transposed.
+pub fn xw(rows: usize) -> bool {
+    rows == 256
+}
+
 macro_rules! graph {
     ($n:literal) => {
         [
