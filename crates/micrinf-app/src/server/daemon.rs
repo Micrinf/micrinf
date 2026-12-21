@@ -52,7 +52,7 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             };
             json!({"repo": m.repo, "family": m.family, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "tag": m.tag.map(|t| [t.0, t.1]), "size_bytes": m.bytes, "dir": dir,
                    "available": m.available, "recommended": m.is_recommended(), "heads": heads, "modes": modes,
-                   "downloaded": complete, "install_state":state, "vision": takes_images(m).then(|| micrinf_models::vision_state(&dir)),
+                   "downloaded": complete, "install_state":state, "vision": micrinf_models::vision_state(&dir),
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
         .collect();
@@ -91,16 +91,11 @@ pub fn model_family(model_dir: Option<&str>) -> Option<&'static str> {
     known_model(Path::new(model_dir?)).map(|m| m.family)
 }
 
-/// Whether the family has a vision part here (Qwen4; not Muse Glimmer yet).
-fn takes_images(m: &Model) -> bool {
-    m.family == micrinf_models::DEFAULT.family
-}
-
 /// The vision part of the folder a server runs, `{state: ready | partial | missing, repo}`, when that is a published
 /// model (which the app can add it to); null for any other folder.
 pub fn vision_part(model_dir: Option<&str>) -> Value {
     let p = Path::new(model_dir.unwrap_or(""));
-    match known_model(p).filter(|m| m.available && takes_images(m)) {
+    match known_model(p).filter(|m| m.available) {
         Some(m) => json!({"state": micrinf_models::vision_state(p), "repo": m.repo}),
         None => Value::Null,
     }
@@ -683,7 +678,7 @@ mod tests {
         let muse = &c[4];
         assert_eq!((muse["family"].as_str(), muse["label"].as_str()), (Some("Muse-Glimmer-1.5-30B"), Some("2.5-bit")));
         assert_eq!(muse["tag"], serde_json::json!(["Dense Model", "Dense Model"]));
-        assert_eq!((&muse["modes"], &muse["vision"]), (&serde_json::json!([]), &serde_json::Value::Null));
+        assert_eq!((&muse["modes"], &muse["vision"]), (&serde_json::json!([]), &serde_json::json!("missing")));
         assert_eq!((muse["available"].as_bool(), muse["recommended"].as_bool()), (Some(true), Some(false)));
         assert_eq!(c[2]["heads"], serde_json::json!(["korean", "global"]));
         // a model folder: complete only without .part files

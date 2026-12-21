@@ -415,13 +415,16 @@ fn server_plan_limits_the_slider() {
     let f = v02();
     let last = |p: &Value| p["points"].as_array().unwrap().last().unwrap()["context"].as_u64().unwrap();
     let mut p = context_plan("int8", 1, &f, M5_32, false);
-    merge_server_plan(&mut p, &json!({"max_context_fits": 270_336, "candidates": []}));
+    let initial = p.clone();
+    merge_server_plan(&mut p, &json!({"family":"muse_glimmer","max_context_fits":65536}));
+    assert_eq!(p, initial);
+    merge_server_plan(&mut p, &json!({"family":"qwen4","max_context_fits": 270_336, "candidates": []}));
     assert_eq!((last(&p), p["mac_max"].as_u64()), (262_144, Some(262_144)));
-    merge_server_plan(&mut p, &json!({"max_context_fits": 70_000}));
+    merge_server_plan(&mut p, &json!({"family":"qwen4","max_context_fits": 70_000}));
     assert_eq!((last(&p), p["recommended"].as_u64()), (65_536, Some(65_536)));
     // with the SSD tier it still goes to 1M
     let mut p = context_plan("int8", 1, &f, M5_32, true);
-    merge_server_plan(&mut p, &json!({"max_context_fits": 270_336}));
+    merge_server_plan(&mut p, &json!({"family":"qwen4","max_context_fits": 270_336}));
     assert_eq!((last(&p), p["mac_max"].as_u64()), (1 << 20, Some(262_144)));
     // another server's answer changes nothing
     let before = p.clone();
@@ -586,7 +589,16 @@ fn muse_has_its_own_context() {
     let mut s = read(r#"{"max_context": 131072}"#);
     assert_eq!((s.context(Some(&muse)), s.context(Some(&other))), (262_144, 131_072));
     let arg = |s: &Settings, m: &Path| serve_args(s, m)[..2].join(" ");
-    assert_eq!((arg(&s, &muse), arg(&s, &other)), ("--max-context 262144".into(), "--max-context 131072".into()));
+    assert_eq!((arg(&s, &muse), arg(&s, &other)), ("--max-context 0".into(), "--max-context 131072".into()));
+    s.speculate = "mtp".into();
+    assert!(!serve_args(&s, &muse).contains(&"--speculate".into()));
+    assert_eq!(effective_speculate(&s, Some(&muse)), "off");
+    std::fs::create_dir_all(muse.join("dflash2")).unwrap();
+    std::fs::write(muse.join("dflash2/config.json"), "{}").unwrap();
+    std::fs::write(muse.join("dflash2/model.safetensors"), "x").unwrap();
+    assert_eq!(effective_speculate(&s, Some(&muse)), "dflash2");
+    s.set_context(Some(&muse), 262_144);
+    assert_eq!(arg(&s, &muse), "--max-context 262144");
     s.set_context(Some(&muse), 65_536);
     assert_eq!(
         (s.contexts["muse_glimmer"], s.max_context, arg(&s, &muse)),

@@ -718,6 +718,7 @@ pub async fn context_plan(
         })
         .collect();
     Json(json!({
+        "family":st.tpl.dialect().family().profile().key,
         "max_context": cur,
         "live_tokens": st.engine.status().live_tokens,
         "kv_cache": kv.to_string(),

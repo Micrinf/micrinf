@@ -222,6 +222,19 @@ impl Settings {
         }
     }
 
+    fn context_arg(&self, f: micrinf_models::Family) -> usize {
+        let p = f.profile();
+        if f == micrinf_models::Family::Qwen4 {
+            if self.max_context == p.default_context {
+                0
+            } else {
+                self.max_context
+            }
+        } else {
+            self.contexts.get(p.key).copied().unwrap_or(0)
+        }
+    }
+
     /// The setting that holds the context size of a family (`max_context`, or its entry in `contexts`).
     pub fn context_field(family: micrinf_models::Family) -> String {
         match family {
@@ -496,11 +509,13 @@ pub const RESTART_FIELDS: &[&str] = &[
 /// The speculative decoding a server for the model in `model` runs with (`dflash2`, `mtp` or `off`, as its status
 /// reports it): auto is dflash2 when the model has a draft (`<model>/dflash2/`), else mtp.
 pub fn effective_speculate(s: &Settings, model: Option<&Path>) -> &'static str {
+    let mtp = family(model).profile().mtp;
     match s.speculate.as_str() {
         "off" => "off",
-        "mtp" => "mtp",
+        "mtp" if mtp => "mtp",
         _ if model.and_then(micrinf_models::draft_in).is_some() => "dflash2",
-        _ => "mtp",
+        _ if mtp => "mtp",
+        _ => "off",
     }
 }
 
@@ -564,9 +579,9 @@ impl Applied {
         let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
         let want = s.context(dir);
         let shrunk = |c: usize| {
-            want == DEFAULT_CONTEXT
-                && c < DEFAULT_CONTEXT
-                && !Files::for_settings(s, dir).fits(DEFAULT_CONTEXT, &s.kv_cache, working_set())
+            s.context_arg(family(dir)) == 0
+                && c < want
+                && !Files::for_settings(s, dir).fits(want, &s.kv_cache, working_set())
         };
         if self.max_context.is_some_and(|c| c != want && !shrunk(c)) {
             d.push("max_context");
@@ -613,13 +628,7 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
     };
     // (0: the default, which the server shrinks to what fits; a size somebody chose is taken as it is)
     let f = family(Some(model));
-    let context = if f != micrinf_models::Family::Qwen4 {
-        s.context_of(f)
-    } else if s.max_context == DEFAULT_CONTEXT {
-        0
-    } else {
-        s.max_context
-    };
+    let context = s.context_arg(f);
     push("--max-context", context.to_string());
     push("--kv-cache", s.kv_cache.clone());
     if effective_mode(s, Some(model)) == "global" {
@@ -628,7 +637,7 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
     if s.idle_unlock_minutes != 10 {
         push("--idle-unlock-minutes", s.idle_unlock_minutes.to_string());
     }
-    if s.speculate != "auto" {
+    if s.speculate != "auto" && (s.speculate != "mtp" || f.profile().mtp) {
         push("--speculate", s.speculate.clone());
     }
     if s.sampling.forced() {
