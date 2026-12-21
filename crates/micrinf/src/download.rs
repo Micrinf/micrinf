@@ -89,8 +89,8 @@ fn not_published(repo: &str) -> Option<String> {
     let m = micrinf_models::by_repo(repo).filter(|m| !m.available)?;
     let now: Vec<&str> = micrinf_models::by_bits().into_iter().filter(|m| m.available).map(|m| m.repo).collect();
     Some(format!(
-        "the {} model ({repo}) is not available for this version yet (coming soon). Available now: {}",
-        m.label,
+        "{} ({repo}) is not available for this version yet (coming soon). Available now: {}",
+        m.display_name(),
         now.join(", ")
     ))
 }

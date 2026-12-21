@@ -9,9 +9,12 @@
 //!      says how to download one. Nothing is downloaded without that choice.
 use std::path::{Path, PathBuf};
 
+pub mod family;
 pub mod ocr;
 pub mod one_model;
 pub mod update;
+
+pub use family::{family_of, Family, Profile};
 
 /// Micrinf's home directory (`$MICRINF_HOME`, else `~/.micrinf`): models/, the app's settings, the server's state.
 pub const HOME_ENV: &str = "MICRINF_HOME";
@@ -43,8 +46,10 @@ pub struct Model {
     /// chosen for download; a copy already on this machine still runs.
     pub available: bool,
     /// the language modes its download offers ([`LangMode`]): [`KOREAN_ONLY`], or [`BOTH_MODES`] for a model with
-    /// two output heads. A copy on this machine may be older: [`modes_in`] reads its files.
+    /// two output heads, none for a family without modes. A copy on this machine may be older: [`modes_in`] reads its files.
     pub heads: &'static [LangMode],
+    /// a word that sets it apart in the lists (English, Korean)
+    pub tag: Option<(&'static str, &'static str)>,
 }
 
 /// The language mode of a model with two output heads (lm heads):
@@ -152,6 +157,9 @@ pub const TRELLIS_PREFILL_BYTES: u64 = 750_000_000;
 /// The language modes the model in `dir` offers, from its files: `global` when `dense-remote.safetensors` holds the
 /// full-vocabulary head (C5 or C8 rescore plus S1). Only the file's header is read.
 pub fn modes_in(dir: &Path) -> &'static [LangMode] {
+    if family_of(dir) == Family::MuseGlimmer {
+        return &[];
+    }
     if has_full_head(&dir.join("dense-remote.safetensors")) {
         BOTH_MODES
     } else {
@@ -240,6 +248,9 @@ pub fn effective_mode(want: LangMode, dir: &Path) -> LangMode {
 
 /// The family of the published Qwen4 models.
 const FAMILY_QWEN4: &str = "Qwen4-35B-A3B";
+/// The family of the published Muse Glimmer model (its own engine and server path, see [`family`]).
+#[cfg(target_os = "macos")]
+const FAMILY_MUSE: &str = "Muse-Glimmer-1.5-30B";
 
 /// The published models; the first is the default and the recommended one. Lists show them by bits.
 #[cfg(target_os = "macos")]
@@ -254,6 +265,7 @@ pub const MODELS: &[Model] = &[
         experts: 16_549_984_768,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -265,6 +277,7 @@ pub const MODELS: &[Model] = &[
         experts: 10_304_993_792,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -276,6 +289,7 @@ pub const MODELS: &[Model] = &[
         experts: 7_803_943_424,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -287,6 +301,22 @@ pub const MODELS: &[Model] = &[
         experts: 22_169_958_912,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
+    },
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac",
+        label: "2.5-bit",
+        memory_gb: 14.0,
+        note: (
+            "every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 15.5 GB)",
+            "토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 15.5 GB)",
+        ),
+        bytes: 11_132_000_000,
+        experts: 0,
+        available: true,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
     },
 ];
 /// Linux (the CUDA engine): the published models packaged for the CUDA engine (the first is the default).
@@ -302,6 +332,7 @@ pub const MODELS: &[Model] = &[
         experts: 16_549_984_768,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -313,6 +344,7 @@ pub const MODELS: &[Model] = &[
         experts: 10_304_993_792,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -324,6 +356,7 @@ pub const MODELS: &[Model] = &[
         experts: 7_803_943_424,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
     Model {
         family: FAMILY_QWEN4,
@@ -335,6 +368,7 @@ pub const MODELS: &[Model] = &[
         experts: 22_169_958_912,
         available: true,
         heads: BOTH_MODES,
+        tag: None,
     },
 ];
 
@@ -350,7 +384,7 @@ fn recommended_for(physical: u64) -> &'static Model {
         24.. => "2.5-bit",
         _ => "1.9-bit",
     };
-    MODELS.iter().find(|m| m.label == label && m.available).unwrap_or(DEFAULT)
+    MODELS.iter().find(|m| m.family == DEFAULT.family && m.label == label && m.available).unwrap_or(DEFAULT)
 }
 
 /// The model to recommend on this machine.
@@ -382,9 +416,9 @@ impl Model {
     pub fn is_recommended(&self) -> bool {
         self.repo == recommended().repo
     }
-    /// The name lists and dialogs show: the family and the bits, "Qwen4-35B-A3B 3.8-bit".
+    /// The name every list and dialog shows: "Qwen4-35B-A3B-3.8bit".
     pub fn display_name(&self) -> String {
-        format!("{} {}", self.family, self.label)
+        format!("{}-{}", self.family, self.label.replace("-bit", "bit"))
     }
     /// The download size in whole GB.
     pub fn disk_gb(&self) -> u64 {
@@ -392,11 +426,14 @@ impl Model {
     }
     /// One line: size on disk, memory, note (`micrinf download --help`, the CLI's model list).
     pub fn about(&self) -> String {
-        let mut s = format!("{}: about {} GB on disk", self.label, self.disk_gb());
+        let mut s = format!("{}: about {} GB on disk", self.display_name(), self.disk_gb());
         if self.memory_gb > 0.0 {
             s += &format!(", about {} GB of memory at 64K", gb(self.memory_gb));
         }
         s += &format!(", {}", self.note.0);
+        if let Some((tag, _)) = self.tag {
+            s += &format!(", {tag}");
+        }
         if self.heads.len() > 1 {
             s += ", language modes korean and global";
         }
@@ -416,10 +453,11 @@ pub fn gb(v: f32) -> String {
     }
 }
 
-/// The models by bits (the order of every list).
+/// The models by bits, the default family first (the order of every list).
 pub fn by_bits() -> Vec<&'static Model> {
     let mut v: Vec<&Model> = MODELS.iter().collect();
-    v.sort_by(|a, b| bits(a).total_cmp(&bits(b)));
+    let other = |m: &Model| m.family != DEFAULT.family;
+    v.sort_by(|a, b| other(a).cmp(&other(b)).then(bits(a).total_cmp(&bits(b))));
     v
 }
 
@@ -691,6 +729,9 @@ pub fn is_complete(dir: &Path) -> bool {
             return false;
         }
     }
+    if family_of(dir) == Family::MuseGlimmer {
+        return family::muse_complete(dir);
+    }
     let files = ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"];
     files.iter().all(|f| dir.join(f).is_file()) && !needs_update(dir) && !pending(dir)
 }
@@ -914,6 +955,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Muse Glimmer's image part is one file with no config beside it: that is "ready"; a stopped download is not.
+    #[test]
+    fn muse_image_part_is_one_file() {
+        let d = tmp("muse-vision");
+        std::fs::create_dir_all(d.join("vision")).unwrap();
+        assert_eq!(vision_state(&d), "missing");
+        std::fs::write(d.join("vision/vision-codes.safetensors.part"), b"x").unwrap();
+        assert_eq!(vision_state(&d), "partial");
+        std::fs::write(d.join("vision/vision-codes.safetensors"), b"x").unwrap();
+        assert_eq!(vision_state(&d), "ready");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn upgrade_and_resume_before_autostart() {
@@ -996,9 +1050,12 @@ mod tests {
     /// The family is a field of its own: `label` stays the bits (the CLI, the server status and the app compare it).
     #[test]
     fn family_and_bits_are_separate_fields() {
-        assert!(MODELS.iter().all(|m| m.family == "Qwen4-35B-A3B" && m.label.ends_with("-bit")));
+        assert!(MODELS.iter().all(|m| m.label.ends_with("-bit")));
+        let others: Vec<String> =
+            MODELS.iter().filter(|m| m.family != "Qwen4-35B-A3B").map(|m| m.display_name()).collect();
+        assert_eq!(others, if cfg!(target_os = "macos") { vec!["Muse-Glimmer-1.5-30B-2.5bit"] } else { vec![] });
         assert!(MODELS.iter().all(|m| !m.family.contains("bit")));
-        assert_eq!(DEFAULT.display_name(), "Qwen4-35B-A3B 3.8-bit");
+        assert_eq!(DEFAULT.display_name(), "Qwen4-35B-A3B-3.8bit");
     }
 
     #[test]
@@ -1013,18 +1070,29 @@ mod tests {
         assert_eq!(by_repo(DEFAULT.repo), Some(DEFAULT));
         let labels: Vec<&str> = by_bits().iter().map(|m| m.label).collect();
         #[cfg(target_os = "macos")]
-        assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
+        {
+            // the second family after the first, though its bits are fewer
+            assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]);
+            let muse = by_bits().pop().unwrap();
+            assert_eq!(recommended_for(24 << 30).family, DEFAULT.family);
+            assert!(muse.about().starts_with("Muse-Glimmer-1.5-30B-2.5bit: about 11 GB on disk"), "{}", muse.about());
+            assert!(
+                muse.about().contains("Dense Model") && muse.about().contains("memory bandwidth") && muse.available
+            );
+        }
         #[cfg(not(target_os = "macos"))]
         assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
         {
-            assert!(MODELS[0].about().starts_with("3.8-bit: about 46 GB on disk, about 22 GB of memory at 64K"));
+            assert!(MODELS[0]
+                .about()
+                .starts_with("Qwen4-35B-A3B-3.8bit: about 46 GB on disk, about 22 GB of memory at 64K"));
             assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
             assert_eq!(
                 by_bits().into_iter().filter(|m| m.available).map(|m| m.label).collect::<Vec<_>>(),
-                ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]
+                ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]
             );
             assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").is_none());
         }
@@ -1175,7 +1243,8 @@ mod tests {
         // Linux: the mul1-C editions carry both heads
         #[cfg(not(target_os = "macos"))]
         assert!(MODELS.iter().all(|m| m.heads == BOTH_MODES));
-        assert!(MODELS.iter().all(|m| m.heads.first() == Some(&LangMode::Korean)));
+        let qwen = || MODELS.iter().filter(|m| m.family == DEFAULT.family);
+        assert!(qwen().all(|m| m.heads.first() == Some(&LangMode::Korean)));
         for (s, m) in [
             ("korean", LangMode::Korean),
             ("A", LangMode::Korean),

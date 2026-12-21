@@ -13,12 +13,12 @@ use crate::a;
 use crate::common;
 use crate::common::XorShift;
 use micrinf_engine_metal::device::gpu::{Arg, Gpu, Pipeline};
-use micrinf_engine_metal::specs::mtp as ms;
-use micrinf_engine_metal::specs::prefill::longctx::GATHER_NSG;
-use micrinf_engine_metal::specs::prefill::{
+use micrinf_engine_metal::qwen4::specs::mtp as ms;
+use micrinf_engine_metal::qwen4::specs::prefill::longctx::GATHER_NSG;
+use micrinf_engine_metal::qwen4::specs::prefill::{
     self as pk, ATTENTION_PER_QUERY_GATHER_PREFILL, ATTENTION_SPLIT_DIM_PREFILL_NAX,
 };
-use micrinf_engine_metal::specs::{self, i, spec};
+use micrinf_engine_metal::qwen4::specs::{self, i, spec};
 use micrinf_engine_metal::weights::npy::f32_to_f16 as h;
 
 const NH: usize = 16;

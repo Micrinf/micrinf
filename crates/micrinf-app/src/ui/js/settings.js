@@ -87,8 +87,9 @@ function showSettings(d) {
   fillShortcuts(s);
   fillActions(s);
   $('s-port-hint').textContent = d.server_port ? tr(`The running server listens on port ${d.server_port}. Default 8484.`, `실행 중인 서버의 포트: ${d.server_port} (기본 8484)`) : tr('Default 8484.', '기본 8484');
-  $('s-effort').value = s.effort;
-  setHint('s-effort-hint', tr('off: fastest · high / xhigh: more accurate for hard questions · max: no limit.', 'off: 가장 빠름 · high / xhigh: 어려운 질문에 더 정확 · max: 제한 없음.'),
+  settingsEffort(s.effort);
+  if (ownEfforts) setHint('s-effort-hint', tr('This model always thinks: low is the fastest, high / xhigh are more accurate for hard questions.', '이 모델은 항상 생각합니다. low가 가장 빠르고, high / xhigh는 어려운 질문에 더 정확합니다.'));
+  else setHint('s-effort-hint', tr('off: fastest · high / xhigh: more accurate for hard questions · max: no limit.', 'off: 가장 빠름 · high / xhigh: 어려운 질문에 더 정확 · max: 제한 없음.'),
     tr('In brackets: the most thinking tokens (max may use the rest of the context). The first chat starts with this; later chats keep the effort chosen last under the message box.',
       '괄호 안은 최대 생각 토큰 수입니다 (max는 남은 문맥을 다 쓸 수 있음). 첫 대화는 이 값으로 시작하고, 이후 대화는 입력창 아래에서 마지막으로 고른 값을 유지합니다.'));
   setHint('s-quit-hint', tr('Only for a server the app started; one started elsewhere is always left running.', '이 앱이 시작한 서버에만 적용됩니다. 밖에서 시작한 서버는 항상 그대로 둡니다.'));
@@ -249,7 +250,7 @@ function buildSettings() {
   s.menubar_with_cli = $('s-menubar').checked;
   Object.assign(s, readShortcuts());
   Object.assign(s, readActions());
-  s.effort = $('s-effort').value;
+  s.effort = settingsEffort();
   s.sampling.mode = $('s-samp').value || 'auto';
   s.sampling.force_greedy = s.sampling.mode === 'greedy' && $('s-force').checked;
   if (s.sampling.mode === 'manual') {
@@ -396,6 +397,16 @@ function requestEstimate() {
 // ---------------------------------------------------------------- settings: context size (changes live)
 
 const DEFAULT_CTX = 65536; // settings.rs DEFAULT_CONTEXT
+// the setting that holds the context size of the model chosen (Muse Glimmer has its own)
+const ctxField = () => (SET.plan && SET.plan.field) || 'max_context';
+const savedCtx = () => SET.saved && getPath(SET.saved, ctxField());
+// sets a setting by its path (`contexts.<family>` is a path)
+function setPath(o, f, v) {
+  const ks = f.split('.');
+  const last = ks.pop();
+  const t = ks.reduce((a, k) => (a[k] = a[k] || {}), o);
+  t[last] = v;
+}
 
 function ctxLabel(n) {
   if (n >= 1 << 20 && n % (1 << 20) === 0) return (n / (1 << 20)) + 'M';
@@ -406,7 +417,7 @@ function ctxLabel(n) {
 function ro(label) { return /[M036]$/.test(label) ? '으로' : '로'; }
 // the context size the server runs with (else the setting)
 function curCtx() {
-  return (S.conn && S.conn.state === 'ready' && S.conn.status && S.conn.status.max_context) || (SET.saved && SET.saved.max_context) || DEFAULT_CTX;
+  return (S.conn && S.conn.state === 'ready' && S.conn.status && S.conn.status.max_context) || savedCtx() || DEFAULT_CTX;
 }
 // The slider: 32K to the largest context that fits (with the SSD cache: to 1M). Dragging shows the memory, letting go
 // applies it. `reset`: back to the current size (the page opens, or after a change)
@@ -437,7 +448,7 @@ function renderCtxOptions(plan, reset) {
     box.replaceChildren(head, range, ends, bar, el('div', 'cnote mem'), el('div', 'cnote ssd'));
     reset = true;
   }
-  const at = reset ? (SET.saved ? SET.saved.max_context : DEFAULT_CTX) : points[Math.min(range.value, points.length - 1)].context;
+  const at = reset ? savedCtx() || DEFAULT_CTX : points[Math.min(range.value, points.length - 1)].context;
   range.max = points.length - 1;
   // (a size between two steps, or below 32K: the nearest step, the label says the real one)
   range.value = points.reduce((best, p, i) => Math.abs(p.context - at) < Math.abs(points[best].context - at) ? i : best, 0);
@@ -519,7 +530,7 @@ $('s-ctx-more').addEventListener('toggle', () => { if (SET.plan && SET.plan.poin
 // a choice applies at once: live on a running server (the model stays loaded), saved for the next start
 function setContext(value) {
   const n = typeof value === 'number' ? value : null;
-  if (n != null && n === (SET.saved && SET.saved.max_context) && n === curCtx()) { ctxStatus(''); return; }
+  if (n != null && n === savedCtx() && n === curCtx()) { ctxStatus(''); return; }
   S.ctxChanging = true;
   ctxStatus(tr('Changing context…', '문맥 바꾸는 중…'));
   post({ cmd: 'set_context', max_context: String(value) });
@@ -537,8 +548,8 @@ function ctxStatus(text, err) {
   }
 }
 function setSavedContext(n) {
-  if (SET.saved) SET.saved.max_context = n;
-  if (S.settings) S.settings.max_context = n;
+  if (SET.saved) setPath(SET.saved, ctxField(), n);
+  if (S.settings) setPath(S.settings, ctxField(), n);
 }
 function onCtxChanged(e) {
   S.ctxChanging = false;
@@ -594,7 +605,7 @@ function onSaved(e) {
   settingsChanged();
   ctxLine();
   S.lastEffort = e.settings.last_effort || e.settings.effort;
-  if (!S.history.length && !S.busy) { S.effort = S.lastEffort; $('effort').value = S.effort; }
+  if (!S.history.length && !S.busy) { S.effort = S.lastEffort; showEffort(); }
   showRestart(e.restart || [], !!e.can_restart, e.started_by_app !== false);
   renderTips();
   if (welcomeVisible()) renderWelcome();
@@ -608,12 +619,14 @@ function onSaved(e) {
 // soon and cannot be clicked.
 function renderModels(box, models, opts) {
   box.innerHTML = '';
-  const loaded = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading') && S.conn.model_label;
   const list = models || [];
   const rec = (list.find((m) => m.recommended) || list[0] || {}).repo;
   const isSel = (m) => (opts.sel ? m.repo === opts.sel : m.selected);
   const bits = (m) => (m.other ? Infinity : parseFloat(m.label));
-  const sorted = [...list].sort((a, b) => bits(a) - bits(b) || (a.label < b.label ? -1 : 1));
+  // (the recommended model's family first, then by bits)
+  const main = (list.find((m) => m.repo === rec) || {}).family;
+  const rank = (m) => (m.other ? 2 : m.family === main ? 0 : 1);
+  const sorted = [...list].sort((a, b) => rank(a) - rank(b) || bits(a) - bits(b) || (a.label < b.label ? -1 : 1));
   const table = el('div', 'model-table');
   const head = el('div', 'model-row model-headrow');
   head.append(el('span'), el('span', null, tr('Model', '모델')),
@@ -623,7 +636,8 @@ function renderModels(box, models, opts) {
   const modesOf = (m) => m.modes || m.heads || ['korean'];
   const modeNote = (m) => (modesOf(m).includes('global') ? tr('language modes korean and global', '언어 모드 korean·global')
     : tr('korean only (one output head)', 'korean만 (출력 헤드 하나)'));
-  const noteOf = (m) => `${modelName(m)} · ${tr(m.note[0], m.note[1])} · ${modeNote(m)} · ${m.dir}`;
+  const noteOf = (m) => [modelName(m), m.tag && tr(...m.tag), tr(m.note[0], m.note[1]), modesOf(m).length && modeNote(m), m.dir]
+    .filter(Boolean).join(' · ');
   const base = sorted.find(isSel) || sorted.find((m) => m.repo === rec) || sorted[0];
   if (base) hint.textContent = noteOf(base);
   for (const m of sorted) {
@@ -631,24 +645,22 @@ function renderModels(box, models, opts) {
     const b = el('div', 'model-row model' + (isSel(m) && !soon ? ' sel' : '') + (soon ? ' soon' : ''));
     b.tabIndex = soon ? -1 : 0;
     b.setAttribute('role', 'button');
-    const inUse = loaded === m.label;
+    const inUse = isLoaded(m);
     const state = inUse ? tr('in use', '사용 중')
       : m.downloaded ? (m.selected ? tr('selected', '선택됨') : tr('downloaded', '받음'))
         : m.install_state === 'legacy' ? tr('update required', '업데이트 필요')
         : m.install_state === 'partial' ? tr('incomplete', '이어받기') : tr('not downloaded', '받지 않음');
-    // the bits come first and are never cut: the family is a line of its own under them, the tags follow the bits
+    // the whole name on one line; below it what sets the model apart
     const name = el('span', 'model-name stack');
-    const main = el('span', 'mn-main');
-    const nm = el('b', null, m.family ? m.label : modelName(m));
+    const nm = el('b', null, modelName(m));
     nm.title = modelName(m);
-    main.append(nm);
-    if (m.repo === rec) main.append(el('span', 'tag tag-rec', tr('recommended', '추천')));
-    if (m.memory_gb > 25) main.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
-    if (m.other) main.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
-    const vt = visionTag(m);
-    if (vt) main.append(vt);
-    name.append(main);
-    if (m.family) name.append(el('span', 'mn-fam', m.family));
+    const tags = el('span', 'mn-tags');
+    if (m.repo === rec) tags.append(el('span', 'tag tag-rec', tr('Recommended', '추천')));
+    if (m.memory_gb > 25) tags.append(el('span', 'tag', tr('48 GB+ Mac', '48 GB 이상 Mac')));
+    if (m.tag) tags.append(el('span', 'tag', tr(...m.tag)));
+    if (m.other) tags.append(el('span', 'tag tag-dir', tr('folder', '폴더')));
+    name.append(nm);
+    if (tags.childNodes.length) name.append(tags);
     const st = soon ? el('span', 'num state') : el('span', 'num state' + (inUse || m.downloaded ? ' ok' : ''), state);
     if (soon) st.append(el('span', 'tag', tr('coming soon', '곧 공개')));
     b.append(el('span', 'radio'), name, el('span', 'num', m.memory_gb ? `${m.memory_gb} GB` : '—'),
@@ -683,7 +695,6 @@ function chooseModel(m) {
   const d = SET.data || {};
   const st = S.conn && S.conn.state;
   const running = !!d.can_restart && (st === 'ready' || st === 'loading');
-  const loaded = running && S.conn.model_label;
   if (!m.downloaded) {
     const partial = m.install_state === 'partial';
     const legacy = m.install_state === 'legacy';
@@ -701,7 +712,7 @@ function chooseModel(m) {
     ]);
     return;
   }
-  if (running && loaded !== m.label) {
+  if (running && !isLoaded(m)) {
     let text = tr('The server restarts with it: the model is unloaded and loaded again (the conversation stays; the reply in progress is stopped). Other apps using the API lose it meanwhile.',
       '서버를 이 모델로 다시 시작합니다: 모델을 내렸다가 다시 읽습니다 (대화는 그대로, 진행 중인 답변은 멈춤). 그동안 API를 쓰는 다른 앱도 연결이 끊깁니다.');
     if (!d.started_by_app) text += '\n\n' + tr('This server was started outside the app (micrinf start, the TUI or another client).', '이 서버는 앱 밖에서 시작되었습니다 (micrinf start, TUI 등).');
@@ -796,7 +807,7 @@ function chooseMode(m, mode, sel) {
   const d = SET.data || {};
   const st = S.conn && S.conn.state;
   const running = !!d.can_restart && (st === 'ready' || st === 'loading');
-  const inUse = running && S.conn.model_label === m.label;
+  const inUse = running && isLoaded(m);
   const current = inUse && S.conn.status && S.conn.status.lang_mode;
   if (inUse && current && current !== mode) {
     let text = tr(`${mode}: ${modeAbout(mode)}.\n\nThe server restarts: the model is unloaded and loaded again with only that output head (the conversation stays; the reply in progress is stopped). Other apps using the API lose it meanwhile.`,
@@ -843,7 +854,7 @@ function onModelSelected(e) {
   rebase('lang_mode');
   settingsChanged();
   requestEstimate();
-  const inUse = S.conn && S.conn.model_label === e.label;
+  const inUse = isLoaded(e);
   const named = (e.models || []).find((m) => m.selected);
   const N = named ? modelName(named) : e.label;
   setMsg(inUse ? tr('Saved.', '저장했습니다.') : tr(`Saved: the next server start uses the ${N} model.`, `저장했습니다: 다음 서버 시작부터 ${N} 모델을 씁니다.`), false);

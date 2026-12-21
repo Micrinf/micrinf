@@ -9,8 +9,8 @@ use crate::settings::Settings;
 #[test]
 fn effort_is_always_explicit() {
     let m: Vec<&str> =
-        ["off", "low", "high", "xhigh", "max", "medium", "?"].iter().map(|e| super::reasoning_effort(e)).collect();
-    assert_eq!(m, ["none", "low", "high", "xhigh", "max", "high", "none"]);
+        ["off", "low", "medium", "high", "xhigh", "max", "?"].iter().map(|e| super::reasoning_effort(e)).collect();
+    assert_eq!(m, ["none", "low", "medium", "high", "xhigh", "max", "none"]);
 }
 
 #[test]

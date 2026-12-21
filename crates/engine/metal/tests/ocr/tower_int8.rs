@@ -220,7 +220,7 @@ fn tower_int8_against_fp16() {
         assert_eq!(a.len(), b.len());
         let mut by: BTreeMap<&str, Vec<(usize, f32)>> = BTreeMap::new();
         for (ca, cb) in a.iter().zip(&b) {
-            let rd = |c: &micrinf_engine_metal::vision::Capture| -> Vec<f32> {
+            let rd = |c: &micrinf_engine_metal::qwen4::vision::Capture| -> Vec<f32> {
                 c.y.as_ref().unwrap().to_vec::<u16>()[..c.rows * c.n].iter().map(|v| f16_to_f32(*v)).collect()
             };
             by.entry(ca.name).or_default().push((ca.block, rel_rms(&rd(cb), &rd(ca))));
@@ -240,7 +240,7 @@ fn tower_int8_against_fp16() {
             );
         }
         let (ra, rb) = (fp.run(&patches).unwrap(), q8.run(&patches).unwrap());
-        let rd = |r: &micrinf_engine_metal::vision::ImageRows| -> Vec<f32> {
+        let rd = |r: &micrinf_engine_metal::qwen4::vision::ImageRows| -> Vec<f32> {
             r.buf.to_vec::<u16>()[..r.rows * 1024].iter().map(|v| f16_to_f32(*v)).collect()
         };
         println!("  tower output rows: error {:.3} %", rel_rms(&rd(&rb), &rd(&ra)) * 100.0);

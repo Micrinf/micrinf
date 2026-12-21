@@ -90,7 +90,8 @@ pub fn reasoning_effort(effort: &str) -> &'static str {
     match effort {
         "off" => "none",
         "low" => "low",
-        "medium" | "high" => "high",
+        "medium" => "medium",
+        "high" => "high",
         "xhigh" => "xhigh",
         "max" => "max",
         _ => "none",

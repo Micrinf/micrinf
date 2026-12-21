@@ -16,7 +16,7 @@
 use crate::common;
 use crate::common::Rng;
 use micrinf_engine_metal::device::gpu::{Arg, Buffer};
-use micrinf_engine_metal::specs::mtp::{self as specs, i, Kernels};
+use micrinf_engine_metal::qwen4::specs::mtp::{self as specs, i, Kernels};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 use std::collections::HashSet;
 

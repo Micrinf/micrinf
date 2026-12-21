@@ -6,8 +6,12 @@
 //! `<home>/models/<repository name>`. Which one starts: `--model <dir>`, else the `MICRINF_MODEL` environment
 //! variable, else the remembered default or an installed published model (`micrinf_models::start_dir`).
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+
+use crate::text::template::ChatTemplate;
+use crate::text::tokenizer::Tok;
 
 /// Environment variable naming the model directory when `--model` is not given.
 pub const MODEL_ENV: &str = micrinf_models::MODEL_ENV;
@@ -19,11 +23,23 @@ pub struct ModelPaths {
 }
 
 impl ModelPaths {
+    /// The model's family (`micrinf_models::family_of`).
+    pub fn family(&self) -> micrinf_models::Family {
+        micrinf_models::family_of(&self.model_dir)
+    }
+    /// Qwen4 keeps the tokenizer files in `tokenizer/`; a Hugging Face folder (Muse Glimmer) at its root.
+    fn tokenizer_dir(&self) -> PathBuf {
+        self.model_dir.join(self.family().profile().tokenizer_dir)
+    }
+    /// The tokenizer and the chat template of the model, with its dialect.
+    pub fn load_text(&self) -> Result<(Arc<Tok>, Arc<ChatTemplate>)> {
+        crate::text::dialect::load_text(self.family(), &self.model_dir, &self.tokenizer_json(), &self.chat_template())
+    }
     pub fn tokenizer_json(&self) -> PathBuf {
-        self.model_dir.join("tokenizer/tokenizer.json")
+        self.tokenizer_dir().join("tokenizer.json")
     }
     pub fn chat_template(&self) -> PathBuf {
-        self.model_dir.join("tokenizer/chat_template.jinja")
+        self.tokenizer_dir().join("chat_template.jinja")
     }
 }
 
@@ -384,6 +400,17 @@ fn store_mismatch(dir: &Path, index_end: Option<u64>) -> Option<String> {
 /// Every file the engine needs, with plausible sizes, and the model config.
 pub fn check_model(dir: &Path) -> Report {
     let mut r = Report::default();
+    // a family that is complete or not as a whole (Muse Glimmer: its shards, tokenizer and template)
+    if let Some(complete) = micrinf_models::family_of(dir).profile().complete {
+        if !complete(dir) {
+            r.errors.push(format!(
+                "the model in {} is incomplete (weights, tokenizer.json, chat_template.jinja): download it again with `{} download`",
+                dir.display(),
+                crate::run::brand::CLI
+            ));
+        }
+        return r;
+    }
     // a folder of an earlier edition (or a retired package): downloading what is missing would not make it current
     let retired = micrinf_models::retired(dir);
     let in_place = !retired && micrinf_models::updates_in_place(dir);
@@ -473,6 +500,11 @@ pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine:
     }
     let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
     let Some(dir) = model_dir else { return default };
+    // a family with a context of its own that does not depend on the memory left (Muse Glimmer: 256K)
+    let profile = micrinf_models::family_of(dir).profile();
+    if !profile.shrinks_to_fit {
+        return profile.default_context;
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let (c, why) = micrinf_engine::policy::default_context(dir, kv, mtp);
@@ -608,7 +640,7 @@ pub fn check_memory(
             }
             Ok(c.estimate)
         }
-        Err(msg) if skip && capacity <= crate::run::memory::MAX_CONTEXT_LIMIT => {
+        Err(msg) if skip && capacity <= micrinf_models::family_of(model_dir).profile().max_context => {
             say(&format!("warning: {msg}"));
             Ok(crate::run::memory::estimate(&crate::run::memory::Files::read(model_dir), capacity, kv, mtp))
         }

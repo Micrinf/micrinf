@@ -1,6 +1,6 @@
 [package]
 name = "micrinf-engine-metal"
-description = "Qwen4-35B-A3B inference engine on raw Metal (objc2-metal) for Apple M5 and later"
+description = "Qwen4-35B-A3B, Muse Glimmer and OCR inference on raw Metal (objc2-metal) for Apple M5 and later"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -14,6 +14,12 @@ objc2-foundation.workspace = true
 objc2-metal.workspace = true
 libc = "0.2"
 micrinf-engine-common = { path = "../common" }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+sha2 = "0.10.9"
+zune-core = "0.5.5"
+zune-jpeg = "0.5.17"
 
 [lints]
 workspace = true

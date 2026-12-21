@@ -255,6 +255,9 @@ pub struct StateCache {
     prefix: String,
     /// the backend's snap holds its KV rows (a host copy); false: recurrent state only, its rows are the KV buffers'
     snap_rows: bool,
+    /// bytes a token of a slot holds and the memory the slots may take together (a family whose slots are large:
+    /// Muse Glimmer's are full copies of the cache); None: the count of slots is the limit
+    slot_memory: Option<(u64, u64)>,
 }
 
 fn is_proper_prefix(pre: &[u32], ids: &[u32]) -> bool {
@@ -303,7 +306,15 @@ impl StateCache {
             capacity: usize::MAX,
             prefix: String::new(),
             snap_rows: true,
+            slot_memory: None,
         }
+    }
+
+    /// Limits the memory of all slots together: a slot of `n` tokens takes `n * per_token` bytes, and the oldest go
+    /// first when a new one would not fit (one that alone is more than `max` is not kept).
+    pub fn with_slot_memory(mut self, per_token: u64, max: u64) -> Self {
+        self.slot_memory = Some((per_token, max));
+        self
     }
 
     /// The cache of backend sequence `i` of `n`: this one's settings with nothing cached, names prefixed with the
@@ -323,6 +334,7 @@ impl StateCache {
         c.prefix = if n > 1 { format!("q{i}.") } else { String::new() };
         // with several sequences the backend keeps light snaps (micrinf-engine backend.rs `take_snap`)
         c.snap_rows = n == 1;
+        c.slot_memory = self.slot_memory.map(|(t, m)| (t, m / n.max(1) as u64));
         c
     }
 
@@ -608,6 +620,17 @@ impl StateCache {
             let pos = oldest(&self.slots, Some(true)).or_else(|| if marked { None } else { oldest(&self.slots, None) });
             let Some(pos) = pos else { break };
             ops.push(Op::Drop(self.slots.remove(pos).name));
+        }
+        if let Some((per_token, max)) = self.slot_memory {
+            let need = per_token * live.len() as u64;
+            let used = |slots: &[Slot]| slots.iter().map(|s| per_token * s.ids.len() as u64).sum::<u64>();
+            while need <= max && used(&self.slots) + need > max {
+                let Some(pos) = oldest(&self.slots, None) else { break };
+                ops.push(Op::Drop(self.slots.remove(pos).name));
+            }
+            if used(&self.slots) + need > max {
+                return ops;
+            }
         }
         if self.slots.len() < self.max_slots {
             self.counter += 1;
@@ -982,6 +1005,37 @@ mod tests {
         assert_ne!(plan.base, Base::Snap);
         assert!(c.slot_names().iter().all(|n| n.starts_with("q1.")), "{:?}", c.slot_names());
         assert_eq!(base.for_sequence(0, 1).prefix, "");
+    }
+
+    /// Slots that are large count by their bytes: the oldest go first, and one beyond the whole budget is not kept.
+    #[test]
+    fn slots_are_limited_by_their_memory() {
+        let mut c = StateCache::new(4, 100).with_slot_memory(10, 3000);
+        for (k, n) in [(0, 100), (1000, 100)] {
+            let p = seq(k, n);
+            c.plan(&p);
+            c.after_gen(&p, &[1, 248046], None);
+        }
+        // the first conversation is a slot (about 1,020 bytes); the second is live
+        assert_eq!(c.slot_names().len(), 1);
+        let third = seq(2000, 150);
+        let plan = c.plan(&third);
+        assert!(matches!(plan.ops.first(), Some(Op::Save(_))), "{:?}", plan.ops);
+        c.after_gen(&third, &[1, 248046], None);
+        assert_eq!(c.slot_names().len(), 2, "about 2,040 of 3,000 bytes");
+        // the third (about 1,520 bytes) is saved: the oldest slot goes to make room
+        let fourth = seq(4000, 150);
+        let plan = c.plan(&fourth);
+        assert!(plan.ops.iter().any(|o| matches!(o, Op::Drop(_))), "{:?}", plan.ops);
+        assert_eq!(c.slot_names().len(), 2);
+        // a conversation larger than the whole budget is not kept
+        c.after_gen(&fourth, &[1, 248046], None);
+        let huge = seq(9000, 400);
+        c.plan(&huge);
+        c.after_gen(&huge, &[1, 248046], None);
+        let next = seq(12000, 120);
+        let plan = c.plan(&next);
+        assert!(!plan.ops.iter().any(|o| matches!(o, Op::Save(_))), "{:?}", plan.ops);
     }
 
     #[test]

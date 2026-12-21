@@ -1,0 +1,46 @@
+program(1.3)
+[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3605.1.1"}, {"coremlc-version", "3610.2.3"}, {"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]
+{
+    func main<ios19>(tensor<int8, [1, 6656, 1, 4096]> w0, tensor<int8, [1, 256, 1, 4096]> x0) {
+            tensor<int32, [4]> slice_by_size_0_begin_0 = const()[name = string("slice_by_size_0_begin_0"), val = tensor<int32, [4]>([0, 0, 0, 0])];
+            tensor<int32, [4]> slice_by_size_0_size_0 = const()[name = string("slice_by_size_0_size_0"), val = tensor<int32, [4]>([1, 256, 1, 2048])];
+            tensor<int8, [1, 256, 1, 2048]> slice_by_size_0 = slice_by_size(begin = slice_by_size_0_begin_0, size = slice_by_size_0_size_0, x = x0)[name = string("slice_by_size_0")];
+            tensor<int32, [4]> slice_by_size_1_begin_0 = const()[name = string("slice_by_size_1_begin_0"), val = tensor<int32, [4]>([0, 0, 0, 0])];
+            tensor<int32, [4]> slice_by_size_1_size_0 = const()[name = string("slice_by_size_1_size_0"), val = tensor<int32, [4]>([1, 6656, 1, 2048])];
+            tensor<int8, [1, 6656, 1, 2048]> slice_by_size_1 = slice_by_size(begin = slice_by_size_1_begin_0, size = slice_by_size_1_size_0, x = w0)[name = string("slice_by_size_1")];
+            tensor<int32, [4]> reshape_0_shape_0 = const()[name = string("reshape_0_shape_0"), val = tensor<int32, [4]>([1, 1, 256, 2048])];
+            tensor<int8, [1, 1, 256, 2048]> reshape_0 = reshape(shape = reshape_0_shape_0, x = slice_by_size_0)[name = string("reshape_0")];
+            fp16 dequantize_0_scale_0 = const()[name = string("dequantize_0_scale_0"), val = fp16(0x1p-7)];
+            tensor<fp16, [1, 1, 256, 2048]> dequantize_0 = dequantize(input = reshape_0, scale = dequantize_0_scale_0)[name = string("dequantize_0")];
+            tensor<int32, [4]> reshape_1_shape_0 = const()[name = string("reshape_1_shape_0"), val = tensor<int32, [4]>([1, 1, 6656, 2048])];
+            tensor<int8, [1, 1, 6656, 2048]> reshape_1 = reshape(shape = reshape_1_shape_0, x = slice_by_size_1)[name = string("reshape_1")];
+            fp16 dequantize_1_scale_0 = const()[name = string("dequantize_1_scale_0"), val = fp16(0x1p-11)];
+            tensor<fp16, [1, 1, 6656, 2048]> dequantize_1 = dequantize(input = reshape_1, scale = dequantize_1_scale_0)[name = string("dequantize_1")];
+            bool matmul_0_transpose_y_0 = const()[name = string("matmul_0_transpose_y_0"), val = bool(true)];
+            bool matmul_0_transpose_x_0 = const()[name = string("matmul_0_transpose_x_0"), val = bool(false)];
+            tensor<fp16, [1, 1, 6656, 256]> matmul_0 = matmul(transpose_x = matmul_0_transpose_x_0, transpose_y = matmul_0_transpose_y_0, x = dequantize_1, y = dequantize_0)[name = string("matmul_0")];
+            tensor<int32, [4]> reshape_2_shape_0 = const()[name = string("reshape_2_shape_0"), val = tensor<int32, [4]>([1, 6656, 1, 256])];
+            tensor<fp16, [1, 6656, 1, 256]> reshape_2 = reshape(shape = reshape_2_shape_0, x = matmul_0)[name = string("reshape_2")];
+            tensor<fp16, [1, 6656, 1, 256]> y0 = identity(x = reshape_2)[name = string("y0")];
+            tensor<int32, [4]> slice_by_size_2_begin_0 = const()[name = string("slice_by_size_2_begin_0"), val = tensor<int32, [4]>([0, 0, 0, 2048])];
+            tensor<int32, [4]> slice_by_size_2_size_0 = const()[name = string("slice_by_size_2_size_0"), val = tensor<int32, [4]>([1, 256, 1, 2048])];
+            tensor<int8, [1, 256, 1, 2048]> slice_by_size_2 = slice_by_size(begin = slice_by_size_2_begin_0, size = slice_by_size_2_size_0, x = x0)[name = string("slice_by_size_2")];
+            tensor<int32, [4]> slice_by_size_3_begin_0 = const()[name = string("slice_by_size_3_begin_0"), val = tensor<int32, [4]>([0, 0, 0, 2048])];
+            tensor<int32, [4]> slice_by_size_3_size_0 = const()[name = string("slice_by_size_3_size_0"), val = tensor<int32, [4]>([1, 6656, 1, 2048])];
+            tensor<int8, [1, 6656, 1, 2048]> slice_by_size_3 = slice_by_size(begin = slice_by_size_3_begin_0, size = slice_by_size_3_size_0, x = w0)[name = string("slice_by_size_3")];
+            tensor<int32, [4]> reshape_3_shape_0 = const()[name = string("reshape_3_shape_0"), val = tensor<int32, [4]>([1, 1, 256, 2048])];
+            tensor<int8, [1, 1, 256, 2048]> reshape_3 = reshape(shape = reshape_3_shape_0, x = slice_by_size_2)[name = string("reshape_3")];
+            fp16 dequantize_2_scale_0 = const()[name = string("dequantize_2_scale_0"), val = fp16(0x1p-7)];
+            tensor<fp16, [1, 1, 256, 2048]> dequantize_2 = dequantize(input = reshape_3, scale = dequantize_2_scale_0)[name = string("dequantize_2")];
+            tensor<int32, [4]> reshape_4_shape_0 = const()[name = string("reshape_4_shape_0"), val = tensor<int32, [4]>([1, 1, 6656, 2048])];
+            tensor<int8, [1, 1, 6656, 2048]> reshape_4 = reshape(shape = reshape_4_shape_0, x = slice_by_size_3)[name = string("reshape_4")];
+            fp16 dequantize_3_scale_0 = const()[name = string("dequantize_3_scale_0"), val = fp16(0x1p-11)];
+            tensor<fp16, [1, 1, 6656, 2048]> dequantize_3 = dequantize(input = reshape_4, scale = dequantize_3_scale_0)[name = string("dequantize_3")];
+            bool matmul_1_transpose_y_0 = const()[name = string("matmul_1_transpose_y_0"), val = bool(true)];
+            bool matmul_1_transpose_x_0 = const()[name = string("matmul_1_transpose_x_0"), val = bool(false)];
+            tensor<fp16, [1, 1, 6656, 256]> matmul_1 = matmul(transpose_x = matmul_1_transpose_x_0, transpose_y = matmul_1_transpose_y_0, x = dequantize_3, y = dequantize_2)[name = string("matmul_1")];
+            tensor<int32, [4]> reshape_5_shape_0 = const()[name = string("reshape_5_shape_0"), val = tensor<int32, [4]>([1, 6656, 1, 256])];
+            tensor<fp16, [1, 6656, 1, 256]> reshape_5 = reshape(shape = reshape_5_shape_0, x = matmul_1)[name = string("reshape_5")];
+            tensor<fp16, [1, 6656, 1, 256]> y1 = identity(x = reshape_5)[name = string("y1")];
+        } -> (y0, y1);
+}

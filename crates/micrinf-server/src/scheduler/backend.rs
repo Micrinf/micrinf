@@ -222,6 +222,11 @@ pub trait Backend: Send {
     fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
         None
     }
+    /// The prompt tokens of the running pass that are through, when the engine counts them inside a pass (a pass of 2048
+    /// tokens takes seconds, so the status shows them moving between the `Progress` events).
+    fn pass_progress(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        None
+    }
     /// Changes the KV capacity to `tokens` (rounded up to a multiple of 2048) without reloading, keeping live (its
     /// tokens must fit); slots, checkpoints and snap with more tokens than the new capacity are dropped (the caller
     /// drops them first: `StateCache::resize`). On an error the old capacity stays.
@@ -236,6 +241,11 @@ pub trait Backend: Send {
     fn stepwise(&self) -> bool {
         false
     }
+    /// The ids that end a generation (`Dialect::eos`), for an engine that does not know them (Muse Glimmer); the others
+    /// keep their own.
+    fn set_end_tokens(&mut self, _ids: Vec<u32>) {}
+    /// The token the model reads for each image key of a prompt (`crate::vision::prompt`): the family's image pad.
+    fn set_image_pad(&mut self, _pad: u32) {}
     /// The sequence the other calls act on.
     fn select(&mut self, seq: usize) -> Result<()> {
         if seq == 0 {
@@ -324,6 +334,9 @@ struct CheckpointState {
     /// the images of the next generation's prompt (`Backend::set_images`)
     #[cfg(target_os = "macos")]
     images: Vec<Arc<crate::vision::PromptImage>>,
+    /// the token the keys of the images stand for
+    #[cfg(target_os = "macos")]
+    pad: u32,
     next: Vec<(usize, String)>,
     saved: Vec<(String, u64)>,
     /// selected sequence, and the checkpoints each sequence's running generation may save (freed if it fails)
@@ -338,7 +351,7 @@ impl MetalEngine {
     fn give_images(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
         let images = std::mem::take(&mut self.2.images);
         if images.is_empty() {
-            return Ok(crate::vision::prompt::real_ids(ids).into_owned());
+            return Ok(crate::vision::prompt::real_ids(ids, self.2.pad).into_owned());
         }
         let mut used = Vec::new();
         let mut i = 0;
@@ -360,13 +373,13 @@ impl MetalEngine {
             i += run;
         }
         self.0.set_images(used);
-        Ok(crate::vision::prompt::real_ids(ids).into_owned())
+        Ok(crate::vision::prompt::real_ids(ids, self.2.pad).into_owned())
     }
 
     /// Loads the model (expert banks, dense arena, n-gram tiers) on the engine thread; returns when ready.
     pub fn spawn(opts: micrinf_engine::engine::EngineOpts) -> Result<Self> {
         let b = micrinf_engine::backend::MetalBackend::spawn(opts).map_err(|e| anyhow!("metal engine: {e}"))?;
-        Ok(MetalEngine(b, None, CheckpointState::default()))
+        Ok(MetalEngine(b, None, CheckpointState { pad: micrinf_engine_common::model::IMAGE_PAD, ..Default::default() }))
     }
 }
 
@@ -442,6 +455,9 @@ impl Backend for MetalEngine {
     fn cancel_handle(&self) -> Option<Arc<AtomicBool>> {
         Some(self.0.cancel_handle())
     }
+    fn pass_progress(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        Some(self.0.progress_handle())
+    }
     fn resize(&mut self, tokens: usize) -> Result<Resized> {
         let r = self.0.resize(tokens).map_err(|e| anyhow!("metal engine: {e}"))?;
         Ok(Resized { capacity: r.capacity, kept: r.kept, seconds: r.seconds })
@@ -450,7 +466,13 @@ impl Backend for MetalEngine {
         self.0.seqs()
     }
     fn stepwise(&self) -> bool {
-        true
+        self.0.stepwise()
+    }
+    fn set_end_tokens(&mut self, ids: Vec<u32>) {
+        self.0.set_end_tokens(ids);
+    }
+    fn set_image_pad(&mut self, pad: u32) {
+        self.2.pad = pad;
     }
     fn select(&mut self, seq: usize) -> Result<()> {
         self.0.select(seq).map_err(|e| anyhow!("metal engine: {e}"))?;
@@ -468,7 +490,8 @@ impl Backend for MetalEngine {
     }
     fn prefill_soon(&mut self, before: &[u32], ids: &[u32], rows: usize) {
         use crate::vision::prompt::real_ids;
-        self.0.prefill_soon(&real_ids(before), &real_ids(ids), rows)
+        let pad = self.2.pad;
+        self.0.prefill_soon(&real_ids(before, pad), &real_ids(ids, pad), rows)
     }
     fn set_images(&mut self, images: Vec<Arc<crate::vision::PromptImage>>) -> Result<()> {
         self.2.images = images;

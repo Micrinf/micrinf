@@ -39,7 +39,7 @@ pub enum Command {
 pub const HELP: &str = "\
 Commands:
   /reset                    new conversation (settings are kept)
-  /effort off|low|high|xhigh|max  reasoning effort for the next turns (no argument: show the choices and their
+  /effort off|low|medium|high|xhigh|max  reasoning effort for the next turns (no argument: show the choices and their
                             thinking budgets; max: no budget). Remembered for the next chat
   /thinking auto|show|hide  thinking blocks: expanded while thinking, always, or only their header (no argument:
                             show). Remembered for the next chat; Ctrl+T expands every block meanwhile
@@ -102,7 +102,6 @@ pub fn parse(input: &str) -> Option<Result<Command, String>> {
             } else {
                 let e = arg.to_ascii_lowercase();
                 let e = match e.as_str() {
-                    "medium" => "high".to_string(),
                     "none" | "0" => "off".to_string(),
                     _ => e,
                 };
@@ -299,12 +298,14 @@ pub fn execute(session: &mut Session, cmd: Command, extra_help: Option<&str>) ->
     }
 }
 
-/// `/effort`: `effort: high (16K) · choices: off, low (2K), high (16K), xhigh (32K), max (∞)` (thinking budgets in
+/// `/effort`: `effort: high (16K) · choices: off, low (2K), medium (8K), high (16K), xhigh (32K), max (∞)` (the running
+/// model's choices; thinking budgets in
 /// tokens, K = 1024; max: no budget).
 pub fn effort_choices(session: &Session) -> String {
     let b = &session.cfg.think_budgets;
-    let choices: Vec<String> = ["off", "low", "high", "xhigh", "max"].iter().map(|e| b.label(e)).collect();
-    format!("effort: {} · choices: {}", b.label(&session.cfg.effort), choices.join(", "))
+    let dialect = session.dialect();
+    let choices: Vec<String> = dialect.efforts().iter().map(|e| b.label(e)).collect();
+    format!("effort: {} · choices: {}", b.label(dialect.effort(&session.cfg.effort)), choices.join(", "))
 }
 
 /// `/mode` without an argument: `mode: korean (vocabulary tuned for Korean, English and code, slightly faster) ·
@@ -342,6 +343,7 @@ mod tests {
         assert_eq!(parse("  /RESET  "), Some(Ok(Command::Reset)));
         assert_eq!(parse("/effort"), Some(Ok(Command::Effort(None))));
         assert_eq!(parse("/effort XHIGH"), Some(Ok(Command::Effort(Some("xhigh".into())))));
+        assert_eq!(parse("/effort medium"), Some(Ok(Command::Effort(Some("medium".into())))));
         assert_eq!(parse("/effort max"), Some(Ok(Command::Effort(Some("max".into())))));
         assert_eq!(parse("/thinking"), Some(Ok(Command::Thinking(None))));
         assert_eq!(parse("/thinking Show"), Some(Ok(Command::Thinking(Some(ThinkingMode::Show)))));

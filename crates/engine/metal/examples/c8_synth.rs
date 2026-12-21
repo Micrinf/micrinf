@@ -21,9 +21,9 @@ use std::io::{Read, Seek, Write};
 
 use micrinf_engine_common::format::safetensors::{SafeTensors, TensorInfo};
 use micrinf_engine_metal::{
-    weights::codec::Codec,
+    qwen4::weights::codec::Codec,
+    qwen4::weights::trellis::{fwht, Tag},
     weights::npy::{f16_to_f32, f32_to_f16},
-    weights::trellis::{fwht, Tag},
 };
 
 /// Greedy code of one 128-value segment `v` (target codebook values) with codec `c` (k = 4 or 8 bits per step) ->
@@ -216,7 +216,7 @@ fn quant8(w: &[f32]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 /// `--requant`: see the module doc.
 fn requant(src: &str, out: &str) {
-    use micrinf_engine_metal::weights::trellis::{embed_row, C8Table};
+    use micrinf_engine_metal::qwen4::weights::trellis::{embed_row, C8Table};
     use std::os::unix::fs::FileExt;
     let st = SafeTensors::open(std::path::Path::new(src)).unwrap();
     let table = C8Table::parse(&st).unwrap().expect("no trellis tensors");

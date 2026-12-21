@@ -12,10 +12,10 @@
 use crate::common;
 use crate::common::XorShift;
 use micrinf_engine_metal::device::gpu::{Arg, Buffer};
-use micrinf_engine_metal::specs::prefill::{
+use micrinf_engine_metal::qwen4::specs::prefill::{
     self as pk, ATTENTION_BLOCK_GROUPS_PREFILL, ATTENTION_SELECT_LIMITS_PREFILL, ATTENTION_SELECT_PER_QUERY_PREFILL,
 };
-use micrinf_engine_metal::specs::{self, b, i, spec};
+use micrinf_engine_metal::qwen4::specs::{self, b, i, spec};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 const KG: usize = 512;

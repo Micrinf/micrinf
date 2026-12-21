@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use micrinf_engine_metal::device::gpu::Gpu;
-use micrinf_engine_metal::draft::dflash2::draft::{dequantize_q8, rope_rows};
-use micrinf_engine_metal::draft::dflash2::{Candidates, Checkpoint, DraftModel, FeatRows, FEAT, H, HD, NH, NKV, RANK};
+use micrinf_engine_metal::qwen4::dflash2::draft::{dequantize_q8, rope_rows};
+use micrinf_engine_metal::qwen4::dflash2::{Candidates, Checkpoint, DraftModel, FeatRows, FEAT, H, HD, NH, NKV, RANK};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 /// The model (held while the test runs), the GPU and the draft folder.

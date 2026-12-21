@@ -82,7 +82,7 @@ function setupPartial(e) {
 
 // the download of a model chosen in Settings (the server, if any, keeps running meanwhile)
 function onChoiceDownload(e, dl) {
-  const L = e.label, N = modelName(e);
+  const N = modelName(e);
   if (e.state === 'running') {
     if (dl.b0 == null) { dl.b0 = e.done; dl.t0 = now(); }
     const dt = now() - dl.t0, rate = dt > 2 ? (e.done - dl.b0) / dt : 0;
@@ -93,7 +93,7 @@ function onChoiceDownload(e, dl) {
       [[tr('Pause', '일시 정지'), () => post({ cmd: 'cancel_download' })]], { frac: e.total ? e.done / e.total : 0, text: t });
   } else if (e.state === 'done') {
     const running = S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading');
-    if (running && S.conn.model_label === L) return closeDl();
+    if (running && isLoaded(e)) return closeDl();
     panel(tr('Download complete', '다운로드 완료'),
       running ? tr(`The ${N} model is selected. Restart the server with it now? The model is unloaded and loaded again; other apps using the API lose it meanwhile.`,
         `${N} 모델을 선택했습니다. 지금 이 모델로 서버를 다시 시작할까요? 모델을 내렸다가 다시 읽으며, 그동안 API를 쓰는 다른 앱도 연결이 끊깁니다.`)

@@ -1,0 +1,213 @@
+//! The model families Micrinf can run, and how a model folder says which one it is. Each family has its own engine,
+//! its own chat format and its own output parser; the server picks them by the family of the folder it starts.
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    /// Qwen4-35B-A3B (the folder has `cpp-meta.txt`)
+    Qwen4,
+    /// Muse Glimmer 1.5 30B (the folder has the Hugging Face `config.json` with `model_type` `muse_glimmer`)
+    MuseGlimmer,
+}
+
+/// The family of the model folder `dir`: Muse Glimmer when its `config.json` says so, else Qwen4 (the default).
+pub fn family_of(dir: &Path) -> Family {
+    let text = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) if v.get("model_type").and_then(|t| t.as_str()) == Some("muse_glimmer") => Family::MuseGlimmer,
+        _ => Family::Qwen4,
+    }
+}
+
+impl Family {
+    /// The folder name the published model of this family uses (Hugging Face repository name + `-Mac`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Qwen4 => "Qwen4-35B-A3B",
+            Family::MuseGlimmer => "Muse-Glimmer-1.5-30B",
+        }
+    }
+}
+
+/// What differs between the families that the server, the app and the CLI decide with, as data: sizes of the context,
+/// what a token costs, whether the SSD tier and the speculation choices exist, where the tokenizer is.
+#[derive(Debug, Clone, Copy)]
+pub struct Profile {
+    pub family: Family,
+    /// the family in a settings file and in the app's context plan (`Family::from_key`)
+    pub key: &'static str,
+    /// the largest context the server takes
+    pub max_context: usize,
+    /// the context when nothing is chosen
+    pub default_context: usize,
+    /// the sizes to recommend, the first that fits memory comfortably
+    pub context_choices: [usize; 3],
+    /// the cache bytes of a token when they do not depend on the engine's options; None: they do (the engine says)
+    pub token_bytes: Option<u64>,
+    /// contexts beyond memory on the SSD
+    pub ssd_tier: bool,
+    /// requests at once share a KV pool larger than one context
+    pub shared_pool: bool,
+    /// the server takes the context 0 as "the default, shrunk to what fits the memory"
+    pub shrinks_to_fit: bool,
+    /// the model id the server reports when none is given (None: the brand's)
+    pub model_id: Option<&'static str>,
+    /// the app offers the choice of speculative decoding (MTP, the draft) for this family
+    pub speculation_choice: bool,
+    /// the model has an MTP head (`--mtp`)
+    pub mtp: bool,
+    /// the model has the korean and global vocabulary heads (`--mode`)
+    pub lang_modes: bool,
+    /// requests the engine runs at once, at most (the others wait in the queue)
+    pub max_sequences: u16,
+    /// the folder holds what the engine needs (the model's own checks are made elsewhere when None)
+    pub complete: Option<fn(&Path) -> bool>,
+    /// the folder of the model that holds `tokenizer.json` and `chat_template.jinja` (empty: the model folder)
+    pub tokenizer_dir: &'static str,
+    /// the memory of the weights of a folder without its context; None: counted from the engine's files
+    pub dense_bytes: fn(&Path) -> Option<u64>,
+}
+
+/// Qwen4's largest context, and the context when nothing is chosen.
+pub const QWEN4_MAX_CONTEXT: usize = 1 << 20;
+pub const QWEN4_DEFAULT_CONTEXT: usize = 65_536;
+
+impl Family {
+    pub fn profile(self) -> Profile {
+        match self {
+            Family::Qwen4 => Profile {
+                family: Family::Qwen4,
+                key: "qwen4",
+                max_context: QWEN4_MAX_CONTEXT,
+                default_context: QWEN4_DEFAULT_CONTEXT,
+                context_choices: [131_072, 65_536, 65_536],
+                token_bytes: None,
+                ssd_tier: true,
+                shared_pool: true,
+                shrinks_to_fit: true,
+                model_id: None,
+                speculation_choice: true,
+                mtp: true,
+                lang_modes: true,
+                max_sequences: u16::MAX,
+                complete: None,
+                tokenizer_dir: "tokenizer",
+                dense_bytes: |_| None,
+            },
+            Family::MuseGlimmer => Profile {
+                family: Family::MuseGlimmer,
+                key: "muse_glimmer",
+                max_context: MUSE_MAX_CONTEXT,
+                default_context: MUSE_MAX_CONTEXT,
+                context_choices: [262_144, 131_072, 65_536],
+                token_bytes: Some(MUSE_TOKEN_BYTES),
+                ssd_tier: false,
+                shared_pool: false,
+                shrinks_to_fit: false,
+                model_id: Some("muse-glimmer-1.5-30b"),
+                speculation_choice: false,
+                mtp: false,
+                lang_modes: false,
+                max_sequences: 1,
+                complete: Some(muse_complete),
+                tokenizer_dir: "",
+                dense_bytes: |dir| Some(muse_bytes(dir)),
+            },
+        }
+    }
+
+    /// The family a settings key names (`Profile::key`); None for one this version does not know.
+    pub fn from_key(key: &str) -> Option<Family> {
+        [Family::Qwen4, Family::MuseGlimmer].into_iter().find(|f| f.profile().key == key)
+    }
+}
+
+/// A usable Muse Glimmer folder: the text weights (the first three shards; the fourth, with the vision tower, is not
+/// needed yet), the tokenizer and the chat template, and no half-done download.
+pub fn muse_complete(dir: &Path) -> bool {
+    let shards = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors")).count())
+        .unwrap_or(0);
+    let part = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".part")))
+        .unwrap_or(false);
+    shards >= 3
+        && !part
+        && ["config.json", "tokenizer.json", "chat_template.jinja"].iter().all(|f| dir.join(f).is_file())
+}
+
+/// Context of the Muse Glimmer server when nothing is said, and its largest (its cache is made at the start; longer ones were not
+/// tried). A token takes little memory: most layers see the last tokens only.
+pub const MUSE_MAX_CONTEXT: usize = 262_144;
+/// Cache bytes of a token: 13 global layers, 2 KV heads, a key and a value of 130 bytes each.
+pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
+
+/// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 2.6 GB for the passes, the
+/// sliding windows and the Neural Engine (measured with the 2.5-bit edition: 13.7 GB at 24,576 tokens).
+pub fn muse_bytes(dir: &Path) -> u64 {
+    let weights = |d: &Path| -> u64 {
+        let files = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+        files
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .filter_map(|p| p.metadata().ok().map(|m| m.len()))
+            .sum()
+    };
+    // (the image part: its tower takes about 1.8 GB while a picture is computed and gives it back after, so the
+    // estimate counts it as a peak when the folder has it)
+    let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
+    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 2_600_000_000 + picture
+}
+
+/// Memory the image tower takes while a picture of the most rows (2,560) is computed: 1.07 GB for the weights plus the
+/// scratch, which grows with the rows (0.14 GB at 560, 0.20 at 768, 1.05 at 4,096), about 0.7 GB at 2,560.
+pub const MUSE_PICTURE_PEAK: u64 = 1_800_000_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_have_their_own_keys_and_sizes() {
+        for f in [Family::Qwen4, Family::MuseGlimmer] {
+            assert_eq!(Family::from_key(f.profile().key), Some(f));
+            assert!(f.profile().default_context <= f.profile().max_context);
+        }
+        assert_eq!(Family::from_key("something-new"), None);
+        let (q, m) = (Family::Qwen4.profile(), Family::MuseGlimmer.profile());
+        assert_eq!((q.default_context, m.default_context), (65_536, 262_144));
+        assert!(q.token_bytes.is_none() && m.token_bytes.is_some() && q.ssd_tier && !m.ssd_tier);
+    }
+
+    #[test]
+    fn the_image_part_counts_as_a_peak_of_the_estimate() {
+        let dir = std::env::temp_dir().join(format!("micrinf-muse-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vision")).unwrap();
+        let without = muse_bytes(&dir);
+        std::fs::write(dir.join("vision").join(micrinf_engine_common::vision::MUSE_FILE), b"x").unwrap();
+        assert_eq!(muse_bytes(&dir), without + MUSE_PICTURE_PEAK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_comes_from_config_json() {
+        let d = std::env::temp_dir().join(format!("micrinf-family-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(family_of(&d), Family::Qwen4);
+        std::fs::write(d.join("config.json"), r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        assert_eq!(family_of(&d), Family::MuseGlimmer);
+        assert!(!muse_complete(&d));
+        for f in [
+            "tokenizer.json",
+            "chat_template.jinja",
+            "model-1.safetensors",
+            "model-2.safetensors",
+            "model-3.safetensors",
+        ] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        assert!(muse_complete(&d) && crate::is_complete(&d));
+        std::fs::write(d.join("config.json"), r#"{"model_type": "qwen3"}"#).unwrap();
+        assert_eq!(family_of(&d), Family::Qwen4);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

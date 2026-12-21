@@ -5,8 +5,8 @@
 //! after each update, chained drafts at the right offsets and rewound; a block drafter (DFlash2-style: a whole block
 //! of drafts per update) with acceptance stopping at every position of the block.
 use micrinf_engine_metal::device::gpu::Result;
-use micrinf_engine_metal::draft::mtp::cycle::{accept_len, generate, BusView, Drafter, SpecBase};
-use micrinf_engine_metal::draft::mtp::cycle::{ngram_ctx_after, ple_conv_after, state_slot, SpecLog, StateSlots};
+use micrinf_engine_metal::qwen4::mtp::cycle::{accept_len, generate, BusView, Drafter, SpecBase};
+use micrinf_engine_metal::qwen4::mtp::cycle::{ngram_ctx_after, ple_conv_after, state_slot, SpecLog, StateSlots};
 
 const V: u64 = 97;
 const LC: usize = 9;
@@ -231,7 +231,7 @@ fn run(
     chunk: usize,
     q: Quality,
     eos_at: Option<usize>,
-) -> (Vec<u32>, micrinf_engine_metal::draft::mtp::SpecStats, MockBase, MockDrafter) {
+) -> (Vec<u32>, micrinf_engine_metal::qwen4::mtp::SpecStats, MockBase, MockDrafter) {
     let mut base = MockBase::new(chunk, eos_at);
     let mut dr = MockDrafter { first: prompt[0], rows: vec![], q, eos_at, chain_log: vec![], depth: 0, updates: 0 };
     let mut streamed = vec![];

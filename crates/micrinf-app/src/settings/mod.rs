@@ -25,8 +25,8 @@ pub const SETTINGS_VERSION: u32 = 2;
 /// and Zed are answered side by side (each more slowly while several run).
 pub const DEFAULT_CONCURRENCY: u16 = 4;
 pub const MAX_CONCURRENCY: u16 = 4;
-/// effort choices (sent as reasoning_effort none / low / high / xhigh / max; max: no thinking budget)
-pub const EFFORTS: &[&str] = &["off", "low", "high", "xhigh", "max"];
+/// effort choices (sent as reasoning_effort none / low / medium / high / xhigh / max; max: no thinking budget)
+pub const EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
 /// how the chat shows the model's thinking: expanded while it thinks (auto), always (show), or only its header (hide)
 pub const THINKING_VIEWS: &[&str] = &["auto", "show", "hide"];
 /// language modes (`serve --mode`; micrinf_models::LangMode): korean (vocabulary A, the default) or global (all
@@ -82,6 +82,9 @@ pub struct Settings {
     /// default model too)
     pub model_dir: Option<String>,
     pub max_context: usize,
+    /// the context size of the other families, by their key (`Profile::key`; each has its own: a token of one takes far
+    /// less memory than of another). A key this version does not know stays as it is.
+    pub contexts: std::collections::BTreeMap<String, usize>,
     /// the effort of the first chat (afterwards a chat starts with `last_effort`)
     pub effort: String,
     /// the effort chosen last in the chat (empty: none yet); a new chat and the next start use it
@@ -150,6 +153,7 @@ impl Default for Settings {
             models_dir: None,
             model_dir: None,
             max_context: DEFAULT_CONTEXT,
+            contexts: Default::default(),
             // thinking off is the recommended default (fastest); chats can switch per chat
             effort: "off".into(),
             last_effort: String::new(),
@@ -203,6 +207,39 @@ pub fn load() -> Settings {
 }
 
 impl Settings {
+    /// The context size for the model in `model` (None: the settings' model).
+    pub fn context(&self, model: Option<&Path>) -> usize {
+        self.context_of(family(model.or(self.model_dir.as_deref().map(Path::new))))
+    }
+
+    /// The context size of a family: Qwen4's is `max_context`, another's its entry, else its default.
+    pub(crate) fn context_of(&self, family: micrinf_models::Family) -> usize {
+        let p = family.profile();
+        if family == micrinf_models::Family::Qwen4 {
+            self.max_context
+        } else {
+            self.contexts.get(p.key).copied().unwrap_or(p.default_context)
+        }
+    }
+
+    /// The setting that holds the context size of a family (`max_context`, or its entry in `contexts`).
+    pub fn context_field(family: micrinf_models::Family) -> String {
+        match family {
+            micrinf_models::Family::Qwen4 => "max_context".into(),
+            f => format!("contexts.{}", f.profile().key),
+        }
+    }
+
+    /// Keeps `n` as the context size for the model in `model`.
+    pub fn set_context(&mut self, model: Option<&Path>, n: usize) {
+        let f = family(model.or(self.model_dir.as_deref().map(Path::new)));
+        if f == micrinf_models::Family::Qwen4 {
+            self.max_context = n;
+        } else {
+            self.contexts.insert(f.profile().key.into(), n);
+        }
+    }
+
     /// The effort a new chat starts with: the last one chosen, else the default.
     pub fn chat_effort(&self) -> &str {
         if self.last_effort.is_empty() {
@@ -211,6 +248,11 @@ impl Settings {
             &self.last_effort
         }
     }
+}
+
+/// The family of the model in `model` (none: Qwen4, the default).
+fn family(model: Option<&Path>) -> micrinf_models::Family {
+    model.map_or(micrinf_models::Family::Qwen4, micrinf_models::family_of)
 }
 
 fn saved_json() -> Option<Value> {
@@ -243,6 +285,11 @@ fn from_json_with(v: &Value, system_mode: &str) -> Settings {
     s.settings_version = SETTINGS_VERSION;
     // a server would refuse to start with a value out of range
     s.max_concurrency = s.max_concurrency.clamp(1, MAX_CONCURRENCY);
+    for (key, n) in s.contexts.iter_mut() {
+        if let Some(f) = micrinf_models::Family::from_key(key) {
+            *n = (*n).clamp(4096, f.profile().max_context);
+        }
+    }
     s.lock_experts = s.lock_experts.map(|p| p.min(100));
     if !EFFORTS.contains(&s.last_effort.as_str()) {
         s.last_effort.clear();
@@ -359,7 +406,7 @@ pub fn validate(s: &Settings) -> Vec<(String, String)> {
         err("max_context", format!("must be between 4096 and {MAX_CONTEXT_LIMIT} tokens"));
     }
     if !EFFORTS.contains(&s.effort.as_str()) {
-        err("effort", "must be off, low, high, xhigh or max".into());
+        err("effort", "must be off, low, medium, high, xhigh or max".into());
     }
     if !THINKING_VIEWS.contains(&s.thinking_view.as_str()) {
         err("thinking_view", "must be auto, show or hide".into());
@@ -490,7 +537,7 @@ impl Applied {
     pub fn from_settings(s: &Settings, model: &Path) -> Applied {
         Applied {
             model_dir: Some(model.display().to_string()),
-            max_context: Some(s.max_context),
+            max_context: Some(s.context(Some(model))),
             kv_cache: Some(s.kv_cache.clone()),
             lang_mode: Some(effective_mode(s, Some(model)).to_string()),
             speculate: Some(effective_speculate(s, Some(model)).to_string()),
@@ -514,20 +561,20 @@ impl Applied {
             }
         }
         // (the server shrinks the default to what fits: no difference then)
+        let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
+        let want = s.context(dir);
         let shrunk = |c: usize| {
-            let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
-            s.max_context == DEFAULT_CONTEXT
+            want == DEFAULT_CONTEXT
                 && c < DEFAULT_CONTEXT
                 && !Files::for_settings(s, dir).fits(DEFAULT_CONTEXT, &s.kv_cache, working_set())
         };
-        if self.max_context.is_some_and(|c| c != s.max_context && !shrunk(c)) {
+        if self.max_context.is_some_and(|c| c != want && !shrunk(c)) {
             d.push("max_context");
         }
         if self.kv_cache.as_ref().is_some_and(|k| *k != s.kv_cache) {
             d.push("kv_cache");
         }
         // the mode the settings give the settings' model (else the running one)
-        let dir = model.as_deref().or(self.model_dir.as_deref()).map(Path::new);
         if self.lang_mode.as_ref().is_some_and(|m| m != effective_mode(s, dir)) {
             d.push("lang_mode");
         }
@@ -565,7 +612,14 @@ pub fn serve_args(s: &Settings, model: &Path) -> Vec<String> {
         a.push(v);
     };
     // (0: the default, which the server shrinks to what fits; a size somebody chose is taken as it is)
-    let context = if s.max_context == DEFAULT_CONTEXT { 0 } else { s.max_context };
+    let f = family(Some(model));
+    let context = if f != micrinf_models::Family::Qwen4 {
+        s.context_of(f)
+    } else if s.max_context == DEFAULT_CONTEXT {
+        0
+    } else {
+        s.max_context
+    };
     push("--max-context", context.to_string());
     push("--kv-cache", s.kv_cache.clone());
     if effective_mode(s, Some(model)) == "global" {

@@ -58,11 +58,12 @@ pub const MAX_LOOP_STOP: u32 = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkBudgets {
     pub low: u32,
+    pub medium: u32,
     pub high: u32,
     pub xhigh: u32,
 }
 
-pub const THINK_BUDGETS: ThinkBudgets = ThinkBudgets { low: 2048, high: 16384, xhigh: 32768 };
+pub const THINK_BUDGETS: ThinkBudgets = ThinkBudgets { low: 2048, medium: 8192, high: 16384, xhigh: 32768 };
 /// Tokens a thinking budget leaves for the answer within max_tokens ([`think_budget`]).
 pub const ANSWER_ROOM: u32 = 256;
 /// Smallest budget when max_tokens is short.
@@ -79,29 +80,31 @@ impl ThinkBudgets {
     pub fn of(&self, effort: &str) -> u32 {
         match effort {
             "low" => self.low,
+            "medium" => self.medium,
             "high" => self.high,
             "xhigh" => self.xhigh,
             _ => 0,
         }
     }
 
-    /// `low=2048,high=16384,xhigh=32768`: the efforts given (API names medium / max accepted) replace these values;
+    /// `low=2048,medium=8192,high=16384,xhigh=32768`: the efforts given (API name max accepted) replace these values;
     /// a bare number sets every effort.
     pub fn parse_over(mut self, s: &str) -> Result<ThinkBudgets, String> {
         let num = |v: &str| v.trim().parse::<u32>().map_err(|_| format!("expected a token count, got {v:?}"));
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let Some((effort, n)) = part.split_once('=') else {
                 let n = num(part)?;
-                self = ThinkBudgets { low: n, high: n, xhigh: n };
+                self = ThinkBudgets { low: n, medium: n, high: n, xhigh: n };
                 continue;
             };
             let n = num(n)?;
             match crate::api::server::parse_effort(effort) {
                 Some("low") => self.low = n,
+                Some("medium") => self.medium = n,
                 Some("high") => self.high = n,
                 Some("xhigh") => self.xhigh = n,
                 Some("max") => return Err("max has no thinking budget (use xhigh=N)".into()),
-                _ => return Err(format!("expected low, high or xhigh before '=', got {effort:?}")),
+                _ => return Err(format!("expected low, medium, high or xhigh before '=', got {effort:?}")),
             }
         }
         Ok(self)
@@ -122,7 +125,7 @@ impl ThinkBudgets {
 
 impl std::fmt::Display for ThinkBudgets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "low={},high={},xhigh={}", self.low, self.high, self.xhigh)
+        write!(f, "low={},medium={},high={},xhigh={}", self.low, self.medium, self.high, self.xhigh)
     }
 }
 
@@ -237,7 +240,7 @@ pub fn check_presence_penalty(p: f32) -> Result<f32, String> {
 
 /// A system message the server inserted (`template::add_system_hint`): its content is one of the hints.
 fn is_hint(m: &serde_json::Value) -> bool {
-    use crate::text::template::{GLOBAL_HINTS, SYSTEM_HINTS};
+    use crate::text::qwen4::{GLOBAL_HINTS, SYSTEM_HINTS};
     m.get("role").and_then(|r| r.as_str()) == Some("system")
         && m.get("content")
             .and_then(|c| c.as_str())
@@ -472,13 +475,13 @@ mod tests {
         }
         // the hints the server inserts name Korean and Hanja, but are not the request's
         let hinted = vec![
-            json!({"role": "system", "content": crate::text::template::SYSTEM_HINTS[1]}),
+            json!({"role": "system", "content": crate::text::qwen4::SYSTEM_HINTS[1]}),
             json!({"role": "user", "content": "hello"}),
         ];
         assert_eq!(foreign_of(4.0, &hinted, false).allow, bit(Group::Latin));
         let mut conv =
             vec![json!({"role": "assistant", "content": "안녕하세요"}), json!({"role": "user", "content": "hi"})];
-        crate::text::template::add_system_hint(&mut conv, &crate::text::template::SYSTEM_HINTS);
+        crate::text::template::add_system_hint(&mut conv, &crate::text::qwen4::SYSTEM_HINTS);
         assert_eq!(conv.len(), 4);
         assert_eq!(foreign_of(4.0, &conv, false).allow, bit(Group::Latin), "the hint added for the assistant's Hangul");
     }
@@ -539,13 +542,19 @@ mod tests {
         assert_eq!(r(json!({"thinking": {"type": "adaptive"}})), Ok(None));
         assert!(r(json!({"thinking_budget": "lots"})).is_err());
         // --think-budget
-        assert_eq!(b.parse_over("low=4096,xhigh=0").unwrap(), ThinkBudgets { low: 4096, high: 16384, xhigh: 0 });
+        assert_eq!(
+            b.parse_over("low=4096,xhigh=0").unwrap(),
+            ThinkBudgets { low: 4096, medium: 8192, high: 16384, xhigh: 0 }
+        );
         assert!(b.parse_over("max=4096").is_err());
         assert_eq!(b.of("max"), 0);
-        let labels: Vec<String> = ["off", "low", "high", "xhigh", "max"].iter().map(|e| b.label(e)).collect();
-        assert_eq!(labels, ["off", "low (2K)", "high (16K)", "xhigh (32K)", "max (∞)"]);
+        let labels: Vec<String> = ["off", "low", "medium", "high", "xhigh", "max"].iter().map(|e| b.label(e)).collect();
+        assert_eq!(labels, ["off", "low (2K)", "medium (8K)", "high (16K)", "xhigh (32K)", "max (∞)"]);
         assert_eq!(b.parse_over("0").unwrap().of("high"), 0);
-        assert_eq!(THINK_BUDGETS.parse_over(&ThinkBudgets { low: 1, high: 2, xhigh: 3 }.to_string()).unwrap().xhigh, 3);
+        assert_eq!(
+            THINK_BUDGETS.parse_over(&ThinkBudgets { low: 1, medium: 4, high: 2, xhigh: 3 }.to_string()).unwrap().xhigh,
+            3
+        );
         assert!(b.parse_over("off=10").is_err() && b.parse_over("low=x").is_err());
     }
 }

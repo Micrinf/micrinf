@@ -10,7 +10,7 @@ pub(super) struct Turn {
     pub(super) events: mpsc::UnboundedReceiver<WorkerEvent>,
     pub(super) ids_len: usize,
     pub(super) decoder: IncrementalDecoder,
-    pub(super) parser: OutputParser,
+    pub(super) parser: Box<dyn ReplyParser>,
     pub(super) submitted: Instant,
     pub(super) started: Option<Instant>,
     pub(super) first_token: Option<Instant>,
@@ -184,11 +184,11 @@ impl Session {
     ) -> Result<(), String> {
         let max_new = (self.cfg.max_new as usize).min(self.cfg.max_context - ids.len()) as u32;
         let (tx, rx) = mpsc::unbounded_channel();
-        let effort = &self.cfg.effort;
+        let effort = self.tpl.dialect().effort(&self.cfg.effort);
         let think = micrinf_server::text::sampling::think_budget(self.cfg.think_budgets.of(effort), None, max_new)
             .filter(|_| in_thinking)
-            .and_then(|b| micrinf_server::scheduler::ThinkBudget::new(&self.tok, b, effort));
-        let reasoning_end = micrinf_server::api::server::reasoning_end(&self.tok, in_thinking);
+            .and_then(|b| self.tpl.dialect().think_budget(&self.tok, b, effort));
+        let reasoning_end = self.tpl.dialect().reasoning_end(&self.tok, in_thinking);
         let job = Job {
             req_id: self.req_counter.fetch_add(1, Ordering::Relaxed) + 1,
             priority: micrinf_server::scheduler::Priority::Interactive,
@@ -197,7 +197,7 @@ impl Session {
             images: Vec::new(),
             max_new,
             // no tools in the chat
-            sampling: Sampling { ban: self.tok.chat_ban(false, in_thinking), ..self.sampling() },
+            sampling: Sampling { ban: self.tpl.dialect().chat_ban(&self.tok, false, in_thinking), ..self.sampling() },
             mask: None,
             think,
             reasoning_end,
@@ -222,7 +222,7 @@ impl Session {
             events: rx,
             ids_len: ids.len(),
             decoder: IncrementalDecoder::new(),
-            parser: OutputParser::new(in_thinking, vec![], HashMap::new()),
+            parser: self.tpl.dialect().parser(in_thinking, false, vec![], HashMap::new()),
             submitted: Instant::now(),
             meter: Meter::new(Instant::now(), 0, reasoning_end).client_clock(),
             started: None,

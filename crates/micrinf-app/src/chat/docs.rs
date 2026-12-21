@@ -315,7 +315,7 @@ pub fn turn_with(t: &Turn, ctx: &DocCtx, active: &Mutex<Active>, emit: &dyn Fn(V
                 match args {
                     // (the scope is asked again for every call)
                     Ok(a) => {
-                        let room = read_room(t.settings.max_context, used);
+                        let room = read_room(t.settings.context(None), used);
                         let mut out = ctx.index.run_tool_within(name, a, &(ctx.scope)(), room);
                         let pictures = if ctx.vision { out.images.len().min(PICTURES_PER_ROUND) } else { 0 };
                         used += tools::tokens(&out.text) + pictures * PICTURE_TOKENS;

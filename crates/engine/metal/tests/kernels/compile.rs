@@ -1,15 +1,15 @@
 //! Every kernel instance compiles.
 //!
-//! Every decode kernel spec (crate::specs::SPECS), instantiated with the engine's template values, compiles through
+//! Every decode kernel spec (crate::qwen4::specs::SPECS), instantiated with the engine's template values, compiles through
 //! the Rust spec + MLX-style wrapper, alone and all in one library; also reports which bodies need the MLX utils.h
 //! prelude. The MTP / verify kernels are covered below, the prefill library by kernels/prefill.rs.
 //!
 //! Every MTP kernel instance the head registers compiles (kernels/draft_mtp.metal, kernels/verify.metal); no weights
 //! needed.
 use crate::common;
+use micrinf_engine_metal::qwen4::specs::{self, b, i, spec, t, Instance, SPECS};
 use micrinf_engine_metal::specs::mlx_kernel::Dtype::F16;
 use micrinf_engine_metal::specs::mlx_kernel::{Dtype, PRELUDE};
-use micrinf_engine_metal::specs::{self, b, i, spec, t, Instance, SPECS};
 
 /// The decode instantiations of the kernels in kernels/*.metal.
 fn used() -> Vec<Instance> {
@@ -242,7 +242,7 @@ fn compile_all_used_kernels() {
 
 #[test]
 fn all_head_instances_compile() {
-    use micrinf_engine_metal::specs::mtp::{self as specs, b, i, t, Kernels};
+    use micrinf_engine_metal::qwen4::specs::mtp::{self as specs, b, i, t, Kernels};
     // every instance the head registers (V = 148104, CAP 4096), without weights
     let Some(gpu) = common::gpu() else { return };
     let mut insts = Vec::new();

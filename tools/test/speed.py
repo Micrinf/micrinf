@@ -53,9 +53,13 @@ def repository_text():
     return "\n\n".join(f.read_text() for f in files)[:400_000]
 
 
+SAMPLING = {"greedy": {"temperature": 0.0, "top_k": 1}, "card": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}}
+sampling = "greedy"
+
+
 def body(text, max_tokens):
     return {"model": "m", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
-            "temperature": 0.0, "top_k": 1, "reasoning_effort": "off"}
+            "reasoning_effort": "off", **SAMPLING[sampling]}
 
 
 def ask(base, text, max_tokens=TOKENS):
@@ -188,7 +192,10 @@ def main():
     ap.add_argument("--patience", type=int, default=60)
     ap.add_argument("--speculate", default="dflash2", choices=["dflash2", "mtp", "off"])
     ap.add_argument("--json", type=pathlib.Path)
+    ap.add_argument("--sampling", default="greedy", choices=list(SAMPLING),
+                    help="greedy (default), or card: the model card's temperature 1.0, top-p 0.95, top-k 64")
     a = ap.parse_args()
+    globals()["sampling"] = a.sampling
     builds = {"A": a.bin, **({"B": a.against} if a.against else {})}
     for key, binary in builds.items():
         print(f"{key}: {version(binary)}  {binary}")

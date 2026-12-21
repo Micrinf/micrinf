@@ -24,7 +24,7 @@ use crate::api::server::{check_auth, sampling_from, AppState, JobGuard};
 use crate::scheduler::backend::{End, EndReason};
 use crate::scheduler::{Job, Priority, WorkerEvent};
 use crate::text::parser::{held_back, random_id};
-use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::text::tokenizer::{IncrementalDecoder, Tok};
 
 /// `max_tokens` when the request has none.
 const DEFAULT_MAX_TOKENS: u64 = 256;
@@ -118,7 +118,10 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
         _ => return oa_error(StatusCode::BAD_REQUEST, "prompt: a string (or an array of one string) is required"),
     };
     let text = match v.get("suffix").and_then(|s| s.as_str()) {
-        Some(suffix) => format!("<|fim_prefix|>{prompt}<|fim_suffix|>{suffix}<|fim_middle|>"),
+        Some(suffix) => match st.tpl.dialect().fim(&prompt, suffix) {
+            Some(text) => text,
+            None => return oa_error(StatusCode::BAD_REQUEST, "suffix: this model has no fill-in-the-middle mode"),
+        },
         None => prompt,
     };
     let st2 = st.clone();
@@ -235,7 +238,7 @@ pub async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, bo
                         yield Ok((scan.finish(&mut dec, &tok).0, Some("stop"), n_gen, reused));
                         break;
                     }
-                    if is_eos(t) {
+                    if st.tpl.dialect().is_eos(t) {
                         continue;
                     }
                     let (out, stopped) = scan.push(&dec.push(&tok, t));

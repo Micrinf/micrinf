@@ -28,22 +28,22 @@ use crate::common;
 use crate::common::Rng;
 use crate::{run, same, signs};
 use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::draft::mtp::weights::expert_store_dir;
-use micrinf_engine_metal::draft::mtp::{MtpStore, TrellisMoe};
-use micrinf_engine_metal::ops::experts::prefill::int8;
-use micrinf_engine_metal::run::chunk::{max_tiles, TILE_ROWS};
-use micrinf_engine_metal::specs::prefill::{
+use micrinf_engine_metal::qwen4::mtp::weights::expert_store_dir;
+use micrinf_engine_metal::qwen4::mtp::{MtpStore, TrellisMoe};
+use micrinf_engine_metal::qwen4::ops::experts::prefill::int8;
+use micrinf_engine_metal::qwen4::run::chunk::{max_tiles, TILE_ROWS};
+use micrinf_engine_metal::qwen4::specs::prefill::{
     build_for as pf_build_for, EXPERTS_DOWN_TILES_PREFILL, EXPERTS_GROUPED_INT8_PREFILL_NAX,
     EXPERTS_GROUPED_PREFILL_NAX, EXPERTS_ROWS_INT8_PREFILL, EXPERTS_TILES_PREFILL, EXPERTS_UP_TILES_PREFILL,
 };
-use micrinf_engine_metal::specs::{self, i, spec};
-use micrinf_engine_metal::weights::codec::{Codec, Inst3Consts, Inst3Table};
-use micrinf_engine_metal::weights::loader::Plan;
-use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::weights::store::{
+use micrinf_engine_metal::qwen4::specs::{self, i, spec};
+use micrinf_engine_metal::qwen4::weights::codec::{Codec, Inst3Consts, Inst3Table};
+use micrinf_engine_metal::qwen4::weights::loader::Plan;
+use micrinf_engine_metal::qwen4::weights::store::{
     check_store_json, codec_index, codecs_of, load_layer_bank, read_index, Format, IndexEntry, LayerBank, TrellisMat,
     EMAP_STRIDE,
 };
+use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;

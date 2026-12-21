@@ -8,6 +8,9 @@
 
 use serde_json::Value;
 
+use crate::api::server::Prepared;
+use crate::text::{template::ChatTemplate, tokenizer::Tok};
+
 /// Where the marked message ends, as what follows it: how many messages come after it and the role of the next
 /// (`assistant` when none: the generation prompt).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +52,31 @@ pub fn find(body: &Value) -> Option<Mark> {
 pub fn position(ids: &[u32], boundary: u32, role_first: u32, mark: &Mark) -> Option<usize> {
     let p = ids.iter().enumerate().rev().filter(|(_, &t)| t == boundary).map(|(i, _)| i).nth(mark.after)?;
     (p > 0 && ids.get(p + 1) == Some(&role_first)).then_some(p)
+}
+
+/// The token position of the mark in the prompt of `prepared`. A model whose messages are one boundary token each
+/// (`Dialect::marks_messages`, Qwen4) counts them from the end ([`position`]). For another (Muse Glimmer writes an assistant
+/// message as several) the messages up to the marked one are rendered alone, and their tokens are the start of the prompt
+/// when the text is: the position is where they end. None when they are not (a template that changes what comes before
+/// with what comes after), so a mark is lost and never wrong.
+pub fn locate(tpl: &ChatTemplate, tok: &Tok, prepared: &Prepared, mark: &Mark) -> Option<usize> {
+    let dialect = tpl.dialect();
+    if dialect.marks_messages() {
+        let boundary = dialect.boundary(tok)?;
+        let role = tok.encode(&mark.next_role).ok()?.first().copied()?;
+        return position(&prepared.ids, boundary, role, mark);
+    }
+    let m = &prepared.mapped;
+    let upto = m.messages.len().checked_sub(mark.after + 1)? + 1;
+    let tools = Value::Array(m.tools.clone());
+    let head = tpl.render(&Value::Array(m.messages[..upto].to_vec()), Some(&tools), Some(&m.effort), false).ok()?;
+    let mut ids = tok.encode(&head).ok()?;
+    // (the pictures of the messages up to the mark are the first ones of the prompt: their pads grow like the prompt's)
+    if let Some(tokens) = dialect.image_tokens().filter(|_| !prepared.images.is_empty()) {
+        let n = ids.iter().filter(|&&i| i == tokens.pad).count();
+        ids = crate::vision::prompt::expand_pads(&ids, prepared.images.get(..n)?, tokens).ok()?;
+    }
+    (!ids.is_empty() && ids.len() < prepared.ids.len() && prepared.ids.starts_with(&ids)).then_some(ids.len())
 }
 
 #[cfg(test)]

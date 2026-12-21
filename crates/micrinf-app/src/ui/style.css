@@ -211,7 +211,7 @@ input:focus, select:focus { border-color: var(--accent); }
 /* settings */
 .settings { position: fixed; inset: 0; background: var(--bg); display: flex; flex-direction: column; z-index: 5; }
 .set-inner { flex: 1; overflow-y: auto; padding: 10px 24px 24px; }
-.set-inner > * { max-width: 720px; margin-left: auto; margin-right: auto; }
+.set-inner > * { max-width: 960px; margin-left: auto; margin-right: auto; }
 .settings h2 { font-size: 18px; margin: 8px 0 4px; }
 /* the title and, at the top right, the display language (applies at once) */
 .set-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -225,7 +225,6 @@ input:focus, select:focus { border-color: var(--accent); }
 .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; position: relative; }
 .settings h3 { font-size: 13.5px; margin: 20px auto 6px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
 .small { font-size: 11.5px; font-weight: 400; }
-.rtag { font-size: 10px; font-weight: 500; color: var(--dim); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; vertical-align: 1px; }
 .row { display: grid; grid-template-columns: 170px 1fr; gap: 2px 12px; align-items: center; padding: 5px 0; }
 .row > label { font-size: 13px; }
 .row .ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -253,7 +252,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .models { display: block; }
 .panel .models { margin-top: 12px; }
 .models .model-table { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-.models .model-row { display: grid; grid-template-columns: 18px 1fr 7.5em 5.5em 7.5em; gap: 10px; align-items: center;
+.models .model-row { display: grid; grid-template-columns: 18px minmax(20em, 1fr) 8.5em 5.5em 8em; gap: 14px; align-items: center;
   width: 100%; padding: 7px 12px; border: 0; border-radius: 0; background: transparent; text-align: left;
   font-size: 13px; }
 .models .model-row + .model-row { border-top: 1px solid var(--line); }
@@ -267,7 +266,9 @@ input:focus, select:focus { border-color: var(--accent); }
 .models .state.ok { color: var(--fg); }
 .models .model.sel .state { color: var(--accent); }
 .models .model-name { display: flex; gap: 2px 6px; align-items: center; flex-wrap: wrap; overflow: hidden; }
-.models .model-name > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* the whole name on one line; what there is to say about it on a line below */
+.models .model-name b { white-space: nowrap; }
+.models .mn-tags { display: flex; gap: 4px 6px; flex-wrap: wrap; }
 .models .tag { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line);
   color: var(--dim); }
 .models .tag-rec { border-color: var(--accent); background: var(--accent); color: #fff; }
@@ -285,7 +286,6 @@ input:focus, select:focus { border-color: var(--accent); }
 .row.bad input, .row.bad select, .row.bad textarea, [data-field].bad input { border-color: var(--danger); }
 input.num { width: 110px; }
 .check { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; margin-right: 12px; }
-.atag { font-size: 10px; font-weight: 500; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 4px; padding: 0 4px; vertical-align: 1px; }
 /* section tabs + search, sticky at the top of the page */
 .set-nav { position: sticky; top: -10px; z-index: 3; display: flex; gap: 12px; align-items: center; justify-content: space-between;
   background: var(--bg); padding: 8px 0 6px; margin-top: 6px; border-bottom: 1px solid var(--line); }
@@ -423,7 +423,7 @@ details.summary button { margin-left: 8px; padding: 0 8px; font-size: 11.5px; }
   .stat-grid { grid-template-columns: 1fr; }
   .row.sub .grid4 { grid-template-columns: repeat(2, 1fr); }
   .models .model-table { overflow-x: auto; }
-  .models .model-row { grid-template-columns: 18px minmax(110px, 1fr) 6.2em 4.8em 6.4em; gap: 6px; padding: 7px 10px; }
+  .models .model-row { grid-template-columns: 18px minmax(15em, 1fr) 6.2em 4.8em 6.4em; gap: 6px; padding: 7px 10px; }
   .composer-bar { flex-wrap: wrap; }
   .keys { display: none; }
 }

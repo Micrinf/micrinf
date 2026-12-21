@@ -6,7 +6,7 @@
 
 <p align="center"><strong>A lightweight, fast runtime for local LLMs.</strong><br>
 로컬 LLM을 위한 가볍고 빠른 런타임<br>
-<sub>Qwen4-35B-A3B · Mac (Apple M5+) · Linux NVIDIA</sub></p>
+<sub>Qwen4-35B-A3B · Muse Glimmer (Mac) · Mac (Apple M5+) · Linux NVIDIA</sub></p>
 <p align="center">
   <a href="https://github.com/Micrinf/micrinf/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Micrinf/micrinf?label=release"></a>
   <img alt="macOS 26 · Apple M5+" src="https://img.shields.io/badge/macOS%2026-Apple%20M5%2B-black">
@@ -22,6 +22,7 @@
 ## Why Micrinf?
 
 - **A lightweight, fast local LLM runtime.** A minimal runtime written in Rust · 7–38 MB of runtime, a Docker image of about 1 GB (the vLLM image is about 38 GB). On Mac, it uses Metal kernels for Apple M5+ and DFlash 2 tree verification. The 3.8-bit Qwen4-35B-A3B model delivers **64–75 tok/s** on a 32 GB M5 MacBook Air and starts in about **5 seconds**. [See model benchmarks](#mac-speeds-en)
+- **Muse Glimmer 1.5 30B on Mac.** Meta's dense 30B model in our 2.5-bit edition (about 12 GB with its image part and DFlash 2 draft model): pictures, a 256K context and thinking efforts low to xhigh. Choose it in Settings › Models or with `micrinf download`. It answers one request at a time; the rest of this page is about Qwen4-35B-A3B. [More](docs/server.md#muse-glimmer)
 - **400K context (default 64K) and concurrent requests.** You can configure a 400K-token context, subject to the model and available memory. The experimental SSD-backed mode supports up to 1M tokens. The app and coding agents can run up to four requests side by side and reuse their shared prompt prefixes.
 - **Language mixing and repetition guards.** The Korean edition is optimized for Korean, English, and code and restricts output tokens from other languages, including Chinese and Japanese. The chat engine discourages script switching and repeated text, and can stop or retry once when generation gets stuck in a loop. The `global` mode uses the full vocabulary.
 - **Tiered quantization designed by Micrinf.** We assign different bit widths to expert tensors based on measured error. Our internal evaluation compares next-token distributions with the original BF16 model. We publish [KLD and task accuracy](#quantization-quality).
@@ -250,7 +251,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 <details>
 <summary><b>Good to know (scope · thinking · requests at once · saved conversations · SSD mode · how it is made)</b></summary>
 
-- **Scope:** Korean and English text. On Mac also images (v0.4.0 and later): drag, paste or attach them in the app, or send them through the API.
+- **Scope:** Korean and English text for Qwen4. On Mac also images (v0.4.0 and later): drag, paste or attach them in the app, or send them through the API.
 - **Thinking mode:** the default is fast, with thinking off. Hard questions are more accurate with thinking on (the app menu, or `/effort high` in the terminal).
 - **Up to 4 at once** — Adjust the number of requests from the app, Zed and Claude Code in **Settings › Requests at once**.
 - **Saved conversations:** a conversation pushed out by others is moved to the SSD instead of dropped, and recent conversations are saved in `~/.micrinf/kvcache` (up to 4 GB) when the server stops, so they resume after a restart without being read again. Start the server with `MICRINF_PERSIST_KV_GB=0` to turn the saving off.
@@ -277,6 +278,6 @@ Default 3.8-bit model on a 32 GB M5 MacBook Air (cool, greedy, 512 tokens): answ
 
 </details>
 
-[Server & CLI](docs/server.md) · [Linux · NVIDIA](docs/cuda.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Model by the Qwen team · Developed with assistance from Claude (Anthropic)
+[Server & CLI](docs/server.md) · [Linux · NVIDIA](docs/cuda.md) · [API & connecting](docs/api.md) · [Build from source](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · Models by the Qwen team and Meta Superintelligence Labs · Developed with assistance from Claude (Anthropic)
 
 Speculative decoding uses the DFlash 2 draft model by Inco AI (Apache-2.0; DFlash, arXiv 2602.06036). Tree verification follows published work on token trees (SpecInfer, EAGLE-2, DDTree).

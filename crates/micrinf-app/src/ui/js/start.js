@@ -23,7 +23,7 @@ function applyLocale() {
   loc(input, 'title', 'Enter 전송 · Shift+Enter 줄바꿈 · ↑ 이전 메시지');
   loc($('keys'), 'innerHTML', '<span><kbd>⏎</kbd> 보내기</span><span><kbd>⇧⏎</kbd> 줄바꿈</span><span><kbd>↑</kbd> 이전 메시지</span>');
   loc($('effort-label'), 'textContent', '추론');
-  loc($('effort'), 'title', '이 대화와 다음 대화의 추론 강도 (괄호 안은 최대 생각 토큰 수)');
+  showEffort();
   loc($('lightbox'), 'aria-label', '이미지');
   renderAttach();
   docsLabels();
@@ -50,10 +50,7 @@ function applyLocale() {
   loc($('s-tab-about'), 'textContent', '정보');
   loc($('s-search'), 'placeholder', '설정 검색…');
   loc($('s-search'), 'aria-label', '설정 검색');
-  loc($('s-legend'), 'innerHTML', '바꾸는 즉시 저장됩니다. <span class="rtag">재시작</span> 서버를 다시 시작할 때 적용');
   loc($('s-nomatch'), 'textContent', '일치하는 설정이 없습니다.');
-  document.querySelectorAll('#settings .rtag').forEach((t) => loc(t, 'textContent', '재시작'));
-  document.querySelectorAll('#settings .atag').forEach((t) => loc(t, 'textContent', '즉시 적용'));
   loc($('s-kv-label'), 'textContent', 'KV 캐시');
   loc(opt('s-kv', 'int8'), 'textContent', 'int8 (문맥 메모리 절반)');
   loc(opt('s-kv', 'f16'), 'textContent', 'f16 (비트 동일 기준)');
@@ -78,7 +75,6 @@ function applyLocale() {
   loc($('s-updates-text'), 'textContent', '하루에 한 번 새 버전 확인');
   loc($('s-sec-replies'), 'textContent', '답변');
   loc($('s-effort-label'), 'textContent', '기본 추론 강도');
-  loc(opt('s-effort', 'off'), 'textContent', '끔 (추천)');
   loc($('s-samp-label'), 'textContent', '생성 방식');
   loc(opt('s-samp', 'auto'), 'textContent', '자동');
   loc(opt('s-samp', 'greedy'), 'textContent', '그리디');

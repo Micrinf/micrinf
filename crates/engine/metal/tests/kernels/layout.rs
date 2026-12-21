@@ -2,8 +2,8 @@
 use crate::a;
 use crate::common::{self, Rng};
 use micrinf_engine_metal::device::gpu::{Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::qwen4::specs::prefill::{build, PfInstance, DENSE_MATMUL_PREFILL_NAX};
 use micrinf_engine_metal::specs::layout::*;
-use micrinf_engine_metal::specs::prefill::{build, PfInstance, DENSE_MATMUL_PREFILL_NAX};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 fn one(gpu: &Gpu, inst: PfInstance) -> Pipeline {

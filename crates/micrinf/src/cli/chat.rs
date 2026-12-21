@@ -187,10 +187,10 @@ fn mode(a: &ChatArgs) -> Result<Mode> {
 }
 
 fn load_assets(paths: &ModelPaths) -> Result<(Arc<Tok>, Arc<ChatTemplate>)> {
-    Ok((Arc::new(Tok::load(&paths.tokenizer_json())?), Arc::new(ChatTemplate::load(&paths.chat_template())?)))
+    paths.load_text()
 }
 
-fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
+fn session_config(a: &ChatArgs, max_context: usize, dialect: &micrinf_server::text::dialect::Dialect) -> SessionConfig {
     SessionConfig {
         model_id: a.model_id.clone(),
         effort: a.effort.clone().unwrap_or_else(|| "off".into()),
@@ -203,7 +203,7 @@ fn session_config(a: &ChatArgs, max_context: usize) -> SessionConfig {
         },
         script_penalty: a.script_penalty,
         foreign_penalty: a.foreign_penalty,
-        repeat: a.repeat.get(),
+        repeat: a.repeat.get(dialect),
         think_budgets: a.repeat.think_budget,
         max_new: a.max_tokens,
         max_context,
@@ -318,7 +318,8 @@ fn attach(
     let log = ((started || status.get("state").and_then(|s| s.as_str()) == Some("loading"))
         && daemon::mode() == daemon::Mode::Native)
         .then(|| daemon::log_file(state_dir));
-    let mut s = Session::attach(tok, tpl, RemoteEngine::new(url, key), info, session_config(a, max_context), log);
+    let cfg = session_config(a, max_context, tpl.dialect());
+    let mut s = Session::attach(tok, tpl, RemoteEngine::new(url, key), info, cfg, log);
     s.mode = mode;
     s.speculate = status.get("speculate").and_then(|m| m.as_str()).map(String::from);
     if let Some(n) = note {
@@ -445,7 +446,7 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
         a.kv_cache,
         a.mtp,
     );
-    let cfg = session_config(a, max_context);
+    let cfg = session_config(a, max_context, tpl.dialect());
     let mut s = match m {
         Mode::Fake => {
             Session::spawn_fake(tok, tpl, micrinf_server::scheduler::fake::FakeConfig::from_env(), cfg, a.slots)
@@ -454,12 +455,14 @@ fn build_session(a: &ChatArgs, one_shot: bool) -> Result<Session> {
             if !a.skip_checks {
                 model::check_all(&paths.model_dir)?;
             }
-            let e = model::check_memory(&paths.model_dir, max_context, a.kv_cache, a.mtp > 0, a.skip_checks, false)?;
+            // (a model without an MTP head, Muse Glimmer, runs without it)
+            let mtp = if paths.family().profile().mtp { a.mtp } else { 0 };
+            let e = model::check_memory(&paths.model_dir, max_context, a.kv_cache, mtp > 0, a.skip_checks, false)?;
             #[cfg(target_os = "macos")]
             micrinf_server::run::one_model::take(e.total(), &model::memory_limits(), None, None, a.skip_checks)?;
             #[cfg(not(target_os = "macos"))]
             let _ = e;
-            let mut opts = model::engine_opts(&paths, max_context, a.mtp, &state_dir);
+            let mut opts = model::engine_opts(&paths, max_context, mtp, &state_dir);
             #[cfg(not(target_os = "macos"))]
             {
                 opts.capacity_auto = a.max_context == 0;

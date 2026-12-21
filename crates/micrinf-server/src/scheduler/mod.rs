@@ -191,13 +191,9 @@ pub struct Job {
     pub enqueued: Instant,
 }
 
-/// Qwen's early-stop text: what the model is made to write when its reasoning reaches the budget.
-pub const EARLY_STOP: &str =
-    "\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>\n\n";
-
 /// The thinking budget of a job whose response starts in the reasoning: once `budget` tokens are generated without
 /// `</think>`, the scheduler ends the generation at the next work-unit boundary (as a cancel does: live = prompt +
-/// generated[..-1], rejected MTP drafts dropped) and continues it from live with the last token and [`EARLY_STOP`],
+/// generated[..-1], rejected MTP drafts dropped) and continues it from live with the last token and the dialect's early-stop text,
 /// prefilled as a prompt: the model then answers, with `</think>` banned (it was the response's one). The forced
 /// tokens are reported as generated tokens (streamed as reasoning); the client sees one generation and its normal
 /// end. Only `start` / `run` / `Quota::cancel` are used, so it works with every stepwise backend (Metal, CUDA, the
@@ -208,24 +204,12 @@ pub struct ThinkBudget {
     pub(crate) hint: Option<crate::text::think_hint::Source>,
     /// reasoning tokens
     pub budget: u32,
-    /// `</think>`
+    /// the token that ends the reasoning (`</think>`)
     pub close: u32,
-    /// [`EARLY_STOP`] tokenized (it ends in `</think>`)
+    /// the text that ends it ([`crate::text::qwen4::EARLY_STOP`]) tokenized; it holds `close`
     pub forced: Vec<u32>,
     /// for the log line
     pub effort: String,
-}
-
-impl ThinkBudget {
-    /// None: `budget` 0 (unlimited) or a tokenizer without `</think>`.
-    pub fn new(tok: &crate::text::tokenizer::Tok, budget: u32, effort: &str) -> Option<ThinkBudget> {
-        if budget == 0 {
-            return None;
-        }
-        let close = tok.token_id("</think>")?;
-        let forced = tok.encode(EARLY_STOP).ok().filter(|f| f.contains(&close))?;
-        Some(ThinkBudget { hint: None, budget, close, forced, effort: effort.to_string() })
-    }
 }
 
 /// A job's thinking budget while it runs.
@@ -280,6 +264,9 @@ impl CancelHandle {
     }
     pub fn cancel(&self) {
         (self.0)()
+    }
+    fn downgrade(&self) -> std::sync::Weak<dyn Fn() + Send + Sync> {
+        Arc::downgrade(&self.0)
     }
 }
 
@@ -369,9 +356,28 @@ pub struct SeqStatus {
     /// the request's prefill clock (its meter): tokens, seconds, running average and fastest chunk; the seconds stop at
     /// the first token (the figures a live line shows, the same ones the finished reply reports)
     pub prefill: crate::scheduler::timing::Timing,
+    /// when the job's backend work began (the clock of `in_pass`)
+    #[serde(skip)]
+    pub began: Option<Instant>,
 }
 
 impl SeqStatus {
+    /// The figures while a prompt is read, with the `pass` tokens through of the pass that runs (a backend that counts
+    /// inside a pass, `Backend::pass_progress`): the tokens read and the speed move between the `Progress` events.
+    fn in_pass(&mut self, pass: usize) {
+        let left = self.prompt_tokens.saturating_sub(self.reused_tokens);
+        let read = (self.prefilled_tokens + pass).min(left);
+        let Some(began) = self.began.filter(|_| read > 0) else { return };
+        let secs = began.elapsed().as_secs_f64();
+        self.prefilled_tokens = read;
+        self.elapsed_s = self.elapsed_s.max(secs);
+        let t = &mut self.prefill;
+        t.prefill_tokens = read;
+        t.prefill_s = secs;
+        t.prefill_tok_s = read as f64 / secs.max(1e-3);
+        t.prefill_tok_s_max = t.prefill_tok_s_max.max(t.prefill_tok_s);
+    }
+
     /// The figures of the job that runs on the sequence, as they are now.
     fn show(&mut self, p: &Prepared, priority: Priority, prefilled: usize) {
         self.state = if p.generated.is_empty() { "prefill" } else { "decode" };
@@ -385,6 +391,7 @@ impl SeqStatus {
         self.queue_s = p.queue_s;
         self.elapsed_s = p.t0.elapsed().as_secs_f64();
         self.prefill = p.meter.timing(Instant::now());
+        self.began = Some(p.t0);
     }
 }
 
@@ -417,6 +424,10 @@ struct Shared {
     /// seq of the running job
     current: Mutex<Option<u64>>,
     backend_cancel: OnceLock<Option<Arc<AtomicBool>>>,
+    /// the cancel functions of the jobs submitted that are not over (`Engine::cancel_all`)
+    open: Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+    /// the backend's count of the tokens through inside a pass (`Backend::pass_progress`)
+    pass: OnceLock<Option<Arc<AtomicUsize>>>,
     seq: AtomicU64,
     queued: AtomicUsize,
     done: AtomicU64,
@@ -510,6 +521,8 @@ impl Engine {
             state: Mutex::new((LoadState::Loading, None)),
             current: Mutex::new(None),
             backend_cancel: OnceLock::new(),
+            open: Mutex::new(Vec::new()),
+            pass: OnceLock::new(),
             seq: AtomicU64::new(0),
             queued: AtomicUsize::new(0),
             done: AtomicU64::new(0),
@@ -537,6 +550,8 @@ impl Engine {
                     }
                 };
                 let _ = sh.backend_cancel.set(backend.cancel_handle());
+                // (only a backend without work units: the scheduler's own status counts its chunks)
+                let _ = sh.pass.set(backend.pass_progress().filter(|_| !backend.stepwise()));
                 *sh.state.lock().unwrap() = (LoadState::Ready, Some(t0.elapsed().as_secs_f64()));
                 on_status(Ok(()));
                 if backend.stepwise() {
@@ -564,7 +579,7 @@ impl Engine {
         }
         self.shared.wake.store(true, Ordering::Relaxed);
         let shared = self.shared.clone();
-        Ok(CancelHandle::new(move || {
+        let handle = CancelHandle::new(move || {
             cancelled.store(true, Ordering::Relaxed);
             shared.wake.store(true, Ordering::Relaxed);
             // the worker sets `current` before it checks the job flag (both under this lock), so either it sees
@@ -575,7 +590,23 @@ impl Engine {
                     b.store(true, Ordering::Relaxed);
                 }
             }
-        }))
+        });
+        {
+            // (the table of open jobs holds no handle: a job that is over has no one left holding its handle)
+            let mut open = self.shared.open.lock().unwrap();
+            open.retain(|w| w.strong_count() > 0);
+            open.push(handle.downgrade());
+        }
+        Ok(handle)
+    }
+
+    /// Stops every job that is open, queued or running (the server is shutting down): each ends as a cancelled job
+    /// does, so the worker is free for what is saved at the end.
+    pub fn cancel_all(&self) {
+        let open: Vec<_> = self.shared.open.lock().unwrap().iter().filter_map(|w| w.upgrade()).collect();
+        for cancel in open {
+            cancel();
+        }
     }
 
     /// Changes the backend's KV capacity to `tokens` (live context resizing, `Backend::resize`), after the jobs
@@ -610,7 +641,14 @@ impl Engine {
             jobs_done: self.shared.done.load(Ordering::Relaxed),
             live_tokens: *self.shared.live_tokens.lock().unwrap(),
             last: self.shared.last.lock().unwrap().clone(),
-            sequences: self.shared.seqs.lock().unwrap().clone(),
+            sequences: {
+                let mut seqs = self.shared.seqs.lock().unwrap().clone();
+                if let Some(Some(pass)) = self.shared.pass.get() {
+                    let n = pass.load(Ordering::Relaxed);
+                    seqs.iter_mut().filter(|s| s.state == "prefill").for_each(|s| s.in_pass(n));
+                }
+                seqs
+            },
             kv_pool: *self.shared.pool.lock().unwrap(),
             one_at_a_time: *self.shared.one_at_a_time.lock().unwrap(),
         }
@@ -623,6 +661,7 @@ fn worker(
     mut rx: mpsc::UnboundedReceiver<Msg>,
     shared: Arc<Shared>,
 ) {
+    *shared.seqs.lock().unwrap() = vec![idle_status(&cache)];
     while let Some(m) = rx.blocking_recv() {
         let q = match m {
             Msg::Job(q) => q,
@@ -671,7 +710,7 @@ fn worker(
             // a panic (a bug in the backend or the cache) fails this job; the worker keeps serving
             let (events, req_id) = (q.job.events.clone(), q.job.req_id);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_job(backend.as_mut(), &mut cache, q.job, &q.cancelled, bc.as_deref())
+                run_job(backend.as_mut(), &mut cache, q.job, &q.cancelled, bc.as_deref(), &shared)
             }));
             match r {
                 Ok(Some(last)) => *shared.last.lock().unwrap() = Some(last),
@@ -687,12 +726,18 @@ fn worker(
             }
         }
         *shared.live_tokens.lock().unwrap() = cache.live().map(|l| l.len());
+        *shared.seqs.lock().unwrap() = vec![idle_status(&cache)];
         *shared.current.lock().unwrap() = None;
         if let Some(b) = &bc {
             b.store(false, Ordering::Relaxed);
         }
         shared.done.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// The status of the one sequence of a backend without work units while no job runs on it.
+fn idle_status(cache: &StateCache) -> SeqStatus {
+    SeqStatus { state: "idle", live_tokens: cache.live_len(), kv_tokens: cache.capacity(), ..Default::default() }
 }
 
 fn resize(backend: &mut dyn Backend, cache: &mut StateCache, tokens: usize) -> Result<Resized, ResizeError> {
@@ -735,5 +780,37 @@ fn recover(backend: &mut dyn Backend, cache: &mut StateCache) {
             tracing::error!("backend recovery failed: {e:#}");
             cache.invalidate();
         }
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    /// The status moves inside a pass: the tokens through are added to those of the finished passes, and never pass the
+    /// prompt; a sequence that is not reading its prompt has no clock.
+    #[test]
+    fn the_status_moves_inside_a_pass() {
+        let mut s = SeqStatus {
+            state: "prefill",
+            prompt_tokens: 5000,
+            reused_tokens: 1000,
+            prefilled_tokens: 2048,
+            began: Instant::now().checked_sub(std::time::Duration::from_secs(10)),
+            ..Default::default()
+        };
+        s.in_pass(1000);
+        assert_eq!(s.prefilled_tokens, 3048);
+        assert_eq!(s.prefill.prefill_tokens, 3048);
+        assert!(
+            (s.prefill.prefill_s - 10.0).abs() < 1.0 && (s.prefill.prefill_tok_s - 305.0).abs() < 40.0,
+            "{:?}",
+            s.prefill
+        );
+        s.in_pass(100_000);
+        assert_eq!(s.prefilled_tokens, 4000, "at most the tokens the prompt still needs");
+        let mut idle = SeqStatus { state: "prefill", prompt_tokens: 10, ..Default::default() };
+        idle.in_pass(5);
+        assert_eq!(idle.prefilled_tokens, 0, "no clock, no figures");
     }
 }

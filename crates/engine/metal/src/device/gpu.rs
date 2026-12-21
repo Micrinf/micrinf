@@ -7,10 +7,10 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLEvent, MTLGPUFamily,
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand,
     MTLLanguageVersion, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption, MTLResidencySet,
-    MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
+    MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSharedEvent, MTLSize,
 };
 
 pub use micrinf_engine_common::{bytes_of, bytes_of_mut, Error, Pod, Result};
@@ -400,6 +400,70 @@ impl Gpu {
             enc.endEncoding();
             r?;
             Ok(Encoded { cb })
+        })
+    }
+}
+
+/// A counter the GPU and the CPU (any thread) both raise and wait for: the order between command queues, and between the
+/// GPU and the Neural Engine. Values only grow.
+#[derive(Clone)]
+pub struct Event {
+    raw: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+}
+
+// SAFETY: a shared event is made to be signalled and waited for from any thread (Metal's documentation); the handle's
+// reference count is atomic
+unsafe impl Send for Event {}
+
+impl Event {
+    /// Raises the counter from the CPU.
+    pub fn signal(&self, value: u64) {
+        self.raw.setSignaledValue(value);
+    }
+
+    pub fn value(&self) -> u64 {
+        self.raw.signaledValue()
+    }
+
+    /// Waits until the counter is at least `value`; false after `ms` milliseconds.
+    pub fn wait(&self, value: u64, ms: u64) -> bool {
+        self.raw.waitUntilSignaledValue_timeoutMS(value, ms)
+    }
+}
+
+impl Gpu {
+    pub fn event(&self) -> Result<Event> {
+        Ok(Event { raw: self.device.newSharedEvent().ok_or_else(|| Error("newSharedEvent failed".into()))? })
+    }
+
+    /// As [`Gpu::submit`] (serial encoder), between events: the commands start once every event of `wait` has its value,
+    /// and `signal` is raised when they are done. Blocks while the queue is full, so command buffers must be submitted in
+    /// an order in which each can finish with only the ones before it.
+    pub fn submit_between(
+        &self,
+        wait: &[(&Event, u64)],
+        signal: Option<(&Event, u64)>,
+        f: impl FnOnce(&Encoder) -> Result<()>,
+    ) -> Result<Pending> {
+        self.sync_residency();
+        objc2::rc::autoreleasepool(|_| {
+            let cb = self.queue.commandBuffer().ok_or_else(|| Error("commandBuffer failed".into()))?;
+            let ev =
+                |e: &Event| -> Retained<ProtocolObject<dyn MTLEvent>> { ProtocolObject::from_retained(e.raw.clone()) };
+            for (e, v) in wait {
+                cb.encodeWaitForEvent_value(&ev(e), *v);
+            }
+            let enc = cb
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
+                .ok_or_else(|| Error("computeCommandEncoder failed".into()))?;
+            let r = f(&Encoder { enc: &enc });
+            enc.endEncoding();
+            r?;
+            if let Some((e, v)) = signal {
+                cb.encodeSignalEvent_value(&ev(e), v);
+            }
+            cb.commit();
+            Ok(Pending { cb })
         })
     }
 }

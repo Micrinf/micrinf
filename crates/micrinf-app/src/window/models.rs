@@ -65,7 +65,7 @@ impl App {
             url: server.as_ref().map(|x| x.url.clone()).unwrap_or_else(|| format!("http://127.0.0.1:{}", s.port)),
             api_key: server.and_then(|x| x.api_key).or_else(|| Some(s.api_key.clone()).filter(|k| !k.is_empty())),
             model: st.get("model_id").and_then(|m| m.as_str()).unwrap_or("qwen4-35b-a3b").to_string(),
-            context: st.get("max_context").and_then(|c| c.as_u64()).unwrap_or(s.max_context as u64),
+            context: st.get("max_context").and_then(|c| c.as_u64()).unwrap_or(s.context(None) as u64),
             max_output: (s.max_tokens as u64).min(32768),
             images: st.get("images").and_then(|i| i.as_bool()) == Some(true),
         }
@@ -108,15 +108,15 @@ impl App {
     /// Settings > Model: use a downloaded model (saved in the settings; `restart`: restart the running server with it,
     /// after the page asked). `repo`: a published model, or "dir:<path>" for another model folder of the table.
     pub(super) fn select_model(self: &Arc<Self>, repo: &str, restart: bool) {
-        let (dir, label) = match repo.strip_prefix("dir:") {
+        let (dir, label, family) = match repo.strip_prefix("dir:") {
             Some(p) => {
                 let d = PathBuf::from(p);
                 let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                (d, name)
+                (d, name, None)
             }
             None => {
                 let Some(m) = daemon::MODELS.iter().find(|m| m.repo == repo) else { return };
-                (model_folder(m), m.label.to_string())
+                (model_folder(m), m.label.to_string(), Some(m.family))
             }
         };
         if !daemon::has_model(&dir) {
@@ -128,7 +128,7 @@ impl App {
         if restart {
             self.restart_server();
         } else {
-            self.emit(json!({"ev": "model_selected", "model_dir": dir, "label": label,
+            self.emit(json!({"ev": "model_selected", "model_dir": dir, "label": label, "family": family,
                              "has_draft": micrinf_models::draft_in(&dir).is_some(),
                              "models": daemon::model_choices(Some(&dir))}));
         }

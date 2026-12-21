@@ -3,9 +3,15 @@
 use super::*;
 
 impl Session {
+    /// The text dialect of the running model.
+    pub fn dialect(&self) -> &micrinf_server::text::dialect::Dialect {
+        self.tpl.dialect()
+    }
+
     pub fn set_effort(&mut self, effort: &str) -> Result<(), String> {
-        if !EFFORTS.contains(&effort) {
-            return Err(format!("effort must be one of {}", EFFORTS.join(", ")));
+        let choices = self.tpl.dialect().efforts();
+        if !choices.contains(&effort) {
+            return Err(format!("effort must be one of {}", choices.join(", ")));
         }
         self.cfg.effort = effort.to_string();
         Ok(())

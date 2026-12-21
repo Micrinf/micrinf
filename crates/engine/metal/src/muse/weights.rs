@@ -1,0 +1,330 @@
+//! The safetensors shards of a model folder as GPU buffers (read into buffers of their own), and the matrices of the model with
+//! their weight format. The format is a property of each matrix (see [`Format`]).
+use std::collections::HashMap;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::device::gpu::{Arg, Buffer, Gpu};
+use micrinf_engine_common::format::safetensors::SafeTensors;
+use micrinf_engine_common::{Error, Result};
+
+const PAGE: usize = 16384;
+
+/// A read-only mapping of a shard.
+struct Map {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl Map {
+    fn open(path: &Path) -> Result<Map> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let size = f.metadata()?.len() as usize;
+        let len = size.next_multiple_of(PAGE);
+        // SAFETY: a private read-only mapping of an open file; the result is checked; the mapping is never unmapped
+        // (the model lives as long as the process) and never written
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED {
+            return Err(Error(format!("mmap {}: {}", path.display(), std::io::Error::last_os_error())));
+        }
+        Ok(Map { ptr: NonNull::new(p.cast()).ok_or_else(|| Error("mmap returned null".into()))?, len })
+    }
+}
+
+/// A byte range of a shard buffer.
+#[derive(Clone)]
+pub struct Slice {
+    pub buf: Buffer,
+    pub off: usize,
+    pub len: usize,
+}
+
+impl Slice {
+    /// The same bytes, starting `by` further on.
+    pub fn at(&self, by: usize) -> Slice {
+        Slice { buf: self.buf.clone(), off: self.off + by, len: self.len - by }
+    }
+
+    pub fn arg(&self) -> Arg<'_> {
+        Arg { buf: &self.buf, offset: self.off }
+    }
+}
+
+/// How the weights of one matrix are stored. Every matrix has its own: the layer code never looks at it, it calls
+/// [`crate::muse::linear::Linear::apply`], which dispatches here.
+#[derive(Clone)]
+pub enum Format {
+    /// plain bf16 `[n, k]` (small tensors: the draft's convolution kernels and selector projection)
+    Bf16 { w: Slice },
+    /// trellis codes (src/codes.rs): `words` u32 `[n / 32][k / 128][nbits / 32][32]` (`[n][k / 128][nbits / 32]` when `rows1`),
+    /// `scale` f32 `[n]` (with 1 / sqrt(512) and the codebook's rms folded in), `signs` i8 `[k]` of the input rotation
+    Trellis { words: Slice, scale: Slice, signs: Slice, nbits: usize, rows1: bool },
+}
+
+/// One linear layer: `y[m, n] = x[m, k] W^T`.
+#[derive(Clone)]
+pub struct Linear {
+    pub fmt: Format,
+    pub n: usize,
+    pub k: usize,
+}
+
+pub struct Weights {
+    /// the tensors are copied into buffers of their own at load, the shards only mapped for the CPU
+    copies: std::cell::RefCell<HashMap<String, Slice>>,
+    tensors: HashMap<String, (usize, u64, u64, String, Vec<usize>)>,
+    files: Vec<SafeTensors>,
+    maps: Vec<Map>,
+    /// the shards for `pread` (the copies at load read the file in large blocks: through the mapping every 16 KB page is a fault)
+    fds: Vec<std::fs::File>,
+}
+
+impl Weights {
+    /// Maps the `model-*.safetensors` shards present in `dir` (a text-only download has no vision shard).
+    pub fn open(dir: &Path) -> Result<Weights> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors") && p.is_file())
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            return Err(Error(format!("{}: no .safetensors files", dir.display())));
+        }
+        let (mut files, mut maps, mut tensors, mut fds) = (vec![], vec![], HashMap::new(), vec![]);
+        for (i, p) in names.iter().enumerate() {
+            let st = SafeTensors::open(p)?;
+            let m = Map::open(p)?;
+            for (n, t) in &st.tensors {
+                tensors.insert(n.clone(), (i, t.begin, t.end, t.dtype.clone(), t.shape.clone()));
+            }
+            files.push(st);
+            maps.push(m);
+            fds.push(std::fs::File::open(p).map_err(|e| Error(format!("{}: {e}", p.display())))?);
+        }
+        Ok(Weights { copies: Default::default(), tensors, files, maps, fds })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Tensor `name` on the GPU: a buffer of its own with a copy of the bytes.
+    pub fn slice(&self, gpu: &Gpu, name: &str) -> Result<Slice> {
+        let (i, b, e, _, _) = self.tensors.get(name).ok_or_else(|| Error(format!("tensor {name} not found")))?;
+        if let Some(s) = self.copies.borrow().get(name) {
+            return Ok(s.clone());
+        }
+        let len = (*e - *b) as usize;
+        let buf = gpu.buffer(len)?;
+        let dst = Dst(buf.raw_ptr());
+        // blocks of 8 MB read straight into the buffer by all threads
+        const BLOCK: usize = 8 << 20;
+        let (fd, b0) = (&self.fds[*i], *b);
+        par_for(len.div_ceil(BLOCK), |j| {
+            let (from, n) = (j * BLOCK, BLOCK.min(len - j * BLOCK));
+            // SAFETY: inside the fresh buffer (`len` bytes), no other view; blocks are disjoint
+            let d = unsafe { std::slice::from_raw_parts_mut(dst.at(from), n) };
+            fd.read_exact_at(d, b0 + from as u64)
+        })?;
+        let s = Slice { buf, off: 0, len };
+        self.copies.borrow_mut().insert(name.to_string(), s.clone());
+        Ok(s)
+    }
+
+    /// The words of a trellis matrix (`[n / 4][nw][4][segs]` in the file) in the order of the product kernels,
+    /// `[n / 32][segs][nw][32]`: a simdgroup with a row per lane reads one line per word.
+    fn packed32(&self, gpu: &Gpu, name: &str, n: usize, nw: usize, segs: usize) -> Result<Slice> {
+        let (i, b, e, _, _) = self.tensors.get(name).ok_or_else(|| Error(format!("tensor {name} not found")))?;
+        let len = (*e - *b) as usize;
+        if len != n * nw * segs * 4 || !n.is_multiple_of(64) {
+            return Err(Error(format!("{name}: {len} bytes for {n} rows of {segs} segments of {nw} words")));
+        }
+        let buf = gpu.buffer(len)?;
+        let dst = Dst(buf.raw_ptr());
+        let (fd, b0, slab) = (&self.fds[*i], *b, 32 * nw * segs * 4);
+        // a slab is 32 rows: 8 groups of the file, one block of the buffer, the same bytes of both
+        par_for_with(
+            n / 32,
+            || (vec![0u8; slab], vec![0u8; slab]),
+            |(from, to), t| {
+                fd.read_exact_at(from, b0 + (t * slab) as u64)?;
+                for (word, w) in from.chunks_exact(4).enumerate() {
+                    let (g, r4, i, r) = (word % segs, word / segs % 4, word / segs / 4 % nw, word / segs / 4 / nw);
+                    to[((g * nw + i) * 32 + r * 4 + r4) * 4..][..4].copy_from_slice(w);
+                }
+                // SAFETY: slab `t` of the buffer (n / 32 slabs) is this call's alone
+                unsafe { std::ptr::copy_nonoverlapping(to.as_ptr(), dst.at(t * slab), slab) };
+                Ok(())
+            },
+        )?;
+        Ok(Slice { buf, off: 0, len })
+    }
+
+    pub fn shape(&self, name: &str) -> Result<&[usize]> {
+        self.tensors.get(name).map(|t| &t.4[..]).ok_or_else(|| Error(format!("tensor {name} not found")))
+    }
+
+    /// A small tensor (bf16, f16 or f32) as f32 values, read from the mapping.
+    pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
+        let (i, b, e, dt, _) = self.tensors.get(name).ok_or_else(|| Error(format!("tensor {name} not found")))?;
+        let bytes = self.slice_bytes(*i, *b, *e);
+        Ok(match dt.as_str() {
+            "BF16" => {
+                bytes.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
+            }
+            "F16" => bytes.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            "F32" => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            other => return Err(Error(format!("{name}: dtype {other} is not a float tensor"))),
+        })
+    }
+
+    /// The bytes of tensor `name` in the mapping.
+    pub fn bytes(&self, name: &str) -> Result<&[u8]> {
+        let (i, b, e, _, _) = self.tensors.get(name).ok_or_else(|| Error(format!("tensor {name} not found")))?;
+        Ok(self.slice_bytes(*i, *b, *e))
+    }
+
+    fn slice_bytes(&self, file: usize, b: u64, e: u64) -> &[u8] {
+        let m = &self.maps[file];
+        debug_assert!(e as usize <= m.len);
+        // SAFETY: inside the mapping (the header's ranges were read from the same file), read-only, never unmapped
+        unsafe { std::slice::from_raw_parts(m.ptr.as_ptr().add(b as usize), (e - b) as usize) }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.files.iter().map(|f| f.file.metadata().map(|m| m.len() as usize).unwrap_or(0)).sum()
+    }
+
+    /// The matrix `name`: trellis codes (`<name>.weight_trellis` and its scales and signs), or a plain bf16 `<name>.weight`.
+    pub fn linear(&self, gpu: &Gpu, name: &str, n: usize, k: usize) -> Result<Linear> {
+        if self.has(&format!("{name}.weight_trellis")) {
+            return self.trellis(gpu, name, n, k);
+        }
+        let plain = format!("{name}.weight");
+        if self.has(&plain) && self.tensors[&plain].3 == "BF16" {
+            let sh = self.shape(&plain)?;
+            if sh != [n, k] {
+                return Err(Error(format!("{plain}: shape {sh:?}, expected [{n}, {k}]")));
+            }
+            return Ok(Linear { fmt: Format::Bf16 { w: self.slice(gpu, &plain)? }, n, k });
+        }
+        Err(Error(format!("{name}: no known weight format (expected {name}.weight_trellis or a bf16 {plain})")))
+    }
+
+    /// The segment sizes (bits) of the trellis matrices of the folder, sorted; empty when the folder has none.
+    pub fn trellis_bits(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .tensors
+            .iter()
+            .filter(|(n, _)| n.ends_with(".weight_trellis"))
+            .map(|(_, t)| if t.4.len() == 4 { t.4[1] * 32 } else { t.4[2] * 32 })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn trellis(&self, gpu: &Gpu, name: &str, n: usize, k: usize) -> Result<Linear> {
+        let words = format!("{name}.weight_trellis");
+        let sh = self.shape(&words)?.to_vec();
+        let (rows1, segs, nw) = match sh[..] {
+            [r4, nw, 4, segs] if r4 * 4 == n => (false, segs, nw),
+            [rows, segs, nw] if rows == n => (true, segs, nw),
+            _ => return Err(Error(format!("{words}: shape {sh:?}, expected {n} rows"))),
+        };
+        if segs * 128 != k || !k.is_multiple_of(512) {
+            return Err(Error(format!("{words}: {segs} segments, expected {k} columns in blocks of 512")));
+        }
+        for (suffix, len) in [("weight_tscale", n), ("weight_tsigns", k)] {
+            let t = format!("{name}.{suffix}");
+            if self.shape(&t)? != [len] {
+                return Err(Error(format!("{t}: shape {:?}, expected [{len}]", self.shape(&t)?)));
+            }
+        }
+        Ok(Linear {
+            fmt: Format::Trellis {
+                words: if rows1 { self.slice(gpu, &words)? } else { self.packed32(gpu, &words, n, nw, segs)? },
+                scale: self.slice(gpu, &format!("{name}.weight_tscale"))?,
+                signs: self.slice(gpu, &format!("{name}.weight_tsigns"))?,
+                nbits: nw * 32,
+                rows1,
+            },
+            n,
+            k,
+        })
+    }
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as u32, (h & 1023) as u32);
+    let bits = match (e, m) {
+        (0, 0) => s << 31,
+        (0, _) => {
+            let mut e2 = 113u32;
+            let mut m2 = m;
+            while m2 & 1024 == 0 {
+                m2 <<= 1;
+                e2 -= 1;
+            }
+            s << 31 | e2 << 23 | (m2 & 1023) << 13
+        }
+        (31, _) => s << 31 | 0xFF << 23 | m << 13,
+        _ => s << 31 | (e + 112) << 23 | m << 13,
+    };
+    f32::from_bits(bits)
+}
+
+/// A pointer into a buffer that threads fill in disjoint pieces.
+struct Dst(*mut u8);
+
+impl Dst {
+    fn at(&self, off: usize) -> *mut u8 {
+        // SAFETY: the callers stay inside the buffer
+        unsafe { self.0.add(off) }
+    }
+}
+// SAFETY: every user writes its own, disjoint range of the buffer
+unsafe impl Send for Dst {}
+// SAFETY: as above: the pointer is only used for disjoint writes
+unsafe impl Sync for Dst {}
+
+/// Runs `f(0..n)` on all cores (each index once), the first error is returned.
+fn par_for(n: usize, f: impl Fn(usize) -> std::io::Result<()> + Sync) -> Result<()> {
+    par_for_with(n, || (), |_, i| f(i))
+}
+
+/// [`par_for`] with a state per thread (made by `init`).
+fn par_for_with<S>(
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize) -> std::io::Result<()> + Sync,
+) -> Result<()> {
+    let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).clamp(2, 12).min(n.max(1));
+    let (next, failed) = (AtomicUsize::new(0), std::sync::Mutex::new(None));
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let mut st = init();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    if let Err(e) = f(&mut st, i) {
+                        *failed.lock().unwrap() = Some(e);
+                        next.store(n, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(Error(format!("reading the weights: {e}"))),
+        None => Ok(()),
+    }
+}

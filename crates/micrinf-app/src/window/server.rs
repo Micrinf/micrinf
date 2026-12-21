@@ -246,7 +246,7 @@ impl App {
         st.get("max_context")
             .and_then(|c| c.as_u64())
             .map(|c| c as usize)
-            .unwrap_or_else(|| settings::load().max_context)
+            .unwrap_or_else(|| settings::load().context(None))
     }
 
     /// The context slider of Settings: the app's estimate, up to what the running server can grow to when it has the
@@ -283,7 +283,10 @@ impl App {
             loop {
                 match daemon::set_context(server, n) {
                     daemon::ContextChange::Changed { max_context, previous, kept_tokens, seconds } => {
-                        settings::update(|s| s.max_context = max_context);
+                        settings::update(|s| {
+                            let model = current_model(s);
+                            s.set_context(model.as_deref(), max_context)
+                        });
                         if let Some(a) = self.state.lock().unwrap().applied.as_mut() {
                             a.max_context = Some(max_context);
                         }
@@ -322,7 +325,7 @@ impl App {
         {
             return emit(json!({"ok": false, "kind": "memory", "message": message, "max_context_fits": fits}));
         }
-        settings::update(|s| s.max_context = n);
+        settings::update(|s| s.set_context(model.as_deref(), n));
         let st = self.state.lock().unwrap();
         let (can, ours) = (self.can_restart(&st), st.started_by_app);
         drop(st);
@@ -402,5 +405,8 @@ pub(super) fn current_model(s: &Settings) -> Option<PathBuf> {
 /// The context slider of Settings for these settings and the model, from the app's estimate.
 pub(super) fn local_context_plan(s: &Settings, model: Option<&std::path::Path>) -> Value {
     let files = settings::Files::for_settings(s, model);
-    settings::context_plan(&s.kv_cache, s.max_concurrency, &files, settings::Mac::this(), s.kv_tier)
+    let mut plan = settings::context_plan(&s.kv_cache, s.max_concurrency, &files, settings::Mac::this(), s.kv_tier);
+    // which setting holds it: Muse Glimmer has its own
+    plan["field"] = json!(settings::Settings::context_field(files.profile.family));
+    plan
 }

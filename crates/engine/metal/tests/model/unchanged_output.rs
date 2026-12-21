@@ -11,7 +11,7 @@
 //! after it give the same logits, bit for bit, as an engine that has not measured.
 use crate::greedy;
 use micrinf_engine_metal::backend::{From, MetalBackend};
-use micrinf_engine_metal::run::{Engine, EngineOpts};
+use micrinf_engine_metal::qwen4::run::{Engine, EngineOpts};
 
 const SMALL: usize = 4096;
 

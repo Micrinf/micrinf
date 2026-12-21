@@ -356,7 +356,7 @@ function onEvent(e) {
       checkPermissionsAtStart();
       S.effort = e.effort || 'off';
       S.lastEffort = S.effort;
-      $('effort').value = S.effort;
+      showEffort();
       if (e.levels) S.levels = e.levels;
       return;
     case 'settings_data': return showSettings(e);
@@ -612,6 +612,7 @@ const BTN_RETRY = () => [tr('Retry', '다시 시도'), () => post({ cmd: 'retry'
 function onConn(c) {
   S.conn = c;
   renderAttach();
+  showEffort();
   if (!$('settings').classList.contains('hidden')) { renderStats(); renderSpecNow(); renderLocked(); }
   const wasReady = S.ready;
   S.ready = c.state === 'ready';
@@ -619,7 +620,7 @@ function onConn(c) {
   if (c.status && c.status.model_id) {
     // model · bits · language mode (korean / global, for a model with both output heads)
     const mode = serverMode(c.status);
-    $('model').textContent = (c.model_family || c.status.model_id) + (c.model_label ? ' · ' + c.model_label : '') +
+    $('model').textContent = (c.model_label ? modelName({ family: c.model_family, label: c.model_label }) : c.status.model_id) +
       (mode ? ' · ' + mode : '') + (c.status.engine === 'fake' ? ' · fake engine' : '');
   }
   switch (c.state) {

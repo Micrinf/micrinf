@@ -8,7 +8,7 @@
 //!   cycles), greedy and sampled (the same rows, policy and RNG draws).
 use crate::prompt;
 use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut, Sampling};
-use micrinf_engine_metal::run::{DraftOpts, Engine, EngineOpts, TREE_MAX_ROWS};
+use micrinf_engine_metal::qwen4::run::{DraftOpts, Engine, EngineOpts, TREE_MAX_ROWS};
 
 fn sampling(t: f32, seed: u64) -> Sampling {
     Sampling {

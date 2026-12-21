@@ -164,10 +164,16 @@ pub(super) fn continue_job(
         (g.instruction, false, true)
     } else {
         let k = p.think.as_mut().expect("thinking budget");
-        k.budget_hit = reasoning >= k.b.budget as usize;
-        k.closed = k.budget_hit;
+        // A run ends a few tokens after the budget asked for it (the cancel is read at the next step of the engine,
+        // which may be a draft of several tokens). When the model closed its reasoning in those tokens, it is closed:
+        // forcing the closing text now would put it into the answer the model has begun.
+        let closed_by_itself = k.closed;
+        k.budget_hit = reasoning >= k.b.budget as usize && !closed_by_itself;
+        k.closed = k.budget_hit || closed_by_itself;
         let hint = k.hint.take();
-        if k.budget_hit {
+        if closed_by_itself {
+            (Vec::new(), true, false)
+        } else if k.budget_hit {
             (k.b.forced.clone(), true, false)
         } else {
             p.answer = None; // one corrective intervention per response
@@ -210,6 +216,13 @@ pub(super) fn continue_job(
         return (ids, max_new, s);
     }
     let k = p.think.as_ref().unwrap();
+    if !k.budget_hit {
+        tracing::info!(
+            "req#{} seq={seq}: the reasoning closed itself as the budget was reached; the answer goes on",
+            p.job.req_id
+        );
+        return (ids, max_new, s);
+    }
     tracing::info!(
         "req#{} [{}] seq={seq}: thinking budget reached ({reasoning} reasoning tokens, budget {}, effort {}): \
          reasoning ended with the early-stop text",
@@ -289,8 +302,9 @@ pub(super) fn finish_job(
                 gen_tokens: generated.len(),
                 prefill_s: end.prefill_s,
                 decode_s: end.decode_s,
-                prefill_tok_s: remainder.len() as f64 / end.prefill_s.max(1e-9),
-                decode_tok_s: generated.len() as f64 / end.decode_s.max(1e-9),
+                // (no figure for a job that was stopped before it read or wrote anything)
+                prefill_tok_s: if end.prefill_s > 0.0 { remainder.len() as f64 / end.prefill_s } else { 0.0 },
+                decode_tok_s: if end.decode_s > 0.0 { generated.len() as f64 / end.decode_s } else { 0.0 },
                 end: end.reason.as_str(),
                 thermal_state: crate::run::model::thermal_state(),
                 think_budget: budget,
@@ -298,7 +312,7 @@ pub(super) fn finish_job(
             };
             let think = budget.map(|b| format!(" think_budget={b}")).unwrap_or_default();
             tracing::info!(
-                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({:.0} tok/s) decode={:.2}s ({:.1} tok/s) queue={:.2}s total={:.2}s ctx={} thermal={}{}{}",
+                "req#{} [{}] prompt={} reused={} ({}) sent={} gen={} end={} prefill={:.2}s ({}) decode={:.2}s ({}) queue={:.2}s total={:.2}s ctx={} thermal={}{}{}",
                 job.req_id,
                 job.label,
                 last.prompt_tokens,
@@ -308,9 +322,9 @@ pub(super) fn finish_job(
                 last.gen_tokens,
                 last.end,
                 last.prefill_s,
-                last.prefill_tok_s,
+                if last.prefill_tok_s > 0.0 { format!("{:.0} tok/s", last.prefill_tok_s) } else { "-".into() },
                 last.decode_s,
-                last.decode_tok_s,
+                if last.decode_tok_s > 0.0 { format!("{:.1} tok/s", last.decode_tok_s) } else { "-".into() },
                 queue_s,
                 total,
                 end.context,
@@ -342,8 +356,10 @@ pub(super) fn run_job(
     mut job: Job,
     cancelled: &AtomicBool,
     bc: Option<&AtomicBool>,
+    shared: &Shared,
 ) -> Option<LastJob> {
     let mask = job.mask.take();
+    let priority = job.priority;
     let mut p = prepare_job(backend, cache, job, |_| 0);
     // a cancel that raced with the start of `generate` (a backend may clear its flag there) is re-applied here
     let reassert = || {
@@ -353,30 +369,57 @@ pub(super) fn run_job(
             }
         }
     };
-    let masked = mask.map_or(Ok(()), |m| backend.set_mask(m));
-    let masked = masked.and_then(|()| set_images(backend, &p.job));
-    let mut generated = Vec::new();
-    let meter = &mut p.meter;
-    meter.resume(Instant::now());
-    let result = masked.and_then(|()| {
+    // the status (`/engine/v1/status`) follows the job: reading the prompt, then answering
+    let show = |p: &Prepared, prefilled: usize| {
+        if let Some(s) = shared.seqs.lock().unwrap().get_mut(0) {
+            s.show(p, priority, prefilled);
+            s.live_tokens = p.plan.reused + p.generated.len();
+        }
+    };
+    let ready = mask.map_or(Ok(()), |m| backend.set_mask(m)).and_then(|()| set_images(backend, &p.job));
+    p.meter.resume(Instant::now());
+    show(&p, 0);
+    let (mut from, mut ids, mut max_new) = (p.plan.from, p.remainder().to_vec(), p.job.max_new);
+    let mut sampling = p.job.sampling.clone();
+    let mut prefilled = 0;
+    // A backend without work units cannot be stopped at a boundary: the generation is cancelled when the thinking budget
+    // is reached and goes on from the live state with the forced text (`continue_job`), as the scheduler does.
+    let result = ready.and_then(|()| loop {
         let ev = p.job.events.clone();
-        backend.generate(p.plan.from, &p.job.ids[p.plan.reused..], p.job.max_new, &p.job.sampling, &mut |e| {
+        let mut due = false;
+        let r = backend.generate(from, &ids, max_new, &sampling, &mut |e| {
             reassert();
             match e {
                 GenEvent::Token(t) => {
-                    meter.token(t, Instant::now());
-                    generated.push(t);
-                    let _ = ev.send(WorkerEvent::Token(t));
+                    if p.sampled(t) && !due {
+                        due = true;
+                        if let Some(b) = bc {
+                            b.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    show(&p, prefilled);
                 }
                 GenEvent::Progress(d, n) => {
-                    meter.progress(d, Instant::now());
+                    prefilled = d;
+                    p.meter.progress(d, Instant::now());
                     let _ = ev.send(WorkerEvent::Progress(d, n));
+                    show(&p, d);
                 }
                 GenEvent::Checkpoint(..) => {}
             }
-        })
+        });
+        match r {
+            Ok(end) if due && end.reason == EndReason::Cancelled && !cancelled.load(Ordering::Relaxed) => {
+                if let Some(b) = bc {
+                    b.store(false, Ordering::Relaxed);
+                }
+                (ids, max_new, sampling) = continue_job(backend, &mut p, end, 0);
+                from = From::Live;
+                p.meter.resume(Instant::now());
+            }
+            other => break other,
+        }
     });
-    p.generated = generated;
     finish_job(backend, cache, p, result, "")
 }
 

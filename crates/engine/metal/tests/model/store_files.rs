@@ -10,9 +10,9 @@ use std::os::unix::fs::FileExt;
 
 use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_metal::{
+    qwen4::weights::store::{check_store_json, codecs_of, read_index, Format},
+    qwen4::weights::trellis::C8Table,
     weights::npy::f16_to_f32,
-    weights::store::{check_store_json, codecs_of, read_index, Format},
-    weights::trellis::C8Table,
 };
 
 /// The model folder; the lock of `common::model` is not needed (the files are only read).

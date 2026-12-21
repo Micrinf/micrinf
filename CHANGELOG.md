@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0 - 2026-12-21
+
+Muse Glimmer 1.5 30B on the Mac, beside Qwen4-35B-A3B, in one engine and one server.
+
+Mac:
+
+- Model: Muse Glimmer 1.5 30B (Meta), 2.5-bit trellis edition with a 4-bit image part and a quantized DFlash 2 draft model,
+  about 12 GB to download. It reads pictures, starts with a 256K context, always thinks (efforts low, medium, high, xhigh)
+  and answers one request at a time. Prompts of about 150 tokens and more are read with the Neural Engine doing the weight
+  products and the GPU the rest; which length that is, is measured once on each Mac at the first start (about 2 s).
+- App: the model list shows one name per model ("Qwen4-35B-A3B-3.8bit"), one recommended model and what sets a model apart;
+  the efforts offered are the model's own; Medium (an 8K thinking limit) is new for both models; Muse has its own context
+  size setting.
+- Server: Qwen4 and Muse share the APIs (OpenAI, Anthropic, the engine endpoint), the queue, the prompt cache and the
+  status; what differs between their texts is in one place. Muse runs with the loop stop as its only repetition guard.
+- Server: a SIGTERM stops the running and the queued requests, so a shutdown does not wait for a reply.
+- The status shows the prompt being read inside a pass, and no speed for a reply without reasoning is counted as thinking.
+
 ## 0.5.0 - 2026-12-20
 
 Documents on the Mac: PDFs and pictures become Markdown, and chats search and read the documents that are switched on.
