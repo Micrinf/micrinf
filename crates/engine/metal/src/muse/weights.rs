@@ -18,14 +18,22 @@ struct Map {
     len: usize,
 }
 
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: Map owns this exact mmap range and all borrowed slices have expired.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+        }
+    }
+}
+
 impl Map {
     fn open(path: &Path) -> Result<Map> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
         let size = f.metadata()?.len() as usize;
         let len = size.next_multiple_of(PAGE);
-        // SAFETY: a private read-only mapping of an open file; the result is checked; the mapping is never unmapped
-        // (the model lives as long as the process) and never written
+        // SAFETY: a private read-only mapping of an open file; the result is checked and owned by Map
         let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
         if p == libc::MAP_FAILED {
             return Err(Error(format!("mmap {}: {}", path.display(), std::io::Error::last_os_error())));
@@ -191,7 +199,7 @@ impl Weights {
     fn slice_bytes(&self, file: usize, b: u64, e: u64) -> &[u8] {
         let m = &self.maps[file];
         debug_assert!(e as usize <= m.len);
-        // SAFETY: inside the mapping (the header's ranges were read from the same file), read-only, never unmapped
+        // SAFETY: inside the mapping (the header's ranges were read from the same file), read-only and borrowed from self
         unsafe { std::slice::from_raw_parts(m.ptr.as_ptr().add(b as usize), (e - b) as usize) }
     }
 

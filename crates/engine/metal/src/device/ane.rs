@@ -264,14 +264,28 @@ impl Drop for Runner {
 /// A loaded graph.
 pub struct Graph(Obj);
 
+fn graph_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("micrinf-ane-").suffix(".mlmodelc").tempdir()
+}
+
+#[test]
+fn concurrent_graph_loads_have_private_temporary_folders() {
+    let a = graph_dir().unwrap();
+    let b = graph_dir().unwrap();
+    assert_ne!(a.path(), b.path());
+    let file = a.path().join("model");
+    std::fs::write(&file, b"x").unwrap();
+    drop(a);
+    assert!(!file.parent().unwrap().exists());
+    assert!(b.path().exists());
+}
+
 impl Graph {
     /// Writes the compiled graph (the three files of a `.mlmodelc` folder) to a folder of its own in the temporary files and loads it
     /// for the Neural Engine; `name` tells the graph in errors.
     pub fn load(name: &str, files: &[(&str, &[u8])]) -> Result<Graph> {
-        let dir = std::env::temp_dir()
-            .join(format!("micrinf-ane-graphs-{}", std::process::id()))
-            .join(format!("{name}.mlmodelc"));
-        std::fs::create_dir_all(&dir)?;
+        let temp = graph_dir()?;
+        let dir = temp.path();
         for (f, bytes) in files {
             std::fs::write(dir.join(f), bytes)?;
         }
@@ -283,7 +297,6 @@ impl Graph {
             let _: () = msg_send![&*c, setComputeUnits: 3isize];
             msg_send![class!(MLModel), modelWithContentsOfURL: &*url, configuration: &*c, error: &mut error]
         };
-        let _ = std::fs::remove_dir_all(&dir);
         // SAFETY: a failed load leaves an error or nothing
         let text = || unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()).unwrap_or_default();
         Ok(Graph(Obj(model.ok_or_else(|| Error(format!("loading the graph {name}: {}", text())))?)))
