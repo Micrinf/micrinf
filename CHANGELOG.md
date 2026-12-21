@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 - 2026-12-21
+
+Mac:
+
+- Muse Glimmer can use contexts up to 1M tokens, the model's own limit (Settings › Models, or `--max-context`). The default
+  stays 256K; larger sizes were not tried yet and take more memory (about 23 GB at 1M).
+
 ## 0.6.0 - 2026-12-21
 
 Muse Glimmer 1.5 30B on the Mac, beside Qwen4-35B-A3B, in one engine and one server.

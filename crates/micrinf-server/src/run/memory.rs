@@ -521,8 +521,8 @@ mod tests {
         assert_eq!(max_fitting_context(&f, KvCache::Int8, false, 1 << 40), p.max_context);
         let lim = Limits { working_set: 26_800_603_136, physical: 32 << 30, free_percent: 0, wired_limit_mb: 0 };
         assert!(check(&d, 262_144, KvCache::Int8, false, &lim).is_ok());
-        let over = check(&d, 262_145, KvCache::Int8, false, &lim).unwrap_err();
-        assert!(over.contains("262144"), "{over}");
+        let over = check(&d, (1 << 20) + 1, KvCache::Int8, false, &lim).unwrap_err();
+        assert!(over.contains("1048576"), "{over}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -596,7 +596,7 @@ fn muse_has_its_own_context() {
     s.model_dir = Some(muse.display().to_string());
     assert_eq!(s.context(None), 65_536);
     assert_eq!(Applied::from_settings(&s, &muse).differs(&s), Vec::<&str>::new());
-    assert_eq!(read(r#"{"contexts": {"muse_glimmer": 9999999}}"#).contexts["muse_glimmer"], 262_144);
+    assert_eq!(read(r#"{"contexts": {"muse_glimmer": 9999999}}"#).contexts["muse_glimmer"], 1 << 20);
     // a family this version does not know stays in the file as it is, and a file without the entry gives the default
     let kept = read(r#"{"contexts": {"later_family": 5000}}"#);
     assert_eq!(kept.contexts["later_family"], 5000);
@@ -615,10 +615,10 @@ fn muse_has_its_own_context() {
         (q["field"].as_str(), q["current"].as_u64(), q["ssd_tier"].as_bool()),
         (Some("max_context"), Some(65_536), Some(true))
     );
-    // the slider goes to 256K and recommends it on a 32 GB Mac
+    // the slider goes to 1M (the model's own limit; these test weights are small) and recommends 256K on a 32 GB Mac
     let files = Files::for_settings(&s, Some(&muse));
     let mac = Mac { working_set: Some(26_800_000_000), physical: Some(32 << 30), wire_limit: None };
     let plan = context_plan("int8", 1, &files, mac, false);
-    assert_eq!((plan["recommended"].as_u64(), plan["mac_max"].as_u64()), (Some(262_144), Some(262_144)));
+    assert_eq!((plan["recommended"].as_u64(), plan["mac_max"].as_u64()), (Some(262_144), Some(1 << 20)));
     std::fs::remove_dir_all(&d).unwrap();
 }

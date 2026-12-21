@@ -184,9 +184,9 @@ async fn the_family_profile_sets_context_sequences_and_memory() {
             (r.status().as_u16(), r.json::<Value>().await.unwrap())
         }
     };
-    let (code, v) = ctx(300_000).await;
+    let (code, v) = ctx((1 << 20) + 1).await;
     assert_eq!(code, 400, "{v}");
-    assert!(v["error"]["message"].as_str().unwrap().contains("262144"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("1048576"), "{v}");
     let (code, v) = ctx(100_000).await;
     assert_eq!((code, v["max_context"].as_u64()), (200, Some(100_352)), "{v}");
     assert_eq!(status().await["max_context"], 100_352);
@@ -194,7 +194,7 @@ async fn the_family_profile_sets_context_sequences_and_memory() {
     let plan: Value = c.get(s.url("/engine/v1/context/plan")).send().await.unwrap().json().await.unwrap();
     let sizes: Vec<u64> =
         plan["candidates"].as_array().unwrap().iter().map(|c| c["max_context"].as_u64().unwrap()).collect();
-    assert_eq!(sizes, [65_536, 131_072, 262_144], "{plan}");
+    assert_eq!(sizes, [65_536, 131_072, 262_144, 524_288, 1_048_576], "{plan}");
 }
 
 /// A reply that goes straight to the user has no thinking time: the status must not show its whole time as thinking.
