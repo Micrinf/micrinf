@@ -164,6 +164,8 @@ impl RemoteEngine {
             label: Some(job.label),
             think: job.think.map(|t| crate::api::engine_api::WireThink { budget: t.budget, effort: t.effort }),
             thinking: job.reasoning_end.is_some(),
+            // (the keys of a job's images cannot be sent: a client with pictures sends the files itself)
+            images: Vec::new(),
         };
         let events = job.events;
         rt().spawn(async move {

@@ -28,8 +28,9 @@ use crate::api::mapping::map_openai_vision;
 use crate::api::server::{check_auth, prepare, sampling_from, structured_mask, AppState, JobGuard, Prepared};
 use crate::scheduler::backend::{End, EndReason};
 use crate::scheduler::{Job, Priority, WorkerEvent};
-use crate::text::parser::{random_id, OutputParser, ParseEvent};
-use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::text::dialect::ReplyParser;
+use crate::text::parser::{random_id, ParseEvent};
+use crate::text::tokenizer::{IncrementalDecoder, Tok};
 
 fn oa_error(status: StatusCode, kind: &str, message: impl AsRef<str>) -> Response {
     (status, Json(json!({"error": {"message": message.as_ref(), "type": kind, "param": null, "code": null}})))
@@ -41,7 +42,7 @@ struct Oa {
     st: Arc<AppState>,
     tok: Arc<Tok>,
     decoder: IncrementalDecoder,
-    parser: OutputParser,
+    parser: Box<dyn ReplyParser>,
     id: String,
     model: String,
     created: u64,
@@ -70,7 +71,7 @@ impl Oa {
         let mut u = json!({"prompt_tokens": self.n_prompt, "completion_tokens": self.n_gen,
                "total_tokens": self.n_prompt + self.n_gen, "prompt_tokens_details": {"cached_tokens": self.reused}});
         if let Some(t) = &self.timing {
-            u["micrinf"] = json!(t);
+            u["micrinf"] = json!(t.clone().reasoned(!self.reasoning.is_empty()));
         }
         u
     }
@@ -112,7 +113,7 @@ impl Oa {
             return;
         }
         self.n_gen += 1;
-        if is_eos(id) {
+        if self.st.tpl.dialect().is_eos(id) {
             return;
         }
         let text = self.decoder.push(&self.tok, id);
@@ -232,9 +233,9 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         tracing::warn!("req#{req_id} [openai] {note}");
     }
     let sampling = crate::scheduler::backend::Sampling {
-        ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
+        ban: st.tpl.dialect().chat_ban(&st.tok, !prepared.mapped.tools.is_empty(), prepared.in_thinking),
         foreign: prepared.foreign(cfg),
-        ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), presence)
+        ..sampling_from(cfg, &v, st.tpl.dialect().sampling_defaults(&prepared.mapped.effort), presence)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {
         Ok(m) => m,
@@ -261,11 +262,8 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         sampling.temperature,
         crate::api::server::think_label(&think),
     );
-    let mark = crate::api::cache_mark::find(&v).and_then(|m| {
-        let boundary = st.tok.token_id("<|im_start|>")?;
-        let role = st.tok.encode(&m.next_role).ok()?.first().copied()?;
-        crate::api::cache_mark::position(&prepared.ids, boundary, role, &m)
-    });
+    let mark =
+        crate::api::cache_mark::find(&v).and_then(|m| crate::api::cache_mark::locate(&st.tpl, &st.tok, &prepared, &m));
     if let Some(p) = mark {
         tracing::info!("req#{req_id} [openai] cache_control mark at token {p}");
     }
@@ -283,7 +281,7 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         sampling,
         mask,
         think,
-        reasoning_end: crate::api::server::reasoning_end(&st.tok, prepared.in_thinking),
+        reasoning_end: st.tpl.dialect().reasoning_end(&st.tok, prepared.in_thinking),
         mark,
         events: tx,
         enqueued: Instant::now(),
@@ -297,7 +295,12 @@ pub async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMa
         st: st.clone(),
         tok: st.tok.clone(),
         decoder: IncrementalDecoder::new(),
-        parser: OutputParser::new(prepared.in_thinking, stop, prepared.mapped.tool_schemas),
+        parser: st.tpl.dialect().parser(
+            prepared.in_thinking,
+            prepared.mapped.prefill.is_some(),
+            stop,
+            prepared.mapped.tool_schemas,
+        ),
         id: format!("chatcmpl-{}", random_id(24)),
         model: v.get("model").and_then(|m| m.as_str()).unwrap_or(&cfg.model_id).to_string(),
         created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),

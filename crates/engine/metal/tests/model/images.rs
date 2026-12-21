@@ -7,7 +7,7 @@ use crate::{greedy, prompt};
 use micrinf_engine_common::model::IMAGE_PAD;
 use micrinf_engine_common::vision::{vision_in, Grid, ImageSource, Patches};
 use micrinf_engine_metal::backend::{From, GenEvent, MetalBackend, Quota, RunOut};
-use micrinf_engine_metal::run::EngineOpts;
+use micrinf_engine_metal::qwen4::run::EngineOpts;
 
 const GRID: Grid = Grid { h: 48, w: 48 };
 

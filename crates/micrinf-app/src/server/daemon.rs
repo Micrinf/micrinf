@@ -50,9 +50,9 @@ pub fn model_choices_in(models: &Path, selected: Option<&Path>) -> Value {
             } else {
                 heads.clone()
             };
-            json!({"repo": m.repo, "family": m.family, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "size_bytes": m.bytes, "dir": dir,
+            json!({"repo": m.repo, "family": m.family, "label": m.label, "memory_gb": m.memory_gb, "note": [m.note.0, m.note.1], "tag": m.tag.map(|t| [t.0, t.1]), "size_bytes": m.bytes, "dir": dir,
                    "available": m.available, "recommended": m.is_recommended(), "heads": heads, "modes": modes,
-                   "downloaded": complete, "install_state":state, "vision": micrinf_models::vision_state(&dir),
+                   "downloaded": complete, "install_state":state, "vision": takes_images(m).then(|| micrinf_models::vision_state(&dir)),
                    "free_bytes": if complete { None } else { free_bytes(&dir) }, "selected": is})
         })
         .collect();
@@ -80,16 +80,27 @@ pub fn model_label(model_dir: Option<&str>) -> Option<String> {
     })
 }
 
+/// The name of the model a server runs: a published model's as the lists show it, else the folder's.
+pub fn model_name(model_dir: Option<&str>) -> Option<String> {
+    let p = Path::new(model_dir?);
+    known_model(p).map(|m| m.display_name()).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned()))
+}
+
 /// The family of the published model a server runs ("Qwen4-35B-A3B"), None for any other folder.
 pub fn model_family(model_dir: Option<&str>) -> Option<&'static str> {
     known_model(Path::new(model_dir?)).map(|m| m.family)
+}
+
+/// Whether the family has a vision part here (Qwen4; not Muse Glimmer yet).
+fn takes_images(m: &Model) -> bool {
+    m.family == micrinf_models::DEFAULT.family
 }
 
 /// The vision part of the folder a server runs, `{state: ready | partial | missing, repo}`, when that is a published
 /// model (which the app can add it to); null for any other folder.
 pub fn vision_part(model_dir: Option<&str>) -> Value {
     let p = Path::new(model_dir.unwrap_or(""));
-    match known_model(p).filter(|m| m.available) {
+    match known_model(p).filter(|m| m.available && takes_images(m)) {
         Some(m) => json!({"state": micrinf_models::vision_state(p), "repo": m.repo}),
         None => Value::Null,
     }
@@ -636,6 +647,11 @@ mod tests {
         assert!(super::known_model(Path::new("/x/my-model")).is_none());
         assert_eq!(super::model_label(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(), Some("3.8-bit"));
         assert_eq!(super::model_label(Some("/x/my-model")).as_deref(), Some("my-model"));
+        assert_eq!(
+            super::model_name(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")).as_deref(),
+            Some("Qwen4-35B-A3B-3.8bit")
+        );
+        assert_eq!(super::model_name(Some("/x/my-model")).as_deref(), Some("my-model"));
         assert_eq!(super::model_family(Some("/m/Qwen4-35B-A3B-Trellis-3.8bit-Mac")), Some("Qwen4-35B-A3B"));
         assert_eq!(super::model_family(Some("/x/my-model")), None);
         // the chosen folder is shown where it is; the other model where the download would put it
@@ -662,7 +678,13 @@ mod tests {
         }
         assert_eq!(c[1]["heads"], serde_json::json!(["korean", "global"]));
         assert_eq!(c[3]["available"], true);
-        assert_eq!(c.as_array().unwrap().len(), 4);
+        assert_eq!(c.as_array().unwrap().len(), 5);
+        // Muse Glimmer: another family with the same bits as one of the first, no language modes, no images
+        let muse = &c[4];
+        assert_eq!((muse["family"].as_str(), muse["label"].as_str()), (Some("Muse-Glimmer-1.5-30B"), Some("2.5-bit")));
+        assert_eq!(muse["tag"], serde_json::json!(["Dense Model", "Dense Model"]));
+        assert_eq!((&muse["modes"], &muse["vision"]), (&serde_json::json!([]), &serde_json::Value::Null));
+        assert_eq!((muse["available"].as_bool(), muse["recommended"].as_bool()), (Some(true), Some(false)));
         assert_eq!(c[2]["heads"], serde_json::json!(["korean", "global"]));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));
@@ -739,6 +761,37 @@ mod tests {
         assert_eq!(crate::settings::model_in(&root.join("empty"), Some(&link)), None);
         // the link is still there and the files behind it untouched
         assert!(link.is_symlink() && files.join("d4p-rows4/experts.bin").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Muse Glimmer folder in the models folder is a model of its own in the list (named after its folder), next to
+    /// the published Qwen4 models, and is not mistaken for one of them.
+    #[test]
+    fn muse_folder_is_a_separate_model() {
+        let root = std::env::temp_dir().join(format!("micrinf-app-muse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let muse = root.join("Muse-Glimmer-1.5-30B-INT4-Mac");
+        std::fs::create_dir_all(&muse).unwrap();
+        std::fs::write(muse.join("config.json"), br#"{"model_type": "muse_glimmer"}"#).unwrap();
+        for f in [
+            "tokenizer.json",
+            "chat_template.jinja",
+            "model-1.safetensors",
+            "model-2.safetensors",
+            "model-3.safetensors",
+        ] {
+            std::fs::write(muse.join(f), b"x").unwrap();
+        }
+        let c = super::model_choices_in(&root, Some(&muse));
+        let rows = c.as_array().unwrap();
+        assert_eq!(rows.len(), super::MODELS.len() + 1, "{c}");
+        let row = rows.last().unwrap();
+        assert_eq!(
+            (row["label"].as_str(), row["other"].as_bool()),
+            (Some("Muse-Glimmer-1.5-30B-INT4-Mac"), Some(true))
+        );
+        assert_eq!(row["selected"].as_bool(), Some(true));
+        assert!(rows[..rows.len() - 1].iter().all(|r| r["selected"].as_bool() == Some(false)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

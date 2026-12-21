@@ -110,7 +110,43 @@ input.addEventListener('input', () => { recall = null; autosize(); });
 
 // ---------------------------------------------------------------- saved chats (History)
 
-const EFFORT_VALUES = ['off', 'low', 'high', 'xhigh', 'max'];
+const EFFORT_VALUES = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_NAMES = { off: 'Off', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' };
+const EFFORT_TOKENS = { low: '2K', medium: '8K', high: '16K', xhigh: '32K', max: '∞' };
+// the efforts of the model that runs: its server names them when it has not all (Muse Glimmer always thinks)
+let ownEfforts = null;
+// what the lists show for a stored effort the model does not have (the stored one stays, for the other models)
+const shownEffort = (v) => (!ownEfforts || ownEfforts.includes(v) ? v : v === 'max' ? 'xhigh' : 'low');
+function showEffort() {
+  if (S.conn && S.conn.status && S.conn.status.model_id) ownEfforts = S.conn.status.efforts || null;
+  const values = ownEfforts || EFFORT_VALUES, key = values.join() + KO;
+  for (const id of ['effort', 's-effort']) {
+    const sel = $(id);
+    if (sel.dataset.key !== key) { // (only then: a list that is open would close)
+      sel.dataset.key = key;
+      sel.replaceChildren(...values.map((v) => {
+        const tokens = EFFORT_TOKENS[v];
+        const off = id === 's-effort' && v === 'off' ? tr('Off (Recommended)', '끔 (추천)') : null;
+        const o = el('option', null, off || EFFORT_NAMES[v] + (tokens ? ` (${tokens})` : ''));
+        o.value = v;
+        return o;
+      }));
+      sel.value = shownEffort(sel.dataset.stored || 'off');
+    }
+  }
+  $('effort').dataset.stored = S.effort;
+  $('effort').value = shownEffort(S.effort);
+  $('effort').title = tr('Thinking effort for this chat and the next ones (max thinking tokens in brackets)', '이 대화와 다음 대화의 추론 강도 (괄호 안은 최대 생각 토큰 수)');
+}
+// the default effort in the settings: the stored one as long as the list still shows it
+function settingsEffort(stored) {
+  const sel = $('s-effort');
+  if (stored === undefined) return sel.value === shownEffort(sel.dataset.stored) ? sel.dataset.stored : sel.value;
+  sel.dataset.stored = stored;
+  showEffort();
+  sel.value = shownEffort(stored);
+  return stored;
+}
 function newId() {
   const d = new Date(), p = (n) => String(n).padStart(2, '0');
   const r = Math.random().toString(36).slice(2, 6) || 'x';
@@ -223,7 +259,7 @@ function restoreChat(c) {
   newChat(true); // (it leaves a document in review too)
   S.chatId = c.id; S.chatCreated = c.created; S.chatTitle = c.title; S.parent = c.parent || null;
   S.effort = EFFORT_VALUES.includes(c.effort) ? c.effort : S.effort;
-  $('effort').value = S.effort;
+  showEffort();
   S.ctx = c.ctx || 0;
   S.history = c.messages || [];
   staticTurn = null;
@@ -362,7 +398,7 @@ function onCompacted(t, e) {
   newChat(true);
   S.queue = queue;
   S.effort = effort;
-  $('effort').value = effort;
+  showEffort();
   S.parent = from.id;
   S.chatTitle = from.title || '';
   S.history = [{ role: 'user', content: e.content, summary: true }];
@@ -397,7 +433,7 @@ function newChat(quiet) {
   ctxLine();
   closeHistory();
   S.effort = S.lastEffort || (S.settings && S.settings.effort) || 'off';
-  $('effort').value = S.effort;
+  showEffort();
   S.lastDone = '';
   logEl.innerHTML = '';
   if (S.ready && !quiet) divider(tr('New chat.', '새 대화.'));

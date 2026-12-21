@@ -64,6 +64,17 @@ pub struct Timing {
     pub duration_s: f64,
 }
 
+impl Timing {
+    /// The figures of a reply that `reasoned` or not: the meter times the thinking from the first token to the end of
+    /// the reasoning, so a reply that has none (a model that may answer at once) must not show its whole time as thinking.
+    pub fn reasoned(mut self, reasoned: bool) -> Timing {
+        if !reasoned {
+            self.thinking_s = None;
+        }
+        self
+    }
+}
+
 /// Records one generation's events (see the module doc).
 #[derive(Debug, Clone)]
 pub struct Meter {
@@ -605,6 +616,19 @@ mod tests {
         }
         let t = m.timing(at(t0, 10.0));
         assert!(t.gen_tok_s_max >= t.gen_tok_s && t.gen_tok_s_max <= 10.2, "{t:?}");
+    }
+
+    #[test]
+    fn a_reply_without_reasoning_has_no_thinking_time() {
+        let t0 = Instant::now();
+        let mut m = Meter::new(t0, 4, Some(9));
+        m.token(5, at(t0, 1.0));
+        m.token(6, at(t0, 3.0));
+        let t = m.timing(at(t0, 3.0));
+        assert_eq!(t.thinking_s, Some(2.0), "the meter alone cannot tell");
+        let (kept, dropped) = (t.clone().reasoned(true), t.reasoned(false));
+        assert_eq!((kept.thinking_s, dropped.thinking_s), (Some(2.0), None));
+        assert_eq!(dropped.duration_s, kept.duration_s);
     }
 
     #[test]

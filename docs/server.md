@@ -1,6 +1,7 @@
 # Server and CLI
 
-The `micrinf` command runs the chat, the background server and the model download. The Mac app uses the same server.
+The `micrinf` command runs the chat, the background server and the model download. The Mac app uses the same server. One server
+runs one model at a time: Qwen4-35B-A3B (the editions below) or, from a model folder, Muse Glimmer ([below](#muse-glimmer)).
 The HTTP APIs and how to connect Zed and Claude Code are in [api.md](api.md).
 
 ## Commands
@@ -21,7 +22,7 @@ micrinf serve                    # the server in the foreground (Ctrl+C stops it
 ```
 
 In the chat, `/help` lists the commands: `/effort high` turns thinking on (`/effort` alone lists the efforts with
-their thinking budgets: `off, low (2K), high (16K), xhigh (32K), max (∞)`), `/thinking auto|show|hide` chooses how
+their thinking budgets: `off, low (2K), medium (8K), high (16K), xhigh (32K), max (∞)`; Muse Glimmer has `low` to `xhigh`), `/thinking auto|show|hide` chooses how
 the thinking text shows (default `hide`: a one-line header; Ctrl+T expands it), `/compact` summarizes a long
 conversation, `/reset` starts a new one, `/save file.md` exports it. `/mode korean|global` switches the language mode
 of a model with two output heads (see [Language mode](#language-mode)). The last `/effort`, `/thinking` and `/mode` are
@@ -72,6 +73,24 @@ language or region is Korean and in `global` elsewhere; `micrinf start` and `ser
 `korean`. Models with one head have only `korean`: `global` is refused with an explanation. `micrinf status` and
 the status endpoint (`lang_mode`, `lang_modes`) show the mode.
 
+## Muse Glimmer
+
+A Muse Glimmer 1.5 30B model folder (the Hugging Face `config.json` with `model_type` `muse_glimmer`, the quantized layers
+and the `dflash2/` draft) is served by the same command, API and app with `--model <dir>`; the server recognizes the
+family from the folder. What differs from Qwen4:
+
+- **Context:** 256K (262,144 tokens) by default and at most; `micrinf context` changes it live within that.
+- **One request at a time:** the others wait in the queue; the prompt cache keeps recent conversations (up to 2 GB of cache) and
+  reuses a conversation's start as for Qwen4.
+- **No SSD tier, no language modes, no structured output (`response_format`), no `/v1/completions` suffix:** each is
+  refused with a sentence that says so.
+- **Thinking:** the model always thinks; efforts `low`, `medium`, `high`, `xhigh`, with the same thinking budgets as Qwen4
+  ([api.md](api.md#muse-glimmer)).
+- **Speed-up:** DFlash 2 drafts with the model's own draft, no MTP.
+- **Images:** a `vision/vision-codes.safetensors` file in the model folder lets it read images (up to 2,560 rows each;
+  [api.md](api.md#images)). While a picture is computed the server holds about 1.8 GB more.
+- **Guards:** the loop stop only; DRY, system hints, script-switch penalty and bans are off by default.
+
 ## Serve options
 
 Pass them to `micrinf serve`, or to `micrinf start` after `--`.
@@ -79,19 +98,19 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | Option | Default | |
 |---|---|---|
 | `--port`, `--host` | `8484`, `127.0.0.1` | Address to listen on. |
-| `--max-context` | `0` | Context size in tokens (see the table below). 0: 65536, or the largest size that fits when memory is short. |
-| `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `high`, `xhigh`, `max` (no thinking budget). |
+| `--max-context` | `0` | Context size in tokens (see the table below). 0: the model's default (Qwen4: 65536; Muse Glimmer: 262144, also its largest), or the largest size that fits when memory is short. |
+| `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `medium`, `high`, `xhigh`, `max` (no thinking budget). Muse Glimmer always thinks: `off` is `low`. |
 | `--force-effort` | | One effort for every request. |
-| `--think-budget` | `low=2048,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
+| `--think-budget` | `low=2048,medium=8192,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
 | `--api-key` | | Require this key (`x-api-key` or `Authorization: Bearer`). |
 | `--model <dir>` | the chosen model | Model directory (or `$MICRINF_MODEL`; see [Models](#models)). |
 | `--mode` (or `--lm-head a\|full`) | `korean` | Language mode of a model with two output heads: `korean` or `global` ([Language mode](#language-mode)). |
 | `--speculate`, `--mtp`, `--draft`, `--draft-tokens`, `--draft-tree` | `auto` | Speculative decoding ([below](#speculative-decoding)). |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | by mode | Server defaults when a request sets none. |
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
-| `--no-system-hint`, `--script-penalty 0`, `--foreign-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). |
-| `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only. |
-| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)). The app starts the server with its setting (4 by default). On Linux 1-32 (Thor default 4), see [cuda.md](cuda.md). |
+| `--no-system-hint`, `--script-penalty 0`, `--foreign-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). Without them the defaults of the model apply: Qwen4 the DRY penalty (0.8) and the loop stop (8 repeats), Muse Glimmer the loop stop only (DRY off). The `--dry-*` and `--loop-stop` options set either model's value. |
+| `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only, Qwen4 only. |
+| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)); Muse Glimmer answers one at a time. The app starts the server with its setting (4 by default). On Linux 1-32 (Thor default 4), see [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
 | `--idle-unlock-minutes` | `10` | On Mac, release memory locks after this many idle minutes. Set to 0 to keep locks. The server retains the prefix cache and resumes automatically on the next request. Paging may delay the first response. |
@@ -112,8 +131,9 @@ read the conversation again. Disabling both DRY and loop stop disables recovery 
 
 Answers are generated with drafts that the model checks in one pass: the greedy output is identical with and without
 them, and sampled tokens follow the same distribution. By default (`auto`) the server uses the DFlash 2 draft model
-that comes with each Mac model (its `dflash2/` folder) and verifies trees of up to 16 drafts per cycle; a model
-folder without it uses the model's own MTP head (the server says so in one line). `micrinf status`, the status
+that comes with each Mac model (its `dflash2/` folder) and verifies trees of up to 16 drafts per cycle; a Qwen4 model
+folder without it uses the model's own MTP head (the server says so in one line). Muse Glimmer uses the DFlash 2 draft in its
+own `dflash2/` folder and has no MTP head. `micrinf status`, the status
 endpoint (`speculate`: `dflash2`, `mtp` or `off`) and the app's status bar show which one runs; the app's
 Settings › Speculative decoding chooses `auto`, `mtp` or `off`.
 
@@ -129,7 +149,7 @@ For example `micrinf start -- --speculate mtp` uses the MTP head even when the m
 
 ## Several requests at once
 
-With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
+Qwen4 only (Muse Glimmer answers one request at a time, the others wait in a queue). With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
 that many requests are answered side by side and the rest wait in a queue. Prompts are read in turns, so a short
 question no longer waits for a long one to finish, and answers being written are computed together in one pass, each
 with its own DFlash 2 drafts: the total speed is higher than one at a time, but each answer is slower while several
@@ -186,7 +206,7 @@ Everything lives in `~/.micrinf` (`$MICRINF_HOME` moves it):
 
 ## Memory and context size
 
-Memory used by the server (default 3.8-bit model, estimates):
+Memory used by the server (default 3.8-bit Qwen4 model, estimates; the server prints its own estimate for the model it runs, Muse Glimmer included):
 
 | Context | Memory | Smallest Mac |
 |---|---|---|

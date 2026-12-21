@@ -220,7 +220,7 @@ impl Session {
                         m.thinking_s = now.duration_since(first).as_secs_f64();
                     }
                 }
-                if is_eos(id) {
+                if self.tpl.dialect().is_eos(id) {
                     return;
                 }
                 // still parsed after an interrupt (nothing is shown then): keeps the thinking / answer split
@@ -256,6 +256,8 @@ impl Session {
         // the server's figures, else those measured here
         let server = end.timing.is_some();
         let mut timing = end.timing.clone().unwrap_or_else(|| t.meter.timing(Instant::now()));
+        // (a reply without reasoning has no thinking time, the server's figure counts from the first token)
+        timing = timing.reasoned(t.thinking_tokens > 0);
         if timing.cached_tokens == 0 && reused > 0 {
             timing.cached_tokens = reused;
         }

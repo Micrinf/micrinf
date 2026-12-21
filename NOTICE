@@ -131,3 +131,14 @@ Micrinf runs Qwen4-35B-A3B (Qwen team, Alibaba Cloud; https://huggingface.co/Qwe
 format published as Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac. The model weights are distributed
 under their own license. The test fixtures in crates/micrinf-server/tests/fixtures/model (the model's
 tokenizer, gzip-compressed, and its chat template) come from that model and are covered by the model's license.
+
+--------------------------------------------------------------------------------------------------------------------
+Muse Glimmer and DFlash 2 (Apache License 2.0)
+--------------------------------------------------------------------------------------------------------------------
+
+Micrinf also runs Muse Glimmer 1.5 (Meta; Apache License 2.0), a 30B mixture-of-experts model with sliding-window and
+global attention layers, in the quantized format published by Micrinf, together with its DFlash 2 draft model (Apache
+License 2.0) for speculative decoding. The model support (crates/engine/metal/src/muse and
+crates/engine/metal/kernels/muse*.metal) is written against the published model architecture and checkpoints; the
+weights are not part of this repository and are distributed under their own license. The Micrinf trellis format of the
+experts is described in the section on trellis quantization above.

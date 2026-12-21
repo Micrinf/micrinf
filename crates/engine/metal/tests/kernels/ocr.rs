@@ -2,8 +2,8 @@
 use crate::a;
 use crate::common::{self, Rng};
 use micrinf_engine_metal::device::gpu::{Buffer, Gpu, Pipeline};
+use micrinf_engine_metal::qwen4::specs::prefill::{build, PfInstance};
 use micrinf_engine_metal::specs::ocr::*;
-use micrinf_engine_metal::specs::prefill::{build, PfInstance};
 use micrinf_engine_metal::weights::npy::f16_to_f32;
 
 fn one(gpu: &Gpu, inst: PfInstance) -> Pipeline {
@@ -261,7 +261,7 @@ fn int8_product_equals_the_product_of_the_dequantized_matrix() {
 /// product that the FP16 model uses (a different order of the K sums).
 #[test]
 fn int8_prefill_product_equals_the_staged_product_of_the_dequantized_matrix() {
-    use micrinf_engine_metal::specs::prefill::{DENSE_MATMUL_PREFILL_NAX, DENSE_MATMUL_STAGED_PREFILL_NAX};
+    use micrinf_engine_metal::qwen4::specs::prefill::{DENSE_MATMUL_PREFILL_NAX, DENSE_MATMUL_STAGED_PREFILL_NAX};
     let Some(gpu) = common::gpu() else { return };
     let (k, n) = (1024usize, 256usize);
     let mut rng = Rng(11);

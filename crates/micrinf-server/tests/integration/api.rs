@@ -518,3 +518,64 @@ async fn generation_failure_ends_stream_and_frees_the_queue() {
     let m: Value = c.post(s.url("/v1/chat/completions")).json(&body).send().await.unwrap().json().await.unwrap();
     assert_eq!(m["choices"][0]["message"]["content"], "Hello! How can I help?");
 }
+
+/// Opens each request (streams), waits until the first one has begun to answer, sends SIGTERM and returns how long the
+/// server took to exit (None: it did not within 15 s).
+pub(super) async fn sigterm_with_open(s: &mut Server, requests: Vec<(&str, Value)>) -> Option<Duration> {
+    let mut open = Vec::new();
+    for (path, body) in requests {
+        let mut r = client().post(s.url(path)).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        if open.is_empty() {
+            assert!(r.chunk().await.unwrap().is_some(), "the reply has begun");
+        }
+        open.push(r);
+    }
+    let t = Instant::now();
+    let pid = s.child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    while t.elapsed() < Duration::from_secs(15) {
+        if s.child.try_wait().unwrap().is_some() {
+            return Some(t.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+fn long_reply() -> String {
+    format!("FAKE_REPLY<<{}>>", "word ".repeat(2000))
+}
+
+/// A SIGTERM with a stream still being written ends the server within seconds: the open job is stopped, the server
+/// does not wait for the whole reply (it waited for the 30 s of saving the prefix cache).
+#[tokio::test]
+async fn shutdown_with_an_open_request_does_not_wait_for_the_reply() {
+    let mut s = Server::start("shutdown-open", &[], &[("MICRINF_FAKE_TOKEN_DELAY_MS", "25")]);
+    let body = json!({"model": "m", "stream": true, "max_tokens": 4000, "messages": [{"role": "user", "content": long_reply()}]});
+    let t = sigterm_with_open(&mut s, vec![("/v1/chat/completions", body)]).await;
+    assert!(t.is_some_and(|t| t < Duration::from_secs(10)), "{t:?}");
+}
+
+/// Requests queued behind the running one are stopped too, and so is a running `/v1/messages` stream.
+#[tokio::test]
+async fn shutdown_with_queued_requests_and_a_messages_stream() {
+    let long = long_reply();
+    let messages =
+        json!({"model": "m", "stream": true, "max_tokens": 4000, "messages": [{"role": "user", "content": long}]});
+    let chat =
+        json!({"model": "m", "stream": true, "max_tokens": 4000, "messages": [{"role": "user", "content": long}]});
+    let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "25")];
+    // one at a time: the second and third wait behind the first
+    let mut s = Server::start("shutdown-queued", &["--max-concurrency", "1"], &env);
+    let t = sigterm_with_open(
+        &mut s,
+        vec![
+            ("/v1/messages", messages.clone()),
+            ("/v1/chat/completions", chat.clone()),
+            ("/v1/messages", messages.clone()),
+        ],
+    )
+    .await;
+    assert!(t.is_some_and(|t| t < Duration::from_secs(10)), "queued: {t:?}");
+}

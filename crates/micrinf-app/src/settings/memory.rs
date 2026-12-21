@@ -41,6 +41,8 @@ pub struct Files {
     pub(super) mtp: u64,
     pub(super) draft: u64,
     pub(super) ngram: u64,
+    /// the family of the model: what its token costs, its largest context, whether it has an SSD tier
+    pub(crate) profile: micrinf_models::Profile,
 }
 
 impl Files {
@@ -53,6 +55,9 @@ impl Files {
     /// [`Files::read_mode`] in the settings' language mode.
     pub fn for_settings(s: &Settings, model: Option<&Path>) -> Files {
         let mut f = Files::read_mode(model, micrinf_models::LangMode::parse(&s.lang_mode).unwrap_or_default());
+        if !f.profile.speculation_choice {
+            return f;
+        }
         match effective_speculate(s, model) {
             "dflash2" => {
                 f.mtp = 0;
@@ -66,6 +71,11 @@ impl Files {
 
     /// As the engine loads them in language mode `mode`: only that mode's lm head.
     pub fn read_mode(model: Option<&Path>, mode: micrinf_models::LangMode) -> Files {
+        let profile = model.map_or(micrinf_models::Family::Qwen4, micrinf_models::family_of).profile();
+        // a family whose weights are one sum (its other memory is its token's cache rows)
+        if let Some(dense) = model.and_then(|m| (profile.dense_bytes)(m)) {
+            return Files { experts: 0, dense, mtp: 0, draft: 0, ngram: 0, profile };
+        }
         let size =
             |p: &str, dflt: u64| model.and_then(|m| std::fs::metadata(m.join(p)).ok()).map(|m| m.len()).unwrap_or(dflt);
         let published = model.and_then(crate::server::daemon::known_model).unwrap_or(&crate::server::daemon::MODELS[0]);
@@ -79,6 +89,7 @@ impl Files {
             // (with the MTP expert store mtp/experts/, as micrinf-server memory::Files)
             mtp: size("mtp/mtp-int8.safetensors", 52_861_984) + size("mtp/experts/experts.bin", 406_845_952),
             ngram: model.and_then(micrinf_models::c8_ngram_resident).unwrap_or(412_500_128),
+            profile,
         }
     }
 
@@ -94,6 +105,9 @@ impl Files {
         let kv = self.kv_bytes(kv_cache);
         let per_token = kv + 2048 + 1 + if self.mtp > 0 { 8 } else { 0 };
         let cap = context.div_ceil(2048) * 2048;
+        if let Some(token) = self.profile.token_bytes {
+            return self.dense + token * cap as u64;
+        }
         self.experts + self.dense + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
     }
 
@@ -112,7 +126,7 @@ impl Files {
     /// and score matrix); None when it does not fit or is not needed.
     pub fn tier_pool(&self, context: usize, kv_cache: &str, working_set: Option<u64>) -> Option<usize> {
         let ws = working_set?;
-        if self.fits(context, kv_cache, Some(ws)) {
+        if !self.profile.ssd_tier || self.fits(context, kv_cache, Some(ws)) {
             return None;
         }
         let row: u64 = if kv_cache == "f16" { 512 } else { 272 };
@@ -133,7 +147,8 @@ impl Files {
     /// Largest context (a multiple of 2048) that passes the check.
     pub fn max_context(&self, kv_cache: &str, working_set: Option<u64>) -> Option<usize> {
         let ws = working_set?;
-        let (mut lo, mut hi) = (0usize, MAX_CONTEXT_LIMIT / 2048);
+        let most = self.profile.max_context;
+        let (mut lo, mut hi) = (0usize, most / 2048);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             if self.fits(mid * 2048, kv_cache, Some(ws)) {
@@ -184,7 +199,11 @@ pub const SHARED_POOL: usize = 131072;
 /// requests at once at least [`SHARED_POOL`] tokens when that fits; never less than the context.
 pub fn pool_tokens(context: usize, concurrency: u16, files: &Files, kv_cache: &str, working_set: Option<u64>) -> usize {
     let c = context.div_ceil(2048) * 2048;
-    if concurrency <= 1 || c >= SHARED_POOL || !files.fits(SHARED_POOL, kv_cache, working_set) {
+    if concurrency <= 1
+        || !files.profile.shared_pool
+        || c >= SHARED_POOL
+        || !files.fits(SHARED_POOL, kv_cache, working_set)
+    {
         c
     } else {
         SHARED_POOL
@@ -209,6 +228,7 @@ fn context_point(context: usize, concurrency: u16, kv_cache: &str, files: &Files
 /// The context slider of Settings: its sizes from [`MIN_CONTEXT`] to the largest that fits on this Mac (with the SSD
 /// tier: to 1M), the size to recommend, and this Mac's limits.
 pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, tier: bool) -> Value {
+    let tier = tier && files.profile.ssd_tier;
     let max_fits = files.max_context(kv_cache, mac.working_set);
     let max = mac_max(max_fits.unwrap_or(MAX_CONTEXT_LIMIT) as u64);
     let top = if tier { MAX_CONTEXT_LIMIT } else { max.unwrap_or(0) as usize };
@@ -219,7 +239,8 @@ pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, t
         budget.is_none_or(|b| files.gpu(pool, kv_cache) + TIGHT_GPU <= b)
             && mac.physical.is_none_or(|p| files.total(pool, kv_cache) <= p.saturating_sub(RAM_MARGIN))
     };
-    let recommended = [131_072, 65_536].into_iter().find(|&c| roomy(c)).or(max.map(|_| MIN_CONTEXT));
+    let sizes = files.profile.context_choices;
+    let recommended = sizes.into_iter().find(|&c| roomy(c)).or(max.map(|_| MIN_CONTEXT));
     json!({
         "points": (MIN_CONTEXT..=top).step_by(CONTEXT_STEP)
             .map(|c| context_point(c, concurrency, kv_cache, files, mac, tier)).collect::<Vec<_>>(),
@@ -291,16 +312,16 @@ pub fn estimate(s: &Settings, model: Option<&Path>) -> Value {
 
 pub(super) fn estimate_with(s: &Settings, files: &Files, mac: Mac) -> Value {
     // with the SSD tier a context beyond memory runs with a RAM pool (and the rest on the disk)
-    let tier = if s.kv_tier { files.tier_pool(s.max_context, &s.kv_cache, mac.working_set) } else { None };
-    let pool =
-        tier.unwrap_or_else(|| pool_tokens(s.max_context, s.max_concurrency, files, &s.kv_cache, mac.working_set));
+    let context = s.context_of(files.profile.family);
+    let tier = if s.kv_tier { files.tier_pool(context, &s.kv_cache, mac.working_set) } else { None };
+    let pool = tier.unwrap_or_else(|| pool_tokens(context, s.max_concurrency, files, &s.kv_cache, mac.working_set));
     json!({
         "gpu_bytes": files.gpu(pool, &s.kv_cache),
         "total_bytes": files.total(pool, &s.kv_cache),
         "physical_bytes": mac.physical,
         "working_set": mac.working_set,
         "ssd_pool": tier,
-        "fits": tier.is_some() || files.fits(s.max_context, &s.kv_cache, mac.working_set),
+        "fits": tier.is_some() || files.fits(context, &s.kv_cache, mac.working_set),
         "max_fits": files.max_context(&s.kv_cache, mac.working_set),
     })
 }

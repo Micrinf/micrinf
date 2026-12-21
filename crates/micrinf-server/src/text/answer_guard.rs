@@ -130,7 +130,7 @@ impl AnswerGuard {
             let _ = ev.send(WorkerEvent::Token(t));
             return;
         }
-        if self.prose.disabled || crate::text::tokenizer::is_eos(t) {
+        if self.prose.disabled || crate::text::qwen4::is_eos(t) {
             self.flush(ev);
             let _ = ev.send(WorkerEvent::Token(t));
             return;

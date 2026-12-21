@@ -12,7 +12,7 @@
 //! With effort off (prompt ends in `<think></think>`) the reasoning part is cut off, as it is when the response so far
 //! already holds `</think>` (a continuation after the thinking budget, `crate::scheduler::ThinkBudget`). The reply is tokenized in pieces
 //! split at `~|~` (removed), which gives the non-canonical tokens a sampled reply may have (e.g. `wonder~|~ful`).
-//! Tokens the request bans (`Sampling::ban`) are left out. EOS (248046) is appended.
+//! Tokens the request bans (`Sampling::ban`) are left out. EOS (Qwen4: 248046; Muse: `<|eot|>`) is appended.
 //! A raw prompt (no chat template, `/v1/completions`) gets the `FAKE_REPLY<<...>>` text of the prompt or " world".
 //! With a token mask (structured outputs) each step emits the next reply token if the mask allows it, else the
 //! lowest allowed id. `FAKE_FAIL` in the prompt makes `generate` fail after 2 tokens (as a GPU error would);
@@ -44,9 +44,11 @@ use serde_json::{json, Value};
 use crate::scheduler::backend::{
     Backend, End, EndReason, From, GenEvent, KvSource, PoolStatus, Quota, Resized, RunOut, Sampling, TokenMask,
 };
+use crate::text::dialect::Dialect;
 use crate::text::tokenizer::Tok;
 
-const EOS: u32 = 248046;
+/// Qwen4's `<|im_end|>`; Muse's fake ends with its `<|eot|>`
+const QWEN_EOS: u32 = 248046;
 /// Splits the tokenization of a reply (see the module doc).
 pub const SPLIT: &str = "~|~";
 /// Reported size of a fake checkpoint (the real one: ~64.4 MB of DeltaNet + conv state).
@@ -88,11 +90,15 @@ pub const SUMMARY_MARKER: &str = "Summarize the conversation so far";
 
 #[derive(Debug, Clone, Default)]
 pub struct FakeConfig {
+    /// the model's text the replies are written in (`crate::text::dialect`)
+    pub dialect: Dialect,
     pub log: Option<PathBuf>,
     pub token_delay: Duration,
     pub chunk_delay: Duration,
     /// apply the loop stop (`Sampling::repeat`)
     pub loop_stop: bool,
+    /// tokens that still come after a cancel (MICRINF_FAKE_OVERSHOOT: a draft step of the engine reads the flag late)
+    pub overshoot: usize,
     /// sequences (MICRINF_FAKE_SEQS, default 1)
     pub seqs: usize,
     /// KV pool in tokens shared by the sequences (MICRINF_FAKE_KV_TOKENS; 0 = unlimited)
@@ -126,6 +132,7 @@ impl FakeConfig {
                 "MICRINF_FAKE_TOKEN_DELAY_MS" => c.token_delay = ms(),
                 "MICRINF_FAKE_CHUNK_DELAY_MS" => c.chunk_delay = ms(),
                 "MICRINF_FAKE_LOOP_STOP" => c.loop_stop = v == "1",
+                "MICRINF_FAKE_OVERSHOOT" => c.overshoot = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_SEQS" => c.seqs = v.parse().unwrap_or(1),
                 "MICRINF_FAKE_KV_TOKENS" => c.kv_tokens = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_SWAP" => c.swap = v == "1",
@@ -137,6 +144,60 @@ impl FakeConfig {
         }
         c
     }
+}
+
+/// The scripted reply of a prompt in the dialect's own text.
+pub fn choose_reply_of(dialect: &Dialect, prompt: &str) -> String {
+    match dialect {
+        Dialect::Qwen4 => choose_reply(prompt),
+        Dialect::Muse(_) => choose_muse_reply(prompt),
+    }
+}
+
+/// [`choose_reply`] for Muse Glimmer: the same scripts as messages (`to=self` is the reasoning, `to=user` the answer,
+/// `to=Bash` the tool call; the reply of `FAKE_REPLY<<reasoning</think>answer>>` has the same two parts).
+fn choose_muse_reply(prompt: &str) -> String {
+    const GEN: &str = "<|start|>assistant";
+    const USER: &str = "<|start|>user<|message|>";
+    const CLOSED: &str = "<|eom|><|start|>assistant";
+    let Some(last_user) = prompt.rfind(USER) else { return choose_reply(prompt) };
+    let last = &prompt[last_user + USER.len()..];
+    let last = &last[..last.find("<|eot|>").unwrap_or(last.len())];
+    let since_assistant = &prompt[prompt.rfind("<|start|>assistant to=").unwrap_or(0)..];
+    let after_tool = since_assistant.contains("<|start|>tool ");
+    // (reasoning, the messages after it)
+    let (reasoning, rest): (Option<String>, Vec<(&str, String)>) = if let Some(i) = last.find("FAKE_REPLY<<") {
+        let rest = &last[i + "FAKE_REPLY<<".len()..];
+        let text = &rest[..rest.find(">>").unwrap_or(rest.len())];
+        match text.split_once("</think>") {
+            Some((r, a)) => (Some(r.to_string()), vec![("user", a.to_string())]),
+            None => (None, vec![("user", text.to_string())]),
+        }
+    } else if last.contains(SUMMARY_MARKER) {
+        let n = prompt.matches(USER).count() + prompt.matches("<|start|>assistant to=user").count();
+        (Some("I summarize.".into()), vec![("user", format!("FAKE SUMMARY: {n} messages so far."))])
+    } else if after_tool {
+        (Some("The tool result arrived.".into()), vec![("user", "The tool returned its output. Done.".into())])
+    } else if prompt.contains("// Function schemas") {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"command\">ls -la</atem:parameter>\n<atem:parameter name=\"timeout\">5000</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        (
+            Some("I should list the files.".into()),
+            vec![("commentary", "Let me check.".into()), ("Bash", call.to_string())],
+        )
+    } else {
+        (Some("The user greets me.".into()), vec![("user", "Hello! How can I help?".into())])
+    };
+    // the continuation after a thinking budget: the reasoning is written already
+    let reasoning = reasoning.filter(|_| !prompt.ends_with(CLOSED) && prompt.rfind(GEN).is_some());
+    let mut messages: Vec<(&str, String)> = reasoning.map(|r| ("self", r)).into_iter().collect();
+    messages.extend(rest);
+    messages
+        .iter()
+        .enumerate()
+        .map(|(k, (to, body))| {
+            format!("{}{to}<|message|>{body}", if k == 0 { " to=" } else { "<|eom|><|start|>assistant to=" })
+        })
+        .collect()
 }
 
 pub fn choose_reply(prompt: &str) -> String {
@@ -187,6 +248,8 @@ struct FakeSeq {
 
 /// A generation in progress (stepwise: `start` + `run`).
 struct FakeTask {
+    /// tokens that came after the cancel was asked for (`FakeConfig::overshoot`)
+    late: usize,
     ids: Vec<u32>,
     max_new: u32,
     s: Sampling,
@@ -207,6 +270,8 @@ struct FakeTask {
 
 pub struct FakeBackend {
     tok: Arc<Tok>,
+    /// the token that ends a reply
+    eos: u32,
     cfg: FakeConfig,
     live: Vec<u32>,
     snap: Vec<u32>,
@@ -235,11 +300,21 @@ pub struct FakeBackend {
 }
 
 impl FakeBackend {
+    /// The token the image keys stand for in the dialect's prompt.
+    fn pad(&self) -> u32 {
+        self.cfg.dialect.image_tokens().map_or(0, |t| t.pad)
+    }
+
     pub fn new(tok: Arc<Tok>, cfg: FakeConfig) -> Self {
         tracing::info!("fake model ready (no weights)");
         let n = cfg.seqs.max(1);
+        let eos = match &cfg.dialect {
+            Dialect::Qwen4 => QWEN_EOS,
+            Dialect::Muse(ids) => ids.eos.last().copied().unwrap_or(0),
+        };
         Self {
             tok,
+            eos,
             cfg,
             live: vec![],
             snap: vec![],
@@ -382,13 +457,13 @@ impl FakeBackend {
             fake_stats(&t.ids);
         }
         t.prefill_s = t.t0.elapsed().as_secs_f64();
-        let prompt = self.tok.decode(&crate::vision::prompt::real_ids(&self.live));
+        let prompt = self.tok.decode(&crate::vision::prompt::real_ids(&self.live, self.pad()));
         t.fail = prompt.contains("FAKE_FAIL");
         if prompt.contains("FAKE_PANIC") {
             panic!("fake panic");
         }
         let mut gen_ids = Vec::new();
-        for piece in choose_reply(&prompt).split(SPLIT) {
+        for piece in choose_reply_of(&self.cfg.dialect, &prompt).split(SPLIT) {
             gen_ids.extend(self.tok.encode(piece)?);
         }
         // banned tokens have probability 0: left out of the reply (the once token after its first use)
@@ -400,7 +475,7 @@ impl FakeBackend {
             once_used |= once;
             keep
         });
-        gen_ids.push(EOS);
+        gen_ids.push(self.eos);
         t.gen_ids = Some(gen_ids);
         t.t1 = Some(Instant::now());
         // as the engine: no loop stop in constrained generations
@@ -416,7 +491,7 @@ impl FakeBackend {
             EndReason::Cancelled
         } else if t.looped {
             EndReason::Loop
-        } else if emitted.last() == Some(&EOS) {
+        } else if emitted.last() == Some(&self.eos) {
             EndReason::Eos
         } else {
             EndReason::Length
@@ -480,7 +555,11 @@ impl FakeBackend {
             } else {
                 // the first token comes out of the prefill pass: a cancel stops after at least one token
                 if stop && !t.emitted.is_empty() {
-                    return Ok(RunOut::Done(self.end_task(t, true)));
+                    if t.late >= self.cfg.overshoot {
+                        return Ok(RunOut::Done(self.end_task(t, true)));
+                    }
+                    // (the engine's step that read the flag late: these tokens still come)
+                    t.late += 1;
                 }
                 if !self.grow(self.live.len() + t.emitted.len() + 1) {
                     let need = self.live.len() + t.emitted.len() + 1;
@@ -488,7 +567,7 @@ impl FakeBackend {
                     return Ok(RunOut::Blocked { need });
                 }
                 std::thread::sleep(self.cfg.token_delay);
-                if !t.emitted.is_empty() && cancel(self) {
+                if !t.emitted.is_empty() && self.cfg.overshoot == 0 && cancel(self) {
                     return Ok(RunOut::Done(self.end_task(t, true)));
                 }
                 // as a cancel flag noticed during the step: the token in progress is not emitted (a scheduler
@@ -501,11 +580,11 @@ impl FakeBackend {
                     self.log(json!({"cmd": "end", "reason": "error"}));
                     bail!("command buffer status Error: Insufficient Memory (fake)");
                 }
-                let want = t.gen_ids.as_ref().and_then(|g| g.get(t.emitted.len()).copied()).unwrap_or(EOS);
+                let want = t.gen_ids.as_ref().and_then(|g| g.get(t.emitted.len()).copied()).unwrap_or(self.eos);
                 let x = match t.mask.as_mut().and_then(|m| m.allowed()) {
                     Some(a) if (a.get(want as usize / 32).copied().unwrap_or(0) >> (want % 32)) & 1 == 0 => {
-                        let first = a.iter().position(|&w| w != 0).unwrap_or(EOS as usize / 32);
-                        (first * 32) as u32 + a.get(first).map(|w| w.trailing_zeros()).unwrap_or(EOS % 32)
+                        let first = a.iter().position(|&w| w != 0).unwrap_or(self.eos as usize / 32);
+                        (first * 32) as u32 + a.get(first).map(|w| w.trailing_zeros()).unwrap_or(self.eos % 32)
                     }
                     _ => want,
                 };
@@ -516,7 +595,7 @@ impl FakeBackend {
                 on_event(GenEvent::Token(x));
                 fake_stats(&[x]);
                 t.emitted.push(x);
-                if let Some(h) = t.history.as_mut().filter(|_| x != EOS) {
+                if let Some(h) = t.history.as_mut().filter(|_| x != self.eos) {
                     h.push(x, self.tok.decode(&[x]).as_bytes());
                     if let Some(p) = h.looped(t.s.repeat.loop_stop) {
                         eprintln!(
@@ -526,7 +605,7 @@ impl FakeBackend {
                         t.looped = true;
                     }
                 }
-                if t.looped || t.emitted.len() >= t.max_new as usize || x == EOS {
+                if t.looped || t.emitted.len() >= t.max_new as usize || x == self.eos {
                     return Ok(RunOut::Done(self.end_task(t, false)));
                 }
             }
@@ -561,8 +640,9 @@ impl Backend for FakeBackend {
         self.parked.len()
     }
 
+    /// (Muse Glimmer's engine has no work units: its fake runs through the plain worker too)
     fn stepwise(&self) -> bool {
-        true
+        !matches!(self.cfg.dialect, Dialect::Muse(_))
     }
 
     fn select(&mut self, seq: usize) -> Result<()> {
@@ -644,6 +724,7 @@ impl Backend for FakeBackend {
             fail: false,
             history: None,
             looped: false,
+            late: 0,
             t0: Instant::now(),
             t1: None,
             prefill_s: 0.0,

@@ -4,8 +4,8 @@ use crate::a;
 use crate::common::{self, Rng};
 use micrinf_engine_metal::device::gpu::{Gpu, Pipeline};
 use micrinf_engine_metal::ocr::q8::{quantize_rotated, sign};
+use micrinf_engine_metal::qwen4::specs::prefill::{build, PfInstance};
 use micrinf_engine_metal::specs::ocr::*;
-use micrinf_engine_metal::specs::prefill::{build, PfInstance};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
 fn one(gpu: &Gpu, inst: PfInstance) -> Pipeline {
@@ -191,7 +191,7 @@ fn few_rows_and_whole_chain_match() {
 /// rough on a shared GPU).
 #[test]
 fn product_times() {
-    use micrinf_engine_metal::specs::prefill::DENSE_MATMUL_PREFILL_NAX;
+    use micrinf_engine_metal::qwen4::specs::prefill::DENSE_MATMUL_PREFILL_NAX;
     let Some(gpu) = common::gpu() else { return };
     let m = 1280usize;
     for (name, k, n) in

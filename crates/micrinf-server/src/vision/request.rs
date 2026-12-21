@@ -4,12 +4,25 @@ use base64::Engine;
 use micrinf_engine_common::vision::ImageLimits;
 use serde_json::Value;
 
+/// How a model sizes an image: Qwen4 by a range of pixels, Muse Glimmer by the most rows (tokens) one image may give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sizing {
+    Pixels(ImageLimits),
+    Rows(usize),
+}
+
+/// The most rows (tokens) one image gives Muse Glimmer's prompt (the model's own limit is 4,096: an image of that size
+/// takes the tower 16 s). At 1,280 rows ten-pixel digits were misread (7 of 10), at 2,560 all were right; it costs 11 to
+/// 13 s of the tower. The model's resize only shrinks a picture that is above the limit: a small one stays its own size.
+/// One value for the server, the tests and the docs.
+pub const MUSE_IMAGE_ROWS: usize = 2560;
+
 /// What images a request may carry, and what is done to them. A server whose model has a vision part has one of these
 /// (`Config::vision`); without, images stay "[image omitted]".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionConfig {
-    /// the pixel range an image is resized into (`MAX_IMAGE_PIXELS` above)
-    pub limits: ImageLimits,
+    /// what an image is resized into
+    pub sizing: Sizing,
     /// images in one request
     pub max_images: usize,
     /// bytes of one image file
@@ -23,7 +36,23 @@ pub const MAX_IMAGE_BYTES: usize = 16 << 20;
 
 impl Default for VisionConfig {
     fn default() -> Self {
-        VisionConfig { limits: ImageLimits::default(), max_images: MAX_IMAGES, max_image_bytes: MAX_IMAGE_BYTES }
+        VisionConfig {
+            sizing: Sizing::Pixels(ImageLimits::default()),
+            max_images: MAX_IMAGES,
+            max_image_bytes: MAX_IMAGE_BYTES,
+        }
+    }
+}
+
+impl VisionConfig {
+    /// The configuration of a model family's images.
+    pub fn of(family: micrinf_models::Family) -> Self {
+        match family {
+            micrinf_models::Family::MuseGlimmer => {
+                VisionConfig { sizing: Sizing::Rows(MUSE_IMAGE_ROWS), ..Default::default() }
+            }
+            _ => Self::default(),
+        }
     }
 }
 

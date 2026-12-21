@@ -21,10 +21,10 @@ use crate::common;
 use crate::common::Rng;
 use crate::{run, same};
 use micrinf_engine_metal::device::gpu::{Arg, Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::specs::{self, b, i, spec, Instance};
-use micrinf_engine_metal::weights::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
+use micrinf_engine_metal::qwen4::specs::{self, b, i, spec, Instance};
+use micrinf_engine_metal::qwen4::weights::codec::{Codebook, Codec, Inst3Consts, RATE_BITS};
+use micrinf_engine_metal::qwen4::weights::trellis::{self, Layout, TTensor, Tag};
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::weights::trellis::{self, Layout, TTensor, Tag};
 
 /// A random trellis tensor (rows4): words, scales, signs (+ its rows1 words).
 #[derive(Clone)]
@@ -454,7 +454,7 @@ fn rescoring_rows(gpu: &Gpu) {
 /// with the CPU reference (trellis::embed_row: signs * H (value * scale) in f32, one fp16 rounding).
 #[test]
 fn c8_dequant_rows() {
-    use micrinf_engine_metal::specs::prefill::{build as pf_build, DENSE_TRELLIS_DECODE_PREFILL};
+    use micrinf_engine_metal::qwen4::specs::prefill::{build as pf_build, DENSE_TRELLIS_DECODE_PREFILL};
     let Some(gpu) = common::gpu() else { return };
     let mut r = Rng(17);
     for (k, n0, n1) in [(2048, 512, 512), (256, 64, 0), (8192, 32, 0), (4096, 64, 0)] {
@@ -483,7 +483,7 @@ const NAX_VARIANTS: &str = "64-64-4,128-64-8,64-64-2";
 
 #[test]
 fn c8_prefill_nax() {
-    use micrinf_engine_metal::specs::prefill::{
+    use micrinf_engine_metal::qwen4::specs::prefill::{
         build as pf_build, DENSE_TRELLIS_MATMUL_PREFILL_NAX, DENSE_TRELLIS_ROTATE_PREFILL,
     };
     let Some(gpu) = common::gpu() else { return };
@@ -689,7 +689,7 @@ fn c8_canonical_nax_rows() {
 /// tensors against the CPU reference's weights.
 #[test]
 fn c8_three_bit_and_mixed_rate_pairs() {
-    use micrinf_engine_metal::specs::prefill::{build as pf_build, DENSE_TRELLIS_DECODE_PREFILL};
+    use micrinf_engine_metal::qwen4::specs::prefill::{build as pf_build, DENSE_TRELLIS_DECODE_PREFILL};
     let Some(gpu) = common::gpu() else { return };
     let mut r = Rng(31);
     let can = |k: usize, n: usize, n0: usize, ck: usize| {

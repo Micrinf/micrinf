@@ -4,11 +4,8 @@
 //! model. Run:  MICRINF_KERNEL_SOURCES=/tmp/k cargo test --release -p micrinf-engine-metal --test kernel_sources
 use std::collections::BTreeMap;
 
-use micrinf_engine_metal::specs::{
-    self,
-    mlx_kernel::{Dtype, TArg},
-    mtp as mtp_specs, prefill as K,
-};
+use micrinf_engine_metal::qwen4::specs::{self, mtp as mtp_specs, prefill as K};
+use micrinf_engine_metal::specs::mlx_kernel::{Dtype, TArg};
 
 /// Template values: any will do, the text of a kernel does not depend on them except through its name.
 fn targ(kind: specs::TKind) -> TArg {
@@ -131,6 +128,16 @@ fn kernel_sources() -> BTreeMap<String, String> {
         &micrinf_engine_metal::specs::ocr::OCR_LM_MATMUL_ROWS_Q8,
         &micrinf_engine_metal::specs::ocr::OCR_LM_MATMUL_Q8_PREFILL_NAX,
         &micrinf_engine_metal::specs::ocr::OCR_LM_COPY_ROWS,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_EMBED,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_LAYERNORM,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_QKV_ROPE,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_ATTENTION_WINDOW_NAX,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_RESIDUAL_ADD,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_BIAS_GELU,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_GELU,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_MERGE_NORM,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_RMS_NORM,
+        &micrinf_engine_metal::specs::vision_muse::VISION_MUSE_DECODE,
     ];
     pf.extend(micrinf_engine_metal::specs::layout::all());
     for s in pf {
@@ -256,5 +263,66 @@ fn kernel_names_follow_the_rule() {
         }
     }
     assert!(checked > 100, "only {checked} sections found");
+    problems.extend(muse_name_problems(&dir, &mut seen));
     assert!(problems.is_empty(), "kernel names that break the rule:\n{}", problems.join("\n"));
+}
+
+/// Muse's files (`muse_*.metal`) are compiled whole, not cut into sections: the names its pipelines are made from (the
+/// literal start of every `host_name("...` and every `kernel void name(` that is not a template) start with `muse_`, use only
+/// [a-z0-9_], are unique, and end in `_nax` exactly when the file needs the matrix units (a file is compiled whole, so
+/// one kernel that needs them makes the library of the others fail on a Mac without: the suffix is the file's).
+fn muse_name_problems(dir: &std::path::Path, seen: &mut std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("muse_"))
+        .collect();
+    files.sort();
+    for path in files {
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let code = code_of(&text);
+        let needs = NAX_MARKERS.iter().any(|m| code.contains(m)) || NAX_HELPERS.iter().any(|h| uses_word(&code, h));
+        let mut names = Vec::new();
+        let mut previous = "";
+        for line in text.lines() {
+            if let Some(i) = line.find("host_name(\"") {
+                let rest = &line[i + 11..];
+                let full = rest[..rest.find('"').unwrap()].to_string();
+                // (a macro adds the rest: `host_name("muse_x_" #N "_nax")` is as far as it is written, and its `_nax` is
+                // looked for on the line)
+                let (name, partial) = match line.contains('#') {
+                    true => (if line.contains("\"_nax\")") { format!("{full}_nax") } else { full }, true),
+                    false => (full, false),
+                };
+                names.push((name, partial));
+            } else if let Some(rest) = line.strip_prefix("kernel void ") {
+                if !previous.starts_with("template") {
+                    names.push((rest[..rest.find('(').unwrap()].to_string(), false));
+                }
+            }
+            previous = line;
+        }
+        assert!(!names.is_empty(), "{file}: no kernel names found");
+        for (name, partial) in names {
+            if !name.starts_with("muse_") {
+                problems.push(format!("{name}: does not start with muse_ ({file})"));
+            }
+            if !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+                problems.push(format!("{name}: only [a-z0-9_] allowed ({file})"));
+            }
+            // (a name that a macro completes, `host_name("muse_attention_few_" #N)`, is checked as far as it is written)
+            if !partial && !seen.insert(name.clone()) {
+                problems.push(format!("{name}: not unique ({file})"));
+            }
+            if name.ends_with("_nax") != needs {
+                problems.push(format!(
+                    "{name}: ends in _nax is {}, {file} needs the matrix units is {needs}",
+                    name.ends_with("_nax")
+                ));
+            }
+        }
+    }
+    problems
 }

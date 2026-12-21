@@ -28,10 +28,10 @@ use crate::common;
 
 use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_metal::{
-    weights::codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
-    weights::dense::EmbedTable,
+    qwen4::weights::codec::{Codebook, Codec, Inst3Consts, Inst3Table, FMT2_CODES, RATE_BITS},
+    qwen4::weights::dense::EmbedTable,
+    qwen4::weights::store::Format,
     weights::npy::{f16_to_f32, f32_to_f16, Npz},
-    weights::store::Format,
 };
 
 fn small() -> Npz {
@@ -307,7 +307,7 @@ fn embed_f16_rows() {
 /// lookup (rows1) of row 5; the table's checks (version, rate, constants, layout, listing).
 #[test]
 fn c8_tensor_vectors() {
-    use micrinf_engine_metal::weights::trellis::{self, C8Table, Layout, Tag};
+    use micrinf_engine_metal::qwen4::weights::trellis::{self, C8Table, Layout, Tag};
     let z = small();
     let (s4, w4) = z.get::<u32>("t8_words_rows4", "'<u4'").unwrap();
     let (s1, w1) = z.get::<u32>("t8_words_rows1", "'<u4'").unwrap();
@@ -442,7 +442,7 @@ fn write_safetensors_meta(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u
 /// s1 at 384: the stage-1 heads): every pair of the table parses to its codec, the others are refused.
 #[test]
 fn dense_table_384() {
-    use micrinf_engine_metal::weights::trellis::{C8Table, Tag};
+    use micrinf_engine_metal::qwen4::weights::trellis::{C8Table, Tag};
     let dir = std::env::temp_dir().join(format!("micrinf-t384-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dense.safetensors");
@@ -497,7 +497,7 @@ fn dense_table_384() {
 /// (engine::ngram RowFmt::C8, f32) vs `ng_rows` (fmt2_ref.ngram_row), rel RMS 1e-6.
 #[test]
 fn ngram_c8_vectors() {
-    use micrinf_engine_metal::weights::ngram::RowFmt;
+    use micrinf_engine_metal::qwen4::weights::ngram::RowFmt;
     let z = small();
     let (sh, rec) = z.get::<u8>("ng_records", "'|u1'").unwrap();
     let (_, sg) = z.get::<u8>("ng_signs", "'|i1'").unwrap();
@@ -525,7 +525,7 @@ fn ngram_c8_vectors() {
 /// Mixed-rate dense projections and an external embedding, from the v3 reference archive.
 #[test]
 fn mixed_dense_vectors() {
-    use micrinf_engine_metal::weights::trellis::C8Table;
+    use micrinf_engine_metal::qwen4::weights::trellis::C8Table;
     let z = small();
     let dir = std::env::temp_dir().join(format!("micrinf-mixed-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("embed-c8b")).unwrap();

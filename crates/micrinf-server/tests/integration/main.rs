@@ -5,6 +5,8 @@ mod common;
 mod api;
 mod cache_mark;
 mod engine;
+mod muse;
+mod muse_vision;
 mod reuse;
 mod thinking;
 mod vision;

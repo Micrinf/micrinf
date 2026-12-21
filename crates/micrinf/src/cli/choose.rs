@@ -24,15 +24,15 @@ pub fn model(explicit: Option<&Path>) -> Result<ModelPaths> {
     let m = ask(&mut std::io::stdin().lock(), &mut std::io::stderr(), &rows, suggest, free)?;
     let dir = m.dir();
     eprintln!(
-        "{CLI}: downloading the {} model into {} (Ctrl+C pauses; running {CLI} again and choosing it resumes)",
-        m.label,
+        "{CLI}: downloading {} into {} (Ctrl+C pauses; running {CLI} again and choosing it resumes)",
+        m.display_name(),
         dir.display()
     );
     crate::download::run(crate::download::DownloadArgs::new(m.repo))?;
     match models::remember(&dir) {
         Ok(()) => eprintln!(
-            "{CLI}: the {} model is the default from now on (saved in {}; the app's Settings › Model changes it)",
-            m.label,
+            "{CLI}: {} is the default from now on (saved in {}; the app's Settings › Model changes it)",
+            m.display_name(),
             models::settings_path().display()
         ),
         Err(e) => eprintln!("{CLI}: could not save the choice in {}: {e}", models::settings_path().display()),
@@ -73,7 +73,7 @@ pub fn menu(rows: &[Row], suggest: &Model, free: Option<u64>) -> String {
     if let Some(f) = free {
         s += &format!(", {} free", gb(f));
     }
-    s += ")\n\n      model    memory (64K)   on disk\n";
+    s += ")\n\n      model                      memory (64K)   on disk\n";
     for r in rows {
         let m = r.model;
         let num = match nums.iter().position(|n| n.repo == m.repo) {
@@ -82,6 +82,7 @@ pub fn menu(rows: &[Row], suggest: &Model, free: Option<u64>) -> String {
         };
         let mem = if m.memory_gb > 0.0 { format!("{} GB", models::gb(m.memory_gb)) } else { "-".into() };
         let mut tags = vec![m.note.0.to_string()];
+        tags.extend(m.tag.map(|t| t.0.to_string()));
         if m.is_recommended() {
             tags.push("recommended".into());
         }
@@ -95,14 +96,14 @@ pub fn menu(rows: &[Row], suggest: &Model, free: Option<u64>) -> String {
             tags.push("incomplete, resumes after verification".into());
         }
         s += &format!(
-            "  {num}  {:<8} {mem:>12}  {:>8}   {}\n",
-            m.label,
+            "  {num}  {:<26} {mem:>12}  {:>8}   {}\n",
+            m.display_name(),
             format!("{} GB", m.disk_gb()),
             tags.join(" · ")
         );
     }
     let n = nums.iter().position(|m| m.repo == suggest.repo).map(|i| i + 1).unwrap_or(1);
-    s += &format!("\nEnter downloads {n} ({}); or type another number (Ctrl+C quits): ", suggest.label);
+    s += &format!("\nEnter downloads {n} ({}); or type another number (Ctrl+C quits): ", suggest.display_name());
     s
 }
 
@@ -175,13 +176,14 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             // The recommended model is the third downloadable size.
-            assert_eq!((rows.len(), nums.len()), (4, 4));
+            assert_eq!((rows.len(), nums.len()), (5, 5));
             assert_eq!(text.matches("coming soon").count(), 0);
-            assert!(
-                ["  1  1.9-bit", "  2  2.5-bit", "  3  3.8-bit", "  4  5.2-bit"].iter().all(|l| text.contains(l)),
-                "{text}"
-            );
-            assert!(pick("5", &rows, models::DEFAULT).is_err());
+            for (i, bits) in ["1.9", "2.5", "3.8", "5.2"].iter().enumerate() {
+                assert!(text.contains(&format!("  {}  Qwen4-35B-A3B-{bits}bit ", i + 1)), "{text}");
+            }
+            let muse = text.lines().find(|l| l.contains("  5  Muse-Glimmer-1.5-30B-2.5bit ")).unwrap();
+            assert!(muse.contains("Dense Model") && muse.contains("memory bandwidth"), "{muse}");
+            assert!(pick("6", &rows, models::DEFAULT).is_err());
         }
     }
 }

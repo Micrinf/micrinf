@@ -3,7 +3,7 @@
 //! (vision_values_scale, vision_values_quantize, vision_attention_pv8_nax), and the CPU references of these.
 use micrinf_engine_metal::{
     device::gpu::{Arg, Buffer, Gpu, Pipeline},
-    specs::prefill::{
+    qwen4::specs::prefill::{
         build, VISION_ATTENTION_PAD80_NAX, VISION_ATTENTION_PV8_NAX, VISION_ATTENTION_Q8K_NAX, VISION_QK_QUANTIZE,
         VISION_VALUES_QUANTIZE, VISION_VALUES_SCALE,
     },

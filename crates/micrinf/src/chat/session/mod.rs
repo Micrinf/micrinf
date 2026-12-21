@@ -30,9 +30,10 @@ use micrinf_server::cache::StateCache;
 use micrinf_server::scheduler::backend::{Backend, End, EndReason, Sampling};
 use micrinf_server::scheduler::timing::{Meter, Timing};
 use micrinf_server::scheduler::{CancelHandle, Engine, Job, WorkerEvent};
-use micrinf_server::text::parser::{OutputParser, ParseEvent};
+use micrinf_server::text::dialect::ReplyParser;
+use micrinf_server::text::parser::ParseEvent;
 use micrinf_server::text::template::ChatTemplate;
-use micrinf_server::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use micrinf_server::text::tokenizer::{IncrementalDecoder, Tok};
 
 pub use micrinf_server::api::server::EFFORTS;
 
@@ -265,10 +266,15 @@ impl Session {
         slots: usize,
         slot_min_tokens: usize,
     ) -> Self {
+        let eos = tpl.dialect().eos();
         Self::with_backend(
             tok,
             tpl,
-            move || Ok(Box::new(micrinf_server::scheduler::backend::NativeEngine::spawn(opts)?) as Box<dyn Backend>),
+            move || {
+                let mut engine = micrinf_server::scheduler::backend::NativeEngine::spawn(opts)?;
+                engine.set_end_tokens(eos);
+                Ok(Box::new(engine) as Box<dyn Backend>)
+            },
             cfg,
             StateCache::new(slots, slot_min_tokens),
         )
@@ -562,7 +568,7 @@ impl Session {
     pub fn render_prompt(&self) -> anyhow::Result<(String, bool)> {
         let msgs = Value::Array(self.template_messages());
         let prompt = self.tpl.render(&msgs, None, Some(&self.cfg.effort), true)?;
-        Ok((prompt, self.cfg.effort != "off"))
+        Ok((prompt, self.tpl.dialect().thinks(&self.cfg.effort)))
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {

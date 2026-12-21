@@ -70,6 +70,10 @@ fn effort_and_thinking_view() {
     let s = read(r#"{"last_effort": "huge", "thinking_view": "sometimes"}"#);
     assert_eq!((s.chat_effort(), s.thinking_view.as_str()), ("off", "hide"));
     assert!(validate(&Settings { effort: "max".into(), ..Settings::default() }).is_empty());
+    // medium is an effort of its own (an older file without it reads as before)
+    let s = read(r#"{"effort": "medium", "last_effort": "medium"}"#);
+    assert_eq!((s.effort.as_str(), s.chat_effort()), ("medium", "medium"));
+    assert!(validate(&s).is_empty());
     let bad = validate(&Settings { thinking_view: "x".into(), ..Settings::default() });
     assert_eq!(bad[0].0, "thinking_view");
 }
@@ -273,7 +277,14 @@ fn ssd_tier_options() {
 
 /// the 0.2.x 3.8-bit model's files (the context limits of these tests were measured with them)
 fn v02() -> Files {
-    Files { experts: 16_545_430_016, dense: 3_438_339_040, mtp: 887_341_795, draft: 0, ngram: 412_500_128 }
+    Files {
+        experts: 16_545_430_016,
+        dense: 3_438_339_040,
+        mtp: 887_341_795,
+        draft: 0,
+        ngram: 412_500_128,
+        profile: micrinf_models::Family::Qwen4.profile(),
+    }
 }
 
 #[test]
@@ -364,7 +375,14 @@ fn context_slider() {
 /// 32K offers nothing.
 #[test]
 fn context_slider_of_smaller_macs() {
-    let small = Files { experts: 7_803_943_424, dense: 2_180_000_000, mtp: 0, draft: 395_000_000, ngram: 412_500_128 };
+    let small = Files {
+        experts: 7_803_943_424,
+        dense: 2_180_000_000,
+        mtp: 0,
+        draft: 395_000_000,
+        ngram: 412_500_128,
+        profile: micrinf_models::Family::Qwen4.profile(),
+    };
     let mac = |gib: u64, ws: u64| Mac { working_set: Some(ws), physical: Some(gib << 30), wire_limit: None };
     let p = context_plan("int8", 1, &small, mac(24, 19_069_670_000), false);
     assert_eq!(p["recommended"], 131_072);
@@ -439,8 +457,14 @@ fn estimate_matches_server_calibration() {
     // micrinf-server memory.rs: the larger build (experts 18.3 GB, n-gram tiers 2.5 GB) at 131072 tokens, f16
     // KV, MTP on -> about 29.2 GB measured with capacity-sized raw indexer keys; the per-sequence rings take
     // 0.25 GB off (335 MB of keys, 84 MB of rings)
-    let larger =
-        Files { experts: 18_274_793_984, dense: 3_438_339_040, mtp: 887_341_795, draft: 0, ngram: 2_475_000_128 };
+    let larger = Files {
+        experts: 18_274_793_984,
+        dense: 3_438_339_040,
+        mtp: 887_341_795,
+        draft: 0,
+        ngram: 2_475_000_128,
+        profile: micrinf_models::Family::Qwen4.profile(),
+    };
     let e = estimate_with(
         &Settings { kv_cache: "f16".into(), max_context: 131072, ..Settings::default() },
         &larger,
@@ -548,4 +572,40 @@ fn ocr_switch() {
     let off = Settings { ocr_enabled: false, ..Settings::default() };
     let text = serde_json::to_string(&off).unwrap();
     assert!(!read(&text).ocr_enabled);
+}
+
+/// Muse Glimmer has a context size of its own (256K at first): choosing one for it leaves the other models' as it is.
+#[test]
+fn muse_has_its_own_context() {
+    let read = |text: &str| from_json_with(&serde_json::from_str(text).unwrap(), "korean");
+    let d = std::env::temp_dir().join(format!("micrinf-muse-context-{}", std::process::id()));
+    let (muse, other) = (d.join("muse"), d.join("other"));
+    std::fs::create_dir_all(&muse).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(muse.join("config.json"), r#"{"model_type": "muse_glimmer"}"#).unwrap();
+    let mut s = read(r#"{"max_context": 131072}"#);
+    assert_eq!((s.context(Some(&muse)), s.context(Some(&other))), (262_144, 131_072));
+    let arg = |s: &Settings, m: &Path| serve_args(s, m)[..2].join(" ");
+    assert_eq!((arg(&s, &muse), arg(&s, &other)), ("--max-context 262144".into(), "--max-context 131072".into()));
+    s.set_context(Some(&muse), 65_536);
+    assert_eq!(
+        (s.contexts["muse_glimmer"], s.max_context, arg(&s, &muse)),
+        (65_536, 131_072, "--max-context 65536".into())
+    );
+    // the settings' model decides when none is named; a server started with them does not differ from them
+    s.model_dir = Some(muse.display().to_string());
+    assert_eq!(s.context(None), 65_536);
+    assert_eq!(Applied::from_settings(&s, &muse).differs(&s), Vec::<&str>::new());
+    assert_eq!(read(r#"{"contexts": {"muse_glimmer": 9999999}}"#).contexts["muse_glimmer"], 262_144);
+    // a family this version does not know stays in the file as it is, and a file without the entry gives the default
+    let kept = read(r#"{"contexts": {"later_family": 5000}}"#);
+    assert_eq!(kept.contexts["later_family"], 5000);
+    assert_eq!(kept.context(Some(&muse)), 262_144);
+    assert_eq!(Settings::context_field(micrinf_models::Family::MuseGlimmer), "contexts.muse_glimmer");
+    // the slider goes to 256K and recommends it on a 32 GB Mac
+    let files = Files::for_settings(&s, Some(&muse));
+    let mac = Mac { working_set: Some(26_800_000_000), physical: Some(32 << 30), wire_limit: None };
+    let plan = context_plan("int8", 1, &files, mac, false);
+    assert_eq!((plan["recommended"].as_u64(), plan["mac_max"].as_u64()), (Some(262_144), Some(262_144)));
+    std::fs::remove_dir_all(&d).unwrap();
 }

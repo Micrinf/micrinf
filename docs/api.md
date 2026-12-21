@@ -2,7 +2,7 @@
 
 The server (`micrinf start`, or the app) listens on `http://127.0.0.1:8484`. Any Anthropic- or OpenAI-compatible
 client works with that base URL (OpenAI SDKs: `http://127.0.0.1:8484/v1`). Any `model` name is accepted (the default
-id is `qwen4-35b-a3b`). There is no authentication unless the server runs with `--api-key`; requests from web pages
+id is `qwen4-35b-a3b`, or `muse-glimmer-1.5-30b` for a Muse Glimmer model folder). There is no authentication unless the server runs with `--api-key`; requests from web pages
 are refused.
 
 ## Endpoints
@@ -102,6 +102,12 @@ are multiples of 32 and its area is within 65,536 and 1,572,864 pixels, and take
 most 1,536). Images in system messages, assistant messages and tool results are not taken; they stay the text `[image omitted]`, as do all images
 for a model without a `vision/` part.
 
+Muse Glimmer takes images the same way. An image is cut into patches of 14 x 14 pixels, 2 x 2 patches are one row, and the
+prompt holds `<|image_start|>`, one `<|patch|>` for each row and `<|image_end|>`. An image gives at most 2,560 rows (the
+model allows 4,096, which take the vision tower 16 s; 2,560 take 11 to 13 s); a larger one is scaled down, keeping its shape, a smaller one keeps its own size. Positions stay
+one-dimensional. The terminal chat's `/engine/v1/generate` takes the files too: `images` is a list of base64 files, and
+`ids` holds the one `<|patch|>` (Qwen4: `<|image_pad|>`) the chat template writes for each.
+
 A request reads only the header of each image (the size gives the number of prompt tokens); the pixels are decoded one
 image at a time, when the vision tower needs them. The tower's rows of the last images are kept in memory (256 MB at
 most, least recently used first), by the file and the size limits, so an image seen before is neither decoded nor read by
@@ -128,6 +134,7 @@ sequence (`--kv-tier ssd`), and a request with images for such a conversation is
 | `kv_pool` | `capacity` and `reserved`: context tokens shared by the slots |
 | `images`, `max_images` | `true` when the model takes images (it has a `vision/` part, [Images](#images)), and how many a request may carry (null without) |
 | `lang_mode`, `lang_modes` | the language mode (`korean` or `global`; null on Linux) and the modes the model offers (`["korean"]`, or both for a model with two output heads) |
+| `efforts` | the reasoning efforts the model has, in order: `["off", "low", "medium", "high", "xhigh", "max"]` for Qwen4; `["low", "medium", "high", "xhigh"]` for Muse Glimmer, which always thinks |
 | `one_at_a_time` | null, or `state` (`running` / `waiting`) and `note` while a conversation beyond memory (`--kv-tier ssd`) makes the requests run one at a time |
 
 Each entry of `sequences`:
@@ -166,7 +173,7 @@ chat). `serve --default-effort high` changes the default.
 
 | mode | temperature | top_p | top_k | presence_penalty |
 |---|---|---|---|---|
-| thinking (`low`, `high`, `xhigh`, `max`) | 0.6 | 0.95 | 20 | 0 |
+| thinking (`low`, `medium`, `high`, `xhigh`, `max`) | 0.6 | 0.95 | 20 | 0 |
 | thinking off | 0.7 | 0.8 | 20 | 0 |
 
 Values in the request win; `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` set the server's own
@@ -174,19 +181,31 @@ defaults, and `--force-sampling` ignores the request's values. Text completions 
 
 ### Thinking budget
 
-Each effort has a budget of thinking tokens: `low` 2048, `high` 16384, `xhigh` 32768; `max` has none (the thinking
-may use the rest of the context; the prompt is xhigh's). When the thinking reaches it,
-the server ends it with Qwen's own early-stop sentence ("Considering the limited time, I have to give the solution
-based on the thinking directly now.", shown as part of the thinking) and the model writes its answer. The answer ends
+Each effort has a budget of thinking tokens, the same table for both models: `low` 2048, `medium` 8192, `high` 16384,
+`xhigh` 32768. The budgets are the server's own: neither the model makers nor the chat templates set one. For Qwen4,
+`max` has none (the thinking may use the rest of the context; the prompt is xhigh's), and `medium` is the server's too:
+the chat template has no medium, so the prompt is high's and only the budget differs (a request with `medium` used to
+get high's 16384 tokens; it now gets 8192). When the thinking reaches the budget, the server ends it with the model's
+own early-stop sentence ("Considering the limited time, I have to give the solution based on the thinking directly
+now.", shown as part of the thinking) and the model writes its answer. The answer ends
 as usual (no special stop reason); the server log has a `thinking budget reached` line.
 
 - A request can set its own budget: Anthropic `thinking.budget_tokens`, or `thinking_budget` (also inside
   `chat_template_kwargs`) in OpenAI requests; 0 means no limit. An effort pinned by the server (`x-micrinf-effort`,
   `--force-effort`, `--anthropic-effort`) brings its own budget instead.
 - The budget leaves 256 tokens of `max_tokens` for the answer (at least 128 tokens of thinking).
-- `serve --think-budget low=4096,high=0` changes the budgets (`0` alone: no limit for any effort); the `micrinf`
+- `serve --think-budget low=4096,medium=0` changes the budgets (`0` alone: no limit for any effort); the `micrinf`
   chat takes the same option.
 - Requests with structured outputs (`response_format` / `output_format`) have no budget.
+
+### Muse Glimmer
+
+Muse Glimmer always thinks; its efforts are `low`, `medium`, `high` and `xhigh` (the template's reasoning strength 8, 32,
+256 and 512). `off` is taken as `low` and `max` as `xhigh`. Its makers' default is `xhigh` and they recommend `high` or
+`xhigh` for coding and agents. A request that names no effort gets the server's default effort (`off`, so `low` for
+Muse): to ask for more, send `reasoning_effort` (OpenAI), `output_config.effort` (Anthropic), the `x-micrinf-effort`
+header, or start the server with `--default-effort high`. The thinking budgets above apply to Muse as to Qwen4: they
+guard against reasoning that does not end, since the strength setting is only a request to the model.
 
 ## Built-in guards (chat requests)
 
@@ -200,7 +219,9 @@ as usual (no special stop reason); the server log has a `thinking budget reached
   in code, not after "(", not for requests with images. Off: `--foreign-penalty 0`.
 - **Repetition guard:** a DRY penalty on loops (text repeating back-to-back; copying earlier text once, and
   numbers and brackets, are free) and a stop for answers stuck in a loop. Both skip recognized code spans and tool calls. Off: `--dry-multiplier 0` and
-  `--loop-stop 0`.
+  `--loop-stop 0`. Defaults: Qwen4 has both (DRY multiplier 0.8, loop stop after 8 repeats); Muse Glimmer has the loop stop only
+  (8 repeats), DRY is off (multiplier 0), and it has no presence penalty, bans or hints. An option of the server
+  (`--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--loop-stop`) wins for either model.
 - **Banned tokens:** special tokens that are not valid output at that point (such as `<|im_start|>`, or
   `<tool_call>` without tools) are never generated. Always on.
 

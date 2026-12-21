@@ -124,6 +124,10 @@ pub struct GenerateRequest {
     /// the response starts in the reasoning (`</think>` ends the thinking time of `end.timing`; absent: false)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub thinking: bool,
+    /// the images of the prompt, as base64 files, in order: `ids` holds the one pad token the chat template writes for
+    /// each, and the server expands it (see `crate::vision::prompt`); only for a model that takes images
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// The thinking budget of a generation (`crate::scheduler::ThinkBudget`; the server tokenizes the early-stop text).
@@ -278,6 +282,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         // a conversation beyond memory (SSD tier) makes the requests run one at a time for now
         "one_at_a_time": es.one_at_a_time.map(|o| serde_json::json!({"state": o, "reason": "ssd", "note": o.note()})),
     });
+    v["efforts"] = json!(st.tpl.dialect().efforts());
     #[cfg(target_os = "macos")]
     if st.info.engine == "metal" {
         // a load that locks the model's memory while other apps leave it: bytes so far and in all
@@ -299,13 +304,36 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     Json(v).into_response()
 }
 
+/// The images of a generation request: their files decoded, the pads of `ids` expanded into their keys.
+fn attach_images(st: &AppState, req: &mut GenerateRequest) -> Result<Vec<Arc<crate::vision::PromptImage>>, String> {
+    if req.images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cfg = st.cfg.vision.ok_or("this model takes no images")?;
+    if req.images.len() > cfg.max_images {
+        return Err(format!("a request may carry at most {} images", cfg.max_images));
+    }
+    let files = req
+        .images
+        .iter()
+        .map(|b| crate::vision::request::base64_bytes(b, cfg.max_image_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (ids, images) = crate::vision::prompt::attach_to(Some(&cfg), st.tpl.dialect(), files, &req.ids)?;
+    req.ids = ids;
+    Ok(images)
+}
+
 pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = check_auth(&st.cfg, &headers) {
         return r;
     }
-    let req: GenerateRequest = match serde_json::from_slice(&body) {
+    let mut req: GenerateRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid body: {e}")),
+    };
+    let images = match attach_images(&st, &mut req) {
+        Ok(i) => i,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
     let n = req.ids.len();
     if n == 0 {
@@ -364,15 +392,15 @@ pub async fn generate(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
         priority,
         label,
         ids: req.ids,
-        images: Vec::new(),
+        images,
         max_new,
         sampling,
         mask: None,
         think: req.think.and_then(|t| {
             let b = crate::text::sampling::think_budget(t.budget, None, max_new)?;
-            crate::scheduler::ThinkBudget::new(&st.tok, b, &t.effort)
+            st.tpl.dialect().think_budget(&st.tok, b, &t.effort)
         }),
-        reasoning_end: crate::api::server::reasoning_end(&st.tok, req.thinking),
+        reasoning_end: st.tpl.dialect().reasoning_end(&st.tok, req.thinking),
         mark: None,
         events: tx,
         enqueued: Instant::now(),
@@ -510,14 +538,14 @@ fn context_budget() -> Option<(u64, u64)> {
     (ws > 0).then(|| (ws, ws.saturating_sub(memory::GPU_MARGIN)))
 }
 
-/// A context size from a request: 1..=[`memory::MAX_CONTEXT_LIMIT`].
-fn context_arg(v: Option<u64>, what: &str) -> Result<usize, Response> {
+/// A context size from a request: 1..=`most` (the model family's largest).
+fn context_arg(v: Option<u64>, what: &str, most: usize) -> Result<usize, Response> {
     match v {
-        Some(n) if n >= 1 && n <= memory::MAX_CONTEXT_LIMIT as u64 => Ok(n as usize),
+        Some(n) if n >= 1 && n <= most as u64 => Ok(n as usize),
         Some(n) => Err(api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("{what} must be between 1 and {} (Qwen4's maximum), got {n}", memory::MAX_CONTEXT_LIMIT),
+            format!("{what} must be between 1 and {most} (this model's maximum), got {n}"),
         )),
         None => Err(api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("{what}: integer required"))),
     }
@@ -576,7 +604,7 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid body: {e}")),
     };
-    let n = match context_arg(v.get("max_context").and_then(|m| m.as_u64()), "max_context") {
+    let n = match context_arg(v.get("max_context").and_then(|m| m.as_u64()), "max_context", context_files(&st).most) {
         Ok(n) => n,
         Err(r) => return r,
     };
@@ -664,12 +692,13 @@ pub async fn context_plan(
     }
     let mut sizes = PLAN_SIZES.to_vec();
     if let Some(v) = q.get("n") {
-        match context_arg(Some(v.trim().parse().unwrap_or(0)), "n") {
+        match context_arg(Some(v.trim().parse().unwrap_or(0)), "n", context_files(&st).most) {
             Ok(n) => sizes.push(n),
             Err(r) => return r,
         }
     }
     let files = context_files(&st);
+    sizes.retain(|&n| n <= files.most);
     let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
     let cur = st.max_context();
     let cur_pool = pool_of(&st, cur);

@@ -3,14 +3,14 @@ use crate::a;
 use crate::common::{self, Rng};
 use micrinf_engine_common::vision::{vision_rope, Grid};
 use micrinf_engine_metal::device::gpu::{Buffer, Gpu, Pipeline};
-use micrinf_engine_metal::specs::prefill::{
+use micrinf_engine_metal::qwen4::specs::prefill::{
     build, DENSE_MATMUL_INT8_PREFILL_NAX, DENSE_MATMUL_PREFILL_NAX, VISION_ATTENTION_FLASH, VISION_ATTENTION_FLASH_NAX,
     VISION_ATTENTION_PAD80_NAX, VISION_BIAS_ADD, VISION_BIAS_GELU, VISION_EMBED_ADD, VISION_LAYERNORM, VISION_QKV_ROPE,
     VISION_RESIDUAL_ADD, VISION_ROTATE_QUANT,
 };
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
 
-fn one(gpu: &Gpu, inst: micrinf_engine_metal::specs::prefill::PfInstance) -> Pipeline {
+fn one(gpu: &Gpu, inst: micrinf_engine_metal::qwen4::specs::prefill::PfInstance) -> Pipeline {
     build(gpu, &[inst]).unwrap().pop().unwrap()
 }
 fn halves(g: &Gpu, v: &[u16]) -> Buffer {
@@ -328,7 +328,7 @@ fn tower_rows_for_the_reference() {
     assert_eq!(bytes.len(), h * w * 3);
     let patches = prepare_image(&bytes, h, w, ImageLimits::default(), 1).unwrap();
     let t = std::time::Instant::now();
-    let tower = micrinf_engine_metal::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
+    let tower = micrinf_engine_metal::qwen4::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
     let t_open = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     let rows = tower.run(&patches).unwrap();
@@ -361,7 +361,7 @@ fn tower_time_by_size() {
         return;
     };
     let Some(gpu) = common::gpu() else { return };
-    let tower = micrinf_engine_metal::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
+    let tower = micrinf_engine_metal::qwen4::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
     let grids = [(48, 48), (56, 50), (64, 56), (76, 52), (92, 52), (96, 64)];
     let mut state = 12345u64;
     let mut make = |h: usize, w: usize| {
@@ -394,7 +394,7 @@ fn tower_rows_are_the_same_bits_every_time() {
         return;
     };
     let Some(gpu) = common::gpu() else { return };
-    let tower = micrinf_engine_metal::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
+    let tower = micrinf_engine_metal::qwen4::vision::Tower::open(&gpu, std::path::Path::new(&dir)).unwrap();
     let (h, w) = (20, 14);
     let data: Vec<f32> = (0..h * w * 768).map(|i| ((i * 7919 % 2001) as f32 - 1000.0) / 1000.0).collect();
     let p = Patches { grid: Grid { h, w }, temporal: 1, data };

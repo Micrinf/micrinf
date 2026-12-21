@@ -4,7 +4,7 @@
 <h1 align="center">Micrinf</h1>
 
 <p align="center"><strong>로컬 LLM을 위한 가볍고 빠른 런타임</strong><br>
-<sub>Qwen4-35B-A3B · Mac (Apple M5+) · Linux NVIDIA</sub></p>
+<sub>Qwen4-35B-A3B · Muse Glimmer (Mac) · Mac (Apple M5+) · Linux NVIDIA</sub></p>
 <p align="center">
   <a href="https://github.com/Micrinf/micrinf/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Micrinf/micrinf?label=release"></a>
   <img alt="macOS 26 · Apple M5+" src="https://img.shields.io/badge/macOS%2026-Apple%20M5%2B-black">
@@ -20,6 +20,7 @@
 ## 왜 Micrinf인가요?
 
 - **가볍고 빠른 로컬 LLM 런타임.** Rust로 만든 경량 런타임 · 런타임 7~38 MB, Docker 이미지 약 1 GB (vLLM 이미지 약 38 GB). Mac에서는 Apple M5+용 Metal 커널과 DFlash 2 트리 검증을 사용합니다. 32 GB M5 MacBook Air에서 Qwen4-35B-A3B 3.8비트 모델은 **64~75 tok/s**를 기록했고, 모델 시작에는 약 **5초**가 걸렸습니다. [모델별 실측 보기](#mac-speeds-ko)
+- **Mac에서 Muse Glimmer 1.5 30B.** Meta의 30B Dense 모델을 2.5비트로 줄인 판입니다 (이미지 부분과 DFlash 2 초안 모델을 합쳐 약 12 GB). 이미지, 256K 문맥, low부터 xhigh까지의 생각 강도를 지원합니다. 앱의 설정 › 모델이나 `micrinf download`에서 고르면 됩니다. 요청은 한 번에 하나씩 처리하며, 이 문서의 나머지는 Qwen4-35B-A3B 기준입니다. [자세히](docs/server.md#muse-glimmer)
 - **400K 토큰 문맥(기본 64K)과 동시 요청.** 400K 문맥을 설정할 수 있으며, 사용 가능한 길이는 모델과 메모리에 따라 달라집니다. SSD를 사용하는 실험 모드에서는 최대 1M 토큰을 지원합니다. 앱과 코딩 에이전트에서 최대 4개 요청을 처리하고, 공통 프롬프트는 캐시를 공유합니다.
 - **언어 혼용과 반복 루프 방지.** 한국어 버전은 한국어·영어·코드에 최적화하며, 중국어·일본어 등 다른 언어 토큰의 출력을 제한합니다. 채팅에서는 언어 전환과 반복 구절을 억제하고, 생성이 루프에 빠지면 중단하거나 한 번 복구를 시도합니다. 전체 어휘는 `global` 모드에서 사용할 수 있습니다.
 - **Micrinf가 직접 설계한 계층형 양자화.** 가중치별 오차를 측정해 expert 텐서에 서로 다른 비트 폭을 배정합니다. 자체 평가에서는 원본 BF16과 다음 토큰 분포를 비교하고, [KLD와 과제 정확도](#quantization-quality)를 공개합니다.
@@ -245,7 +246,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 <details>
 <summary><b>알아 둘 점 (지원 범위 · 생각 모드 · 동시 요청 · 대화 저장 · SSD 모드 · 만든 방식)</b></summary>
 
-- **지원 범위:** 한국어와 영어 텍스트를 지원합니다. Mac에서는 v0.4.0부터 이미지도 읽습니다. 앱에 끌어 놓거나 붙여넣거나 첨부하고, API로도 보낼 수 있습니다.
+- **지원 범위:** Qwen4는 한국어와 영어 텍스트를 지원합니다. Mac에서는 v0.4.0부터 이미지도 읽습니다. 앱에 끌어 놓거나 붙여넣거나 첨부하고, API로도 보낼 수 있습니다.
 - **생각 모드:** 기본은 빠른 생각 끔입니다. 어려운 질문은 생각 모드(앱 메뉴, 터미널은 `/effort high`)가 더 정확합니다.
 - **동시에 최대 4개** — 앱·Zed·Claude Code의 요청을 함께 처리합니다. 앱의 **설정 › 동시 요청**에서 개수를 조절할 수 있습니다.
 - **대화 저장:** 다른 대화에 밀려난 대화는 버리지 않고 SSD로 옮겨 두고, 최근 대화는 서버를 끌 때 `~/.micrinf/kvcache`(최대 4 GB)에 저장해 다시 켜도 처음부터 읽지 않습니다. 저장을 끄려면 `MICRINF_PERSIST_KV_GB=0`으로 서버를 시작합니다.
@@ -272,6 +273,6 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 
 </details>
 
-[서버·CLI](docs/server.md) · [Linux·NVIDIA](docs/cuda.md) · [API·연결](docs/api.md) · [소스에서 빌드](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · 모델: Qwen 팀 · Claude (Anthropic)의 도움을 받아 개발
+[서버·CLI](docs/server.md) · [Linux·NVIDIA](docs/cuda.md) · [API·연결](docs/api.md) · [소스에서 빌드](CONTRIBUTING.md) · Apache-2.0 ([NOTICE](NOTICE)) · 모델: Qwen 팀, Meta Superintelligence Labs · Claude (Anthropic)의 도움을 받아 개발
 
 <p>추측 디코딩에는 Inco AI의 DFlash 2 드래프트 모델(Apache-2.0, DFlash, arXiv 2602.06036)을 사용합니다. 트리 검증은 SpecInfer, EAGLE-2, DDTree의 공개 연구를 따릅니다.</p>

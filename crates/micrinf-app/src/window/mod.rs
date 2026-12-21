@@ -178,10 +178,9 @@ impl App {
         let generating = self.generating.load(Ordering::SeqCst);
         let rate = self.last_rate.lock().unwrap().clone();
         let connected = self.state.lock().unwrap().server.is_some();
-        let mut model = st.get("model_id").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        if let Some(l) = daemon::model_label(st.get("model_dir").and_then(|m| m.as_str())) {
-            model = format!("{model} {l}"); // which model is loaded: qwen4-35b-a3b 3.8-bit / 4-bit
-        }
+        // which model is loaded: the name of the lists (Qwen4-35B-A3B-3.8bit), else its folder's
+        let mut model = daemon::model_name(st.get("model_dir").and_then(|m| m.as_str()))
+            .unwrap_or_else(|| st.get("model_id").and_then(|m| m.as_str()).unwrap_or("").to_string());
         if let Some(m) = daemon::mode_label(&st) {
             model = format!("{model} · {m}"); // korean / global, for a model with both
         }

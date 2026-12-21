@@ -1,12 +1,5 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
-//! Reading the model: the weight loader, the expert store, the trellis codecs and dense tensors, the dense file with
-//! the per-layer weight views, the n-gram table and the `.npz` reader.
-pub mod codec;
-pub mod dense;
-pub mod loader;
-pub mod ngram;
-pub mod store;
-pub mod trellis;
+//! What the models share when reading weights: the `.npz` reader.
 
 /// `.npz` reading (the test vectors) on top of the `.npy` reader of the common crate.
 pub mod npy {

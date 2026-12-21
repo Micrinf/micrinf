@@ -7,10 +7,13 @@ use anyhow::{Context, Result};
 use minijinja::value::Value;
 use minijinja::{Environment, Error, ErrorKind};
 
+use crate::text::dialect::Dialect;
 use crate::text::pyjson;
 
 pub struct ChatTemplate {
     env: Environment<'static>,
+    /// what an effort means to the template (`Dialect::template_args`)
+    dialect: Dialect,
 }
 
 /// Remove `{% generation %}` / `{% endgeneration %}` (with optional `-` whitespace markers), exactly what
@@ -68,11 +71,32 @@ impl ChatTemplate {
             Ok(if v.is_safe() { Value::from_safe_string(out) } else { Value::from(out) })
         });
         env.add_template_owned("chat_template", strip_generation_tags(src)).context("compiling chat template")?;
-        Ok(Self { env })
+        Ok(Self { env, dialect: Dialect::Qwen4 })
     }
 
-    /// Render like `render_messages` in the Python reference renderer: effort "off" -> enable_thinking=false, "max" ->
-    /// reasoning_effort=xhigh, other efforts -> reasoning_effort=<effort>, None -> template default ("high"). `tools` is only passed when non-empty.
+    /// The dialect whose efforts the template renders (Qwen4's until set).
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        for (name, value) in dialect.template_globals() {
+            self.set_global(name, &value);
+        }
+        self.dialect = dialect;
+        self
+    }
+
+    /// The dialect of the model whose template this is.
+    pub fn dialect(&self) -> &Dialect {
+        &self.dialect
+    }
+
+    /// A global of the template (the Muse template reads `bos_token`).
+    pub fn set_global(&mut self, name: &'static str, value: &str) {
+        self.env.add_global(name, Value::from(value));
+    }
+
+    /// Render like `render_messages` in the Python reference renderer: the effort becomes the variables of the
+    /// dialect (`Dialect::template_args`; Qwen4: "off" -> enable_thinking=false, "max" -> reasoning_effort=xhigh,
+    /// other efforts -> reasoning_effort=<effort>), None -> the template's default. `tools` is only passed when
+    /// non-empty.
     pub fn render(
         &self,
         messages: &serde_json::Value,
@@ -88,46 +112,15 @@ impl ChatTemplate {
                 ctx.insert("tools", Value::from(minijinja::value::Serde(t)));
             }
         }
-        match effort {
-            Some("off") => {
-                ctx.insert("enable_thinking", Value::from(false));
+        if let Some(e) = effort {
+            for (name, v) in self.dialect.template_args(e) {
+                ctx.insert(name, Value::from(minijinja::value::Serde(&v)));
             }
-            // max: xhigh without a thinking budget (the template knows xhigh, high, low and off)
-            Some("max") => {
-                ctx.insert("reasoning_effort", Value::from("xhigh"));
-            }
-            Some(e) => {
-                ctx.insert("reasoning_effort", Value::from(e));
-            }
-            None => {}
         }
         let tpl = self.env.get_template("chat_template")?;
         tpl.render(ctx).map_err(|e| anyhow::anyhow!("chat template: {e:#}"))
     }
 }
-
-/// Added to chat requests as two system messages of their own (`--no-system-hint` turns them off), after the
-/// request's leading system messages: the output vocabulary has no Hanja/Kanji or kana, so they could only come out as
-/// substitutes (loops and glosses like "대례(대례)" after an opening parenthesis), and Korean answers tend to slip
-/// English words into sentences. English, so that English conversations are not pulled into Korean; two separate
-/// messages, the wording that measured best (one merged paragraph did worse). Only conversations that contain Hangul
-/// get them: worded around Korean, they pulled short English questions into Korean answers (five short English
-/// prompts, 100 sampled answers: Qwen4-35B-A3B 3.8bit 59 started in Korean, 5.2bit 28, and 0 without the hints).
-pub const SYSTEM_HINTS: [&str; 2] = [
-    "Chinese characters (Hanja/Kanji) and Japanese kana cannot be output. When answering in Korean, use natural \
-     Korean words instead of mixing English words into Korean sentences; proper nouns, code and widely used technical \
-     terms may stay in English.",
-    "Do not add Hanja glosses in parentheses after Korean words (they cannot be displayed); write the Korean word \
-     alone. If the user asks for Hanja, say that Hanja cannot be displayed and explain the meaning of each syllable in \
-     Korean instead (e.g., 학: 배울 학).",
-];
-
-/// The global mode's hint ([`SYSTEM_HINTS`] without what holds only for the head `a`: the global head outputs
-/// Hanja/Kanji and kana): the first message's sentence on English words in Korean answers. Not measured on its own.
-pub const GLOBAL_HINTS: [&str; 1] = [
-    "When answering in Korean, use natural Korean words instead of mixing English words into Korean sentences; proper \
-     nouns, code and widely used technical terms may stay in English.",
-];
 
 /// Whether a message value (plain or multi-part content) contains Hangul syllables or jamo.
 fn has_hangul(v: &serde_json::Value) -> bool {
@@ -157,6 +150,7 @@ pub fn add_system_hint(messages: &mut Vec<serde_json::Value>, hints: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::qwen4::{GLOBAL_HINTS, SYSTEM_HINTS};
 
     #[test]
     fn strips_generation_tags() {

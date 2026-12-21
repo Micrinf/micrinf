@@ -13,7 +13,7 @@
 //! `prompt.txt` (comma-separated token ids) in `MICRINF_TEST_DATA` replaces the synthetic prompt.
 
 use crate::common;
-use micrinf_engine_metal::run::{Engine, EngineOpts};
+use micrinf_engine_metal::qwen4::run::{Engine, EngineOpts};
 
 const N: usize = 48;
 const MIN_AGREE: f64 = 0.8;
@@ -192,7 +192,7 @@ fn backend_greedy(dir: &str, mtp: usize, prompts: &[Vec<u32>], n: u32) -> (Vec<V
 fn backend_greedy_with(
     dir: &str,
     mtp: usize,
-    dflash: Option<micrinf_engine_metal::run::DraftOpts>,
+    dflash: Option<micrinf_engine_metal::qwen4::run::DraftOpts>,
     prompts: &[Vec<u32>],
     n: u32,
 ) -> (Vec<Vec<u32>>, Vec<(usize, usize)>, f64) {
@@ -269,7 +269,7 @@ fn trellis_speculation_greedy_exact() {
     }
     let Some(d) = model.file("dflash2") else { return };
     for tree in [0, 16] {
-        let o = micrinf_engine_metal::run::DraftOpts { dir: d.clone(), drafts: 0, tree };
+        let o = micrinf_engine_metal::qwen4::run::DraftOpts { dir: d.clone(), drafts: 0, tree };
         let (got, acc, t) = backend_greedy_with(&c, 0, Some(o), &prompts, n);
         eprintln!("DFlash2 tree {tree}: (drafts, accepted) {acc:?}, {t:.1} s");
         for (s, (g, w)) in got.iter().zip(&want).enumerate() {
@@ -280,9 +280,9 @@ fn trellis_speculation_greedy_exact() {
 
 /// Token texts that put the vocabulary into the groups of the foreign-script penalty (no tokenizer here: token t is
 /// Hangul, Han, Cyrillic, Arabic or Latin by `t % 8`, the rest no letter), so the penalty acts on the real model.
-fn foreign_texts() -> micrinf_engine_metal::run::TokenBytes {
+fn foreign_texts() -> micrinf_engine_metal::qwen4::run::TokenBytes {
     let texts = ["가", "前", "д", "ع", " go", ".", "나", "の"];
-    micrinf_engine_metal::run::TokenBytes(std::sync::Arc::new(
+    micrinf_engine_metal::qwen4::run::TokenBytes(std::sync::Arc::new(
         (0..262_144usize).map(|t| texts[t % 8].as_bytes().to_vec()).collect(),
     ))
 }
@@ -294,7 +294,7 @@ fn foreign_texts() -> micrinf_engine_metal::run::TokenBytes {
 #[test]
 fn foreign_penalty_speculation_greedy_exact() {
     use micrinf_engine_common::script::Foreign;
-    use micrinf_engine_metal::run::{DraftOpts, LmHeadChoice};
+    use micrinf_engine_metal::qwen4::run::{DraftOpts, LmHeadChoice};
     let Some(model) = crate::model() else { return };
     let c = model.dir.to_str().unwrap().to_string();
     let opts = |mtp: usize, dflash: Option<DraftOpts>| {

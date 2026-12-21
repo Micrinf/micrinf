@@ -66,6 +66,11 @@ pub struct Files {
     pub ngram_resident: u64,
     /// the DFlash2 draft's weights on the GPU (`--speculate dflash2`; [`configure`])
     pub draft: u64,
+    /// the cache bytes of a token when the family says them (`micrinf_models::Profile::token_bytes`); None: from the
+    /// engine's cache kind
+    pub token: Option<u64>,
+    /// the largest context of the model's family
+    pub most: usize,
 }
 
 /// What this server loads beyond what the model folder says (set once at start by `serve`, [`configure`]).
@@ -94,6 +99,8 @@ impl Files {
         mtp: 459_707_936,
         ngram_resident: 412_500_128,
         draft: 0,
+        token: None,
+        most: MAX_CONTEXT_LIMIT,
     };
     #[cfg(not(target_os = "macos"))]
     pub const PUBLISHED: Files = Files {
@@ -103,15 +110,37 @@ impl Files {
         mtp: 887_341_795,
         ngram_resident: 412_500_128,
         draft: 0,
+        token: None,
+        most: MAX_CONTEXT_LIMIT,
     };
 
     pub fn read(model_dir: &Path) -> Files {
         use std::sync::atomic::Ordering;
+        if let Some(f) = Files::of_family(model_dir) {
+            return f;
+        }
         let mode = match FULL_HEAD.load(Ordering::Relaxed) {
             true => micrinf_models::LangMode::Global,
             false => micrinf_models::LangMode::Korean,
         };
         Files { draft: DRAFT.load(Ordering::Relaxed), ..Files::read_mode(model_dir, mode) }
+    }
+
+    /// A family whose memory is its weights and a cost per token (`Profile::dense_bytes`, `token_bytes`); None for one
+    /// whose files are counted one by one.
+    fn of_family(model_dir: &Path) -> Option<Files> {
+        let profile = micrinf_models::family_of(model_dir).profile();
+        let dense = (profile.dense_bytes)(model_dir)?;
+        Some(Files {
+            experts: 0,
+            mtp_experts: 0,
+            dense,
+            mtp: 0,
+            ngram_resident: 0,
+            draft: 0,
+            token: profile.token_bytes,
+            most: profile.max_context,
+        })
     }
 
     /// The weight files of the model in `model_dir` as the engine loads them in language mode `mode` (only that
@@ -134,6 +163,8 @@ impl Files {
             // (the C8 table's resident tier; without a readable ngram-c8b/format.json, the published size)
             ngram_resident: micrinf_models::c8_ngram_resident(model_dir).unwrap_or(412_500_128),
             draft: 0,
+            token: None,
+            most: MAX_CONTEXT_LIMIT,
         }
     }
 }
@@ -233,10 +264,10 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
             + CUDA_PREFILL
             + if mtp { files.mtp } else { 0 }
             + files.draft
-            + ring_bytes(),
+            + if files.token.is_some() { 0 } else { ring_bytes() },
         cpu_fixed: files.ngram_resident + CPU_OVERHEAD,
-        per_token: per_token(kv, mtp),
-        snapshot: kv_bytes_per_token(kv, mtp) as u64 * capacity as u64,
+        per_token: files.token.unwrap_or_else(|| per_token(kv, mtp)),
+        snapshot: files.token.unwrap_or(kv_bytes_per_token(kv, mtp) as u64) * capacity as u64,
     }
 }
 
@@ -247,7 +278,7 @@ pub fn max_fitting_context(files: &Files, kv: KvCache, mtp: bool, budget: u64) -
         return 0;
     }
     let n = ((budget - e.gpu_fixed) / e.per_token) as usize;
-    (n / 8192 * 8192).min(MAX_CONTEXT_LIMIT)
+    (n / 8192 * 8192).min(files.most)
 }
 
 /// The smallest context the server starts with by itself (the app offers no smaller one either).
@@ -287,7 +318,7 @@ pub fn resize_peak(files: &Files, from: usize, to: usize, kv: KvCache, mtp: bool
 pub fn max_resize_context(files: &Files, from: usize, kv: KvCache, mtp: bool, budget: u64) -> usize {
     let e = estimate(files, from, kv, mtp);
     let per = e.per_token + 2 * kv.row_bytes() as u64;
-    let grow = ((budget.saturating_sub(e.gpu_fixed) / per) as usize / 8192 * 8192).min(MAX_CONTEXT_LIMIT);
+    let grow = ((budget.saturating_sub(e.gpu_fixed) / per) as usize / 8192 * 8192).min(files.most);
     grow.max(e.capacity)
 }
 
@@ -392,10 +423,9 @@ pub struct Checked {
 /// Checks `--max-context` and the estimate: an error when the GPU estimate exceeds the working set minus
 /// [`GPU_MARGIN`] (it names the largest context that fits); warnings for the physical memory and memory pressure.
 pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Limits) -> Result<Checked, String> {
-    if capacity == 0 || capacity > MAX_CONTEXT_LIMIT {
-        return Err(format!(
-            "--max-context must be between 1 and {MAX_CONTEXT_LIMIT} (Qwen4's maximum), got {capacity}"
-        ));
+    let most = micrinf_models::family_of(model_dir).profile().max_context;
+    if capacity == 0 || capacity > most {
+        return Err(format!("--max-context must be between 1 and {most} (this model's maximum), got {capacity}"));
     }
     let files = Files::read(model_dir);
     let e = estimate(&files, capacity, kv, mtp);
@@ -471,7 +501,31 @@ mod tests {
         mtp: 887_341_795,
         ngram_resident: 2_475_000_128,
         draft: 0,
+        token: None,
+        most: MAX_CONTEXT_LIMIT,
     };
+
+    /// A family with a cost per token (Muse Glimmer) is its weights plus the token bytes, up to its own largest context.
+    #[test]
+    fn a_family_with_a_token_cost_is_counted_by_its_profile() {
+        let d = std::env::temp_dir().join(format!("micrinf-memory-muse-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        std::fs::write(d.join("a.safetensors"), vec![0u8; 1000]).unwrap();
+        let f = Files::read(&d);
+        let p = micrinf_models::Family::MuseGlimmer.profile();
+        assert_eq!((f.token, f.most), (p.token_bytes, p.max_context));
+        let e = estimate(&f, 262_144, KvCache::Int8, false);
+        assert_eq!(e.per_token, micrinf_models::family::MUSE_TOKEN_BYTES);
+        assert_eq!(e.gpu(), 1000 + 2_600_000_000 + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
+        // never more than its own largest context, however much memory there is
+        assert_eq!(max_fitting_context(&f, KvCache::Int8, false, 1 << 40), p.max_context);
+        let lim = Limits { working_set: 26_800_603_136, physical: 32 << 30, free_percent: 0, wired_limit_mb: 0 };
+        assert!(check(&d, 262_144, KvCache::Int8, false, &lim).is_ok());
+        let over = check(&d, 262_145, KvCache::Int8, false, &lim).unwrap_err();
+        assert!(over.contains("262144"), "{over}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn files_of_the_language_mode() {
@@ -569,6 +623,8 @@ mod tests {
         mtp: 887_341_795,
         ngram_resident: 412_500_128,
         draft: 0,
+        token: None,
+        most: MAX_CONTEXT_LIMIT,
     };
 
     #[test]
@@ -601,6 +657,8 @@ mod tests {
             mtp: 0,
             ngram_resident: 412_500_128,
             draft: 395_000_000,
+            token: None,
+            most: MAX_CONTEXT_LIMIT,
         };
         let kv = KvCache::Int8;
         let default = crate::run::brand::DEFAULT_MAX_CONTEXT;

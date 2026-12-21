@@ -23,11 +23,12 @@ use tokio::sync::mpsc;
 use crate::api::mapping::{map_request_vision, Mapped};
 use crate::scheduler::backend::{End, EndReason, Sampling, TokenMask};
 use crate::scheduler::{CancelHandle, Engine, Job, Priority, ThinkBudget, WorkerEvent};
-use crate::text::parser::{random_id, BlockBuilder, OutputParser, ParseEvent, SseEvent};
+use crate::text::dialect::ReplyParser;
+use crate::text::parser::{random_id, BlockBuilder, ParseEvent, SseEvent};
 use crate::text::reasoning::ReasoningCache;
 use crate::text::structured::{requested_schema, Grammars};
 use crate::text::template::ChatTemplate;
-use crate::text::tokenizer::{is_eos, IncrementalDecoder, Tok};
+use crate::text::tokenizer::{IncrementalDecoder, Tok};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -163,6 +164,9 @@ pub async fn structured_mask(
     in_thinking: bool,
 ) -> Result<Option<Box<dyn TokenMask>>, String> {
     let Some(schema) = requested_schema(body)? else { return Ok(None) };
+    if !st.tpl.dialect().structured_output() {
+        return Err("response_format / output_format: this model cannot be held to a JSON schema".into());
+    }
     let st = st.clone();
     tokio::task::spawn_blocking(move || {
         let g = st
@@ -430,17 +434,13 @@ pub const EFFORT_HEADER: &str = "x-micrinf-effort";
 
 /// The efforts (thinking budget, `crate::text::sampling::ThinkBudgets`), most first; `off` = no thinking, `max` = xhigh
 /// without a thinking budget (the template's effort is xhigh: `crate::text::template::ChatTemplate::render`).
-pub const EFFORTS: [&str; 5] = ["max", "xhigh", "high", "low", "off"];
+pub const EFFORTS: [&str; 6] = ["max", "xhigh", "high", "medium", "low", "off"];
 
-/// An effort name of the API (`off`/`none`/`disabled`, `low`, `medium`/`high`, `xhigh`, `max`) -> effort.
+/// An effort name of the API (`off`/`none`/`disabled`, `low`, `medium`, `high`, `xhigh`, `max`) -> effort.
 pub fn parse_effort(s: &str) -> Option<&'static str> {
     match s.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "disabled" => Some("off"),
-        "low" => Some("low"),
-        "medium" | "high" => Some("high"),
-        "xhigh" => Some("xhigh"),
-        "max" => Some("max"),
-        _ => None,
+        e => EFFORTS.into_iter().find(|&k| k == e),
     }
 }
 
@@ -529,7 +529,7 @@ pub(crate) fn answer_guard(
     {
         return None;
     }
-    crate::text::answer_guard::AnswerGuard::new(st.tok.clone(), p.in_thinking)
+    st.tpl.dialect().answer_guard(st.tok.clone(), p.in_thinking)
 }
 
 /// The thinking budget of a chat request ([`ThinkBudget`]): the request's (`thinking.budget_tokens`,
@@ -547,22 +547,17 @@ pub fn think_of(
     if !p.in_thinking || masked {
         return Ok(None);
     }
-    let effort = &p.mapped.effort;
+    let effort = st.tpl.dialect().effort(&p.mapped.effort);
     let b = crate::text::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
-    let mut think = b.and_then(|b| ThinkBudget::new(&st.tok, b, effort));
+    let mut think = b.and_then(|b| st.tpl.dialect().think_budget(&st.tok, b, effort));
     if let Some(t) = &mut think {
         if recovery_enabled(st, "MICRINF_THINK_HINT")
             && v.get("tools").is_none_or(|x| x.as_array().is_some_and(Vec::is_empty))
         {
-            t.hint = Some(crate::text::think_hint::Source(st.tok.clone()));
+            t.hint = st.tpl.dialect().think_hint(st.tok.clone());
         }
     }
     Ok(think)
-}
-
-/// `</think>` when the response starts in the reasoning (`Job::reasoning_end`: it times the thinking).
-pub fn reasoning_end(tok: &crate::text::tokenizer::Tok, in_thinking: bool) -> Option<u32> {
-    in_thinking.then(|| tok.token_id("</think>")).flatten()
 }
 
 /// ` think_budget=N` for a request log line (empty: unlimited).
@@ -591,8 +586,8 @@ pub fn prepare(st: &AppState, mut mapped: Mapped) -> Result<Prepared, String> {
     }
     let mut p = render_mapped(&st.tpl, &st.tok, mapped)?;
     if !p.mapped.images.is_empty() {
-        let limits = st.cfg.vision.map(|v| v.limits).unwrap_or_default();
-        (p.ids, p.images) = crate::vision::prompt::attach(std::mem::take(&mut p.mapped.images), limits, &p.ids)?;
+        let files = std::mem::take(&mut p.mapped.images);
+        (p.ids, p.images) = crate::vision::prompt::attach_to(st.cfg.vision.as_ref(), st.tpl.dialect(), files, &p.ids)?;
     }
     Ok(p)
 }
@@ -606,19 +601,11 @@ pub fn render_mapped(tpl: &ChatTemplate, tok: &Tok, mapped: Mapped) -> Result<Pr
     let mut prompt = tpl
         .render(&Value::Array(mapped.messages.clone()), Some(&tools), Some(&mapped.effort), true)
         .map_err(|e| format!("{e:#}"))?;
-    let mut in_thinking = mapped.effort != "off";
+    let dialect = tpl.dialect();
+    let mut in_thinking = dialect.thinks(&mapped.effort);
     if let Some((reasoning, text)) = &mapped.prefill {
         // Anthropic prefill: the model continues the given assistant text
-        if in_thinking {
-            prompt.push_str(reasoning);
-            if !text.is_empty() {
-                prompt.push_str("</think>");
-                prompt.push_str(text);
-                in_thinking = false;
-            }
-        } else {
-            prompt.push_str(text);
-        }
+        in_thinking = dialect.prefill(&mut prompt, in_thinking, reasoning, text);
     }
     let ids = tok.encode(&prompt).map_err(|e| format!("{e:#}"))?;
     Ok(Prepared { mapped, ids, images: Vec::new(), in_thinking })
@@ -664,7 +651,7 @@ struct Responder {
     st: Arc<AppState>,
     tok: Arc<Tok>,
     decoder: IncrementalDecoder,
-    parser: OutputParser,
+    parser: Box<dyn ReplyParser>,
     blocks: BlockBuilder,
     msg_id: String,
     model: String,
@@ -684,7 +671,7 @@ impl Responder {
         let mut u = json!({"input_tokens": input, "cache_creation_input_tokens": 0,
                "cache_read_input_tokens": self.reused, "output_tokens": self.n_gen});
         if let Some(t) = &self.timing {
-            u["micrinf"] = json!(t);
+            u["micrinf"] = json!(t.clone().reasoned(self.blocks.reasoned()));
         }
         u
     }
@@ -720,7 +707,7 @@ impl Responder {
             return out;
         }
         self.n_gen += 1;
-        if is_eos(id) {
+        if self.st.tpl.dialect().is_eos(id) {
             return out;
         }
         let text = self.decoder.push(&self.tok, id);
@@ -823,9 +810,9 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         Err(e) => return bad_request(e),
     };
     let sampling = Sampling {
-        ban: st.tok.chat_ban(!prepared.mapped.tools.is_empty(), prepared.in_thinking),
+        ban: st.tpl.dialect().chat_ban(&st.tok, !prepared.mapped.tools.is_empty(), prepared.in_thinking),
         foreign: prepared.foreign(cfg),
-        ..sampling_from(cfg, &v, crate::text::sampling::mode_defaults(&prepared.mapped.effort), None)
+        ..sampling_from(cfg, &v, st.tpl.dialect().sampling_defaults(&prepared.mapped.effort), None)
     };
     let mask = match structured_mask(&st, &v, prepared.in_thinking).await {
         Ok(m) => m,
@@ -878,7 +865,7 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         sampling,
         mask,
         think,
-        reasoning_end: reasoning_end(&st.tok, prepared.in_thinking),
+        reasoning_end: st.tpl.dialect().reasoning_end(&st.tok, prepared.in_thinking),
         mark: None,
         events: tx,
         enqueued: Instant::now(),
@@ -891,8 +878,13 @@ async fn messages(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         st: st.clone(),
         tok: st.tok.clone(),
         decoder: IncrementalDecoder::new(),
-        parser: OutputParser::new(prepared.in_thinking, stop_sequences, prepared.mapped.tool_schemas),
-        blocks: BlockBuilder::new(),
+        parser: st.tpl.dialect().parser(
+            prepared.in_thinking,
+            prepared.mapped.prefill.is_some(),
+            stop_sequences,
+            prepared.mapped.tool_schemas,
+        ),
+        blocks: BlockBuilder::new(st.tpl.dialect().signature()),
         msg_id: format!("msg_{}", random_id(24)),
         model: v.get("model").and_then(|m| m.as_str()).unwrap_or(&cfg.model_id).to_string(),
         n_prompt,

@@ -6,6 +6,8 @@
 //! `tests/vision.rs` checks them against numbers of the original model's reference implementation, made outside this
 //! repository (see the header of `tests/fixtures/vision.txt`).
 pub mod image;
+pub mod muse_image;
+pub mod muse_tables;
 pub mod prompt;
 pub mod tables;
 
@@ -25,8 +27,19 @@ pub const DIR: &str = "vision";
 pub const CONFIG_FILE: &str = "config.json";
 pub const WEIGHTS_FILE: &str = "vision.safetensors";
 
+/// Muse Glimmer's image part is one file, no config beside it (the 4-bit codes of the tower).
+pub const MUSE_FILE: &str = "vision-codes.safetensors";
+
+fn qwen_part(d: &std::path::Path) -> bool {
+    d.join(CONFIG_FILE).is_file() && d.join(WEIGHTS_FILE).is_file()
+}
+
+fn muse_part(d: &std::path::Path) -> bool {
+    d.join(MUSE_FILE).is_file()
+}
+
 /// The vision folder of the model in `dir`, if it has one (both files present).
 pub fn vision_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let d = dir.join(DIR);
-    (d.join(CONFIG_FILE).is_file() && d.join(WEIGHTS_FILE).is_file()).then_some(d)
+    (qwen_part(&d) || muse_part(&d)).then_some(d)
 }

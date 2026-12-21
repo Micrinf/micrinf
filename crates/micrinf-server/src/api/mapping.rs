@@ -165,7 +165,8 @@ pub fn map_effort(body: &Value, default_effort: &str) -> String {
     let effort = body.get("output_config").and_then(|o| o.get("effort")).and_then(|e| e.as_str());
     match effort {
         Some("low") => return "low".into(),
-        Some("medium") | Some("high") => return "high".into(),
+        Some("medium") => return "medium".into(),
+        Some("high") => return "high".into(),
         Some("xhigh") => return "xhigh".into(),
         Some("max") => return "max".into(),
         _ => {}
@@ -437,7 +438,8 @@ pub fn map_openai_effort(body: &Value, default_effort: &str) -> String {
     match effort {
         Some("none") | Some("minimal") | Some("off") => "off".into(),
         Some("low") => "low".into(),
-        Some("medium") | Some("high") => "high".into(),
+        Some("medium") => "medium".into(),
+        Some("high") => "high".into(),
         Some("xhigh") => "xhigh".into(),
         Some("max") => "max".into(),
         // enable_thinking: true without an effort: the template default
@@ -454,7 +456,7 @@ pub fn map_openai_effort(body: &Value, default_effort: &str) -> String {
 ///   `arguments` parsed into the dict the template expects (a non-object is wrapped as `{"input": ...}`).
 ///   A trailing assistant message is only continued (prefill) with `continue_final_message: true`.
 /// * `tools`: `[{type: function, function: {name, description, parameters}}]` (other tool types are skipped).
-/// * effort: `reasoning_effort` none|minimal -> off, low, medium|high -> high, xhigh|max; or
+/// * effort: `reasoning_effort` none|minimal -> off, low, medium, high, xhigh|max; or
 ///   `chat_template_kwargs.enable_thinking: false` -> off, `true` (without an effort) -> high; default
 ///   `default_effort`.
 pub fn map_openai(body: &Value, default_effort: &str) -> Result<Mapped, MapError> {
@@ -626,7 +628,7 @@ mod tests {
         let e = |v: Value| map_effort(&v, "low");
         assert_eq!(e(json!({"thinking": {"type": "disabled"}, "output_config": {"effort": "max"}})), "off");
         assert_eq!(e(json!({"output_config": {"effort": "low"}})), "low");
-        assert_eq!(e(json!({"output_config": {"effort": "medium"}})), "high");
+        assert_eq!(e(json!({"output_config": {"effort": "medium"}})), "medium");
         assert_eq!(e(json!({"output_config": {"effort": "high"}})), "high");
         assert_eq!(e(json!({"output_config": {"effort": "max"}})), "max");
         assert_eq!(e(json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})), "high");
@@ -669,7 +671,7 @@ mod tests {
         );
         let e = |v: Value| map_openai_effort(&v, "high");
         assert_eq!(e(json!({"reasoning_effort": "none"})), "off");
-        assert_eq!(e(json!({"reasoning_effort": "medium"})), "high");
+        assert_eq!(e(json!({"reasoning_effort": "medium"})), "medium");
         assert_eq!(e(json!({"chat_template_kwargs": {"enable_thinking": false}})), "off");
         assert_eq!(e(json!({"chat_template_kwargs": {"enable_thinking": true}})), "high");
         assert_eq!(e(json!({})), "high");

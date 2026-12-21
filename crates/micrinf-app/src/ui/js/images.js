@@ -197,7 +197,7 @@ function offerVision() {
 
 // the progress, in the panel of a model download
 function onVisionDownload(e, dl) {
-  const L = e.label;
+  const N = modelName(e);
   if (e.state === 'running') {
     if (dl.b0 == null) { dl.b0 = e.done; dl.t0 = now(); }
     const dt = now() - dl.t0, rate = dt > 2 ? (e.done - dl.b0) / dt : 0;
@@ -206,9 +206,9 @@ function onVisionDownload(e, dl) {
     panel(tr('Downloading the vision files', '비전 파일 받는 중'), tr(`to ${e.dest}`, `저장 위치 ${e.dest}`), null,
       [[tr('Pause', '일시 정지'), () => post({ cmd: 'cancel_download' })]], { frac: e.total ? e.done / e.total : 0, text: t });
   } else if (e.state === 'done') {
-    const running = S.conn && S.conn.state === 'ready' && S.conn.model_label === L;
+    const running = S.conn && S.conn.state === 'ready' && isLoaded(e);
     panel(tr('Image support added', '비전 기능을 추가했어요'),
-      running ? tr('Images can be added after a restart.', '다시 시작하면 이미지를 넣을 수 있어요.') : tr(`The ${L} model reads images from its next start.`, `${L} 모델은 다음 시작부터 이미지를 읽습니다.`),
+      running ? tr('Images can be added after a restart.', '다시 시작하면 이미지를 넣을 수 있어요.') : tr(`The ${N} model reads images from its next start.`, `${N} 모델은 다음 시작부터 이미지를 읽습니다.`),
       null, running ? [[tr('Later', '나중에'), closeDl], [tr('Restart', '다시 시작'), () => { closeDl(); restartForImages(); }, 'primary']] : [[tr('Close', '닫기'), closeDl]],
       { frac: 1, text: gbs(e.done) });
   } else {
@@ -219,18 +219,3 @@ function onVisionDownload(e, dl) {
   }
 }
 
-// Settings › Model: beside the name of a downloaded published model, a quiet mark when it reads images, else the action
-function visionTag(m, onStart) {
-  if (!m.downloaded || m.other || !m.vision) return null;
-  if (m.vision === 'ready') return el('span', 'tag', tr('images', '이미지'));
-  const b = el('button', 'link vision-add', tr('+ images', '+ 이미지'));
-  b.type = 'button';
-  b.title = `${VISION_TITLE()}: ` + tr('download the vision files (0.9 GB), once', '비전 파일(0.9GB) 받기, 한 번만');
-  b.onclick = (ev) => {
-    ev.stopPropagation();
-    if (S.dl && S.dl.state === 'running') { setMsg(tr('A download is running.', '다운로드 중입니다.'), true); return; }
-    confirmBox(VISION_TITLE(), tr('Reading images needs the vision files (0.9 GB), downloaded once.', '이미지를 읽으려면 비전 파일(0.9GB)이 필요해요. 한 번만 받으면 됩니다.'),
-      [NOT_NOW(), [tr('Download', '받기'), () => { startVisionDownload(m.repo); closeSettings(); }, 'primary']]);
-  };
-  return b;
-}

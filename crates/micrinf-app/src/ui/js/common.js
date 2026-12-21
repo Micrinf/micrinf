@@ -13,9 +13,12 @@ const UPDATE_NOTE = () => SYS_MAC
   : tr('Existing files are checked before the download. Older files no longer needed are deleted after the update is verified.', '먼저 기존 파일을 확인하고 필요한 파일만 받습니다. 더 이상 사용하지 않는 파일은 업데이트를 확인한 뒤 삭제합니다.');
 let KO = SYS_KO;
 const tr = (en, ko) => (KO ? ko : en);
-// A model by name: its family and the bits ("Qwen4-35B-A3B 3.8-bit"); a model folder without a family: its label alone.
+// A model by name, as the server's table does it: "Qwen4-35B-A3B-3.8bit"; a model folder without a family: its label alone.
 // (`label`, the bits, is what the server's status is compared with.)
-const modelName = (m) => (m && m.family ? `${m.family} ${m.label}` : (m && m.label) || '');
+// whether the server runs (or loads) the published model `m`: two families may have the same bits
+const isLoaded = (m) => !!(m && S.conn && (S.conn.state === 'ready' || S.conn.state === 'loading')
+  && S.conn.model_label === m.label && (!m.family || !S.conn.model_family || S.conn.model_family === m.family));
+const modelName = (m) => (m && m.family ? `${m.family}-${String(m.label).replace('-bit', 'bit')}` : (m && m.label) || '');
 const post = (o) => window.ipc.postMessage(JSON.stringify(o));
 const now = () => performance.now() / 1000;
 
@@ -75,8 +78,8 @@ function fmtRate(avg, max, n, count) {
   if (!n || !(avg > 0) || !Number.isFinite(avg)) return `– (${count})`;
   return `${avg.toFixed(1)}(~${Math.max(max || 0, avg).toFixed(1)}) T/s (${count})`;
 }
-// (a few new tokens behind a cached conversation take a fixed time, not a rate: no figure for them)
-const PREFILL_RATE_MIN = 256;
+// (a handful of new tokens take a fixed time, not a rate: no figure for them)
+const PREFILL_RATE_MIN = 16;
 const prefillField = (m) => {
   const of = m.prefilling && m.prefill_total ? ` of ${m.prefill_total}` : ''; // while the prompt is read
   const count = `${m.prefill_tokens || 0}${of} toks/ ${m.cached_tokens || 0} cached`;

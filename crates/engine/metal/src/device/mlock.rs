@@ -494,7 +494,8 @@ pub fn paused() -> bool {
     PAUSED.load(Ordering::Acquire)
 }
 
-pub(crate) fn pause() {
+/// Releases the locks (the registrations stay): the engine thread calls it after the idle time, [`resume`] on the next request.
+pub fn pause() {
     let mut regs = REGIONS.lock().unwrap();
     for r in regs.iter_mut().filter(|r| r.locked > 0) {
         let (a, _) = r.target();
@@ -513,7 +514,8 @@ pub(crate) fn pause() {
 pub(crate) fn clear_pause() {
     PAUSED.store(false, Ordering::Release);
 }
-pub(crate) fn resume() {
+/// Locks again what [`pause`] released (as far as the limits allow now).
+pub fn resume() {
     clear_pause();
     lock_pending();
 }

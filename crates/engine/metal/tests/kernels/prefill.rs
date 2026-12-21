@@ -2,10 +2,10 @@
 //! for both KV cache formats.
 use crate::a;
 use crate::common;
-use micrinf_engine_metal::context::KvCache;
-use micrinf_engine_metal::run::chunk::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
+use micrinf_engine_metal::qwen4::context::KvCache;
+use micrinf_engine_metal::qwen4::run::chunk::{ChunkBuffers, HyperArgs, Prefill, FW, QW};
+use micrinf_engine_metal::qwen4::weights::store;
 use micrinf_engine_metal::weights::npy::{f16_to_f32, f32_to_f16};
-use micrinf_engine_metal::weights::store;
 
 #[test]
 fn prefill_library_builds() {

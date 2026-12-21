@@ -4,7 +4,13 @@
 #   tools/test/check.sh                  every pull request: fmt, clippy (as in CI, and for Linux), the syntax of the CUDA
 #                                        kernels, all tests that need no model
 #   tools/test/check.sh --engine MODEL   the engine or a kernel changed: also the main model tests and the answers of
-#                                        the model folder MODEL
+#                                        the model folder MODEL. A Muse Glimmer folder (config.json with model_type
+#                                        muse_glimmer) runs the Muse model tests instead (tests/muse: pass sizes, trees,
+#                                        the Neural Engine, the products, checkpoints, the repetition guard with the draft,
+#                                        the first-start measurement); it has no stored answers. They take
+#                                        MICRINF_TEST_MUSE_MODEL=MODEL from here, and MICRINF_TEST_DATA=<folder of reference
+#                                        files: <id>.ids, .topi.i32, .topv.f32, .v2.lp.f32> for the logits against the BF16
+#                                        reference; without it that test says "skipped: MICRINF_TEST_DATA is not set".
 #   tools/test/check.sh --release MODEL  before a release: also all model tests and the answers of each speculation
 #                                        (MICRINF_TEST_DATA=<folder>: the tests of the reference files too)
 #   tools/test/check.sh --kernels-equal REV  only: is the Metal source handed to the compiler, kernel by kernel, the same
@@ -76,11 +82,19 @@ fi
 usage="usage: tools/test/check.sh [--engine <model folder> | --release <model folder> | --kernels-equal <git revision>]"
 level=
 model=
+family=qwen4
 case "${1:-}" in
     "") [ $# -eq 0 ] || { echo "$usage"; exit 2; } ;;
     --engine | --release)
         level=${1#--}
-        [ $# -eq 2 ] && [ -f "$2/cpp-meta.txt" ] || { echo "$usage"; echo "no model in ${2:-(no folder)}"; exit 2; }
+        [ $# -eq 2 ] || { echo "$usage"; exit 2; }
+        if [ -f "$2/config.json" ] && grep -q '"muse_glimmer"' "$2/config.json"; then
+            family=muse
+        elif [ -f "$2/cpp-meta.txt" ]; then
+            family=qwen4
+        else
+            echo "$usage"; echo "no model in ${2:-(no folder)}"; exit 2
+        fi
         model=$(cd "$2" && pwd)
         ;;
     *) echo "$usage"; exit 2 ;;
@@ -154,7 +168,7 @@ step "clippy" cargo clippy --workspace --exclude micrinf-engine-cuda --all-targe
 step "clippy for Linux" lint_for_linux clippy -- -D warnings
 step "CUDA kernels: syntax" tools/test/check-cuda-syntax.sh
 # the model variable is taken away: only the model steps load the model
-step "tests" env -u MICRINF_TEST_MODEL cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
+step "tests" env -u MICRINF_TEST_MODEL -u MICRINF_TEST_MUSE_MODEL cargo test --release --no-fail-fast --workspace --exclude micrinf-engine-cuda
 # one step at a time: each loads the model
 model_tests() { MICRINF_TEST_MODEL=$model cargo test --release -p micrinf-engine-metal "$@"; }
 # (cargo is content when a name matches no test: after a rename the step must not pass with fewer)
@@ -171,7 +185,20 @@ main_tests() {
 # multi-row kernels, merged passes, KV pages, and the whole engine with the draft
 main_model_tests=(block_verify_commits_like_decode_steps merged_passes_match_decode_steps
     swapped_out_sequence_continues_exactly trellis_model_end_to_end trellis_speculation_greedy_exact)
+# Muse Glimmer: its model tests, one at a time (each loads the model); no stored answers
+muse_tests() {
+    local out=$work/muse-tests.log
+    MICRINF_TEST_MUSE_MODEL=$model cargo test --release -p micrinf-engine-metal --test muse -- --test-threads=1 --nocapture 2>&1 | tee "$out"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+    # (a test that skipped itself passed without running: say so)
+    grep -a "skipped:" "$out" | sort -u
+    grep -aq '^test model::' "$out" || { echo "no Muse model test ran"; return 1; }
+}
+[ "$family" = muse ] && level=muse
 case "$level" in
+    muse)
+        step "Muse model tests" muse_tests
+        ;;
     engine)
         step "main model tests" main_tests
         step "answers" tools/test/answers.py "$model"

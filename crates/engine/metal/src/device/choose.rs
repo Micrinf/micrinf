@@ -54,7 +54,7 @@ pub(crate) fn vision_attention_nax(gpu: &Gpu) -> bool {
     matrix_units(gpu) && std::env::var("MICRINF_VISION_ATTENTION").as_deref() != Ok("flash")
 }
 
-use crate::run::verify::TMAX;
+use crate::qwen4::run::verify::TMAX;
 use micrinf_engine_common::model::H;
 use sums::Sums;
 
@@ -324,8 +324,8 @@ pub mod sums {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::ops::dense::t_c8mvn;
-    use crate::run::*;
+    use crate::qwen4::ops::dense::t_c8mvn;
+    use crate::qwen4::run::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Sums {
