@@ -469,12 +469,12 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         #[cfg(target_os = "macos")]
         crate::run::memory::configure(a.mode, a.draft.as_deref().filter(|_| dflash));
     }
-    let max_context = model::resolve_context(
-        a.max_context,
-        (kind == "metal" || !profile.shrinks_to_fit).then_some(paths.model_dir.as_path()),
-        a.kv_cache,
-        a.mtp,
-    );
+    // (nothing chosen: the family's default, shrunk to what fits the memory when a real engine runs)
+    let max_context = if a.max_context == 0 && kind != "metal" {
+        profile.default_context
+    } else {
+        model::resolve_context(a.max_context, Some(paths.model_dir.as_path()), a.kv_cache, a.mtp)
+    };
     if max_context == 0 || max_context > profile.max_context {
         bail!("--max-context must be between 1 and {} with this model, got {max_context}", profile.max_context);
     }

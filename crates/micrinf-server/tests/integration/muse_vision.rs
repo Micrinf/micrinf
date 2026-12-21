@@ -71,9 +71,19 @@ async fn a_picture_is_wrapped_and_has_a_key_for_each_of_its_rows() {
         "messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, anthropic_part("rgb.png")]}]});
     let r = client().post(s.url("/v1/messages")).json(&body).send().await.unwrap();
     assert_eq!(r.status(), 200);
-    let a = ids_of(&s.last_gen());
-    assert_eq!(keys(&a), k, "the same picture gets the same keys in both APIs");
-    assert_eq!(count(&s, &body).await, a.len());
+    // the same request through the other API: a checkpoint (after 64 tokens) or the live state serves the text before
+    // the picture, and the same picture serves the rest up to the question
+    let g = s.last_gen();
+    let (a, live) = (ids_of(&g), g["live_before"].as_u64().unwrap() as usize);
+    let n = count(&s, &body).await;
+    assert_eq!(live + a.len(), n, "the reused tokens and the rest are the prompt: {g}");
+    let (start_at, end_at) = (first - 1, ids.iter().position(|&i| i == END).unwrap());
+    if live <= start_at {
+        assert_eq!(keys(&a), k, "the same picture gets the same keys in both APIs");
+    } else {
+        assert!(live > end_at, "a reuse that ends inside the picture: {g}");
+        assert!(keys(&a).is_empty());
+    }
 
     // the status says the model takes pictures
     let st: Value = client().get(s.url("/engine/v1/status")).send().await.unwrap().json().await.unwrap();
@@ -129,7 +139,10 @@ async fn the_prompt_cache_tells_pictures_apart() {
     let g = s.last_gen();
     assert_ne!(keys(&ids_of(&g)), keys(&first));
     assert_eq!(keys(&ids_of(&g)).len(), rows);
-    assert_eq!(g["live_before"], 0, "{g}");
+    // (a checkpoint after 64 tokens may serve the text before the picture, not a token of it)
+    let live = g["live_before"].as_u64().unwrap() as usize;
+    let at = ids_of(&g).iter().position(|&i| i == START).expect("the new picture is read again");
+    assert!(live + at <= first.iter().position(|&i| i == START).unwrap(), "reuse reaches into the picture: {g}");
     assert_eq!(g["n_ids"].as_u64().unwrap() as usize, ids_of(&g).len());
 }
 

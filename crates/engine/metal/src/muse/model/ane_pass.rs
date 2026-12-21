@@ -9,7 +9,7 @@ use crate::device::gpu::{Arg, Buffer, Encoder, Gpu, Pending, Pipeline};
 use crate::device::measured::Costs;
 use micrinf_engine_common::{Error, Result};
 
-use super::{Layer, LayerParams, Model};
+use super::{Layer, LayerParams, Model, MAX_ROWS};
 use crate::muse::ane::{Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDEN, INNER, KV_WIDTH, QKVG_WIDTH, ROWS};
 use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
@@ -17,6 +17,9 @@ use crate::muse::weights::{Format, Linear};
 
 /// Products per layer.
 const JOBS: u64 = 11;
+
+/// How long a failed pass waits for the products it had queued.
+const PRODUCTS_END_MS: u64 = 60_000;
 /// Weight surfaces per graph shape: the GPU decodes that many products ahead.
 const SLOTS: [usize; 3] = [4, 2, 2];
 
@@ -73,6 +76,10 @@ pub struct AnePass {
     /// products and inputs so far (the events' values)
     n: u64,
     inputs: u64,
+    /// the last product the runner was given (`n` runs ahead of it when a pass failed to encode)
+    pushed: u64,
+    /// a test's failure: the product after this many more fails to be queued ([`Model::inject_ane_failure`])
+    fail_after: Option<u64>,
     /// seconds of Neural Engine calls so far
     pub busy: f64,
     /// what a pass costs on each path: which prompts come here and how they are cut
@@ -150,10 +157,18 @@ impl AnePass {
             sums: f(CHUNK * HIDDEN)?,
             n: 0,
             inputs: 0,
+            pushed: 0,
+            fail_after: None,
             busy: 0.0,
             costs: builtin_costs(&gpu.name()),
         })
     }
+}
+
+/// Whether a pass over `t` tokens goes to the Neural Engine: a forced route says; else never a decode or verify pass (at most
+/// [`MAX_ROWS`] rows, whatever a table says) and otherwise what the table plans.
+fn ane_wanted(costs: &Costs, route: Option<bool>, t: usize) -> bool {
+    route.unwrap_or_else(|| t > MAX_ROWS && costs.one_pass(t).0.is_some())
 }
 
 fn trellis(w: &Linear) -> Result<(Arg<'_>, Arg<'_>, Arg<'_>, usize)> {
@@ -218,6 +233,14 @@ impl Model {
     }
 
     /// Turns the Neural Engine's pass off: every product runs on the GPU (what `MICRINF_MUSE_ANE=0` does at load).
+    /// A test's hook: the product after `after` more products of the next Neural Engine pass fails to be queued, as an encoding error
+    /// would (the pass ends in an error and the next one must run as if nothing had happened).
+    pub fn inject_ane_failure(&mut self, after: usize) {
+        if let Some(a) = self.ane.as_mut() {
+            a.fail_after = Some(after as u64);
+        }
+    }
+
     pub fn disable_ane(&mut self) {
         self.ane = None;
     }
@@ -235,9 +258,11 @@ impl Model {
         (0..n).step_by(CHUNK).map(|i| CHUNK.min(n - i)).collect()
     }
 
+    /// Whether the pass over `t` tokens goes to the Neural Engine: not a decode or verify pass (at most [`MAX_ROWS`] rows: always the
+    /// GPU, whatever a table says), else as the table plans or as a forced route.
     pub(super) fn ane_fits(&self, t: usize) -> bool {
         let Some(a) = &self.ane else { return false };
-        self.only.get().is_none() && self.route.get().unwrap_or_else(|| a.costs.one_pass(t).0.is_some())
+        self.only.get().is_none() && ane_wanted(&a.costs, self.route.get(), t)
     }
 
     /// The pass over `t` tokens (already in `self.tokens`): the layers, and the head when `head` is given.
@@ -273,6 +298,12 @@ impl Model {
             a.inputs += 2 * JOBS;
             a.runner.inputs.signal(a.inputs);
             a.runner.weights.signal(a.n);
+            // the products already queued run to their end first (their inputs and weights are raised: they compute what is thrown
+            // away): `done` is raised past them only then, so the runner's own signals cannot take it back, and no product of the
+            // next pass starts while one of this is still writing to the surfaces
+            if !a.runner.done.wait(a.pushed, PRODUCTS_END_MS) {
+                eprintln!("warning: the Neural Engine's products of a failed pass did not end in {PRODUCTS_END_MS} ms");
+            }
             a.runner.done.signal(a.n);
         }
         let mut first = r.err();
@@ -304,7 +335,7 @@ impl Model {
         head: Option<super::HeadParams>,
         pending: &mut Vec<Pending>,
     ) -> Result<()> {
-        let AnePass { runner, decode, weights, last_use, sizes, xs, sums, n, inputs, .. } = a;
+        let AnePass { runner, decode, weights, last_use, sizes, xs, sums, n, inputs, pushed, fail_after, .. } = a;
         let (params, gpu) = (&self.params, &self.gpu);
         let i = sizes.iter().position(|s| s.rows >= t).ok_or_else(|| Error(format!("{t} tokens in one pass")))?;
         if sizes[i].mem.is_none() {
@@ -354,7 +385,15 @@ impl Model {
                 }
                 Ok(())
             })?);
+            if let Some(k) = fail_after.as_mut() {
+                if *k == 0 {
+                    *fail_after = None;
+                    return Err(Error("an injected failure while the products are queued".into()));
+                }
+                *k -= 1;
+            }
             runner.push(*n, x_ready, &s.graphs[shape], &m.x[X[x]], w, y)?;
+            *pushed = *n;
             Ok(*n)
         };
         let whole = |w| Part { w, row: 0, rows: w_n(w), first: 0 };
@@ -537,6 +576,20 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not
+    /// send it to a graph of seconds); a forced route is kept.
+    #[test]
+    fn small_passes_always_go_to_the_gpu() {
+        let mut costs = builtin_costs("Apple M5");
+        costs.gpu_16_s = 100.0;
+        assert!(costs.one_pass(1).0.is_some(), "the table alone would send one token to the graph");
+        for t in [1, 2, 8, MAX_ROWS] {
+            assert!(!ane_wanted(&costs, None, t), "{t}");
+        }
+        assert!(ane_wanted(&costs, None, MAX_ROWS + 1));
+        assert!(ane_wanted(&costs, Some(true), 1) && !ane_wanted(&costs, Some(false), 500));
+    }
 
     #[test]
     fn prompts_are_cut_into_graphs() {

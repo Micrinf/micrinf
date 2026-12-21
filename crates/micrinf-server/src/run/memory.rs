@@ -285,11 +285,10 @@ pub fn max_fitting_context(files: &Files, kv: KvCache, mtp: bool, budget: u64) -
 #[cfg(target_os = "macos")]
 const MIN_DEFAULT: usize = 32768;
 
-/// The default context on this machine: the brand default, or the largest size that fits when the model leaves less
-/// room. Below [`MIN_DEFAULT`] it stays the default, and [`check`] refuses the model.
+/// The default context on this machine: the model family's default (`default`), or the largest size that fits when the
+/// model leaves less room. Below [`MIN_DEFAULT`] it stays the default, and [`check`] refuses the model.
 #[cfg(target_os = "macos")]
-pub fn fitted_default(files: &Files, kv: KvCache, mtp: bool, lim: &Limits) -> usize {
-    let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
+pub fn fitted_default(files: &Files, kv: KvCache, mtp: bool, lim: &Limits, default: usize) -> usize {
     if lim.working_set == 0 {
         return default;
     }
@@ -662,18 +661,49 @@ mod tests {
         };
         let kv = KvCache::Int8;
         let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
-        assert_eq!(fitted_default(&small, kv, false, &M5_32), default);
-        assert_eq!(fitted_default(&small, kv, false, &m24), default);
+        assert_eq!(fitted_default(&small, kv, false, &M5_32, default), default);
+        assert_eq!(fitted_default(&small, kv, false, &m24, default), default);
         // 16 GB: a smaller default, which the check accepts
-        let c = fitted_default(&small, kv, false, &m16);
+        let c = fitted_default(&small, kv, false, &m16, default);
         assert!((MIN_DEFAULT..default).contains(&c), "{c}");
         assert!(estimate(&small, c, kv, false).gpu() <= m16.working_set - GPU_MARGIN);
         // 8 GB: no context fits
         assert_eq!(max_fitting_context(&small, kv, false, m8.working_set - GPU_MARGIN), 0);
-        assert_eq!(fitted_default(&small, kv, false, &m8), default);
+        assert_eq!(fitted_default(&small, kv, false, &m8, default), default);
         // the 3.8-bit model on 24 GB: refused, with what to do
         let e = check(Path::new("/nonexistent"), default, kv, true, &m24).unwrap_err();
         assert!(e.contains("choose a smaller one"), "{e}");
+    }
+
+    /// Muse Glimmer's default context (256K) shrinks to what fits when nothing is chosen, as Qwen4's does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_context_of_a_family_with_a_token_cost_shrinks_to_what_fits() {
+        let muse = Files {
+            experts: 0,
+            mtp_experts: 0,
+            dense: 11_100_000_000,
+            mtp: 0,
+            ngram_resident: 0,
+            draft: 0,
+            token: Some(6_760),
+            most: 262_144,
+        };
+        let kv = KvCache::Int8;
+        let e = estimate(&muse, 0, kv, false);
+        let lim = |tokens: u64| Limits {
+            working_set: e.gpu_fixed + GPU_MARGIN + tokens * e.per_token,
+            physical: 32 << 30,
+            ..Limits::default()
+        };
+        // room for the whole default: it stays
+        assert_eq!(fitted_default(&muse, kv, false, &lim(300_000), 262_144), 262_144);
+        // room for about 100K tokens: the largest size that fits, from the family's default
+        let c = fitted_default(&muse, kv, false, &lim(100_000), 262_144);
+        assert!((MIN_DEFAULT..262_144).contains(&c) && c.is_multiple_of(8192), "{c}");
+        assert!(estimate(&muse, c, kv, false).gpu() <= lim(100_000).working_set - GPU_MARGIN);
+        // a size that was chosen is taken as it is (the memory check then refuses or accepts it)
+        assert_eq!(crate::run::model::resolve_context(262_144, None, kv, 0), 262_144);
     }
 
     #[test]

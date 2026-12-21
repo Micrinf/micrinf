@@ -31,6 +31,8 @@ pub struct OutputParser {
     /// Trailing whitespace held back until more text follows (dropped at segment end: the template trims content).
     pending_ws: String,
     tool_schemas: HashMap<String, Value>,
+    /// the reasoning was open at some time
+    opened: bool,
 }
 
 impl OutputParser {
@@ -43,6 +45,7 @@ impl OutputParser {
             text_started: false,
             pending_ws: String::new(),
             tool_schemas,
+            opened: in_thinking,
         }
     }
 
@@ -55,6 +58,11 @@ impl OutputParser {
         self.state == State::Thinking
     }
 
+    /// The reasoning was opened (it may be empty).
+    pub fn reasoned(&self) -> bool {
+        self.opened || self.state == State::Thinking
+    }
+
     pub fn push(&mut self, s: &str) -> Vec<ParseEvent> {
         let mut ev = Vec::new();
         if self.state == State::Done {
@@ -65,6 +73,7 @@ impl OutputParser {
             match self.state {
                 State::Done => break,
                 State::Thinking => {
+                    self.opened = true;
                     if let Some(i) = self.buf.find(THINK_END) {
                         if i > 0 {
                             ev.push(ParseEvent::Thinking(self.buf[..i].to_string()));
@@ -324,5 +333,18 @@ mod tests {
             ev,
             vec![ParseEvent::Text("x".into()), ParseEvent::IncompleteToolCall("\n<function=f>\n<param".into())]
         );
+    }
+
+    /// A reasoning that was opened is a reasoning even when nothing is written in it (it has thinking time); a reply
+    /// whose prompt did not open one has none.
+    #[test]
+    fn an_empty_reasoning_was_opened() {
+        let mut p = OutputParser::new(true, vec![], HashMap::new());
+        assert!(p.reasoned());
+        assert_eq!(p.push("</think>The answer."), vec![ParseEvent::Text("The answer.".into())]);
+        assert!(!p.in_thinking() && p.reasoned());
+        let mut p = OutputParser::new(false, vec![], HashMap::new());
+        p.push("The answer.");
+        assert!(!p.reasoned());
     }
 }

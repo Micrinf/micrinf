@@ -50,7 +50,7 @@ pub fn think_budget(tok: &Tok, budget: u32, effort: &str) -> Option<ThinkBudget>
     }
     let close = tok.token_id(THINK_END)?;
     let forced = tok.encode(EARLY_STOP).ok().filter(|f| f.contains(&close))?;
-    Some(ThinkBudget { hint: None, budget, close, forced, effort: effort.to_string() })
+    Some(ThinkBudget { hint: None, budget, close, forced, no_reasoning: Vec::new(), effort: effort.to_string() })
 }
 
 /// `</think>` when the response starts in the reasoning (`Job::reasoning_end`: it times the thinking).

@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::muse::kv::CHUNK;
 use crate::muse::linear::Params;
-use crate::muse::model::Model;
+use crate::muse::model::{Model, TARGET_TAPS};
 use crate::muse::weights::{Linear, Weights};
 
 pub const BLOCK: usize = 16;
@@ -145,6 +145,7 @@ pub struct Draft {
     /// of the last proposal
     pub lattice: Lattice,
     /// rows of the successor codebook used so far
+    /// (cleared above [`SUCC_ROWS_MAX`] entries: a long server life sees most of the vocabulary)
     succ_rows: std::cell::RefCell<std::collections::HashMap<u32, Vec<f32>>>,
     pub cfg: DraftConfig,
     weights: Weights,
@@ -174,6 +175,24 @@ pub const STAGES: [&str; 13] =
 
 fn f32s(model: &Model, w: &Weights, name: &str) -> Result<Buffer> {
     model.gpu.buffer_from(&w.floats(name)?).map_err(|e| Error(e.0))
+}
+
+/// Refuses a draft model that reads more target layers than the model's rotation buffer holds ([`TARGET_TAPS`] layers of `hidden`).
+fn check_taps(n: usize) -> Result<()> {
+    if n == 0 || n > TARGET_TAPS {
+        return Err(Error(format!("the draft model reads {n} target layers: this engine takes 1 to {TARGET_TAPS}")));
+    }
+    Ok(())
+}
+
+/// Successor codebook rows kept at most (each is `rank` floats).
+const SUCC_ROWS_MAX: usize = 8192;
+
+/// Empties a cache of rows that grew past `max` entries (they are read again from the codebook when asked for).
+fn bound_cache<V>(rows: &mut std::collections::HashMap<u32, V>, max: usize) {
+    if rows.len() > max {
+        rows.clear();
+    }
 }
 
 impl Draft {
@@ -213,6 +232,7 @@ impl Draft {
             });
         }
         let nf = cfg.target_layers.len();
+        check_taps(nf)?;
         let s = Scratch {
             x: b(BLOCK * h)?,
             xn: b(BLOCK * h)?,
@@ -589,6 +609,7 @@ impl Draft {
         let p = book(pred, "candidate_selector.predecessor_codebook", prev as usize)?;
         let w: Vec<f32> = p.iter().zip(&lat.proj[i]).map(|(a, b)| a * b).collect();
         let mut rows = self.succ_rows.borrow_mut();
+        bound_cache(&mut rows, SUCC_ROWS_MAX);
         lat.cands[i]
             .iter()
             .map(|&(unary, c)| {
@@ -659,5 +680,28 @@ impl Draft {
         }
         self.lattice = lat;
         Ok(Proposal { tokens: out, alts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cache_of_rows_is_bounded() {
+        let mut rows: std::collections::HashMap<u32, Vec<f32>> = (0..10).map(|i| (i, vec![0.0; 4])).collect();
+        bound_cache(&mut rows, 10);
+        assert_eq!(rows.len(), 10, "at the bound it stays");
+        rows.insert(10, vec![]);
+        bound_cache(&mut rows, 10);
+        assert!(rows.is_empty(), "past it, it starts again");
+    }
+
+    #[test]
+    fn a_draft_reading_too_many_target_layers_is_refused() {
+        assert!(check_taps(5).is_ok() && check_taps(1).is_ok());
+        assert!(check_taps(0).is_err());
+        let e = check_taps(6).unwrap_err();
+        assert!(e.0.contains("6 target layers"), "{e:?}");
     }
 }

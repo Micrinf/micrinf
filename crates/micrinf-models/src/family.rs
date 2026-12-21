@@ -48,7 +48,7 @@ pub struct Profile {
     pub ssd_tier: bool,
     /// requests at once share a KV pool larger than one context
     pub shared_pool: bool,
-    /// the server takes the context 0 as "the default, shrunk to what fits the memory"
+    /// the server takes the context 0 as "the family's default, shrunk to what fits the memory"
     pub shrinks_to_fit: bool,
     /// the model id the server reports when none is given (None: the brand's)
     pub model_id: Option<&'static str>,
@@ -103,7 +103,7 @@ impl Family {
                 token_bytes: Some(MUSE_TOKEN_BYTES),
                 ssd_tier: false,
                 shared_pool: false,
-                shrinks_to_fit: false,
+                shrinks_to_fit: true,
                 model_id: Some("muse-glimmer-1.5-30b"),
                 speculation_choice: false,
                 mtp: false,
@@ -176,6 +176,8 @@ mod tests {
         let (q, m) = (Family::Qwen4.profile(), Family::MuseGlimmer.profile());
         assert_eq!((q.default_context, m.default_context), (65_536, 262_144));
         assert!(q.token_bytes.is_none() && m.token_bytes.is_some() && q.ssd_tier && !m.ssd_tier);
+        // both take the default context as 0 and shrink it to what fits the memory
+        assert!(q.shrinks_to_fit && m.shrinks_to_fit);
     }
 
     #[test]

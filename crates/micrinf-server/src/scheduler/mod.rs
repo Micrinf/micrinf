@@ -208,6 +208,9 @@ pub struct ThinkBudget {
     pub close: u32,
     /// the text that ends it ([`crate::text::qwen4::EARLY_STOP`]) tokenized; it holds `close`
     pub forced: Vec<u32>,
+    /// A response that begins with these ids has no reasoning to limit (Muse: a reply that goes straight to the user);
+    /// empty: the reasoning is open from the first token.
+    pub no_reasoning: Vec<u32>,
     /// for the log line
     pub effort: String,
 }
@@ -226,7 +229,7 @@ struct ThinkRun {
 impl ThinkRun {
     /// Interrupt at a work-unit boundary for one hint or the hard budget.
     fn due(&mut self, generated: &[u32]) -> bool {
-        if self.closed {
+        if self.closed || (!self.b.no_reasoning.is_empty() && generated.starts_with(&self.b.no_reasoning)) {
             return false;
         }
         let new = &generated[self.seen.min(generated.len())..];

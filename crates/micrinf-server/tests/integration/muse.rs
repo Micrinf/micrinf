@@ -368,6 +368,29 @@ async fn a_reasoning_that_closes_as_the_budget_is_reached_gets_no_forced_text() 
     assert_eq!(gens[1]["n_ids"], 1, "{}", gens[1]);
 }
 
+/// A reply that goes straight to the user has no reasoning message: the thinking budget does not apply to its answer.
+#[tokio::test]
+async fn an_answer_without_reasoning_is_not_cut_by_the_thinking_budget() {
+    let Some(dir) = muse_dir() else { return };
+    let answer = "This answer comes straight to the user and is longer than the thinking budget. ".repeat(8);
+    let s = Server::start_in(&dir, "muse-budget-no-reasoning", &["--think-budget", "low=64"], &[]);
+    let r: Value = client()
+        .post(s.url("/v1/chat/completions"))
+        .json(&json!({"model": "m", "reasoning_effort": "low", "max_tokens": 4000,
+                      "messages": [{"role": "user", "content": format!("FAKE_REPLY<<{answer}>>")}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let m = &r["choices"][0]["message"];
+    assert_eq!(m["content"], answer.as_str(), "{r}");
+    assert!(m.get("reasoning_content").is_none_or(|v| v.is_null() || v == ""), "{r}");
+    let log = s.full_log();
+    assert_eq!(log.iter().filter(|c| c["cmd"] == "gen").count(), 1, "the generation was not interrupted: {log:?}");
+}
+
 /// Muse's repetition guard is the loop stop only; an option of the server wins.
 #[tokio::test]
 async fn muse_has_the_loop_stop_only_unless_an_option_says_more() {

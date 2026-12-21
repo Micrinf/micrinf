@@ -126,7 +126,9 @@ pub fn think_budget(tok: &Tok, ids: &Ids, budget: u32, effort: &str) -> Option<T
     }
     let close = ids.eom?;
     let forced = tok.encode(EARLY_STOP).ok().filter(|f| f.contains(&close) && tok.decode(f) == EARLY_STOP)?;
-    Some(ThinkBudget { hint: None, budget, close, forced, effort: effort.to_string() })
+    // (a reply that begins with its message to the user has no reasoning message: the budget is for the reasoning only)
+    let no_reasoning = tok.encode(" to=user<|message|>").unwrap_or_default();
+    Some(ThinkBudget { hint: None, budget, close, forced, no_reasoning, effort: effort.to_string() })
 }
 
 #[cfg(test)]

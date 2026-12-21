@@ -671,7 +671,7 @@ impl Responder {
         let mut u = json!({"input_tokens": input, "cache_creation_input_tokens": 0,
                "cache_read_input_tokens": self.reused, "output_tokens": self.n_gen});
         if let Some(t) = &self.timing {
-            u["micrinf"] = json!(t.clone().reasoned(self.blocks.reasoned()));
+            u["micrinf"] = json!(t.clone().reasoned(self.parser.reasoned() || self.blocks.reasoned()));
         }
         u
     }

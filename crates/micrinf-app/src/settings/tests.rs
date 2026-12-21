@@ -602,6 +602,19 @@ fn muse_has_its_own_context() {
     assert_eq!(kept.contexts["later_family"], 5000);
     assert_eq!(kept.context(Some(&muse)), 262_144);
     assert_eq!(Settings::context_field(micrinf_models::Family::MuseGlimmer), "contexts.muse_glimmer");
+    // the plan carries the size the server starts with, also when nothing is saved (the page reads it, not 64K)
+    let fresh = read("{}");
+    let mac32 = Mac { working_set: Some(26_800_000_000), physical: Some(32 << 30), wire_limit: None };
+    let p = context_plan_of(&fresh, &Files::for_settings(&fresh, Some(&muse)), mac32);
+    assert_eq!(
+        (p["field"].as_str(), p["current"].as_u64(), p["ssd_tier"].as_bool()),
+        (Some("contexts.muse_glimmer"), Some(262_144), Some(false))
+    );
+    let q = context_plan_of(&fresh, &Files::for_settings(&fresh, Some(&other)), mac32);
+    assert_eq!(
+        (q["field"].as_str(), q["current"].as_u64(), q["ssd_tier"].as_bool()),
+        (Some("max_context"), Some(65_536), Some(true))
+    );
     // the slider goes to 256K and recommends it on a 32 GB Mac
     let files = Files::for_settings(&s, Some(&muse));
     let mac = Mac { working_set: Some(26_800_000_000), physical: Some(32 << 30), wire_limit: None };

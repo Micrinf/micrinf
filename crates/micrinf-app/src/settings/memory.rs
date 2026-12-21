@@ -255,6 +255,18 @@ pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, t
     })
 }
 
+/// [`context_plan`] for these settings, with what the page needs of them: the setting that holds the size (`field`;
+/// Muse Glimmer has its own), the size the server starts with (`current`: the setting, else the family's default), and
+/// whether the model has an SSD tier (`ssd_tier`).
+pub fn context_plan_of(s: &Settings, files: &Files, mac: Mac) -> Value {
+    let family = files.profile.family;
+    let mut plan = context_plan(&s.kv_cache, s.max_concurrency, files, mac, s.kv_tier);
+    plan["field"] = json!(Settings::context_field(family));
+    plan["current"] = json!(s.context_of(family));
+    plan["ssd_tier"] = json!(files.profile.ssd_tier);
+    plan
+}
+
 /// The largest size the slider offers: what fits, rounded down to a step (`None`: not even [`MIN_CONTEXT`] fits).
 fn mac_max(max_fits: u64) -> Option<u64> {
     let step = CONTEXT_STEP as u64;

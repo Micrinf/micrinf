@@ -237,7 +237,10 @@ impl Family {
     /// other folder.
     pub fn of(dir: &std::path::Path) -> Result<Family> {
         let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else { return Ok(Family::Qwen4) };
-        Ok(if text.contains("\"muse_glimmer\"") { Family::Muse } else { Family::Qwen4 })
+        let kind = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("model_type")?.as_str().map(String::from));
+        Ok(if kind.as_deref() == Some("muse_glimmer") { Family::Muse } else { Family::Qwen4 })
     }
 }
 

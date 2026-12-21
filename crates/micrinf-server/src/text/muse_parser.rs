@@ -51,6 +51,8 @@ pub struct Parser {
     text_started: bool,
     /// a stop sequence matched in the text: the rest is ignored
     stopped: bool,
+    /// a reasoning message was opened
+    opened: bool,
 }
 
 impl Parser {
@@ -67,6 +69,7 @@ impl Parser {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             text_started: false,
             stopped: false,
+            opened: start == Start::Reasoning,
         }
     }
 
@@ -96,6 +99,7 @@ impl Parser {
                     let to = Self::recipient(&self.buf[..i]);
                     self.buf.drain(..i + MSG.len());
                     self.state = State::Body(to);
+                    self.opened |= to == To::Reasoning;
                     self.text_started = false;
                 }
                 State::Body(to) => {
@@ -195,6 +199,10 @@ impl ReplyParser for Parser {
 
     fn in_thinking(&self) -> bool {
         self.state == State::Body(To::Reasoning)
+    }
+
+    fn reasoned(&self) -> bool {
+        self.opened
     }
 }
 
@@ -329,5 +337,19 @@ mod tests {
         let v = p.finish();
         assert_eq!(v, vec![ParseEvent::IncompleteToolCall("<atem:function_calls>\n<atem:invo".into())]);
         assert!(p.is_done());
+    }
+
+    /// Only a reasoning message that was opened counts, also an empty one; a reply straight to the user has none.
+    #[test]
+    fn a_reasoning_message_that_was_opened_is_reported() {
+        let mut p = Parser::new(Start::Fresh, vec![], HashMap::new());
+        p.push(" to=user<|message|>Hello.");
+        assert!(!p.reasoned());
+        let mut p = Parser::new(Start::Fresh, vec![], HashMap::new());
+        assert!(!p.reasoned());
+        p.push(" to=self<|message|><|eom|><|start|>assistant to=user<|message|>Hello.");
+        assert!(p.reasoned() && !p.in_thinking());
+        assert!(Parser::new(Start::Reasoning, vec![], HashMap::new()).reasoned());
+        assert!(!Parser::new(Start::Text, vec![], HashMap::new()).reasoned());
     }
 }
