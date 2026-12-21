@@ -221,6 +221,22 @@ struct Checkpoint {
 /// memory cap and marked slots go before the others, so a client's mark never pushes out the state of another chat.
 pub const MAX_MARKED: usize = 2;
 
+#[derive(Debug, Clone, Copy)]
+struct SlotMemory {
+    per_token: u64,
+    ring_per_token: u64,
+    ring_max_tokens: usize,
+    max: u64,
+}
+
+impl SlotMemory {
+    fn bytes(self, tokens: usize) -> u64 {
+        let global = self.per_token.saturating_mul(tokens as u64);
+        let rings = self.ring_per_token.saturating_mul(tokens.min(self.ring_max_tokens) as u64);
+        global.saturating_add(rings)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StateCache {
     /// tokens live represents; None = unknown (forces a reset)
@@ -255,9 +271,9 @@ pub struct StateCache {
     prefix: String,
     /// the backend's snap holds its KV rows (a host copy); false: recurrent state only, its rows are the KV buffers'
     snap_rows: bool,
-    /// bytes a token of a slot holds and the memory the slots may take together (a family whose slots are large:
-    /// Muse Glimmer's are full copies of the cache); None: the count of slots is the limit
-    slot_memory: Option<(u64, u64)>,
+    /// bytes a token and optional sliding rings of a slot hold, and the memory the slots may take together
+    /// (a family whose slots are large: Muse Glimmer's are full copies of the cache); None: the count of slots is the limit
+    slot_memory: Option<SlotMemory>,
 }
 
 fn is_proper_prefix(pre: &[u32], ids: &[u32]) -> bool {
@@ -313,7 +329,16 @@ impl StateCache {
     /// Limits the memory of all slots together: a slot of `n` tokens takes `n * per_token` bytes, and the oldest go
     /// first when a new one would not fit (one that alone is more than `max` is not kept).
     pub fn with_slot_memory(mut self, per_token: u64, max: u64) -> Self {
-        self.slot_memory = Some((per_token, max));
+        self.slot_memory = Some(SlotMemory { per_token, ring_per_token: 0, ring_max_tokens: 0, max });
+        self
+    }
+
+    /// Adds per-slot sliding-window ring bytes (capped at `max_tokens`) to [`StateCache::with_slot_memory`].
+    pub fn with_slot_rings(mut self, per_token: u64, max_tokens: usize) -> Self {
+        if let Some(m) = self.slot_memory.as_mut() {
+            m.ring_per_token = per_token;
+            m.ring_max_tokens = max_tokens;
+        }
         self
     }
 
@@ -334,7 +359,7 @@ impl StateCache {
         c.prefix = if n > 1 { format!("q{i}.") } else { String::new() };
         // with several sequences the backend keeps light snaps (micrinf-engine backend.rs `take_snap`)
         c.snap_rows = n == 1;
-        c.slot_memory = self.slot_memory.map(|(t, m)| (t, m / n.max(1) as u64));
+        c.slot_memory = self.slot_memory.map(|m| SlotMemory { max: m.max / n.max(1) as u64, ..m });
         c
     }
 
@@ -608,9 +633,14 @@ impl StateCache {
             return ops;
         }
         // Check the irreducible cost before evicting even a single slot.
-        if let Some((per_token, max)) = self.slot_memory {
-            let kept = self.slots.iter().filter(|s| keep.contains(&s.name)).map(|s| s.ids.len()).sum::<usize>();
-            if per_token * (kept + live.len()) as u64 > max {
+        if let Some(mem) = self.slot_memory {
+            let kept = self
+                .slots
+                .iter()
+                .filter(|s| keep.contains(&s.name))
+                .map(|s| mem.bytes(s.ids.len()))
+                .fold(0u64, u64::saturating_add);
+            if kept.saturating_add(mem.bytes(live.len())) > mem.max {
                 return ops;
             }
         }
@@ -628,10 +658,10 @@ impl StateCache {
             let Some(pos) = pos else { break };
             ops.push(Op::Drop(self.slots.remove(pos).name));
         }
-        if let Some((per_token, max)) = self.slot_memory {
-            let need = per_token * live.len() as u64;
-            let used = |slots: &[Slot]| slots.iter().map(|s| per_token * s.ids.len() as u64).sum::<u64>();
-            while used(&self.slots) + need > max {
+        if let Some(mem) = self.slot_memory {
+            let need = mem.bytes(live.len());
+            let used = |slots: &[Slot]| slots.iter().map(|s| mem.bytes(s.ids.len())).fold(0u64, u64::saturating_add);
+            while used(&self.slots).saturating_add(need) > mem.max {
                 let Some(pos) = oldest(&self.slots, None) else { break };
                 ops.push(Op::Drop(self.slots.remove(pos).name));
             }
@@ -1028,10 +1058,10 @@ mod tests {
         c.after_gen(&third, &[1, 248046], None);
         assert_eq!(c.slot_names().len(), 2, "about 2,040 of 3,000 bytes");
         let before = c.slot_names();
-        c.slot_memory = Some((10, 2400));
+        c.slot_memory = Some(SlotMemory { per_token: 10, ring_per_token: 0, ring_max_tokens: 0, max: 2400 });
         assert!(c.keep_live(&before[1..]).is_empty());
         assert_eq!(c.slot_names(), before);
-        c.slot_memory = Some((10, 3000));
+        c.slot_memory = Some(SlotMemory { per_token: 10, ring_per_token: 0, ring_max_tokens: 0, max: 3000 });
         // the third (about 1,520 bytes) is saved: the oldest slot goes to make room
         let fourth = seq(4000, 150);
         let plan = c.plan(&fourth);
@@ -1045,6 +1075,46 @@ mod tests {
         let next = seq(12000, 120);
         let plan = c.plan(&next);
         assert!(!plan.ops.iter().any(|o| matches!(o, Op::Save(_))), "{:?}", plan.ops);
+    }
+
+    #[test]
+    fn slot_memory_includes_per_slot_rings_capped_at_window() {
+        // 10 bytes/token global + 20 bytes/token ring capped at 50 tokens => ring max 1,000 bytes.
+        // `after_gen(&p, &[1, 248046], None)` appends 1 token (`live = prompt + [1]`):
+        // 101 tokens => 101*10 + 50*20 = 2,010 bytes; 41 tokens => 41*10 + 41*20 = 1,230 bytes.
+        let mut c = StateCache::new(4, 10).with_slot_memory(10, 3240).with_slot_rings(20, 50);
+        let first = seq(0, 100);
+        c.plan(&first);
+        c.after_gen(&first, &[1, 248046], None);
+        // Save first (2,010 bytes).
+        let second = seq(1000, 40);
+        let plan = c.plan(&second);
+        assert!(matches!(plan.ops.first(), Some(Op::Save(_))), "{:?}", plan.ops);
+        assert_eq!(c.slot_names().len(), 1);
+        c.after_gen(&second, &[1, 248046], None);
+        // Saving second (1,230 bytes) beside first (2,010 bytes): 3,240 == budget, no eviction.
+        let third = seq(2000, 40);
+        let plan = c.plan(&third);
+        assert!(!plan.ops.iter().any(|o| matches!(o, Op::Drop(_))), "{:?}", plan.ops);
+        assert_eq!(c.slot_names().len(), 2);
+        c.after_gen(&third, &[1, 248046], None);
+        // Saving third (1,230 bytes) would reach 4,470 > 3,240, so oldest slot (first, 2,010 bytes) is dropped.
+        let fourth = seq(3000, 40);
+        let plan = c.plan(&fourth);
+        assert!(plan.ops.iter().any(|o| matches!(o, Op::Drop(_))), "{:?}", plan.ops);
+        assert_eq!(c.slot_names().len(), 2);
+        // Irreducible check: keeping a 1,230-byte slot plus a 2,110-byte live state (111 tokens) exceeds 3,240 bytes.
+        let mut c2 = StateCache::new(4, 10).with_slot_memory(10, 3240).with_slot_rings(20, 50);
+        let s = seq(0, 40);
+        c2.plan(&s);
+        c2.after_gen(&s, &[1, 248046], None);
+        let big = seq(1000, 110);
+        c2.plan(&big);
+        c2.after_gen(&big, &[1, 248046], None);
+        let keep = c2.slot_names();
+        assert_eq!(keep.len(), 1);
+        assert!(c2.keep_live(&keep).is_empty());
+        assert_eq!(c2.slot_names(), keep);
     }
 
     #[test]

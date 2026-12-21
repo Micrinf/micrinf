@@ -614,7 +614,13 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         .with_capacity(if long_pool.is_some() { max_context } else { pool });
     // (slots of a family whose conversations are large together take 2 GB at most; checkpoints are the cheap way)
     let cache = match profile.token_bytes {
-        Some(t) => cache.with_slot_memory(t.for_precision(a.kv_cache == micrinf_engine::kv::KvCache::F16), 2 << 30),
+        Some(t) => {
+            let c = cache.with_slot_memory(t.for_precision(a.kv_cache == micrinf_engine::kv::KvCache::F16), 2 << 30);
+            match profile.slot_ring {
+                Some((per_token, max_tokens)) => c.with_slot_rings(per_token, max_tokens),
+                None => c,
+            }
+        }
         None => cache,
     };
     let sched = crate::scheduler::SchedConfig {

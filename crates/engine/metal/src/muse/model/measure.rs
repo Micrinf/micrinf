@@ -19,6 +19,16 @@ fn usable(c: &Costs, chip: &str) -> bool {
     c.plausible() && c.rows == reference.rows && c.near_with_gpu_speedup(&reference, 4.0, speedup)
 }
 
+/// Builds the calibrated table from one GPU pass (128 tokens) and two Neural Engine passes: 256 rows (`XW`, kept
+/// directly as `pass_s[0]`) and 512 rows (`WX`, which scales `pass_s[1..]`, all `WX`, using the built-in ratios).
+fn costs_from_samples(builtin: &Costs, g128: f64, t256: f64, t512: f64) -> Costs {
+    let scale_wx = (t512 - builtin.token_s * 512.0) / builtin.pass_s[1];
+    let mut pass_s = Vec::with_capacity(builtin.pass_s.len());
+    pass_s.push(t256 - builtin.token_s * 256.0);
+    pass_s.extend(builtin.pass_s[1..].iter().map(|s| s * scale_wx));
+    Costs { rows: ROWS.to_vec(), pass_s, token_s: builtin.token_s, gpu_16_s: g128 / 8.0 }
+}
+
 impl Model {
     /// Plans the prompts of this Mac: the saved table of the machine in `cache`, else a measurement (kept there), else the
     /// built-in table when the Mac is pressed (thermally, or in low power mode: nothing is kept, the next start measures) or
@@ -77,10 +87,10 @@ impl Model {
         }
     }
 
-    /// Times what decides the crossover, once each, on a scratch cache: the Neural Engine's graph of 256 rows and the GPU's own
-    /// path on 128 tokens (the first call of either is no slower than the next: nothing is run twice; the engine's warm-up has
-    /// run before). The larger graphs' times follow the built-in table's ratios to the 256-row graph (a Mac's graph costs scale
-    /// together), and what a token adds (0.6 ms against 1 to 6 s a pass) is the built-in table's. About 2 seconds.
+    /// Times what decides the crossover, once each, on a scratch cache: the GPU's own path on 128 tokens, the Neural Engine's
+    /// 256-row `XW` graph directly for `pass_s[0]`, and its 512-row `WX` graph to scale `pass_s[1..]` (512, 1024, 2048, all
+    /// `WX`, following the built-in ratios so the two layouts are never mixed). What a token adds (0.6 ms against 1 to 6 s a
+    /// pass) is the built-in table's. About 3.3 seconds.
     pub fn measure_ane(&mut self) -> Result<Costs> {
         let ids: Vec<u32> = (0..CHUNK as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
         let mut kv = self.new_kv(CHUNK)?;
@@ -94,14 +104,9 @@ impl Model {
         };
         let g128 = time(self, 128, false)?;
         let t256 = time(self, 256, true)?;
+        let t512 = time(self, 512, true)?;
         let builtin = builtin_costs(&self.gpu.name());
-        let scale = (t256 - builtin.token_s * 256.0) / builtin.pass_s[0];
-        Ok(Costs {
-            rows: ROWS.to_vec(),
-            pass_s: builtin.pass_s.iter().map(|s| s * scale).collect(),
-            token_s: builtin.token_s,
-            gpu_16_s: g128 / 8.0,
-        })
+        Ok(costs_from_samples(&builtin, g128, t256, t512))
     }
 }
 
@@ -114,6 +119,22 @@ fn edition(dir: &Path) -> String {
             format!("{}:{}", m.map_or(0, |m| m.len()), t.map_or(0, |t| t.as_secs()))
         })
         .join(" ")
+}
+
+#[test]
+fn xw_256_and_wx_512_scale_independently() {
+    let builtin = builtin_costs("Apple M5");
+    let g128 = 0.80;
+    let t256 = 0.70 + builtin.token_s * 256.0;
+    let t512 = builtin.pass_s[1] * 1.5 + builtin.token_s * 512.0;
+    let c = costs_from_samples(&builtin, g128, t256, t512);
+    assert_eq!(c.rows, ROWS.to_vec());
+    assert!((c.pass_s[0] - 0.70).abs() < 1e-12);
+    for i in 1..builtin.pass_s.len() {
+        assert!((c.pass_s[i] - builtin.pass_s[i] * 1.5).abs() < 1e-12, "row index {i}");
+    }
+    assert!((c.gpu_16_s - 0.10).abs() < 1e-12);
+    assert!(c.plausible());
 }
 
 #[test]

@@ -61,6 +61,8 @@ pub struct Profile {
     pub context_choices: [usize; 3],
     /// cache sizes by precision, or None when the engine computes them
     pub token_bytes: Option<CacheBytes>,
+    /// sliding-window ring bytes held by each saved slot (`(bytes_per_token, max_tokens)`), when slots copy rings
+    pub slot_ring: Option<(u64, usize)>,
     /// contexts beyond memory on the SSD
     pub ssd_tier: bool,
     /// requests at once share a KV pool larger than one context
@@ -99,6 +101,7 @@ impl Family {
                 default_context: QWEN4_DEFAULT_CONTEXT,
                 context_choices: [131_072, 65_536, 65_536],
                 token_bytes: None,
+                slot_ring: None,
                 ssd_tier: true,
                 shared_pool: true,
                 shrinks_to_fit: true,
@@ -118,6 +121,7 @@ impl Family {
                 default_context: MUSE_DEFAULT_CONTEXT,
                 context_choices: [262_144, 131_072, 65_536],
                 token_bytes: Some(CacheBytes { int8: MUSE_TOKEN_BYTES, full: MUSE_BF16_TOKEN_BYTES }),
+                slot_ring: Some((MUSE_RING_TOKEN_BYTES, MUSE_RING_SLOTS)),
                 ssd_tier: false,
                 shared_pool: false,
                 shrinks_to_fit: true,
@@ -183,6 +187,10 @@ pub const MUSE_MAX_CONTEXT: usize = 1 << 20;
 pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
 /// The same global layers with 128 BF16 values per row and no scales.
 pub const MUSE_BF16_TOKEN_BYTES: u64 = 13 * 2 * 2 * 128 * 2;
+/// Sliding-window ring bytes per token in a saved slot: 39 sliding layers, 2 KV heads, K and V of 128 BF16 values.
+pub const MUSE_RING_TOKEN_BYTES: u64 = 39 * 2 * 2 * 128 * 2;
+/// Most positions a saved slot's sliding-window rings hold (`sliding_window + CHUNK`).
+pub const MUSE_RING_SLOTS: usize = 2048 + 2048;
 
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
 /// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens).
@@ -218,6 +226,9 @@ mod tests {
         let (q, m) = (Family::Qwen4.profile(), Family::MuseGlimmer.profile());
         assert_eq!((q.default_context, m.default_context), (65_536, 262_144));
         assert!(q.token_bytes.is_none() && m.token_bytes.is_some() && q.ssd_tier && !m.ssd_tier);
+        assert_eq!(q.slot_ring, None);
+        assert_eq!(m.slot_ring, Some((MUSE_RING_TOKEN_BYTES, MUSE_RING_SLOTS)));
+        assert_eq!(MUSE_RING_TOKEN_BYTES * MUSE_RING_SLOTS as u64, 39 * 2 * 2 * 4096 * 128 * 2);
         // both take the default context as 0 and shrink it to what fits the memory
         assert!(q.shrinks_to_fit && m.shrinks_to_fit);
     }

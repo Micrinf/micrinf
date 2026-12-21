@@ -86,14 +86,48 @@ pub fn load_text(
     Ok((Arc::new(tok), Arc::new(tpl)))
 }
 
-/// The recipient of the first generated message, decoded independently of token boundaries.
+/// The recipient of the first generated message, decoded incrementally independently of token boundaries.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Recipient {
     pub tok: Source,
 }
 impl Recipient {
-    pub(crate) fn reasoning(&self, ids: &[u32]) -> Option<bool> {
-        muse_parser::Parser::starts_reasoning(&self.tok.0.decode(ids))
+    pub(crate) fn decoder(&self) -> RecipientDecoder {
+        RecipientDecoder {
+            tok: self.tok.0.clone(),
+            decoder: crate::text::tokenizer::IncrementalDecoder::new(),
+            buf: String::new(),
+            scanned: 0,
+        }
+    }
+}
+
+/// Per-run incremental decoder for [`Recipient`]: decodes only new tokens and searches only the new tail plus overlap.
+pub(crate) struct RecipientDecoder {
+    tok: Arc<Tok>,
+    decoder: crate::text::tokenizer::IncrementalDecoder,
+    buf: String,
+    scanned: usize,
+}
+
+impl RecipientDecoder {
+    pub(crate) fn push(&mut self, new: &[u32]) -> Option<bool> {
+        for &id in new {
+            let delta = self.decoder.push(&self.tok, id);
+            if delta.is_empty() {
+                continue;
+            }
+            self.buf.push_str(&delta);
+            let mut start = self.scanned.saturating_sub(muse_parser::MSG.len() - 1);
+            while !self.buf.is_char_boundary(start) {
+                start += 1;
+            }
+            if let Some(rel) = self.buf[start..].find(muse_parser::MSG) {
+                return muse_parser::Parser::starts_reasoning(&self.buf[..start + rel + muse_parser::MSG.len()]);
+            }
+            self.scanned = self.buf.len();
+        }
+        None
     }
 }
 

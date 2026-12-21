@@ -53,6 +53,29 @@ pub struct Parser {
     opened: bool,
 }
 
+/// Finds the earliest user stop in `body` that does not overlap an internal `<|start|>` or `<|message|>` tag.
+fn find_stop<'a>(body: &str, stops: &'a [String]) -> Option<(usize, &'a String)> {
+    let mut ctrl = [START, MSG].iter().flat_map(|m| body.match_indices(m).map(|(i, _)| (i, i + m.len()))).peekable();
+    let has_ctrl = ctrl.peek().is_some();
+    let spans: Vec<(usize, usize)> = if has_ctrl { ctrl.collect() } else { Vec::new() };
+    stops
+        .iter()
+        .filter_map(|s| {
+            let mut from = 0;
+            while let Some(rel) = body[from..].find(s.as_str()) {
+                let i = from + rel;
+                let j = i + s.len();
+                if let Some(&(_, end)) = spans.iter().find(|&&(a, b)| i < b && j > a) {
+                    from = end;
+                } else {
+                    return Some((i, s));
+                }
+            }
+            None
+        })
+        .min_by_key(|(i, _)| *i)
+}
+
 impl Parser {
     pub fn new(start: Start, stops: Vec<String>, tool_schemas: HashMap<String, Value>) -> Parser {
         Parser {
@@ -106,13 +129,13 @@ impl Parser {
                 }
                 State::Body(to) => {
                     let end = [EOM, EOT].iter().filter_map(|m| self.buf.find(m).map(|i| (i, m.len()))).min();
-                    // Search the whole current message before holding back partial stops.
+                    // Search the whole current message before holding back partial stops, excluding any trailing prefix
+                    // of an internal `<|...|>` control tag so a stop like `<|` cannot fire on a split tag.
                     // A complete stop can itself end in a proper prefix of a stop.
-                    if to == To::Text {
-                        let body = &self.buf[..end.map_or(self.buf.len(), |(i, _)| i)];
-                        if let Some((i, stop)) =
-                            self.stops.iter().filter_map(|s| body.find(s).map(|i| (i, s))).min_by_key(|(i, _)| *i)
-                        {
+                    if to == To::Text && !self.stops.is_empty() {
+                        let hold = if end.is_some() { 0 } else { held_back(&self.buf, &[EOM, EOT, START, MSG]) };
+                        let body = &self.buf[..end.map_or(self.buf.len() - hold, |(i, _)| i)];
+                        if let Some((i, stop)) = find_stop(body, &self.stops) {
                             let stop = stop.clone();
                             let text = body[..i].to_string();
                             self.push_text(&text, &mut out);
@@ -130,7 +153,8 @@ impl Parser {
                         continue;
                     }
                     let mut markers = vec![EOM, EOT, START];
-                    if to == To::Text {
+                    if to == To::Text && !self.stops.is_empty() {
+                        markers.push(MSG);
                         markers.extend(self.stops.iter().map(String::as_str));
                     }
                     let keep = held_back(&self.buf, &markers);
@@ -295,6 +319,29 @@ mod tests {
             }
             assert_eq!(Parser::starts_reasoning(&header), Some(to == "self"));
         }
+    }
+
+    #[test]
+    fn stop_sequence_does_not_match_split_control_tags() {
+        // `<|` split across chunks forming EOM, EOT, START or `<|message|>` must not fire stop `<|`.
+        for (a, b) in [
+            ("hi <|", "eom|><|start|>assistant to=user<|message|>next"),
+            ("hi <|e", "om|><|start|>assistant to=user<|message|>next"),
+            ("hi <|", "eot|>"),
+            ("hi <|m", "essage|>after"),
+            ("hi <|st", "art|>after"),
+        ] {
+            let v = all_with(Start::Text, &["<|"], HashMap::new(), &[a, b]);
+            assert!(!v.iter().any(|e| matches!(e, ParseEvent::StopSequence(_))), "false stop on ({a:?}, {b:?}): {v:?}");
+        }
+        // A real `<|` that does not complete a control tag still fires the stop.
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["hi <|", "foo"]);
+        assert_eq!(v, vec![ParseEvent::Text("hi ".into()), ParseEvent::StopSequence("<|".into())]);
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["hi <|e", "x"]);
+        assert_eq!(v, vec![ParseEvent::Text("hi ".into()), ParseEvent::StopSequence("<|".into())]);
+        // A complete `<|message|>` followed by a literal `<|` stops only on the literal `<|`.
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["a<|message|>b<|x"]);
+        assert_eq!(v, vec![ParseEvent::Text("a<|message|>b".into()), ParseEvent::StopSequence("<|".into())]);
     }
 
     #[test]
