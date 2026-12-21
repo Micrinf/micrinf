@@ -307,10 +307,10 @@ pub const MODELS: &[Model] = &[
         family: FAMILY_MUSE,
         repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
-        memory_gb: 14.0,
+        memory_gb: 16.0,
         note: (
-            "every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 15.5 GB)",
-            "토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 15.5 GB)",
+            "every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 17.5 GB)",
+            "토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 17.5 GB)",
         ),
         bytes: 11_132_000_000,
         experts: 0,
