@@ -399,7 +399,8 @@ function requestEstimate() {
 const DEFAULT_CTX = 65536; // settings.rs DEFAULT_CONTEXT
 // the setting that holds the context size of the model chosen (Muse Glimmer has its own)
 const ctxField = () => (SET.plan && SET.plan.field) || 'max_context';
-const savedCtx = () => SET.saved && getPath(SET.saved, ctxField());
+// (the plan carries the size the server starts with when nothing is saved: the family's default)
+const savedCtx = () => (SET.saved && getPath(SET.saved, ctxField())) || (SET.plan && SET.plan.current);
 // sets a setting by its path (`contexts.<family>` is a path)
 function setPath(o, f, v) {
   const ks = f.split('.');
@@ -456,7 +457,8 @@ function renderCtxOptions(plan, reset) {
   const ends = box.querySelectorAll('.ctxends span'), last = points[points.length - 1].context;
   ends[0].textContent = ctxLabel(points[0].context);
   ends[1].textContent = ctxLabel(last) + ' · ' + (last > (plan.mac_max || 0) ? tr('with the SSD', 'SSD 사용') : tr('most for this Mac', '이 Mac 최대'));
-  box.querySelector('.ssd').textContent = plan.ssd
+  box.querySelector('.ssd').textContent = plan.ssd_tier === false ? ''
+    : plan.ssd
     ? tr(`Above ${ctxLabel(plan.mac_max || 0)} a part is kept on the SSD: much slower.`, `${ctxLabel(plan.mac_max || 0)}보다 크면 일부를 SSD에 두어 많이 느립니다.`)
     : tr('Up to 1M with "Beyond memory (SSD)" under Advanced, but much slower.', '고급의 "메모리 초과 (SSD)"를 켜면 1M까지 쓸 수 있지만 많이 느립니다.');
   $('s-ctx-more-sum').textContent = tr('Advanced settings', '고급 설정');

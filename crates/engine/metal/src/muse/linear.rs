@@ -16,6 +16,9 @@ pub struct Params {
     sums: Option<Buffer>,
 }
 
+/// Bytes of one parameter slot.
+const SLOT: usize = 256;
+
 /// Columns of a rotated input that share a step (the width of the Neural Engine's pieces, and what fits threadgroup memory).
 pub const PIECE: usize = crate::muse::ane::HIDDEN;
 
@@ -39,10 +42,13 @@ impl Params {
     /// Stores `bytes`; the result is the slot to bind with [`Params::at`].
     pub fn put(&self, bytes: &[u8]) -> Result<usize> {
         let at = self.at.get();
-        if at + 256 > self.buf.len() {
+        if bytes.len() > SLOT {
+            return Err(Error(format!("{} bytes of parameters do not fit a slot of {SLOT}", bytes.len())));
+        }
+        if at + SLOT > self.buf.len() {
             return Err(Error("parameter arena full".into()));
         }
-        self.at.set(at + 256);
+        self.at.set(at + SLOT);
         // SAFETY: inside the buffer (checked above); no command that reads this slot is in flight (the arena is
         // reset only after the previous pass completed)
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.raw_ptr().add(at), bytes.len()) };
@@ -146,5 +152,22 @@ impl Linear {
                 enc.dispatch(t.product(*nbits, f32_out)?, &args, [self.n, m.div_ceil(16), 1], [64, 1, 1])
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot holds 256 bytes: more is an error, not a write over the next slot.
+    #[test]
+    fn a_parameter_slot_refuses_more_than_it_holds() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let p = Params::new(&gpu).unwrap();
+        assert_eq!(p.put(&[1u8; SLOT]).unwrap(), 0);
+        assert_eq!(p.put(&[2u8; 4]).unwrap(), SLOT);
+        let e = p.put(&[3u8; SLOT + 1]).unwrap_err();
+        assert!(e.0.contains("do not fit"), "{e:?}");
+        assert_eq!(p.put(&[4u8; 1]).unwrap(), 2 * SLOT, "the failed put took no slot");
     }
 }

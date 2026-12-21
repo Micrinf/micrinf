@@ -572,17 +572,19 @@ async fn download(mut a: DownloadArgs) -> Result<()> {
     r
 }
 
+/// The first file of the current edition of a published model that its repository's listing lacks.
+fn missing_edition_file(repo: &str, listing: &[RemoteFile]) -> Option<&'static str> {
+    let m = micrinf_models::by_repo(repo)?;
+    micrinf_models::edition_files(m).iter().copied().find(|path| !listing.iter().any(|f| f.path == *path && f.size > 0))
+}
+
 async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progress>) -> Result<()> {
     let wanted = |p: &str| {
         a.include.is_empty() || a.include.iter().any(|i| p == i || (i.ends_with('/') && p.starts_with(i.as_str())))
     };
     let listing = hf.list().await?;
-    if let Some(m) = micrinf_models::by_repo(&a.repo) {
-        for path in micrinf_models::edition_files(m) {
-            if !listing.iter().any(|f| f.path == *path && f.size > 0) {
-                bail!("{} is missing {path}. This repository does not yet contain the current edition.", a.repo);
-            }
-        }
+    if let Some(path) = missing_edition_file(&a.repo, &listing) {
+        bail!("{} is missing {path}. This repository does not yet contain the current edition.", a.repo);
     }
     let files: Vec<RemoteFile> = listing.into_iter().filter(|f| wanted(&f.path)).collect();
     let todo_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -790,6 +792,62 @@ fn f_here(dir: &Path, f: &RemoteFile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The published Muse repository's listing (the file names of the folder on this Mac) has what its edition needs;
+    /// the file list of Qwen4's 2.5-bit edition, which has the same label, is not asked of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_muse_repository_is_checked_by_its_own_files() {
+        let file = |p: &str| RemoteFile { path: p.into(), size: 10, sha256: None };
+        let names = [
+            "config.json",
+            "tokenizer.json",
+            "chat_template.jinja",
+            "head.safetensors",
+            "embed.safetensors",
+            "norms.safetensors",
+            "L00.safetensors",
+            "dflash2/config.json",
+            "dflash2/fc.safetensors",
+        ];
+        let listing: Vec<RemoteFile> = names.iter().map(|n| file(n)).collect();
+        let repo = "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac";
+        assert_eq!(missing_edition_file(repo, &listing), None);
+        let without: Vec<RemoteFile> =
+            listing.iter().filter(|f| f.path != "head.safetensors").map(|f| file(&f.path)).collect();
+        assert_eq!(missing_edition_file(repo, &without), Some("head.safetensors"));
+        // Qwen4's 2.5-bit repository still needs its own files
+        assert_eq!(
+            missing_edition_file("Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac", &listing),
+            Some("ngram-c8b/format.json")
+        );
+    }
+
+    /// With `MICRINF_TEST_MUSE=<the Muse model folder>`: its own file list is the repository's listing, and the check
+    /// finds nothing missing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_muse_folder_on_disk_passes_the_check() {
+        let Some(dir) = std::env::var_os("MICRINF_TEST_MUSE").map(std::path::PathBuf::from) else {
+            println!("skipped: MICRINF_TEST_MUSE is not set");
+            return;
+        };
+        let mut listing = vec![];
+        let mut stack = vec![dir.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let (p, md) = (e.path(), e.metadata().unwrap());
+                if md.is_dir() {
+                    stack.push(p);
+                } else {
+                    let path = p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
+                    listing.push(RemoteFile { path, size: md.len(), sha256: None });
+                }
+            }
+        }
+        assert_eq!(missing_edition_file("Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac", &listing), None);
+        assert!(micrinf_models::is_complete(&dir));
+    }
 
     #[test]
     fn helpers() {

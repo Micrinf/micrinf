@@ -11,6 +11,9 @@ use crate::muse::ane::ROWS;
 use crate::muse::kv::CHUNK;
 use micrinf_engine_common::Result;
 
+/// A measurement more than this many times off the built-in table (either way) is thrown away: the Mac was busy.
+const NEAR: f64 = 4.0;
+
 impl Model {
     /// Plans the prompts of this Mac: the saved table of the machine in `cache`, else a measurement (kept there), else the
     /// built-in table when the Mac is pressed (thermally, or in low power mode: nothing is kept, the next start measures) or
@@ -25,14 +28,16 @@ impl Model {
         let key = measured::key("muse-ane", &edition(dir));
         let (costs, how) = if std::env::var("MICRINF_MUSE_ANE").as_deref() == Ok("1") {
             (builtin_costs(&chip), "forced on, built-in table".to_string())
-        } else if let Some(c) = cache.and_then(|d| measured::load(d, &key)) {
+        } else if let Some(c) =
+            cache.and_then(|d| measured::load(d, &key)).filter(|c| c.near(&builtin_costs(&chip), NEAR))
+        {
             (c, "measured once on this Mac".to_string())
         } else if measured::pressed() {
             (builtin_costs(&chip), "Mac is hot or in low power mode, built-in table, measured at a later start".into())
         } else {
             let t = Instant::now();
             match self.measure_ane() {
-                Ok(c) if c.plausible() => {
+                Ok(c) if c.plausible() && c.near(&builtin_costs(&chip), NEAR) => {
                     let kept = cache.is_some_and(|d| measured::save(d, &key, &c));
                     let note = if kept { "kept" } else { "could not be kept: measured again at the next start" };
                     (c, format!("measured now, once on this Mac, in {:.1} s, {note}", t.elapsed().as_secs_f64()))

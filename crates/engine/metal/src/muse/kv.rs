@@ -278,8 +278,10 @@ impl Kv {
         Ok(())
     }
 
-    /// A cache of `capacity` rows holding the first `self.len` rows of this one (the rings as they are). The GPU must be idle.
-    pub fn resized(&self, gpu: &Gpu, c: &MuseConfig, mode: KvMode, capacity: usize) -> Result<Kv> {
+    /// A cache of `capacity` rows holding the first `rows` rows of this one (at least `self.len`: a checkpoint or the snapshot above
+    /// it needs its global rows too), the rings as they are. The GPU must be idle.
+    pub fn resized(&self, gpu: &Gpu, c: &MuseConfig, mode: KvMode, capacity: usize, rows: usize) -> Result<Kv> {
+        let rows = rows.max(self.len);
         let mut out = Kv::new(gpu, c, capacity, mode)?;
         for (i, (s, d)) in self.layers.iter().zip(&out.layers).enumerate() {
             let pairs = [(&s.k, &d.k), (&s.v, &d.v)];
@@ -301,7 +303,7 @@ impl Kv {
                 // SAFETY: as above
                 let (src, dst) = unsafe { (a.as_slice::<u8>(), b.as_mut_slice::<u8>()) };
                 for h in 0..c.kv_heads {
-                    let n = self.len.min(s.slots).min(d.slots) * w;
+                    let n = rows.min(s.slots).min(d.slots) * w;
                     dst[h * d.slots * w..][..n].copy_from_slice(&src[h * s.slots * w..][..n]);
                 }
             }

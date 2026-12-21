@@ -35,7 +35,7 @@ impl Worker for QwenWorker {
         self.e.drop_read_ahead();
     }
 
-    fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) {
+    fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool {
         let QwenWorker { e, m, slots, cps, sq, rng } = self;
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, events, .. } => {
@@ -130,7 +130,7 @@ impl Worker for QwenWorker {
             Cmd::Persist(path, tx) => {
                 if e.long().is_some() {
                     let _ = tx.send(Ok(None)); // a long sequence is not persisted (its file goes with the process)
-                    return;
+                    return false;
                 }
                 let r = guard(|| {
                     let n = e.persist(&path)?;
@@ -171,7 +171,7 @@ impl Worker for QwenWorker {
                     // later Load of it fails and the server re-prefills that conversation
                     slots.remove(&n);
                     let _ = tx.send(Ok(()));
-                    return;
+                    return false;
                 }
                 // (a conversation swapped out comes back first: the slot copies its rows)
                 let pos = e.pos;
@@ -318,6 +318,7 @@ impl Worker for QwenWorker {
                 let _ = tx.send(r);
             }
         }
+        true
     }
 }
 

@@ -18,6 +18,11 @@ use crate::muse::sample::Sampler;
 /// `drafts` of [`Engine::generate`]: the draft count of each cycle follows the acceptance of the last two cycles.
 pub const ADAPTIVE: usize = usize::MAX;
 
+/// At most `k` drafts for a block of the anchor and its drafts written at rows `pos..` of a cache of `capacity` rows.
+fn room_for_drafts(k: usize, capacity: usize, pos: usize) -> usize {
+    k.min(capacity.saturating_sub(pos + 1))
+}
+
 /// The adaptive draft count: a verify pass of 2 to 16 rows costs about the same, but a long block only pays when the
 /// drafts are accepted (tool calls, copied text) and costs a little at long context when they are not. So: the larger of
 /// twice the larger of the last two cycles' accepted counts plus 3, between 5 and 15 (a cycle that took every draft makes
@@ -218,7 +223,9 @@ impl Engine {
             return Err(Error(format!("{} tokens are live: the capacity cannot go below that", self.kv.len)));
         }
         let (gpu, cfg, mode) = (&self.model.gpu, &self.model.cfg, self.model.kv_mode());
-        self.kv = self.kv.resized(gpu, cfg, mode, capacity)?;
+        // (the rows of a checkpoint or the snapshot above the live length are carried over too)
+        let rows = self.marks.longest_within(capacity);
+        self.kv = self.kv.resized(gpu, cfg, mode, capacity, rows)?;
         let mut dropped = self.marks.shrink(capacity);
         let gone: Vec<String> = self.slots.iter().filter(|(_, s)| s.len > capacity).map(|(n, _)| n.clone()).collect();
         for n in gone {
@@ -468,6 +475,8 @@ impl Engine {
             }
             let pos = self.kv.len;
             let k = if drafts == ADAPTIVE { length.next() } else { drafts.min(BLOCK - 1) };
+            // (the block's rows must fit the cache: near its end a reply goes on in plain steps and ends as Length)
+            let k = room_for_drafts(k, self.kv.capacity, pos);
             if k == 0 || self.draft.is_none() {
                 self.model.forward(&mut self.kv, &[anchor], Want::Rows(1), None)?;
                 if let Some(d) = &mut self.draft {
@@ -552,5 +561,22 @@ impl Engine {
         st.decode_s = t.elapsed().as_secs_f64();
         st.context = self.kv.len;
         Ok((reason, st))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_never_write_rows_past_the_cache() {
+        // (the anchor's row and k drafts: pos + 1 + k <= capacity)
+        assert_eq!(room_for_drafts(15, 4096, 100), 15);
+        assert_eq!(room_for_drafts(15, 4096, 4090), 5);
+        assert_eq!(room_for_drafts(15, 4096, 4095), 0);
+        assert_eq!(room_for_drafts(15, 4096, 4096), 0);
+        for pos in 0..40 {
+            assert!(pos + 1 + room_for_drafts(15, 32, pos) <= 32 || room_for_drafts(15, 32, pos) == 0);
+        }
     }
 }

@@ -51,6 +51,16 @@ impl Costs {
             && ok(self.gpu_16_s)
     }
 
+    /// Whether the GPU's time and the first graph's time are within `factor` times (either way) those of `reference` (a chip's
+    /// built-in table): one inflated measurement (a busy Mac, a first call) must not be kept for good.
+    pub fn near(&self, reference: &Costs, factor: f64) -> bool {
+        let close = |x: f64, r: f64| x >= r / factor && x <= r * factor;
+        match (self.pass_s.first(), reference.pass_s.first()) {
+            (Some(&p), Some(&r)) => close(p, r) && close(self.gpu_16_s, reference.gpu_16_s),
+            _ => false,
+        }
+    }
+
     /// The cheapest way to run `t` tokens in one pass: the rows of the graph, or None for the GPU's kernels; and its seconds.
     pub fn one_pass(&self, t: usize) -> (Option<usize>, f64) {
         let ane =
@@ -226,6 +236,20 @@ mod tests {
         let at = |g: f64| Costs { gpu_16_s: g, ..c.clone() }.one_pass(256).0;
         assert_eq!(at(ane_256 / 16.0 / 1.10), Some(256), "the GPU 10 % faster");
         assert_eq!(at(ane_256 / 16.0 / 1.20), None, "the GPU 20 % faster");
+    }
+
+    #[test]
+    fn an_inflated_measurement_is_not_near_the_built_in_table() {
+        let built_in = table(0.094);
+        assert!(table(0.094).near(&built_in, 4.0));
+        assert!(table(0.3).near(&built_in, 4.0));
+        assert!(!table(0.5).near(&built_in, 4.0), "a GPU five times slower");
+        assert!(!table(0.01).near(&built_in, 4.0), "a GPU ten times faster");
+        let mut slow = table(0.094);
+        slow.pass_s = vec![4.0, 5.0, 6.0, 7.0];
+        assert!(!slow.near(&built_in, 4.0), "a graph of 256 rows that took 4 s");
+        slow.pass_s.clear();
+        assert!(!slow.near(&built_in, 4.0));
     }
 
     #[test]

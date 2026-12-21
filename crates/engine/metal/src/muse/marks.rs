@@ -59,6 +59,12 @@ impl<T> Marks<T> {
         self.named.clear();
     }
 
+    /// The most rows any mark that fits `capacity` holds (0 without marks): the rows of the global layers a resize must carry over.
+    pub fn longest_within(&self, capacity: usize) -> usize {
+        let snap = self.snap.iter().map(|m| m.0);
+        snap.chain(self.named.values().map(|m| m.0)).filter(|&l| l <= capacity).max().unwrap_or(0)
+    }
+
     /// Drops the marks that hold more rows than `capacity`; their names (the snapshot is not named).
     pub fn shrink(&mut self, capacity: usize) -> Vec<String> {
         if self.snap.as_ref().is_some_and(|m| m.0 > capacity) {
@@ -99,6 +105,8 @@ mod tests {
         // a smaller cache
         m.insert("e", 4096, ());
         m.insert("f", 100, ());
+        assert_eq!(m.longest_within(8192), 4096, "the rows a resize carries over");
+        assert_eq!(m.longest_within(2048), 100);
         assert_eq!(m.shrink(2048), ["e"]);
         assert!(m.get("f").is_some());
     }

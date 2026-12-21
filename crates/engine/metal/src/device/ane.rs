@@ -62,7 +62,21 @@ pub struct Surface {
     array: Obj,
     /// the same memory for the GPU, rows without gaps
     pub buf: Buffer,
-    pixels: *mut CVBuffer,
+    /// (declared last: fields drop in order, so the array and the buffer are gone before the pixel buffer is released)
+    #[allow(dead_code)] // (held for its drop)
+    pixels: Pixels,
+}
+
+/// A retained CoreVideo pixel buffer, released when this is dropped.
+struct Pixels(*mut CVBuffer);
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        // SAFETY: retained by CVPixelBufferCreate in `Surface::new` and owned by this value alone; the array holds a reference of
+        // its own. The fields of a `Surface` before this one (the array, and the no-copy buffer over the IOSurface's memory, which
+        // unpins its region as it is released) are dropped first
+        unsafe { CVPixelBufferRelease(self.0) };
+    }
 }
 
 impl Surface {
@@ -71,7 +85,7 @@ impl Surface {
         let size = if half { 2 } else { 1 };
         let mut px: *mut CVBuffer = std::ptr::null_mut();
         // SAFETY: the two keys are constants of CoreVideo, loaded with the framework; the attributes are a dictionary of property-list values;
-        // `px` receives a retained buffer, released in `drop`
+        // `px` receives a retained buffer, released by `Pixels::drop`
         let (status, shape) = unsafe {
             let empty: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionary];
             let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
@@ -85,6 +99,8 @@ impl Surface {
         if status != 0 || px.is_null() {
             return Err(Error(format!("CVPixelBufferCreate({rows} x {cols}): {status}")));
         }
+        // (from here on an early return releases it)
+        let pixels = Pixels(px);
         // SAFETY: `px` is a live pixel buffer backed by an IOSurface (the attributes ask for one)
         let (base, stride) = unsafe {
             let s = CVPixelBufferGetIOSurface(px);
@@ -95,7 +111,7 @@ impl Surface {
             return Err(Error(format!("IOSurface {rows} x {cols}: rows of {stride} bytes at {base:?}")));
         }
         // SAFETY: page aligned (checked); an IOSurface's memory is whole pages; it stays mapped while `px` is retained, which
-        // `drop` releases after the buffer is unpinned
+        // `Pixels::drop` releases after the buffer is unpinned (the field order of `Surface`)
         let buf = unsafe { gpu.buffer_no_copy(base, (rows * stride).next_multiple_of(16384))? };
         // SAFETY: initWithPixelBuffer:shape: (macOS 12) retains the pixel buffer; the shape is an array of NSNumber
         let array: Option<Retained<AnyObject>> = unsafe {
@@ -103,14 +119,7 @@ impl Surface {
             msg_send![a, initWithPixelBuffer: px, shape: &*shape]
         };
         let array = Obj(array.ok_or_else(|| Error("MLMultiArray over an IOSurface".into()))?);
-        Ok(Surface { array, buf, pixels: px })
-    }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // SAFETY: retained by CVPixelBufferCreate in `new`; the array holds a reference of its own
-        unsafe { CVPixelBufferRelease(self.pixels) };
+        Ok(Surface { array, buf, pixels })
     }
 }
 

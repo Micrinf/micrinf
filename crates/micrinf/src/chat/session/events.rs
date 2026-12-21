@@ -257,7 +257,7 @@ impl Session {
         let server = end.timing.is_some();
         let mut timing = end.timing.clone().unwrap_or_else(|| t.meter.timing(Instant::now()));
         // (a reply without reasoning has no thinking time, the server's figure counts from the first token)
-        timing = timing.reasoned(t.thinking_tokens > 0);
+        timing = timing.reasoned(t.parser.reasoned() || t.thinking_tokens > 0);
         if timing.cached_tokens == 0 && reused > 0 {
             timing.cached_tokens = reused;
         }

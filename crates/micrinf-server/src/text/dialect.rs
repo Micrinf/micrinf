@@ -44,6 +44,8 @@ pub trait ReplyParser: Send {
     fn is_done(&self) -> bool;
     /// Still inside the reasoning.
     fn in_thinking(&self) -> bool;
+    /// A reasoning was opened (also when nothing was written in it): the reply has thinking time.
+    fn reasoned(&self) -> bool;
 }
 
 impl ReplyParser for OutputParser {
@@ -58,6 +60,9 @@ impl ReplyParser for OutputParser {
     }
     fn in_thinking(&self) -> bool {
         OutputParser::in_thinking(self)
+    }
+    fn reasoned(&self) -> bool {
+        OutputParser::reasoned(self)
     }
 }
 

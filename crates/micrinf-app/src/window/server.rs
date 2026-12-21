@@ -283,8 +283,10 @@ impl App {
             loop {
                 match daemon::set_context(server, n) {
                     daemon::ContextChange::Changed { max_context, previous, kept_tokens, seconds } => {
+                        // (for the model that runs, which is not always the one chosen in the settings now)
+                        let running = self.state.lock().unwrap().applied.as_ref().and_then(|a| a.model_dir.clone());
                         settings::update(|s| {
-                            let model = current_model(s);
+                            let model = running_or_current_model(running.as_deref(), s);
                             s.set_context(model.as_deref(), max_context)
                         });
                         if let Some(a) = self.state.lock().unwrap().applied.as_mut() {
@@ -402,11 +404,41 @@ pub(super) fn current_model(s: &Settings) -> Option<PathBuf> {
     s.model_dir.clone().filter(|m| !m.is_empty()).map(PathBuf::from).or_else(daemon::model_dir)
 }
 
+/// The model a live context change belongs to: the one the server runs, else the settings' choice.
+pub(super) fn running_or_current_model(running: Option<&str>, s: &Settings) -> Option<PathBuf> {
+    running.filter(|m| !m.is_empty()).map(PathBuf::from).or_else(|| current_model(s))
+}
+
 /// The context slider of Settings for these settings and the model, from the app's estimate.
 pub(super) fn local_context_plan(s: &Settings, model: Option<&std::path::Path>) -> Value {
     let files = settings::Files::for_settings(s, model);
-    let mut plan = settings::context_plan(&s.kv_cache, s.max_concurrency, &files, settings::Mac::this(), s.kv_tier);
-    // which setting holds it: Muse Glimmer has its own
-    plan["field"] = json!(settings::Settings::context_field(files.profile.family));
-    plan
+    settings::context_plan_of(s, &files, settings::Mac::this())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A live context change is kept for the family of the model that runs, not of the one chosen in the settings
+    /// meanwhile.
+    #[test]
+    fn a_live_context_change_is_kept_for_the_running_model() {
+        let d = std::env::temp_dir().join(format!("micrinf-live-context-{}", std::process::id()));
+        let (muse, qwen) = (d.join("muse"), d.join("qwen"));
+        std::fs::create_dir_all(&muse).unwrap();
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::write(muse.join("config.json"), r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        // the settings now choose the Qwen4 folder; the server still runs Muse
+        let mut s = Settings::default();
+        s.model_dir = Some(qwen.display().to_string());
+        let before = s.max_context;
+        let model = running_or_current_model(Some(muse.to_str().unwrap()), &s);
+        s.set_context(model.as_deref(), 131_072);
+        assert_eq!((s.contexts["muse_glimmer"], s.max_context), (131_072, before));
+        // nothing running: the settings' choice
+        let model = running_or_current_model(None, &s);
+        s.set_context(model.as_deref(), 32_768);
+        assert_eq!((s.contexts["muse_glimmer"], s.max_context), (131_072, 32_768));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

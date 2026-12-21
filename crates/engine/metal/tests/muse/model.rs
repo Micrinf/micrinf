@@ -242,6 +242,42 @@ fn the_neural_engine_pass_follows_the_gpu_pass() {
 
 const KL_ANE_VS_GPU: f64 = 0.005;
 
+/// A Neural Engine pass that fails while its products are queued leaves nothing behind: the pass after it gives the same rows as
+/// the GPU's, and does not wait for a product that was never queued.
+#[test]
+fn a_failed_neural_engine_pass_does_not_disturb_the_next_one() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    if model.passes(400).len() != 1 {
+        println!("skipped: the Neural Engine is off");
+        return;
+    }
+    let ids = prompt(400);
+    let run = |model: &mut Model| -> Result<Vec<Vec<f64>>, String> {
+        let mut kv = model.new_kv(ids.len() + 16).unwrap();
+        model.forward(&mut kv, &ids, Want::Rows(16), None).map_err(|e| e.0)?;
+        Ok((0..16).map(|r| log_softmax(&model.logits_vec(r))).collect())
+    };
+    let t = std::time::Instant::now();
+    model.inject_ane_failure(14);
+    let failed = run(&mut model);
+    assert!(failed.as_ref().is_err_and(|e| e.contains("injected")), "{failed:?}");
+    let again = run(&mut model).expect("the pass after a failed one");
+    assert!(
+        t.elapsed().as_secs() < 30,
+        "the passes took {:?}: something waited for a product that never came",
+        t.elapsed()
+    );
+    model.disable_ane();
+    let gpu = run(&mut model).unwrap();
+    let worst = again
+        .iter()
+        .zip(&gpu)
+        .map(|(a, g)| g.iter().zip(a).map(|(lg, la)| lg.exp() * (lg - la)).sum::<f64>())
+        .fold(0f64, f64::max);
+    assert!(worst < KL_ANE_VS_GPU, "the pass after the failed one is {worst:.5} nats away from the GPU's");
+}
+
 /// The trellis products and the embedding lookup of the first layer against the CPU decoder of `codes.rs`.
 #[test]
 fn the_trellis_products_match_the_cpu_decoder() {
@@ -441,6 +477,25 @@ fn checkpoints_snapshots_and_slots_return_to_the_same_state() {
     engine.load("keep").unwrap();
     assert_eq!(engine.len(), at, "the slot's length");
     assert_eq!(run(&mut engine, false, &next, &[], 12), a, "from the slot");
+}
+
+/// A resize carries the global rows of a kept checkpoint above the live length too: going back to it afterwards and reading the rest
+/// of the prompt gives the first run's answer.
+#[test]
+fn a_resize_keeps_the_rows_of_a_checkpoint_above_the_live_length() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let model = Model::load(&dir).unwrap();
+    let mut engine = Engine::new(model, None, 4096).unwrap();
+    let ids = prompt(700);
+    let stops = [(300, "mid".to_string()), (600, "late".to_string())];
+    let first = run(&mut engine, false, &ids, &stops, 16);
+    // the live length goes back below the later checkpoint (its rows stay in the cache)
+    engine.load_checkpoint("mid", None).unwrap();
+    assert_eq!(engine.len(), 300);
+    engine.resize(8192).unwrap();
+    engine.load_checkpoint("late", None).unwrap();
+    assert_eq!(engine.len(), 600);
+    assert_eq!(run(&mut engine, false, &ids[600..], &[], 16), first, "from the checkpoint above the live length");
 }
 
 /// The first start on a Mac measures which prompts the Neural Engine reads and keeps the seconds; the second start reads the

@@ -500,7 +500,7 @@ pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine:
     }
     let default = crate::run::brand::DEFAULT_MAX_CONTEXT;
     let Some(dir) = model_dir else { return default };
-    // a family with a context of its own that does not depend on the memory left (Muse Glimmer: 256K)
+    // a family with a context of its own that does not depend on the memory left
     let profile = micrinf_models::family_of(dir).profile();
     if !profile.shrinks_to_fit {
         return profile.default_context;
@@ -513,8 +513,9 @@ pub fn resolve_context(arg: usize, model_dir: Option<&Path>, kv: micrinf_engine:
     }
     #[cfg(target_os = "macos")]
     {
+        let default = profile.default_context;
         let files = crate::run::memory::Files::read(dir);
-        let fit = crate::run::memory::fitted_default(&files, kv, mtp > 0, &memory_limits());
+        let fit = crate::run::memory::fitted_default(&files, kv, mtp > 0, &memory_limits(), default);
         if fit < default {
             let m = format!("the default context of {default} tokens does not fit in this Mac's memory: using {fit}");
             eprintln!("note: {m}");

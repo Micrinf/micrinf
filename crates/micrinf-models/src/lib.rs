@@ -629,6 +629,11 @@ pub fn edition_files(model: &Model) -> &'static [&'static str] {
         _ => &[],
     };
     #[cfg(target_os = "macos")]
+    if model.family == FAMILY_MUSE {
+        // (its own files: the labels of the other families' lists are bits as well)
+        return &["config.json", "head.safetensors", "dflash2/config.json"];
+    }
+    #[cfg(target_os = "macos")]
     match model.label {
         "1.9-bit" | "2.5-bit" => &[
             "ngram-c8b/format.json",
@@ -1045,6 +1050,40 @@ mod tests {
         std::fs::remove_file(root.join("blob")).unwrap();
         assert!(draft_in(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The published Muse folder (its name is the repository's) is complete with Muse's own files, not the file list
+    /// of Qwen4's 2.5-bit edition that has the same label.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_published_muse_folder_is_checked_by_its_own_files() {
+        let root = tmp("muse-published");
+        let d = root.join("Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac");
+        let m = known(&d).expect("the published name is a known model");
+        assert_eq!(m.family, "Muse-Glimmer-1.5-30B");
+        assert!(
+            edition_files(m).iter().all(|f| !f.contains("ngram") && !f.contains("embed-c8b")),
+            "{:?}",
+            edition_files(m)
+        );
+        std::fs::create_dir_all(d.join("dflash2")).unwrap();
+        std::fs::write(d.join("config.json"), br#"{"model_type": "muse_glimmer"}"#).unwrap();
+        for f in [
+            "tokenizer.json",
+            "chat_template.jinja",
+            "head.safetensors",
+            "dflash2/config.json",
+            "L00.safetensors",
+            "L01.safetensors",
+            "L02.safetensors",
+        ] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        assert!(is_complete(&d));
+        // a missing file of its own list makes it incomplete
+        std::fs::remove_file(d.join("head.safetensors")).unwrap();
+        assert!(!is_complete(&d));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The family is a field of its own: `label` stays the bits (the CLI, the server status and the app compare it).

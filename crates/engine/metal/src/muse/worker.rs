@@ -76,7 +76,7 @@ impl Worker for MuseWorker {
         true
     }
 
-    fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) {
+    fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool {
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, end, events } => {
                 warm.active();
@@ -173,6 +173,7 @@ impl Worker for MuseWorker {
                 let _ = tx.send(Err(unsupported("persisting the cache")));
             }
         }
+        true
     }
 }
 

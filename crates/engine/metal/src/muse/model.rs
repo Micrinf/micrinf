@@ -145,6 +145,9 @@ pub enum Want {
 /// Most rows whose logits one pass returns (the verify block).
 pub const MAX_ROWS: usize = 16;
 
+/// Target layers a draft model may read: the rotation buffer's rows hold this many layers of `hidden` values.
+pub const TARGET_TAPS: usize = 5;
+
 fn f32_buffer(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     gpu.buffer_from(v).map_err(|e| Error(e.0))
 }
@@ -207,8 +210,8 @@ impl Model {
             part: crate::muse::attention::partial_buffer(&gpu, cfg.heads)?,
         };
         let mut params = Params::new(&gpu)?;
-        // the draft's fc reads the five tapped layers (5 x hidden values per row)
-        params.enable_rotation(&gpu, CHUNK, ff.max(5 * h))?;
+        // the draft's fc reads the tapped layers ([`TARGET_TAPS`] x hidden values per row; a draft with more is refused when it loads)
+        params.enable_rotation(&gpu, CHUNK, ff.max(TARGET_TAPS * h))?;
         // (MICRINF_MUSE_ANE=0: every product on the GPU)
         let ane = std::env::var("MICRINF_MUSE_ANE").as_deref() != Ok("0");
         let mut model = Model {

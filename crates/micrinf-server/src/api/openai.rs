@@ -71,7 +71,7 @@ impl Oa {
         let mut u = json!({"prompt_tokens": self.n_prompt, "completion_tokens": self.n_gen,
                "total_tokens": self.n_prompt + self.n_gen, "prompt_tokens_details": {"cached_tokens": self.reused}});
         if let Some(t) = &self.timing {
-            u["micrinf"] = json!(t.clone().reasoned(!self.reasoning.is_empty()));
+            u["micrinf"] = json!(t.clone().reasoned(self.parser.reasoned() || !self.reasoning.is_empty()));
         }
         u
     }
