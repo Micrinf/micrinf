@@ -15,11 +15,15 @@ use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
 use crate::muse::weights::{Format, Linear};
 
-/// Products per layer.
-const JOBS: u64 = 11;
-
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
+/// A timeout is diagnostic only. A product can still be writing to shared memory.
+fn drain_products(pushed: u64, mut finished: impl FnMut(u64) -> bool) {
+    while !finished(pushed) {
+        eprintln!("warning: still waiting for Neural Engine product {pushed}");
+    }
+}
+
 /// Weight surfaces per graph shape: the GPU decodes that many products ahead.
 const SLOTS: [usize; 3] = [4, 2, 2];
 
@@ -291,21 +295,8 @@ impl Model {
     ) -> Result<()> {
         let mut pending = Vec::new();
         let r = self.ane_encode(a, kv, t, embed, lps, head, &mut pending);
-        // whatever was queued is waited for, also after an error: the buffers are used until then. (An encoding error can leave
-        // command buffers waiting for products that never come: raising the events lets them finish)
-        if r.is_err() {
-            a.n += JOBS;
-            a.inputs += 2 * JOBS;
-            a.runner.inputs.signal(a.inputs);
-            a.runner.weights.signal(a.n);
-            // the products already queued run to their end first (their inputs and weights are raised: they compute what is thrown
-            // away): `done` is raised past them only then, so the runner's own signals cannot take it back, and no product of the
-            // next pass starts while one of this is still writing to the surfaces
-            if !a.runner.done.wait(a.pushed, PRODUCTS_END_MS) {
-                eprintln!("warning: the Neural Engine's products of a failed pass did not end in {PRODUCTS_END_MS} ms");
-            }
-            a.runner.done.signal(a.n);
-        }
+        // Each GPU wait names an already queued product. Every queued product has both
+        // producers submitted, so both queues can drain without impersonating either producer.
         let mut first = r.err();
         let steps = pending.len().max(1);
         for (i, p) in pending.into_iter().enumerate() {
@@ -316,6 +307,10 @@ impl Model {
             }
         }
         self.progress.store(0, std::sync::atomic::Ordering::Relaxed);
+        // An encoding error can leave products without a GPU consumer.
+        if a.runner.done.value() < a.pushed {
+            drain_products(a.pushed, |n| a.runner.done.wait(n, PRODUCTS_END_MS));
+        }
         let (failed, busy) = a.runner.take();
         a.busy += busy;
         match first.or(failed.map(Error)) {
@@ -361,7 +356,7 @@ impl Model {
          -> Result<u64> {
             *n += 1;
             let slot = (0..SLOTS[shape]).min_by_key(|&i| last_use[shape][i]).unwrap_or(0);
-            let free = std::mem::replace(&mut last_use[shape][slot], *n);
+            let free = last_use[shape][slot];
             let (w, (take, _)) = (&weights[shape][slot], Shape::ALL[shape].dims());
             pending.push(decode.submit_between(&[(&runner.done, free)], Some((&runner.weights, *n)), |enc| {
                 let mut to = 0;
@@ -393,6 +388,8 @@ impl Model {
                 *k -= 1;
             }
             runner.push(*n, x_ready, &s.graphs[shape], &m.x[X[x]], w, y)?;
+            // Never leave a future decode waiting on a product that failed to queue.
+            last_use[shape][slot] = *n;
             *pushed = *n;
             Ok(*n)
         };
@@ -443,15 +440,10 @@ impl Model {
                 product(0, &part(&l.ffn_gate), 2, ready, &m.ffn[j], pending)?;
                 *up = product(0, &part(&l.ffn_up), 2, ready, &m.ffn[3 + j], pending)?;
             }
-            // the products of down are queued with the inputs' numbers before the GPU's work that makes them: it waits only for
-            // products queued above
+            // Submit every input producer before queueing the down products. An error
+            // can then never leave a runner waiting for an input that was not submitted.
             let first = *inputs;
             *inputs += 3;
-            let mut down = [0; 3];
-            for (j, down) in down.iter_mut().enumerate() {
-                let parts = [Part { w: &l.ffn_down, row: 0, rows: HIDDEN, first: j * HIDDEN }];
-                *down = product(0, &parts, 3 + j, first + 1 + j as u64, &m.ffn[j], pending)?;
-            }
             for (j, up) in up.iter().enumerate() {
                 pending.push(gpu.submit_between(
                     &[(&runner.done, *up)],
@@ -476,6 +468,11 @@ impl Model {
                         cx.rotate(enc, &sc.ff_a, &l.ffn_down, 3 + j, j * HIDDEN)
                     },
                 )?);
+            }
+            let mut down = [0; 3];
+            for (j, down) in down.iter_mut().enumerate() {
+                let parts = [Part { w: &l.ffn_down, row: 0, rows: HIDDEN, first: j * HIDDEN }];
+                *down = product(0, &parts, 3 + j, first + 1 + j as u64, &m.ffn[j], pending)?;
             }
             for (j, d) in down[..2].iter().enumerate() {
                 pending
@@ -576,6 +573,17 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_does_not_release_surfaces() {
+        let mut waits = 0;
+        drain_products(7, |n| {
+            assert_eq!(n, 7);
+            waits += 1;
+            waits >= 3
+        });
+        assert_eq!(waits, 3);
+    }
 
     /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not
     /// send it to a graph of seconds); a forced route is kept.

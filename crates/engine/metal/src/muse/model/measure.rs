@@ -107,7 +107,7 @@ impl Model {
 
 /// What a saved table holds for: the size and time of the model's config and head files.
 fn edition(dir: &Path) -> String {
-    ["config.json", "head"]
+    ["config.json", "head.safetensors"]
         .map(|f| {
             let m = std::fs::metadata(dir.join(f)).ok();
             let t = m.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
