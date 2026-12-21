@@ -12,7 +12,6 @@ extern crate micrinf_engine_cuda as micrinf_engine;
 
 pub mod api;
 pub mod cache;
-#[cfg(target_os = "macos")]
 pub mod run;
 pub mod scheduler;
 pub mod text;
