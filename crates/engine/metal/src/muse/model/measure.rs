@@ -11,8 +11,13 @@ use crate::muse::ane::ROWS;
 use crate::muse::kv::CHUNK;
 use micrinf_engine_common::Result;
 
-/// A measurement more than this many times off the built-in table (either way) is thrown away: the Mac was busy.
-const NEAR: f64 = 4.0;
+/// The reference already accounts for GPU width. On wider chips allow a further 2x improvement
+/// from faster kernels on the fast side only. Keep the original M5 limits for everything else.
+fn usable(c: &Costs, chip: &str) -> bool {
+    let reference = builtin_costs(chip);
+    let speedup = if measured::chip_speedup(chip) > 1.0 { 2.0 } else { 1.0 };
+    c.plausible() && c.rows == reference.rows && c.near_with_gpu_speedup(&reference, 4.0, speedup)
+}
 
 impl Model {
     /// Plans the prompts of this Mac: the saved table of the machine in `cache`, else a measurement (kept there), else the
@@ -25,19 +30,21 @@ impl Model {
             return;
         }
         let chip = self.gpu.name();
-        let key = measured::key("muse-ane", &edition(dir));
+        let path = match self.kv_mode() {
+            super::KvMode::Int8 => "muse-ane",
+            super::KvMode::Bf16 => "muse-ane-bf16",
+        };
+        let key = measured::key(path, &edition(dir));
         let (costs, how) = if std::env::var("MICRINF_MUSE_ANE").as_deref() == Ok("1") {
             (builtin_costs(&chip), "forced on, built-in table".to_string())
-        } else if let Some(c) =
-            cache.and_then(|d| measured::load(d, &key)).filter(|c| c.near(&builtin_costs(&chip), NEAR))
-        {
+        } else if let Some(c) = cache.and_then(|d| measured::load(d, &key)).filter(|c| usable(c, &chip)) {
             (c, "measured once on this Mac".to_string())
         } else if measured::pressed() {
             (builtin_costs(&chip), "Mac is hot or in low power mode, built-in table, measured at a later start".into())
         } else {
             let t = Instant::now();
             match self.measure_ane() {
-                Ok(c) if c.plausible() && c.near(&builtin_costs(&chip), NEAR) => {
+                Ok(c) if usable(&c, &chip) => {
                     let kept = cache.is_some_and(|d| measured::save(d, &key, &c));
                     let note = if kept { "kept" } else { "could not be kept: measured again at the next start" };
                     (c, format!("measured now, once on this Mac, in {:.1} s, {note}", t.elapsed().as_secs_f64()))
@@ -107,4 +114,26 @@ fn edition(dir: &Path) -> String {
             format!("{}:{}", m.map_or(0, |m| m.len()), t.map_or(0, |t| t.as_secs()))
         })
         .join(" ")
+}
+
+#[test]
+fn fast_gpu_samples_keep_the_graph_and_slow_sample_limits() {
+    for chip in ["Apple M5 Pro", "Apple M5 Max"] {
+        let mut c = builtin_costs(chip);
+        let gpu = c.gpu_16_s;
+        for speed in [1.7, 2.0, 6.0, 8.0] {
+            c.gpu_16_s = gpu / speed;
+            assert!(usable(&c, chip));
+        }
+        for bad in [gpu / 9.0, gpu * 4.1, 0.0, f64::NAN] {
+            c.gpu_16_s = bad;
+            assert!(!usable(&c, chip));
+        }
+        c.gpu_16_s = gpu;
+        c.pass_s[0] /= 5.0;
+        assert!(!usable(&c, chip));
+    }
+    let mut base = builtin_costs("Apple M5");
+    base.gpu_16_s /= 5.0;
+    assert!(!usable(&base, "Apple M5"));
 }

@@ -54,9 +54,18 @@ impl Costs {
     /// Whether the GPU's time and the first graph's time are within `factor` times (either way) those of `reference` (a chip's
     /// built-in table): one inflated measurement (a busy Mac, a first call) must not be kept for good.
     pub fn near(&self, reference: &Costs, factor: f64) -> bool {
+        self.near_with_gpu_speedup(reference, factor, 1.0)
+    }
+
+    /// Allow faster GPU kernels without relaxing the limits on slow samples or the Neural Engine.
+    pub(crate) fn near_with_gpu_speedup(&self, reference: &Costs, factor: f64, speedup: f64) -> bool {
         let close = |x: f64, r: f64| x >= r / factor && x <= r * factor;
         match (self.pass_s.first(), reference.pass_s.first()) {
-            (Some(&p), Some(&r)) => close(p, r) && close(self.gpu_16_s, reference.gpu_16_s),
+            (Some(&p), Some(&r)) => {
+                close(p, r)
+                    && self.gpu_16_s >= reference.gpu_16_s / factor / speedup
+                    && self.gpu_16_s <= reference.gpu_16_s * factor
+            }
             _ => false,
         }
     }
@@ -128,7 +137,11 @@ impl Costs {
 /// How many times the GPU of a chip is the GPU of the M5 the built-in tables come from, by its name: a Pro about 2, a Max 4,
 /// an Ultra 8.
 pub fn chip_speedup(chip: &str) -> f64 {
-    ["Ultra", "Max", "Pro"].iter().zip([8.0, 4.0, 2.0]).find(|(w, _)| chip.contains(*w)).map_or(1.0, |(_, f)| f)
+    ["Ultra", "Max", "Pro"]
+        .iter()
+        .zip([8.0, 4.0, 2.0])
+        .find(|(w, _)| chip.split_whitespace().any(|part| part.eq_ignore_ascii_case(w)))
+        .map_or(1.0, |(_, f)| f)
 }
 
 /// What a saved table holds for: the path (a model's name for it), the model edition, this engine version, the macOS build
@@ -301,6 +314,8 @@ mod tests {
         assert!(pressed_by("", " lowpowermode         1\n"));
         assert!(!pressed_by("", ""));
         assert_eq!(chip_speedup("Apple M5"), 1.0);
+        assert_eq!(chip_speedup("Apple M5 Prototype"), 1.0);
+        assert_eq!(chip_speedup("Apple M5 MAX"), 4.0);
         assert_eq!((chip_speedup("Apple M5 Pro"), chip_speedup("Apple M5 Max")), (2.0, 4.0));
     }
 }

@@ -29,6 +29,23 @@ impl Family {
     }
 }
 
+/// Global KV bytes per token. Sliding layers are included in the fixed memory estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBytes {
+    pub int8: u64,
+    pub full: u64,
+}
+
+impl CacheBytes {
+    pub fn for_precision(self, full: bool) -> u64 {
+        if full {
+            self.full
+        } else {
+            self.int8
+        }
+    }
+}
+
 /// What differs between the families that the server, the app and the CLI decide with, as data: sizes of the context,
 /// what a token costs, whether the SSD tier and the speculation choices exist, where the tokenizer is.
 #[derive(Debug, Clone, Copy)]
@@ -42,8 +59,8 @@ pub struct Profile {
     pub default_context: usize,
     /// the sizes to recommend, the first that fits memory comfortably
     pub context_choices: [usize; 3],
-    /// the cache bytes of a token when they do not depend on the engine's options; None: they do (the engine says)
-    pub token_bytes: Option<u64>,
+    /// cache sizes by precision, or None when the engine computes them
+    pub token_bytes: Option<CacheBytes>,
     /// contexts beyond memory on the SSD
     pub ssd_tier: bool,
     /// requests at once share a KV pool larger than one context
@@ -100,7 +117,7 @@ impl Family {
                 max_context: MUSE_MAX_CONTEXT,
                 default_context: MUSE_DEFAULT_CONTEXT,
                 context_choices: [262_144, 131_072, 65_536],
-                token_bytes: Some(MUSE_TOKEN_BYTES),
+                token_bytes: Some(CacheBytes { int8: MUSE_TOKEN_BYTES, full: MUSE_BF16_TOKEN_BYTES }),
                 ssd_tier: false,
                 shared_pool: false,
                 shrinks_to_fit: true,
@@ -144,6 +161,8 @@ pub const MUSE_DEFAULT_CONTEXT: usize = 262_144;
 pub const MUSE_MAX_CONTEXT: usize = 1 << 20;
 /// Cache bytes of a token: 13 global layers, 2 KV heads, a key and a value of 130 bytes each.
 pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
+/// The same global layers with 128 BF16 values per row and no scales.
+pub const MUSE_BF16_TOKEN_BYTES: u64 = 13 * 2 * 2 * 128 * 2;
 
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
 /// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens).
@@ -155,7 +174,7 @@ pub fn muse_bytes(dir: &Path) -> u64 {
             .filter_map(|p| p.metadata().ok().map(|m| m.len()))
             .sum()
     };
-    // (the image part: its tower takes about 1.8 GB while a picture is computed and gives it back after, so the
+    // (the image part: its tower takes about 1.8 GB while a picture is computed including any retained weights, so the
     // estimate counts it as a peak when the folder has it)
     let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
     weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 4_600_000_000 + picture

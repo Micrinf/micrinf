@@ -68,7 +68,7 @@ pub struct Files {
     pub draft: u64,
     /// the cache bytes of a token when the family says them (`micrinf_models::Profile::token_bytes`); None: from the
     /// engine's cache kind
-    pub token: Option<u64>,
+    pub token: Option<micrinf_models::family::CacheBytes>,
     /// the largest context of the model's family
     pub most: usize,
 }
@@ -254,6 +254,7 @@ pub fn per_token(kv: KvCache, mtp: bool) -> u64 {
 
 pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estimate {
     let capacity = capacity.div_ceil(CAP_STEP) * CAP_STEP;
+    let token = files.token.map(|t| t.for_precision(kv == KvCache::F16));
     Estimate {
         capacity,
         kv,
@@ -266,8 +267,8 @@ pub fn estimate(files: &Files, capacity: usize, kv: KvCache, mtp: bool) -> Estim
             + files.draft
             + if files.token.is_some() { 0 } else { ring_bytes() },
         cpu_fixed: files.ngram_resident + CPU_OVERHEAD,
-        per_token: files.token.unwrap_or_else(|| per_token(kv, mtp)),
-        snapshot: files.token.unwrap_or(kv_bytes_per_token(kv, mtp) as u64) * capacity as u64,
+        per_token: token.unwrap_or_else(|| per_token(kv, mtp)),
+        snapshot: token.unwrap_or(kv_bytes_per_token(kv, mtp) as u64) * capacity as u64,
     }
 }
 
@@ -299,12 +300,16 @@ pub fn fitted_default(files: &Files, kv: KvCache, mtp: bool, lim: &Limits, defau
 }
 
 /// Peak GPU memory while the KV capacity changes from `from` to `to` tokens at run time (live context resizing,
-/// micrinf-engine engine/resize.rs). The caches are replaced one buffer at a time, each old one freed right after
+/// micrinf-engine engine/resize.rs). For Qwen4 the caches are replaced one buffer at a time, each old one freed right after
 /// its copy: growing peaks at the new estimate plus one K (or V) cache buffer of one layer (2 rows per token; measured
 /// on a 32 GB M5, 131072 -> 245760 tokens: footprint 23.93 -> 25.90 GB, peak 26.03 GB). Shrinking only frees memory
 /// (measured 245760 -> 131072: peak 0.27 GB above the start, then 2 GB less), so it counts as the current estimate.
 pub fn resize_peak(files: &Files, from: usize, to: usize, kv: KvCache, mtp: bool) -> u64 {
     let (a, b) = (estimate(files, from, kv, mtp), estimate(files, to, kv, mtp));
+    // A dense 16-bit cache is replaced in full. Both sets of global rows coexist during the copy.
+    if files.token.is_some() && kv == KvCache::F16 && a.capacity != b.capacity {
+        return a.gpu() + b.snapshot;
+    }
     if b.capacity <= a.capacity {
         a.gpu()
     } else {
@@ -313,9 +318,12 @@ pub fn resize_peak(files: &Files, from: usize, to: usize, kv: KvCache, mtp: bool
 }
 
 /// Largest capacity (a multiple of 8192, at most [`MAX_CONTEXT_LIMIT`]) a running engine at `from` tokens can grow to
-/// within `budget` ([`resize_peak`]); at least `from` (rounded): shrinking is never refused for memory.
+/// within `budget` ([`resize_peak`]), or the existing capacity if it cannot grow.
 pub fn max_resize_context(files: &Files, from: usize, kv: KvCache, mtp: bool, budget: u64) -> usize {
     let e = estimate(files, from, kv, mtp);
+    if files.token.is_some() && kv == KvCache::F16 {
+        return max_fitting_context(files, kv, mtp, budget.saturating_sub(e.snapshot)).max(e.capacity);
+    }
     let per = e.per_token + 2 * kv.row_bytes() as u64;
     let grow = ((budget.saturating_sub(e.gpu_fixed) / per) as usize / 8192 * 8192).min(files.most);
     grow.max(e.capacity)
@@ -517,6 +525,15 @@ mod tests {
         let e = estimate(&f, 262_144, KvCache::Int8, false);
         assert_eq!(e.per_token, micrinf_models::family::MUSE_TOKEN_BYTES);
         assert_eq!(e.gpu(), 1000 + 4_600_000_000 + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
+        let full = estimate(&f, 262_144, KvCache::F16, false);
+        assert_eq!(full.per_token, 13_312);
+        assert_eq!(full.snapshot, 13_312 * 262_144);
+        assert_eq!(full.gpu(), e.gpu_fixed + full.snapshot);
+        let peak = full.gpu() + full.snapshot / 2;
+        assert_eq!(resize_peak(&f, 131_072, 262_144, KvCache::F16, false), peak);
+        assert_eq!(resize_peak(&f, 262_144, 131_072, KvCache::F16, false), peak);
+        assert_eq!(max_resize_context(&f, 131_072, KvCache::F16, false, peak), 262_144);
+        assert!(max_fitting_context(&f, KvCache::F16, false, e.gpu()) < 262_144);
         // never more than its own largest context, however much memory there is
         assert_eq!(max_fitting_context(&f, KvCache::Int8, false, 1 << 40), p.max_context);
         let lim = Limits { working_set: 26_800_603_136, physical: 32 << 30, free_percent: 0, wired_limit_mb: 0 };
@@ -686,7 +703,7 @@ mod tests {
             mtp: 0,
             ngram_resident: 0,
             draft: 0,
-            token: Some(6_760),
+            token: micrinf_models::Family::MuseGlimmer.profile().token_bytes,
             most: 262_144,
         };
         let kv = KvCache::Int8;

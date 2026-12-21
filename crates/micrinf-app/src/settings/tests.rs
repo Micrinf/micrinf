@@ -605,7 +605,9 @@ fn muse_has_its_own_context() {
     // the plan carries the size the server starts with, also when nothing is saved (the page reads it, not 64K)
     let fresh = read("{}");
     let mac32 = Mac { working_set: Some(26_800_000_000), physical: Some(32 << 30), wire_limit: None };
-    let p = context_plan_of(&fresh, &Files::for_settings(&fresh, Some(&muse)), mac32);
+    let files = Files::for_settings(&fresh, Some(&muse));
+    assert_eq!(files.gpu(2048, "f16") - files.gpu(2048, "int8"), (13_312 - 6_760) * 2048);
+    let p = context_plan_of(&fresh, &files, mac32);
     assert_eq!(
         (p["field"].as_str(), p["current"].as_u64(), p["ssd_tier"].as_bool()),
         (Some("contexts.muse_glimmer"), Some(262_144), Some(false))

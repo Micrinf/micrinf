@@ -18,6 +18,22 @@ pub enum KvMode {
     Int8,
 }
 
+impl From<crate::kv::KvCache> for KvMode {
+    fn from(cache: crate::kv::KvCache) -> Self {
+        match cache {
+            crate::kv::KvCache::Int8 => Self::Int8,
+            crate::kv::KvCache::F16 => Self::Bf16,
+        }
+    }
+}
+
+#[test]
+fn global_cache_format() {
+    use crate::kv::KvCache;
+    assert_eq!(KvMode::from(KvCache::default()), KvMode::Int8);
+    assert_eq!(KvMode::from(KvCache::F16), KvMode::Bf16);
+}
+
 impl KvMode {
     /// Bits of the attention kernels' `flags`: 8 = INT8 rows.
     pub fn flags(self) -> u32 {

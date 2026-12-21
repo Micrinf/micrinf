@@ -258,7 +258,7 @@ pub fn set_expert_share(share: Option<u8>) {
     }
 }
 
-fn sysctl_u64(name: &str) -> Option<u64> {
+pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
     let c = std::ffi::CString::new(name).ok()?;
     let mut v = 0u64;
     let mut n = std::mem::size_of::<u64>();

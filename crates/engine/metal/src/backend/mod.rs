@@ -255,7 +255,7 @@ impl MetalBackend {
     /// Qwen4: with `opts.mtp > 0` the MTP head (mtp/mtp-int8.safetensors) is loaded too and every generation runs
     /// speculative decoding with `opts.mtp` drafts per cycle.
     /// Muse Glimmer: `opts.dflash` (the drafter's folder, drafts per cycle, tree rows) switches the DFlash2 draft on;
-    /// `opts.capacity` and `opts.token_bytes` mean the same; the other options are Qwen4's and are ignored.
+    /// `opts.capacity`, `opts.kv_cache` (f16 selects BF16) and `opts.token_bytes` apply here too; the other options are Qwen4's and are ignored.
     pub fn spawn(opts: EngineOpts) -> Result<MetalBackend> {
         let family = Family::of(&opts.model_dir)?;
         let (nseq, chunk) = (if family == Family::Qwen4 { opts.seqs.max(1) } else { 1 }, opts.prefill_rows);

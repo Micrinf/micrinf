@@ -106,7 +106,7 @@ impl Files {
         let per_token = kv + 2048 + 1 + if self.mtp > 0 { 8 } else { 0 };
         let cap = context.div_ceil(2048) * 2048;
         if let Some(token) = self.profile.token_bytes {
-            return self.dense + token * cap as u64;
+            return self.dense + token.for_precision(kv_cache == "f16") * cap as u64;
         }
         self.experts + self.dense + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
     }

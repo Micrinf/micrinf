@@ -125,7 +125,7 @@ pub struct ServeArgs {
     )]
     #[arg(long, default_value_t = crate::run::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
-    /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
+    /// KV cache format: int8 (default) or f16 (BF16 on Muse, FP16 on Qwen4)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
     /// Language mode of a model with two output heads: korean (vocabulary tuned for Korean, English and code,
@@ -608,7 +608,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         .with_capacity(if long_pool.is_some() { max_context } else { pool });
     // (slots of a family whose conversations are large together take 2 GB at most; checkpoints are the cheap way)
     let cache = match profile.token_bytes {
-        Some(t) => cache.with_slot_memory(t, 2 << 30),
+        Some(t) => cache.with_slot_memory(t.for_precision(a.kv_cache == micrinf_engine::kv::KvCache::F16), 2 << 30),
         None => cache,
     };
     let sched = crate::scheduler::SchedConfig {

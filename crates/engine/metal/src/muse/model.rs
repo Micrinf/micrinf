@@ -59,6 +59,7 @@ pub struct Inject {
 
 pub struct Model {
     pub cfg: MuseConfig,
+    kv_mode: KvMode,
     pub gpu: Gpu,
     pub(crate) pipes: Pipes,
     weights: Weights,
@@ -155,6 +156,10 @@ fn f32_buffer(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
 impl Model {
     /// Loads the text model of the folder `dir` (the vision shard, if present, is mapped but never read).
     pub fn load(dir: &Path) -> Result<Model> {
+        Self::load_with_kv(dir, KvMode::Int8)
+    }
+
+    pub(super) fn load_with_kv(dir: &Path, kv_mode: KvMode) -> Result<Model> {
         let cfg = MuseConfig::load(dir)?;
         let gpu = Gpu::new()?;
         let weights = Weights::open(dir)?;
@@ -215,6 +220,7 @@ impl Model {
         // (MICRINF_MUSE_ANE=0: every product on the GPU)
         let ane = std::env::var("MICRINF_MUSE_ANE").as_deref() != Ok("0");
         let mut model = Model {
+            kv_mode,
             ane: None,
             images: Vec::new(),
             inject_pass: Vec::new(),
@@ -253,9 +259,9 @@ impl Model {
         self.weights.total_bytes()
     }
 
-    /// How the global layers store their K / V rows: INT8 (the way the edition's quality was measured).
+    /// How the global layers store their K / V rows: INT8 by default, BF16 for the 16-bit cache.
     pub fn kv_mode(&self) -> KvMode {
-        KvMode::Int8
+        self.kv_mode
     }
 
     pub fn new_kv(&self, capacity: usize) -> Result<Kv> {

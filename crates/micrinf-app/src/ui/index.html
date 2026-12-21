@@ -263,7 +263,7 @@
       <summary><h3 id="s-sec-adv">Advanced</h3><span class="dim small" id="s-adv-sum"></span></summary>
       <div class="row" data-field="kv_cache" data-kw="kv cache int8 f16 memory 캐시 메모리">
         <label for="s-kv"><span id="s-kv-label">KV cache</span></label>
-        <div class="ctl"><select id="s-kv"><option value="int8">Int8 (half the context memory)</option><option value="f16">F16 (bit-exact reference)</option></select></div>
+        <div class="ctl"><select id="s-kv"><option value="int8">Int8 (half the context memory)</option><option value="f16">16-bit (FP16 on Qwen4, BF16 on Muse)</option></select></div>
       </div>
       <div class="row" data-field="max_concurrency" data-kw="concurrency requests at once parallel 동시 요청 병렬">
         <label for="s-conc"><span id="s-conc-label">Requests at once</span></label>
