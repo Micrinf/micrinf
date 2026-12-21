@@ -6,7 +6,7 @@ name: Claude review
 # pull request and cannot push. Needs the secret ANTHROPIC_API_KEY.
 on:
   pull_request:
-    types: [opened, ready_for_review]
+    types: [opened, ready_for_review, synchronize]
   issue_comment:
     types: [created]
 
@@ -14,6 +14,7 @@ permissions: {}
 
 concurrency:
   group: claude-review-${{ github.event.pull_request.number || github.event.comment.id }}
+  cancel-in-progress: true
 
 jobs:
   review:
@@ -43,7 +44,7 @@ jobs:
           git -C repo.git fetch -q origin "pull/$PR/head"
           head=$(git -C repo.git rev-parse FETCH_HEAD)
           base=$(git -C repo.git merge-base "$(jq -r .baseRefName pr.json)" "$head")
-          git -C repo.git diff --no-ext-diff --no-textconv -M -U5 --irreversible-delete "$base" "$head" -- . ':!Cargo.lock' > pr.diff
+          git -C repo.git diff --no-ext-diff --no-textconv -M -U5 --irreversible-delete "$base" "$head" -- . ':!Cargo.lock' ':!*.mlmodelc/**' > pr.diff
           echo "HEAD_SHA=$head" >> "$GITHUB_ENV"
           wc -c pr.diff
       - name: Ask Claude
@@ -72,7 +73,7 @@ jobs:
           TXT
           jq -n --arg model "$MODEL" --arg request "$REQUEST" --rawfile system system.txt --rawfile diff pr.diff \
             --slurpfile pr pr.json '{
-              model: $model, max_tokens: 32000, stream: true, fallbacks: "default",
+              model: $model, max_tokens: 64000, stream: true, fallbacks: "default",
               output_config: {effort: "high"}, system: $system,
               messages: [{role: "user", content: (
                 "<title>\($pr[0].title)</title>\n<description>\n\($pr[0].body // "")\n</description>\n<diff>\n\($diff)\n</diff>\n\n"
