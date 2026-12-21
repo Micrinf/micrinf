@@ -551,6 +551,10 @@ pub fn think_of(
     let b = crate::text::sampling::think_budget(st.cfg.think_budgets.of(effort), requested, max_new);
     let mut think = b.and_then(|b| st.tpl.dialect().think_budget(&st.tok, b, effort));
     if let Some(t) = &mut think {
+        // A reasoning prefill already supplied the header.
+        if p.mapped.prefill.is_some() {
+            t.recipient = None;
+        }
         if recovery_enabled(st, "MICRINF_THINK_HINT")
             && v.get("tools").is_none_or(|x| x.as_array().is_some_and(Vec::is_empty))
         {

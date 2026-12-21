@@ -86,6 +86,17 @@ pub fn load_text(
     Ok((Arc::new(tok), Arc::new(tpl)))
 }
 
+/// The recipient of the first generated message, decoded independently of token boundaries.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Recipient {
+    pub tok: Source,
+}
+impl Recipient {
+    pub(crate) fn reasoning(&self, ids: &[u32]) -> Option<bool> {
+        muse_parser::Parser::starts_reasoning(&self.tok.0.decode(ids))
+    }
+}
+
 impl Dialect {
     /// The dialect of the model folder `dir` of `family`; `tok` is its tokenizer.
     pub fn of(family: Family, dir: &Path, tok: &Tok) -> Result<Dialect> {
@@ -244,10 +255,14 @@ impl Dialect {
     }
 
     /// The thinking budget of a job whose response starts in the reasoning; None: unlimited or not possible.
-    pub fn think_budget(&self, tok: &Tok, budget: u32, effort: &str) -> Option<ThinkBudget> {
+    pub fn think_budget(&self, tok: &Arc<Tok>, budget: u32, effort: &str) -> Option<ThinkBudget> {
         match self {
             Dialect::Qwen4 => qwen4::think_budget(tok, budget, effort),
-            Dialect::Muse(ids) => muse::think_budget(tok, ids, budget, effort),
+            Dialect::Muse(ids) => {
+                let mut b = muse::think_budget(tok, ids, budget, effort)?;
+                b.recipient = Some(Recipient { tok: Source(tok.clone()) });
+                Some(b)
+            }
         }
     }
 
