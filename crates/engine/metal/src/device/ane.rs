@@ -256,6 +256,12 @@ impl Runner {
         Ok(Runner { jobs: Some(tx), thread: Some(thread), inputs, weights, done, failed, busy })
     }
 
+    /// Abandon a timed-out runner without joining its thread. Each queued job retains its graph
+    /// and multi-arrays, which retain the pixel buffers until the last prediction returns.
+    pub(crate) fn detach(mut self) {
+        self.thread.take();
+    }
+
     /// The first failure since the last call, and the seconds spent in calls since then.
     pub fn take(&self) -> (Option<String>, f64) {
         let b = std::mem::take(&mut *self.busy.lock().unwrap_or_else(|e| e.into_inner()));

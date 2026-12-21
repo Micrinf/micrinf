@@ -77,25 +77,19 @@ impl Worker for MuseWorker {
         true
     }
 
-    fn uses_gpu(cmd: &Cmd, cancel: &AtomicBool) -> bool {
-        match cmd {
-            Cmd::Gen { .. } => !cancel.load(Ordering::SeqCst),
-            Cmd::Save(..) | Cmd::Load(..) | Cmd::LoadCheckpoint(..) => true,
-            _ => false,
-        }
+    fn uses_gpu(cmd: &Cmd, _cancel: &AtomicBool) -> bool {
+        matches!(cmd, Cmd::Gen { .. } | Cmd::Save(..) | Cmd::Load(..) | Cmd::LoadCheckpoint(..) | Cmd::Resize(..))
     }
 
     fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool {
         let work = Self::uses_gpu(&cmd, cancel);
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, end, events } => {
-                let cancelled = cancel.swap(false, Ordering::SeqCst);
-                if !cancelled {
-                    warm.active();
-                }
+                // A late cancel for the previous generation must not cancel this one.
+                cancel.store(false, Ordering::SeqCst);
+                warm.active();
                 let r = guard(|| {
-                    let pictures = if cancelled { None } else { self.pictures(&ids, &images, cancel, &events)? };
-                    let Some(pictures) = pictures else {
+                    let Some(pictures) = self.pictures(&ids, &images, cancel, &events)? else {
                         // cancelled while the pictures were made: nothing of the prompt was read
                         return Ok(End {
                             reason: EndReason::Cancelled,
@@ -113,9 +107,6 @@ impl Worker for MuseWorker {
                     self.generate(from, &ids, max_new, &sampling, mask, &checkpoints, &pictures, &end, cancel, &events)
                 });
                 let _ = events.send(Ev::Done(r));
-                if cancelled {
-                    return false;
-                }
                 warm.active();
             }
             Cmd::Save(n, tx) => reply(tx, guard(|| self.engine.save(&n).map(|_| ()))),
@@ -204,6 +195,7 @@ fn only_gpu_work_resumes_locks() {
     assert!(!work(&Cmd::Reset(channel().0)));
     assert!(!work(&Cmd::SlotBytes("s".into(), channel().0)));
     assert!(!work(&Cmd::Pool(channel().0)));
+    assert!(work(&Cmd::Resize(1024, channel().0)));
     assert!(work(&Cmd::Load("s".into(), channel().0)));
     let generate = Cmd::Gen {
         from: From::Live,
@@ -228,7 +220,7 @@ fn only_gpu_work_resumes_locks() {
     };
     assert!(work(&generate));
     flag.store(true, Ordering::SeqCst);
-    assert!(!work(&generate));
+    assert!(work(&generate));
 }
 
 fn reply(tx: Sender<Result<()>>, r: Result<()>) {

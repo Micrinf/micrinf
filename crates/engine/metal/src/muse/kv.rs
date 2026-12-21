@@ -303,9 +303,16 @@ impl Kv {
         Ok(())
     }
 
-    /// A cache of `capacity` rows holding the first `rows` rows of this one (at least `self.len`: a checkpoint or the snapshot above
-    /// it needs its global rows too), the rings as they are. The GPU must be idle.
-    pub fn resized(&self, gpu: &Gpu, c: &MuseConfig, mode: KvMode, capacity: usize, rows: usize) -> Result<Kv> {
+    /// Resize with the GPU idle, keeping at least the live rows and any global rows needed by checkpoints.
+    /// Replace the cache in place so the shared sliding rings never escape through a second writable cache.
+    pub(super) fn resize(
+        &mut self,
+        gpu: &Gpu,
+        c: &MuseConfig,
+        mode: KvMode,
+        capacity: usize,
+        rows: usize,
+    ) -> Result<()> {
         let rows = rows.max(self.len);
         let mut out = Kv::allocate(gpu, c, capacity, mode, Some(self))?;
         for (i, (s, d)) in self.layers.iter().zip(&out.layers).enumerate() {
@@ -332,6 +339,7 @@ impl Kv {
             }
         }
         out.len = self.len;
-        Ok(out)
+        *self = out;
+        Ok(())
     }
 }

@@ -231,7 +231,7 @@ impl Engine {
         let (gpu, cfg, mode) = (&self.model.gpu, &self.model.cfg, self.model.kv_mode());
         // (the rows of a checkpoint or the snapshot above the live length are carried over too)
         let rows = self.marks.longest_within(capacity);
-        self.kv = self.kv.resized(gpu, cfg, mode, capacity, rows)?;
+        self.kv.resize(gpu, cfg, mode, capacity, rows)?;
         let mut dropped = self.marks.shrink(capacity);
         let gone: Vec<String> = self.slots.iter().filter(|(_, s)| s.len > capacity).map(|(n, _)| n.clone()).collect();
         for n in gone {

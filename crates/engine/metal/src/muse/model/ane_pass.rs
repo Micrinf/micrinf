@@ -17,11 +17,16 @@ use crate::muse::weights::{Format, Linear};
 
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
-/// A timeout is diagnostic only. A product can still be writing to shared memory.
-fn drain_products(pushed: u64, mut finished: impl FnMut(u64) -> bool) {
-    while !finished(pushed) {
-        eprintln!("warning: still waiting for Neural Engine product {pushed}");
+/// Called only after both GPU queues have drained. A failed command may have skipped its signal.
+fn drain_products(runner: &Runner, failed: bool, inputs: u64, n: u64, pushed: u64, timeout_ms: u64) -> bool {
+    if runner.done.value() >= pushed {
+        return true;
     }
+    if failed {
+        runner.inputs.signal(inputs);
+        runner.weights.signal(n);
+    }
+    runner.done.wait(pushed, timeout_ms)
 }
 
 /// Weight surfaces per graph shape: the GPU decodes that many products ahead.
@@ -287,24 +292,8 @@ impl Model {
         head: Option<super::HeadParams>,
     ) -> Result<()> {
         let mut a = self.ane.take().ok_or_else(|| Error("the Neural Engine's pass is off".into()))?;
-        let r = self.ane_run(&mut a, kv, t, embed, lps, head);
-        self.ane = Some(a);
-        r
-    }
-
-    fn ane_run(
-        &mut self,
-        a: &mut AnePass,
-        kv: &Kv,
-        t: usize,
-        embed: (usize, usize),
-        lps: &[LayerParams],
-        head: Option<super::HeadParams>,
-    ) -> Result<()> {
         let mut pending = Vec::new();
-        let r = self.ane_encode(a, kv, t, embed, lps, head, &mut pending);
-        // Each GPU wait names an already queued product. Every queued product has both
-        // producers submitted, so both queues can drain without impersonating either producer.
+        let r = self.ane_encode(&mut a, kv, t, embed, lps, head, &mut pending);
         let mut first = r.err();
         let steps = pending.len().max(1);
         for (i, p) in pending.into_iter().enumerate() {
@@ -315,12 +304,14 @@ impl Model {
             }
         }
         self.progress.store(0, std::sync::atomic::Ordering::Relaxed);
-        // An encoding error can leave products without a GPU consumer.
-        if a.runner.done.value() < a.pushed {
-            drain_products(a.pushed, |n| a.runner.done.wait(n, PRODUCTS_END_MS));
+        if !drain_products(&a.runner, first.is_some(), a.inputs, a.n, a.pushed, PRODUCTS_END_MS) {
+            // Never reuse surfaces a stalled prediction might still write. Leave the model on the GPU.
+            a.runner.detach();
+            return Err(Error(format!("timed out draining Neural Engine product {}", a.pushed)));
         }
         let (failed, busy) = a.runner.take();
         a.busy += busy;
+        self.ane = Some(a);
         match first.or(failed.map(Error)) {
             Some(e) => Err(e),
             None => Ok(()),
@@ -614,14 +605,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeout_does_not_release_surfaces() {
-        let mut waits = 0;
-        drain_products(7, |n| {
-            assert_eq!(n, 7);
-            waits += 1;
-            waits >= 3
-        });
-        assert_eq!(waits, 3);
+    fn failed_pass_unblocks_both_producers_and_bounds_the_wait() -> Result<()> {
+        if std::env::var("MICRINF_GPU_TESTS").as_deref() == Ok("0") {
+            eprintln!("skipped: MICRINF_GPU_TESTS=0");
+            return Ok(());
+        }
+        let runner = Runner::new(&Gpu::new()?, "muse-drain-test")?;
+        // No job will signal completion. The drain must time out without faking it.
+        assert!(!drain_products(&runner, true, 4, 8, 7, 1));
+        assert_eq!((runner.inputs.value(), runner.weights.value(), runner.done.value()), (4, 8, 0));
+        runner.done.signal(7);
+        assert!(drain_products(&runner, true, 5, 9, 7, 1));
+        assert_eq!((runner.inputs.value(), runner.weights.value()), (4, 8));
+        Ok(())
     }
 
     /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not

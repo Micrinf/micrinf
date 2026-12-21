@@ -62,7 +62,6 @@ pub struct Model {
     kv_mode: KvMode,
     pub gpu: Gpu,
     pub(crate) pipes: Pipes,
-    weights: Weights,
     pub(crate) embed: Linear,
     pub(crate) head: Linear,
     layers: Vec<Layer>,
@@ -91,6 +90,8 @@ pub struct Model {
     only: std::cell::Cell<Option<&'static str>>,
     /// Forces the route of a pass (Some(true): the Neural Engine, Some(false): the GPU) while the first start measures them
     route: std::cell::Cell<Option<bool>>,
+    // Declared last so Metal no-copy buffers drop and unpin before munmap.
+    weights: Weights,
 }
 
 /// The stages [`Model::profile`] times one by one: every kernel of a pass belongs to one.

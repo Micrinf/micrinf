@@ -148,7 +148,6 @@ pub struct Draft {
     /// (cleared above [`SUCC_ROWS_MAX`] entries: a long server life sees most of the vocabulary)
     succ_rows: std::cell::RefCell<std::collections::HashMap<u32, Vec<f32>>>,
     pub cfg: DraftConfig,
-    weights: Weights,
     fc: Linear,
     hidden_norm: Buffer,
     norm: Buffer,
@@ -169,6 +168,8 @@ pub struct Draft {
     pub head_s: f64,
     /// Profiling: when set, `propose` encodes only the kernels of this stage ([`STAGES`]).
     only: std::cell::Cell<Option<&'static str>>,
+    // Declared last so Metal no-copy buffers drop and unpin before munmap.
+    weights: Weights,
 }
 
 /// The stages [`Draft::profile`] times one by one.
