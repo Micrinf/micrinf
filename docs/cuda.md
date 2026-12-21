@@ -6,7 +6,7 @@
 
 Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모델을 실행합니다. API와 연결 방법은 Mac과 같습니다([server.md](server.md), [api.md](api.md)).
 
-**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 34–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB) — 또는 Jetson Thor(JetPack 7)
+**준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 34–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB)
 
 1. **Docker 서버 (권장)** — 서버만 컨테이너에서 실행합니다(NVIDIA Container Toolkit 필요). `micrinf`가 필요할 때 컨테이너를 켜고 `micrinf stop`이 끕니다. 부팅 때 자동으로 켜지지 않으며, 항상 켜 두려면 `~/.micrinf/docker/.env`에 `MICRINF_RESTART=unless-stopped`를 넣으세요. 직접 하려면 [compose.yaml](../docker/compose.yaml) 첫 줄의 안내를 따르세요.
    ```sh
@@ -26,11 +26,11 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 
 **파일 위치:** 모두 `~/.micrinf` 아래에 있습니다: `bin`, `lib`, `models`, `docker`(Docker 서버 상태), `claude-code.json`. Docker와 설치판이 같은 모델 폴더를 씁니다. 모델만 큰 디스크에 두려면 `MICRINF_MODELS_DIR`을 지정하세요. 네트워크·FUSE 파일 시스템이 아닌 로컬 디스크(ext4/xfs, NVMe 권장)를 쓰세요.
 
-**속도(답변):** Jetson Thor 약 83 tok/s(`--mtp 0` 약 65), 동시 요청 4개 합계 약 95 tok/s, 32개 합계 약 215 tok/s · RTX 3080 10 GB 약 81–93 tok/s(3.8-bit, MTP 없이; 모델별 수치는 [README](../README.ko.md#rtx-3080-speeds-ko)).
+**속도(답변):** RTX 3080 10 GB 약 81–93 tok/s(3.8-bit, MTP 없이; 모델별 수치는 [README](../README.ko.md#rtx-3080-speeds-ko)).
 
 **더 알아보기**
-- **동시 요청:** `--max-concurrency N`(Thor 기본 4, 최대 32, 요청마다 `--max-context`만큼의 문맥; RTX 기본 2: 번갈아 처리하며 128K 문맥 하나를 함께 씀, `MICRINF_OFFLOAD_SEQS`로 바꾸기). Mac과 같은 스케줄러입니다: 우선순위(`x-micrinf-priority`), 긴 프롬프트를 읽는 중에도 짧은 질문이 먼저, 답변을 쓰는 동안 긴 프롬프트는 약 절반 속도로 읽기, `micrinf status`의 요청 목록. 함께 쓰는 답변이 4개까지면 한 요청씩 처리할 때와 토큰이 같고, 5개부터는 처리량을 위해 GEMM을 씁니다(`MICRINF_BATCH_GEMM_MIN=0`: 항상 같게). 예전 `--max-batch`는 이 옵션의 별칭입니다. 같은 내용으로 시작하는 요청(Claude Code의 서브에이전트 등)은 그 부분을 한 번만 읽고 메모리를 함께 씁니다.
-- **문맥:** `--max-context`(Thor 기본 262144, 1048576까지는 실험적: 1M 프롬프트를 읽는 데 약 15분, 그 뒤 답변 약 38 tok/s; RTX 131072). 재시작 없이 바꾸기: `micrinf context N`.
+- **동시 요청:** `--max-concurrency N`(RTX 기본값 2). 두 요청이 128K 문맥 하나를 공유하며 번갈아 실행됩니다. `MICRINF_OFFLOAD_SEQS`로 설정을 바꿀 수 있습니다. Mac과 같은 스케줄러입니다: 우선순위(`x-micrinf-priority`), 긴 프롬프트를 읽는 중에도 짧은 질문이 먼저, 답변을 쓰는 동안 긴 프롬프트는 약 절반 속도로 읽기, `micrinf status`의 요청 목록. 함께 쓰는 답변이 4개까지면 한 요청씩 처리할 때와 토큰이 같고, 5개부터는 처리량을 위해 GEMM을 씁니다(`MICRINF_BATCH_GEMM_MIN=0`: 항상 같게). 예전 `--max-batch`는 이 옵션의 별칭입니다. 같은 내용으로 시작하는 요청(Claude Code의 서브에이전트 등)은 그 부분을 한 번만 읽고 메모리를 함께 씁니다.
+- **문맥:** RTX에서 `--max-context`의 기본값은 131072입니다. `micrinf context N`으로 재시작 없이 바꿀 수 있습니다.
 - **대화 저장:** 다른 대화에 밀려난 대화는 디스크로 옮겨 두고, 서버를 끌 때 최근 대화를 `~/.micrinf/kvcache`(Docker는 `~/.micrinf/docker/kvcache`, 최대 4 GB)에 저장해 다시 켜도 처음부터 읽지 않습니다. 끄려면 `MICRINF_PERSIST_KV_GB=0`.
 - Linux에서는 JSON 스키마 출력(`response_format`)과 SSD 문맥(`--kv-tier ssd`)을 아직 지원하지 않습니다.
 - **환경 변수:** `MICRINF_HOME`(기본 `~/.micrinf`: 실행 파일·cuBLAS·모델·설정), `MICRINF_MODELS_DIR`(모델만 다른 디스크에), `MICRINF_SERVER`(다른 곳의 서버), `MICRINF_RESIDENCY=resident|offload`.
@@ -42,7 +42,7 @@ Linux에서는 같은 `micrinf` 명령과 서버가 NVIDIA GPU(CUDA)에서 모�
 
 On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (CUDA). The APIs and clients are the same as on the Mac ([server.md](server.md), [api.md](api.md)).
 
-**Requirements:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 34–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB) — or Jetson Thor (JetPack 7)
+**Requirements:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 34–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB)
 
 1. **Docker server (recommended)** — only the server runs in a container (needs the NVIDIA Container Toolkit). `micrinf` starts the container when needed and `micrinf stop` stops it. It does not start at boot; for an always-on server put `MICRINF_RESTART=unless-stopped` in `~/.micrinf/docker/.env`. By hand: see the top of [compose.yaml](../docker/compose.yaml).
    ```sh
@@ -62,11 +62,11 @@ On Linux the same `micrinf` command and server run the model on an NVIDIA GPU (C
 
 **Where things live:** everything is under `~/.micrinf`: `bin`, `lib`, `models`, `docker` (the Docker server's state), `claude-code.json`. Docker and the native install share the model folder. `MICRINF_MODELS_DIR` puts the models on a bigger disk. Use a local disk (ext4/xfs, NVMe preferred), not a network or FUSE file system.
 
-**Speed (answers):** Jetson Thor about 83 tok/s (about 65 with `--mtp 0`), about 95 tok/s in total for 4 requests at once, about 215 for 32 · RTX 3080 10 GB about 81–93 tok/s (3.8-bit, without MTP; figures per model in the [README](../README.md#rtx-3080-speeds-en)).
+**Speed (answers):** RTX 3080 10 GB about 81–93 tok/s (3.8-bit, without MTP; figures per model in the [README](../README.md#rtx-3080-speeds-en)).
 
 **More**
-- **Requests at once:** `--max-concurrency N` (Thor 4 by default, up to 32, each with `--max-context` tokens of context; RTX 2 by default: they take turns and share one 128K context; `MICRINF_OFFLOAD_SEQS` changes it). The Mac's scheduler: priority (`x-micrinf-priority`), a short question goes ahead of a long prompt being read, a long prompt is read at about half speed beside answers being written, the requests in `micrinf status`. Up to 4 answers written together give the same tokens as one at a time; from 5 the passes use GEMMs for throughput (`MICRINF_BATCH_GEMM_MIN=0`: always identical). The former `--max-batch` is an alias of it. Requests that start with the same text (Claude Code's subagents) read that part once and share its memory.
-- **Context:** `--max-context` (Thor 262144 by default; up to 1048576, experimental: reading a 1M prompt takes about 15 minutes, then answers come at about 38 tok/s; RTX 131072). Change it without a restart: `micrinf context N`.
+- **Requests at once:** `--max-concurrency N` defaults to 2 on RTX. The requests take turns and share one 128K context. Set `MICRINF_OFFLOAD_SEQS` to change the default. The Mac's scheduler: priority (`x-micrinf-priority`), a short question goes ahead of a long prompt being read, a long prompt is read at about half speed beside answers being written, the requests in `micrinf status`. Up to 4 answers written together give the same tokens as one at a time; from 5 the passes use GEMMs for throughput (`MICRINF_BATCH_GEMM_MIN=0`: always identical). The former `--max-batch` is an alias of it. Requests that start with the same text (Claude Code's subagents) read that part once and share its memory.
+- **Context:** `--max-context` defaults to 131072 on RTX. Use `micrinf context N` to change it without restarting.
 - **Conversations kept on disk:** a conversation pushed out by others moves to the disk, and when the server stops the recent conversations are saved to `~/.micrinf/kvcache` (`~/.micrinf/docker/kvcache` with Docker; up to 4 GB), so a restart does not read them again. `MICRINF_PERSIST_KV_GB=0` turns it off.
 - JSON-schema output (`response_format`) and the SSD context (`--kv-tier ssd`) are not supported on Linux yet.
 - **Environment:** `MICRINF_HOME` (default `~/.micrinf`: binaries, cuBLAS, models, settings), `MICRINF_MODELS_DIR` (the models on another disk), `MICRINF_SERVER` (a server elsewhere), `MICRINF_RESIDENCY=resident|offload`.

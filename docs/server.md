@@ -79,7 +79,7 @@ A Muse Glimmer 1.5 30B model folder (the Hugging Face `config.json` with `model_
 and the `dflash2/` draft) is served by the same command, API and app with `--model <dir>`; the server recognizes the
 family from the folder. What differs from Qwen4:
 
-- **Context:** 256K (262,144 tokens) by default and at most; `micrinf context` changes it live within that.
+- **Context:** 256K (262,144 tokens) by default, up to 1M (1,048,576 tokens). Adjust it live with `micrinf context`.
 - **One request at a time:** the others wait in the queue; the prompt cache keeps recent conversations (up to 2 GB of cache) and
   reuses a conversation's start as for Qwen4.
 - **No SSD tier, no language modes, no structured output (`response_format`), no `/v1/completions` suffix:** each is
@@ -98,7 +98,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | Option | Default | |
 |---|---|---|
 | `--port`, `--host` | `8484`, `127.0.0.1` | Address to listen on. |
-| `--max-context` | `0` | Context size in tokens (see the table below). 0: the model's default (Qwen4: 65536; Muse Glimmer: 262144, also its largest), or the largest size that fits when memory is short. |
+| `--max-context` | `0` | Context size in tokens (see the table below). 0: the model's default (Qwen4: 65536; Muse Glimmer: 262144, maximum 1048576), or the largest size that fits when memory is short. |
 | `--default-effort` | `off` | Thinking effort when a request sets none: `off`, `low`, `medium`, `high`, `xhigh`, `max` (no thinking budget). Muse Glimmer always thinks: `off` is `low`. |
 | `--force-effort` | | One effort for every request. |
 | `--think-budget` | `low=2048,medium=8192,high=16384,xhigh=32768` | Thinking tokens per effort before the model is told to answer; `0` = no limit ([api.md](api.md#thinking-budget)). |
@@ -110,7 +110,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--foreign-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). Without them the defaults of the model apply: Qwen4 the DRY penalty (0.8) and the loop stop (8 repeats), Muse Glimmer the loop stop only (DRY off). The `--dry-*` and `--loop-stop` options set either model's value. |
 | `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only, Qwen4 only. |
-| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)); Muse Glimmer answers one at a time. The app starts the server with its setting (4 by default). On Linux 1-32 (Thor default 4), see [cuda.md](cuda.md). |
+| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)); Muse Glimmer answers one at a time. The app starts the server with its setting (4 by default). On Linux with RTX, the default is 2. See [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
 | `--idle-unlock-minutes` | `10` | On Mac, release memory locks after this many idle minutes. Set to 0 to keep locks. The server retains the prefix cache and resumes automatically on the next request. Paging may delay the first response. |

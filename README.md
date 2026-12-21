@@ -4,9 +4,15 @@
 
 <h1 align="center">Micrinf</h1>
 
-<p align="center"><strong>A lightweight, fast runtime for local LLMs.</strong><br>
-로컬 LLM을 위한 가볍고 빠른 런타임<br>
-<sub>Qwen4-35B-A3B · Muse Glimmer (Mac) · Mac (Apple M5+) · Linux NVIDIA</sub></p>
+<p align="center"><strong>A lightweight, high-performance inference engine for local AI.</strong><br>
+<span lang="ko">내 컴퓨터에서 가볍고 빠르게 돌아가는 AI 추론 엔진.</span></p>
+
+<p align="center">Chat · Select &amp; Ask · Capture &amp; Ask · Document OCR · Document Q&amp;A &nbsp; · &nbsp; <strong>All on your Mac</strong><br>
+<span lang="ko">채팅 · 선택하고 질문하기 · 캡처하고 질문하기 · 문서 OCR · 문서 기반 질의응답 &nbsp; · &nbsp; <strong>모두 내 Mac에서 처리</strong></span></p>
+
+<p align="center">Qwen4-35B-A3B · Muse Glimmer 1.5 30B · PaddleOCR-VL 1.8<br>
+<sub>Apple M5 or later · 24 GB or more of unified memory recommended</sub></p>
+
 <p align="center">
   <a href="https://github.com/Micrinf/micrinf/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Micrinf/micrinf?label=release"></a>
   <img alt="macOS 26 · Apple M5+" src="https://img.shields.io/badge/macOS%2026-Apple%20M5%2B-black">
@@ -17,32 +23,45 @@
 
 <p align="center"><b>English</b> · <a href="README.ko.md" lang="ko">한국어</a></p>
 
----
+<p align="center"><a href="#mac"><b>Install on Mac</b></a> · <a href="#linux"><b>Install on Linux</b></a> · <a href="docs/api.md">API</a> · <a href="#mac-speeds-en">Mac benchmarks</a> · <a href="#rtx-3080-speeds-en">CUDA benchmarks</a></p>
 
-## Why Micrinf?
+<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 39.9 tok/s</strong><br>
+<sub>Python code generation on a 32 GB M5 MacBook Air · Qwen4 3.8-bit (thinking off) · Muse 2.5-bit (Low) · <a href="#mac-speeds-en">All workloads and settings</a></sub></p>
 
-- **A lightweight, fast local LLM runtime.** A minimal runtime written in Rust · 7–38 MB of runtime, a Docker image of about 1 GB (the vLLM image is about 38 GB). On Mac, it uses Metal kernels for Apple M5+ and DFlash 2 tree verification. The 3.8-bit Qwen4-35B-A3B model delivers **64–75 tok/s** on a 32 GB M5 MacBook Air and starts in about **5 seconds**. [See model benchmarks](#mac-speeds-en)
-- **Muse Glimmer 1.5 30B on Mac.** Meta's dense 30B model in our 2.5-bit edition (about 12 GB with its image part and DFlash 2 draft model): pictures, a 256K context (up to 1M) and thinking efforts low to xhigh. Choose it in Settings › Models or with `micrinf download`. It answers one request at a time; the rest of this page is about Qwen4-35B-A3B. [More](docs/server.md#muse-glimmer)
-- **400K context (default 64K) and concurrent requests.** You can configure a 400K-token context, subject to the model and available memory. The experimental SSD-backed mode supports up to 1M tokens. The app and coding agents can run up to four requests side by side and reuse their shared prompt prefixes.
-- **Language mixing and repetition guards.** The Korean edition is optimized for Korean, English, and code and restricts output tokens from other languages, including Chinese and Japanese. The chat engine discourages script switching and repeated text, and can stop or retry once when generation gets stuck in a loop. The `global` mode uses the full vocabulary.
-- **Tiered quantization designed by Micrinf.** We assign different bit widths to expert tensors based on measured error. Our internal evaluation compares next-token distributions with the original BF16 model. We publish [KLD and task accuracy](#quantization-quality).
+## See the Mac app in action
+
+Ask Micrinf about Figure 1 and Table 2 in *Attention Is All You Need*.pdf.
 
 <table>
 <tr>
-<td width="50%" align="center"><img src="assets/screenshots/chat.png" alt="Chat"><br><sub><b>Chat app</b><br>talk right after install</sub></td>
-<td width="50%" align="center"><img src="assets/screenshots/claude-code.png" alt="Claude Code"><br><sub><b>Claude Code</b><br>local coding, no API bill</sub></td>
+<td width="50%" align="center" valign="top"><b>Select and ask</b><br><img src="assets/demos/select.gif" alt="Select and ask"><br><sub>Select text in any app and press <kbd>⌥⇧Space</kbd>.</sub></td>
+<td width="50%" align="center" valign="top"><b>Capture and ask</b><br><img src="assets/demos/capture.gif" alt="Capture and ask"><br><sub>Press <kbd>⌥⇧4</kbd> and drag over a diagram to ask about it.</sub></td>
 </tr>
 <tr>
-<td width="50%" align="center"><img src="assets/screenshots/zed.png" alt="Zed"><br><sub><b>Zed</b><br>a local agent in your editor</sub></td>
-<td width="50%" align="center"><img src="assets/screenshots/menubar.png" alt="Menu bar"><br><sub><b>Menu bar</b><br>status and memory at a glance</sub></td>
+<td width="50%" align="center" valign="top"><b>Document OCR</b><br><img src="assets/demos/ocr.gif" alt="Document OCR"><br><sub>Compare the original PDF with the extracted figures and tables.</sub></td>
+<td width="50%" align="center" valign="top"><b>Chat with documents</b><br><img src="assets/demos/documents.gif" alt="Chat with documents"><br><sub>Ask for a result, then open the page it came from.</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top"><b>Local chat</b><br><img src="assets/demos/chat.gif" alt="Local chat"><br><sub>Ask for a short explanation of the Transformer.</sub></td>
+<td width="50%" align="center" valign="top"><b>Live status</b><br><img src="assets/demos/status.gif" alt="Live status"><br><sub>Check the active model and memory use in the menu bar.</sub></td>
 </tr>
 </table>
+
+<sub>Edited demos · Qwen4-35B-A3B 3.8-bit · Low thinking effort in chat · Some pointer movements and menu actions are recreated.</sub>
 
 ## Getting Started
 
 ### Mac
 
-**Requirements** · Apple M5+ · macOS 26 · 32 GB of memory and about 46 GB of free disk space for the default model. v0.4.0 and later also start with less memory when a smaller model fits (not yet tried on a real Mac with less than 32 GB).
+**Apple M5 or later · macOS 26 · 24 GB or more of unified memory recommended.** Choose a Qwen4 edition to match your Mac.
+
+| Unified memory | Suggested Qwen4 edition | Free disk space |
+|---|---|---|
+| 24 GB | 2.5-bit | About 39 GB |
+| 32 GB | 3.8-bit (default) | About 46 GB |
+| 48 GB or more | 5.2-bit for higher fidelity | About 52 GB |
+
+Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. The 24 GB recommendation follows the app’s model selection logic. We have tested on a 32 GB Mac, but have yet to test Macs with less memory.
 
 1. **Install the app** — run the commands below, or download **Micrinf.dmg** from [Releases](https://github.com/Micrinf/micrinf/releases).
    ```sh
@@ -62,14 +81,14 @@
 
    </details>
 
-2. **Get the model** — Choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. [Compare Mac speeds](#mac-speeds-en)
+2. **Get the model** — For Qwen4, choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. For Muse Glimmer 1.5 30B, select its 2.5-bit edition instead. [Compare Mac speeds](#mac-speeds-en)
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 > Support for Apple silicon M4 and earlier is coming soon.
 
-### Linux · NVIDIA (RTX 30xx or later)
+<a id="linux"></a>
 
-**Tiered VRAM and RAM offload.** The CUDA engine keeps dense weights and the KV cache in VRAM and gives frequently routed experts priority in the GPU cache. System RAM backs the expert store. On a cache miss, the engine weighs GPU transfer against CPU execution. If the store cannot fit in RAM, the least-used experts are read from SSD on demand. [CUDA offload implementation](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
+### Linux · NVIDIA (RTX 30xx or later)
 
 **You need:** RTX 30xx or later (10 GB of VRAM or more) · 32 GB of RAM · x86_64 with AVX2 · NVIDIA driver 525 or later · about 34–50 GB of disk depending on the model (the default 3.8-bit: about 44 GB)
 
@@ -83,10 +102,52 @@
   ```
 - Details: [docs/cuda.md](docs/cuda.md) · [Compare RTX 3080 speeds](#rtx-3080-speeds-en)
 
+<a id="choosing-a-model"></a>
+
+## Supported models
+
+| Chat model | Platform | Input | Quantization | Default context |
+|---|---|---|---|---|
+| [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) | Apple M5+ · Metal | Text and images | 1.9, 2.5, **3.8** (default), 5.2 bits | 64K |
+| [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) | Linux · NVIDIA RTX (CUDA) | Text | 1.9, 2.5, **3.8** (default), 5.2 bits | 128K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | Apple M5+ · Metal | Text and images | 2.5 bits | 256K |
+
+**Document OCR on Mac** uses [PaddleOCR-VL 1.8 and PP-DocLayoutV4](https://huggingface.co/Micrinf/PaddleOCR-VL-1.8-Mac). Download them together in **Settings › Models** (about 1.2 GB).
+
+**Qwen4-35B-A3B** is the default. Its 3.8-bit edition loads in about 5 seconds on a 32 GB M5 MacBook Air. On Mac, the app and coding agents can run up to four requests at once and reuse common prompt prefixes. Context starts at 64K tokens and can reach 400K if memory permits. Experimental SSD-backed mode extends it to 1M.
+
+Use `global` for the full vocabulary. The Korean edition favors Korean, English and code by restricting tokens from other languages, including Chinese and Japanese. Micrinf also discourages language switching and repetition and can stop or retry once if generation loops.
+
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac. Our 2.5-bit edition of Meta’s dense model takes about 12 GB including vision and the DFlash 2 draft model. It handles one request at a time, supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. Select it in **Settings › Models** or run `micrinf download`.
+
+## Mac App and Integrations
+
+- **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
+- **Live status.** [Chat](assets/screenshots/chat.png) shows prompt-processing speed, cached tokens, and generation speed. The [menu bar](assets/screenshots/menubar.png) shows server status and active requests. By default, the server releases memory locks after ten idle minutes and resumes on demand.
+- **Select and ask.** Select text in any app and press ⌥⇧Space to translate, explain, rewrite or ask a question. Press Shift+Enter to follow up on the answer. Allow Accessibility access so Micrinf can read the selection.
+- **Capture and ask.** Press ⌥⇧4 and drag an area of the screen, then translate it, explain it, extract its text or ask your own question. The picture can be copied or saved, and the conversation opened as a chat. The shortcut and the buttons are set in Settings. macOS asks for Screen Recording permission at the first capture; reopen the app after allowing it.
+- **Read documents (OCR, Mac, v0.5.0 and later).** Open Documents (⌘D) and drop a PDF, PNG or JPEG there, or run `micrinf ocr file.pdf`, to turn its text, tables, formulas and pictures into Markdown. The app shows each page next to the result, and keeps Markdown files you add as they are. Switch documents on and the chat searches and reads them, and names the document and page in its answer. The models are a separate download: get them in Settings › Models, or run `micrinf download --repo Micrinf/PaddleOCR-VL-1.8-Mac`. Saved files are described in [OCR documents](docs/ocr-documents.md).
+- **Connect coding tools.** Set up Claude Code and Zed in the app. Other clients can use the [OpenAI- and Anthropic-compatible API](docs/api.md).
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="assets/screenshots/claude-code.png" alt="Claude Code"><br><sub><b>Claude Code</b><br>local coding, no API bill</sub></td>
+<td width="50%" align="center"><img src="assets/screenshots/zed.png" alt="Zed"><br><sub><b>Zed</b><br>a local agent in your editor</sub></td>
+</tr>
+</table>
+
+## Privacy
+
+Once you download the models, you can chat, translate selected text, analyze screenshots, run OCR and search documents offline on your Mac. Micrinf downloads models from Hugging Face by default and checks GitHub for new releases once a day. To disable update checks, use **Settings › Updates** or set `MICRINF_NO_UPDATE_CHECK=1`.
+
 <a id="mac-speeds-en"></a>
 <a id="mac-model-speeds"></a>
 
 ## Mac Performance · Mac 성능
+
+Micrinf’s Rust runtime is 7–38 MB, separate from the model weights. On Apple M5+ it uses Metal kernels and DFlash 2 tree verification. Both models were measured on a 32 GB M5 MacBook Air.
+
+### Qwen4-35B-A3B
 
 **3.8-bit** is the default. The 2.5-bit and 5.2-bit editions are selectable in v0.3.1 and later, the 1.9-bit edition in v0.3.3 and later. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
 
@@ -121,9 +182,23 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 </details>
 
+### Muse Glimmer 1.5 30B
+
+| Model | Prefill 2K | Prefill 20K | Korean | English | Code |
+|:--|--:|--:|--:|--:|--:|
+| [2.5-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 419 | 375 | 19.8 | 28.6 | **39.9** |
+
+[PR #43](https://github.com/Micrinf/micrinf/pull/43) reports tokens per second on a cool Mac using the Korean and English hash map questions and Python date parser from [the speed test](tools/test/speed.py). Each run generated 512 tokens with greedy decoding. Muse always reasons, so it used **Low** while Qwen4 used **Off**.
+
+In a separate 128-token test with the same client and Low effort, Micrinf generated answers **1.2–2.1× as fast** as Muse Inference 0.1.0rc6 running Meta’s ExecuTorch `metal-int4-text` edition. [Comparison details](https://github.com/Micrinf/micrinf/pull/43)
+
 <a id="rtx-3080-speeds-en"></a>
 
 ## RTX 3080 Performance · RTX 3080 성능
+
+**Tiered VRAM and RAM offload.** The CUDA engine keeps dense weights and the KV cache in VRAM and gives frequently routed experts priority in the GPU cache. System RAM backs the expert store. On a cache miss, the engine weighs GPU transfer against CPU execution. If the store cannot fit in RAM, the least-used experts are read from SSD on demand. [CUDA offload implementation](crates/engine/cuda/src/offload/offload.rs)
+
+The Micrinf Docker image is about 1 GB, compared with about 38 GB for vLLM.
 
 **3.8-bit** is the default. The figures below are tokens per second for a single request on an RTX 3080 (10 GB) with 32 GB of RAM (x86_64, AVX2), without MTP.
 
@@ -159,6 +234,8 @@ Prefill measures prompt processing: the prompt's tokens divided by the time from
 <a id="quantization-quality"></a>
 
 ### Quantization Quality · Micrinf Internal Evaluation
+
+Micrinf measures quantization error for each expert tensor and assigns bit widths accordingly.
 
 KLD-11 compares next-token distributions against vLLM BF16 on 382 documents across 11 domains with the full vocabulary. The table pairs each Micrinf Mac edition with the evaluated GGUF closest in base weight size.
 
@@ -222,14 +299,6 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
 
 ¹ Micrinf-only run on Dec 13 at 4K context with MTP off. The range covers English, Korean, and code, with eight prompts per category and 256 generated tokens per prompt. This run used different conditions from the comparison above.
 
-## Mac App and Integrations
-
-- **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
-- **Live status.** Chat shows prompt-processing speed, cached tokens, and generation speed. The menu bar shows server status and active requests. By default, the server releases memory locks after ten idle minutes and resumes on demand.
-- **Capture and ask.** Press ⌥⇧4 and drag an area of the screen, then translate it, explain it, extract its text or ask your own question. The picture can be copied or saved, and the conversation opened as a chat. The shortcut and the buttons are set in Settings. macOS asks for Screen Recording permission at the first capture; reopen the app after allowing it.
-- **Read documents (OCR, Mac, v0.5.0 and later).** Open Documents (⌘D) and drop a PDF, PNG or JPEG there, or run `micrinf ocr file.pdf`, to turn its text, tables, formulas and pictures into Markdown. The app shows each page next to the result, and keeps Markdown files you add as they are. Switch documents on and the chat searches and reads them, and names the document and page in its answer. The models are a separate download: get them in Settings › Models, or run `micrinf download --repo Micrinf/PaddleOCR-VL-1.8-Mac`. Saved files are described in [OCR documents](docs/ocr-documents.md).
-- **Connect coding tools.** Set up Claude Code and Zed in the app. Other clients can use the [OpenAI- and Anthropic-compatible API](docs/api.md).
-
 ## Documentation
 
 <details>
@@ -242,7 +311,7 @@ Linux has requests at once (by priority), shared prompts and conversations kept 
   ```
   The first question takes about 20 s while Claude Code's system prompt (about 20K tokens) is read; later ones start in 2–8 s.
   Shell commands run in the macOS sandbox without a prompt (writes inside the project, network only to package registries); project edits are accepted, and a command that has to leave the sandbox asks. Auto mode and web search need a Claude model, so they are off.
-- **Model choice** — All four models support both korean and global modes. 1.9-bit is the smallest and gives up the most quality. We recommend 48 GB or more for 5.2-bit. See **Settings › Model** or `micrinf download --help`.
+- **Model choice** — All four Qwen4 editions support both korean and global modes. 1.9-bit is the smallest and gives up the most quality. We recommend 48 GB or more for 5.2-bit. See **Settings › Model** or `micrinf download --help`.
 - **Update notice:** once a day the app and `micrinf` ask api.github.com whether a newer release exists (sending only the version) and, if so, show how to upgrade (`brew upgrade --cask micrinf`). Nothing is downloaded or installed. Turn it off in **Settings › Updates** or with `MICRINF_NO_UPDATE_CHECK=1`.
 - **The `micrinf` terminal command:** chat `micrinf`, ask once `micrinf -p "question"`, server `micrinf start | stop`, get the model `micrinf download`. Ready after a brew install; after a dmg install, link it once: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
