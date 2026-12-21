@@ -1067,12 +1067,22 @@ mod tests {
             edition_files(m)
         );
         std::fs::create_dir_all(d.join("dflash2")).unwrap();
-        std::fs::write(d.join("config.json"), br#"{"model_type": "muse_glimmer"}"#).unwrap();
+        std::fs::write(
+            d.join("config.json"),
+            br#"{"model_type": "muse_glimmer","text_config":{"num_hidden_layers":3}}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("dflash2/config.json"), br#"{"num_hidden_layers":1}"#).unwrap();
         for f in [
             "tokenizer.json",
             "chat_template.jinja",
             "head.safetensors",
-            "dflash2/config.json",
+            "embed.safetensors",
+            "norms.safetensors",
+            "dflash2/bf16_tensors.safetensors",
+            "dflash2/fc.safetensors",
+            "dflash2/selector.safetensors",
+            "dflash2/L0.safetensors",
             "L00.safetensors",
             "L01.safetensors",
             "L02.safetensors",
@@ -1080,6 +1090,16 @@ mod tests {
             std::fs::write(d.join(f), b"x").unwrap();
         }
         assert!(is_complete(&d));
+        for f in [INSTALL_PENDING, "dflash2/L1.safetensors.part"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+            assert_eq!(download_state(&d), "partial");
+            std::fs::remove_file(d.join(f)).unwrap();
+        }
+        for f in ["L02.safetensors", "dflash2/L0.safetensors"] {
+            std::fs::remove_file(d.join(f)).unwrap();
+            assert!(!is_complete(&d));
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
         // a missing file of its own list makes it incomplete
         std::fs::remove_file(d.join("head.safetensors")).unwrap();
         assert!(!is_complete(&d));

@@ -139,18 +139,38 @@ impl Family {
     }
 }
 
-/// A usable Muse Glimmer folder: the text weights (the first three shards; the fourth, with the vision tower, is not
-/// needed yet), the tokenizer and the chat template, and no half-done download.
+/// The original three text shards or the per-layer Trellis edition. Vision is optional.
 pub fn muse_complete(dir: &Path) -> bool {
-    let shards = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors")).count())
-        .unwrap_or(0);
-    let part = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".part")))
-        .unwrap_or(false);
-    shards >= 3
-        && !part
-        && ["config.json", "tokenizer.json", "chat_template.jinja"].iter().all(|f| dir.join(f).is_file())
+    let has = |files: &[&str]| files.iter().all(|f| dir.join(f).is_file());
+    if !has(&["config.json", "tokenizer.json", "chat_template.jinja"]) || crate::pending(dir) {
+        return false;
+    }
+    if !dir.join("head.safetensors").exists() {
+        return (1..=3).all(|i| {
+            dir.join(format!("model-{i}.safetensors")).is_file()
+                || dir.join(format!("model-{i:05}-of-00004.safetensors")).is_file()
+        });
+    }
+    let config = |path: &Path| {
+        std::fs::read(path.join("config.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .unwrap_or_default()
+    };
+    let layers = |path: &Path, cfg: &serde_json::Value, width: usize| {
+        cfg["num_hidden_layers"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && (0..n).all(|i| path.join(format!("L{i:0width$}.safetensors")).is_file()))
+    };
+    if !has(&["embed.safetensors", "head.safetensors", "norms.safetensors"])
+        || !layers(dir, &config(dir)["text_config"], 2)
+    {
+        return false;
+    }
+    let draft = dir.join(crate::DRAFT_DIR);
+    !draft.exists()
+        || (has(&["dflash2/bf16_tensors.safetensors", "dflash2/fc.safetensors", "dflash2/selector.safetensors"])
+            && layers(&draft, &config(&draft), 1))
 }
 
 /// Context of the Muse Glimmer server when nothing is said (tried up to 214,000 tokens). A token takes little memory: most layers
