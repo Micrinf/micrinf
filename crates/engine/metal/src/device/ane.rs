@@ -43,6 +43,7 @@ extern "C" {
 extern "C" {
     fn IOSurfaceGetBaseAddress(s: *mut c_void) -> *mut u8;
     fn IOSurfaceGetBytesPerRow(s: *mut c_void) -> usize;
+    fn IOSurfaceGetAllocSize(s: *mut c_void) -> usize;
 }
 #[link(name = "CoreML", kind = "framework")]
 extern "C" {}
@@ -79,6 +80,30 @@ impl Drop for Pixels {
     }
 }
 
+const PAGE_BYTES: usize = 16384;
+
+/// Validates an IOSurface's row stride, alignment and allocation size before wrapping it as a no-copy Metal buffer.
+/// Returns the page-rounded byte length guaranteed to be within `alloc` floored to `PAGE_BYTES`.
+fn validated_surface_len(
+    rows: usize,
+    cols: usize,
+    size: usize,
+    stride: usize,
+    base_addr: usize,
+    alloc: usize,
+) -> Result<usize> {
+    let needed = rows.checked_mul(stride).ok_or_else(|| Error(format!("IOSurface {rows} x {cols}: size overflow")))?;
+    let expected_stride =
+        cols.checked_mul(size).ok_or_else(|| Error(format!("IOSurface {rows} x {cols}: stride overflow")))?;
+    let alloc_aligned = alloc & !(PAGE_BYTES - 1);
+    if needed == 0 || stride != expected_stride || !base_addr.is_multiple_of(PAGE_BYTES) || alloc_aligned < needed {
+        return Err(Error(format!(
+            "IOSurface {rows} x {cols}: rows of {stride} bytes at {base_addr:#x} (alloc {alloc})"
+        )));
+    }
+    Ok(needed.next_multiple_of(PAGE_BYTES))
+}
+
 impl Surface {
     /// INT8 values, or fp16 (`half`).
     pub fn new(gpu: &Gpu, rows: usize, cols: usize, half: bool) -> Result<Surface> {
@@ -102,17 +127,19 @@ impl Surface {
         // (from here on an early return releases it)
         let pixels = Pixels(px);
         // SAFETY: `px` is a live pixel buffer backed by an IOSurface (the attributes ask for one)
-        let (base, stride) = unsafe {
-            let s = CVPixelBufferGetIOSurface(px);
-            (IOSurfaceGetBaseAddress(s), IOSurfaceGetBytesPerRow(s))
-        };
-        let base = NonNull::new(base).ok_or_else(|| Error("an IOSurface without memory".into()))?;
-        if stride != cols * size || !(base.as_ptr() as usize).is_multiple_of(16384) {
-            return Err(Error(format!("IOSurface {rows} x {cols}: rows of {stride} bytes at {base:?}")));
+        let s = unsafe { CVPixelBufferGetIOSurface(px) };
+        if s.is_null() {
+            return Err(Error(format!("CVPixelBufferCreate({rows} x {cols}): missing IOSurface")));
         }
-        // SAFETY: page aligned (checked); an IOSurface's memory is whole pages; it stays mapped while `px` is retained, which
-        // `Pixels::drop` releases after the buffer is unpinned (the field order of `Surface`)
-        let buf = unsafe { gpu.buffer_no_copy(base, (rows * stride).next_multiple_of(16384))? };
+        // SAFETY: `s` is non-null and owned by the retained pixel buffer `px`
+        let (base, stride, alloc) =
+            unsafe { (IOSurfaceGetBaseAddress(s), IOSurfaceGetBytesPerRow(s), IOSurfaceGetAllocSize(s)) };
+        let base = NonNull::new(base).ok_or_else(|| Error("an IOSurface without memory".into()))?;
+        let buf_len = validated_surface_len(rows, cols, size, stride, base.as_ptr() as usize, alloc)?;
+        // SAFETY: page aligned (checked); `buf_len` is a multiple of 16384, >= `rows * stride`, and <= `alloc` floored to 16384;
+        // the IOSurface stays mapped while `px` is retained, which `Pixels::drop` releases after the buffer is unpinned
+        // (the field order of `Surface`)
+        let buf = unsafe { gpu.buffer_no_copy(base, buf_len)? };
         // SAFETY: initWithPixelBuffer:shape: (macOS 12) retains the pixel buffer; the shape is an array of NSNumber
         let array: Option<Retained<AnyObject>> = unsafe {
             let a: Allocated<AnyObject> = msg_send![class!(MLMultiArray), alloc];
@@ -130,6 +157,7 @@ struct Job {
     inputs: Obj,
     options: Obj,
     y0: Obj,
+    y1: Obj,
     /// the value of the event `inputs` from which `x` is ready
     x_ready: u64,
 }
@@ -171,13 +199,28 @@ fn run(job: &Job, inputs: &Event, weights: &Event, busy: &Mutex<f64>) -> std::re
         return Err(format!("product {}: {text}", job.n));
     };
     // Core ML may ignore the memory it was given for the results without an error: then the GPU would read old values
-    // SAFETY: the provider has a multi-array feature y0 (the graph's first output)
-    let in_place = unsafe {
-        let v: Option<Retained<AnyObject>> = msg_send![&*out, featureValueForName: &*NSString::from_str("y0")];
-        let a: Option<Retained<AnyObject>> = v.and_then(|v| msg_send![&*v, multiArrayValue]);
-        a.is_some_and(|a| Retained::as_ptr(&a) == Retained::as_ptr(&job.y0.0))
+    let same_backing = |name: &str, expected: &Obj| -> bool {
+        // SAFETY: `out` is an MLFeatureProvider whose multi-array features are `y0` and `y1`; `expected` is the
+        // MLMultiArray backing passed in `options`
+        unsafe {
+            let v: Option<Retained<AnyObject>> = msg_send![&*out, featureValueForName: &*NSString::from_str(name)];
+            let a: Option<Retained<AnyObject>> = v.and_then(|v| msg_send![&*v, multiArrayValue]);
+            a.is_some_and(|a| {
+                if Retained::as_ptr(&a) == Retained::as_ptr(&expected.0) {
+                    return true;
+                }
+                let pa: *mut CVBuffer = msg_send![&*a, pixelBuffer];
+                let pe: *mut CVBuffer = msg_send![&*expected.0, pixelBuffer];
+                if pa.is_null() || pe.is_null() {
+                    return false;
+                }
+                let sa = CVPixelBufferGetIOSurface(pa);
+                let se = CVPixelBufferGetIOSurface(pe);
+                !sa.is_null() && sa == se
+            })
+        }
     };
-    if in_place {
+    if same_backing("y0", &job.y0) && same_backing("y1", &job.y1) {
         Ok(())
     } else {
         Err(format!("product {}: Core ML did not write into the shared memory", job.n))
@@ -243,6 +286,7 @@ impl Runner {
             inputs: Obj(inputs),
             options: Obj(options),
             y0: y[0].array.clone(),
+            y1: y[1].array.clone(),
             x_ready,
         };
         self.jobs
@@ -266,6 +310,20 @@ pub struct Graph(Obj);
 
 fn graph_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("micrinf-ane-").suffix(".mlmodelc").tempdir()
+}
+
+#[test]
+fn surface_validation_checks_stride_alignment_and_alloc_size() {
+    let ok = validated_surface_len(4, 128, 2, 256, PAGE_BYTES * 2, PAGE_BYTES + 4096);
+    assert_eq!(ok.unwrap(), PAGE_BYTES);
+    assert!(validated_surface_len(4, 128, 2, 256, PAGE_BYTES + 16, PAGE_BYTES).is_err(), "misaligned base");
+    assert!(validated_surface_len(4, 128, 2, 258, PAGE_BYTES, PAGE_BYTES).is_err(), "unexpected stride");
+    assert!(
+        validated_surface_len(128, 128, 2, 256, PAGE_BYTES, PAGE_BYTES + 16383).is_err(),
+        "alloc floored to 16 KiB is smaller than rows * stride"
+    );
+    assert!(validated_surface_len(0, 128, 2, 256, PAGE_BYTES, PAGE_BYTES).is_err(), "empty surface");
+    assert!(validated_surface_len(usize::MAX, 2, 1, 2, PAGE_BYTES, PAGE_BYTES).is_err(), "size overflow");
 }
 
 #[test]

@@ -169,6 +169,8 @@ impl Model {
                 dir.display()
             )));
         }
+        crate::muse::codes::Book::C5.check_int8_range()?;
+        crate::muse::codes::Book::C8.check_int8_range()?;
         let mut pipes = Pipes::new(&gpu)?;
         // every segment size of the edition (the quantized draft model has 8-bit matrices the target does not)
         pipes.enable_trellis(&gpu, &[192, 256, 320, 384, 448, 512, 640, 1024])?;
