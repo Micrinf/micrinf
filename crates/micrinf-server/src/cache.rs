@@ -607,6 +607,13 @@ impl StateCache {
         if live.len() < self.save_min_tokens || self.slots.iter().any(|s| s.ids == live) {
             return ops;
         }
+        // Check the irreducible cost before evicting even a single slot.
+        if let Some((per_token, max)) = self.slot_memory {
+            let kept = self.slots.iter().filter(|s| keep.contains(&s.name)).map(|s| s.ids.len()).sum::<usize>();
+            if per_token * (kept + live.len()) as u64 > max {
+                return ops;
+            }
+        }
         let marked = self.marked_prefixes.iter().any(|p| starts_with(&live, p));
         let oldest = |slots: &[Slot], marked: Option<bool>| {
             slots.iter().position(|s| !keep.contains(&s.name) && marked.is_none_or(|m| s.marked == m))
@@ -624,12 +631,9 @@ impl StateCache {
         if let Some((per_token, max)) = self.slot_memory {
             let need = per_token * live.len() as u64;
             let used = |slots: &[Slot]| slots.iter().map(|s| per_token * s.ids.len() as u64).sum::<u64>();
-            while need <= max && used(&self.slots) + need > max {
+            while used(&self.slots) + need > max {
                 let Some(pos) = oldest(&self.slots, None) else { break };
                 ops.push(Op::Drop(self.slots.remove(pos).name));
-            }
-            if used(&self.slots) + need > max {
-                return ops;
             }
         }
         if self.slots.len() < self.max_slots {
@@ -1023,6 +1027,11 @@ mod tests {
         assert!(matches!(plan.ops.first(), Some(Op::Save(_))), "{:?}", plan.ops);
         c.after_gen(&third, &[1, 248046], None);
         assert_eq!(c.slot_names().len(), 2, "about 2,040 of 3,000 bytes");
+        let before = c.slot_names();
+        c.slot_memory = Some((10, 2400));
+        assert!(c.keep_live(&before[1..]).is_empty());
+        assert_eq!(c.slot_names(), before);
+        c.slot_memory = Some((10, 3000));
         // the third (about 1,520 bytes) is saved: the oldest slot goes to make room
         let fourth = seq(4000, 150);
         let plan = c.plan(&fourth);

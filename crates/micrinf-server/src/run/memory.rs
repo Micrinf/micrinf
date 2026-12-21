@@ -300,17 +300,16 @@ pub fn fitted_default(files: &Files, kv: KvCache, mtp: bool, lim: &Limits, defau
 }
 
 /// Peak GPU memory while the KV capacity changes from `from` to `to` tokens at run time (live context resizing,
-/// micrinf-engine engine/resize.rs). For Qwen4 the caches are replaced one buffer at a time, each old one freed right after
+/// micrinf-engine engine/resize.rs). Dense caches reuse the sliding rings and replace all global layers together,
+/// even on shrink. For Qwen4 the caches are replaced one buffer at a time, each old one freed right after
 /// its copy: growing peaks at the new estimate plus one K (or V) cache buffer of one layer (2 rows per token; measured
 /// on a 32 GB M5, 131072 -> 245760 tokens: footprint 23.93 -> 25.90 GB, peak 26.03 GB). Shrinking only frees memory
 /// (measured 245760 -> 131072: peak 0.27 GB above the start, then 2 GB less), so it counts as the current estimate.
 pub fn resize_peak(files: &Files, from: usize, to: usize, kv: KvCache, mtp: bool) -> u64 {
     let (a, b) = (estimate(files, from, kv, mtp), estimate(files, to, kv, mtp));
-    // A dense 16-bit cache is replaced in full. Both sets of global rows coexist during the copy.
-    if files.token.is_some() && kv == KvCache::F16 && a.capacity != b.capacity {
-        return a.gpu() + b.snapshot;
-    }
-    if b.capacity <= a.capacity {
+    if files.token.is_some() && a.capacity != b.capacity {
+        a.gpu() + b.context()
+    } else if b.capacity <= a.capacity {
         a.gpu()
     } else {
         b.gpu() + 2 * kv.row_bytes() as u64 * b.capacity as u64
@@ -318,11 +317,11 @@ pub fn resize_peak(files: &Files, from: usize, to: usize, kv: KvCache, mtp: bool
 }
 
 /// Largest capacity (a multiple of 8192, at most [`MAX_CONTEXT_LIMIT`]) a running engine at `from` tokens can grow to
-/// within `budget` ([`resize_peak`]), or the existing capacity if it cannot grow.
+/// within `budget` ([`resize_peak`]); at least `from` (rounded): the current capacity needs no allocation.
 pub fn max_resize_context(files: &Files, from: usize, kv: KvCache, mtp: bool, budget: u64) -> usize {
     let e = estimate(files, from, kv, mtp);
-    if files.token.is_some() && kv == KvCache::F16 {
-        return max_fitting_context(files, kv, mtp, budget.saturating_sub(e.snapshot)).max(e.capacity);
+    if files.token.is_some() {
+        return max_fitting_context(files, kv, mtp, budget.saturating_sub(e.context())).max(e.capacity);
     }
     let per = e.per_token + 2 * kv.row_bytes() as u64;
     let grow = ((budget.saturating_sub(e.gpu_fixed) / per) as usize / 8192 * 8192).min(files.most);
@@ -529,11 +528,18 @@ mod tests {
         assert_eq!(full.per_token, 13_312);
         assert_eq!(full.snapshot, 13_312 * 262_144);
         assert_eq!(full.gpu(), e.gpu_fixed + full.snapshot);
-        let peak = full.gpu() + full.snapshot / 2;
-        assert_eq!(resize_peak(&f, 131_072, 262_144, KvCache::F16, false), peak);
-        assert_eq!(resize_peak(&f, 262_144, 131_072, KvCache::F16, false), peak);
-        assert_eq!(max_resize_context(&f, 131_072, KvCache::F16, false, peak), 262_144);
+        let full_both = full.gpu() + full.snapshot / 2;
+        assert_eq!(resize_peak(&f, 131_072, 262_144, KvCache::F16, false), full_both);
+        assert_eq!(resize_peak(&f, 262_144, 131_072, KvCache::F16, false), full_both);
+        assert_eq!(resize_peak(&f, 262_144, 262_144, KvCache::F16, false), full.gpu());
+        assert_eq!(max_resize_context(&f, 131_072, KvCache::F16, false, full_both), 262_144);
         assert!(max_fitting_context(&f, KvCache::F16, false, e.gpu()) < 262_144);
+        let peak = |from, to| resize_peak(&f, from, to, KvCache::Int8, false);
+        let both = e.gpu() + e.context() / 2;
+        assert_eq!(peak(262_144, 131_072), both);
+        assert_eq!(peak(131_072, 262_144), both);
+        assert_eq!(peak(262_144, 262_144), e.gpu());
+        assert_eq!(max_resize_context(&f, 131_072, KvCache::Int8, false, both), 262_144);
         // never more than its own largest context, however much memory there is
         assert_eq!(max_fitting_context(&f, KvCache::Int8, false, 1 << 40), p.max_context);
         let lim = Limits { working_set: 26_800_603_136, physical: 32 << 30, free_percent: 0, wired_limit_mb: 0 };

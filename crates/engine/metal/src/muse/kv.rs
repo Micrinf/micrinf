@@ -44,6 +44,7 @@ impl KvMode {
     }
 }
 
+#[derive(Clone)]
 pub struct LayerKv {
     /// bf16 rows, or the INT8 codes
     pub k: Buffer,
@@ -63,10 +64,18 @@ pub struct Kv {
 
 impl Kv {
     pub fn new(gpu: &Gpu, c: &MuseConfig, capacity: usize, mode: KvMode) -> Result<Kv> {
+        Self::allocate(gpu, c, capacity, mode, None)
+    }
+
+    fn allocate(gpu: &Gpu, c: &MuseConfig, capacity: usize, mode: KvMode, reuse: Option<&Kv>) -> Result<Kv> {
         let capacity = capacity.next_multiple_of(CHUNK);
         let mut layers = Vec::with_capacity(c.layers);
         for i in 0..c.layers {
-            let slots = if c.sliding[i] { (c.window + CHUNK).min(capacity.max(c.window + CHUNK)) } else { capacity };
+            if let Some(old) = reuse.filter(|_| c.sliding[i]) {
+                layers.push(old.layers[i].clone());
+                continue;
+            }
+            let slots = if c.sliding[i] { c.window + CHUNK } else { capacity };
             if mode == KvMode::Int8 && !c.sliding[i] {
                 // scales[0], [2]: the fp16 scale of each K / V row; [1], [3] are never read
                 let rows = c.kv_heads * slots;
@@ -298,16 +307,14 @@ impl Kv {
     /// it needs its global rows too), the rings as they are. The GPU must be idle.
     pub fn resized(&self, gpu: &Gpu, c: &MuseConfig, mode: KvMode, capacity: usize, rows: usize) -> Result<Kv> {
         let rows = rows.max(self.len);
-        let mut out = Kv::new(gpu, c, capacity, mode)?;
+        let mut out = Kv::allocate(gpu, c, capacity, mode, Some(self))?;
         for (i, (s, d)) in self.layers.iter().zip(&out.layers).enumerate() {
+            if c.sliding[i] {
+                continue;
+            }
             let pairs = [(&s.k, &d.k), (&s.v, &d.v)];
             let scales = s.scales.iter().flatten().zip(d.scales.iter().flatten());
             for (a, b) in pairs.into_iter().chain(scales) {
-                if c.sliding[i] {
-                    // SAFETY: the GPU is idle (the caller's contract); the two buffers are different allocations
-                    unsafe { b.as_mut_slice::<u8>().copy_from_slice(a.as_slice::<u8>()) };
-                    continue;
-                }
                 let (rows_a, rows_b) = (c.kv_heads * s.slots, c.kv_heads * d.slots);
                 if a.len() < rows_a || b.len() < rows_b {
                     continue; // (the placeholder buffers of the INT8 scales)
@@ -316,7 +323,7 @@ impl Kv {
                 if b.len() / rows_b != w {
                     continue;
                 }
-                // SAFETY: as above
+                // SAFETY: the GPU is idle and global layers have distinct new allocations.
                 let (src, dst) = unsafe { (a.as_slice::<u8>(), b.as_mut_slice::<u8>()) };
                 for h in 0..c.kv_heads {
                     let n = rows.min(s.slots).min(d.slots) * w;
