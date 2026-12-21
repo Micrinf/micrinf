@@ -142,8 +142,8 @@ pub const MUSE_MAX_CONTEXT: usize = 262_144;
 /// Cache bytes of a token: 13 global layers, 2 KV heads, a key and a value of 130 bytes each.
 pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
 
-/// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 2.6 GB for the passes, the
-/// sliding windows and the Neural Engine (measured with the 2.5-bit edition: 13.7 GB at 24,576 tokens).
+/// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
+/// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens).
 pub fn muse_bytes(dir: &Path) -> u64 {
     let weights = |d: &Path| -> u64 {
         let files = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
@@ -155,7 +155,7 @@ pub fn muse_bytes(dir: &Path) -> u64 {
     // (the image part: its tower takes about 1.8 GB while a picture is computed and gives it back after, so the
     // estimate counts it as a peak when the folder has it)
     let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
-    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 2_600_000_000 + picture
+    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 4_600_000_000 + picture
 }
 
 /// Memory the image tower takes while a picture of the most rows (2,560) is computed: 1.07 GB for the weights plus the

@@ -516,7 +516,7 @@ mod tests {
         assert_eq!((f.token, f.most), (p.token_bytes, p.max_context));
         let e = estimate(&f, 262_144, KvCache::Int8, false);
         assert_eq!(e.per_token, micrinf_models::family::MUSE_TOKEN_BYTES);
-        assert_eq!(e.gpu(), 1000 + 2_600_000_000 + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
+        assert_eq!(e.gpu(), 1000 + 4_600_000_000 + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
         // never more than its own largest context, however much memory there is
         assert_eq!(max_fitting_context(&f, KvCache::Int8, false, 1 << 40), p.max_context);
         let lim = Limits { working_set: 26_800_603_136, physical: 32 << 30, free_percent: 0, wired_limit_mb: 0 };
