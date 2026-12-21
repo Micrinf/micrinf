@@ -98,7 +98,7 @@ impl Family {
                 family: Family::MuseGlimmer,
                 key: "muse_glimmer",
                 max_context: MUSE_MAX_CONTEXT,
-                default_context: MUSE_MAX_CONTEXT,
+                default_context: MUSE_DEFAULT_CONTEXT,
                 context_choices: [262_144, 131_072, 65_536],
                 token_bytes: Some(MUSE_TOKEN_BYTES),
                 ssd_tier: false,
@@ -136,9 +136,12 @@ pub fn muse_complete(dir: &Path) -> bool {
         && ["config.json", "tokenizer.json", "chat_template.jinja"].iter().all(|f| dir.join(f).is_file())
 }
 
-/// Context of the Muse Glimmer server when nothing is said, and its largest (its cache is made at the start; longer ones were not
-/// tried). A token takes little memory: most layers see the last tokens only.
-pub const MUSE_MAX_CONTEXT: usize = 262_144;
+/// Context of the Muse Glimmer server when nothing is said (tried up to 214,000 tokens). A token takes little memory: most layers
+/// see the last tokens only.
+pub const MUSE_DEFAULT_CONTEXT: usize = 262_144;
+/// The largest context of Muse Glimmer: the model's own (`max_position_embeddings`). Sizes above the default were not tried; the
+/// server says so when it starts with one.
+pub const MUSE_MAX_CONTEXT: usize = 1 << 20;
 /// Cache bytes of a token: 13 global layers, 2 KV heads, a key and a value of 130 bytes each.
 pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
 
