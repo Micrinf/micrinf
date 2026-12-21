@@ -130,7 +130,8 @@ pub fn smart_resize(height: usize, width: usize, max_tokens: usize) -> Result<(u
     let mut cands: Vec<(usize, usize)> =
         set_order(&pairs).into_iter().filter(|&(a, b)| a >= 1 && b >= 1 && a * b <= max_tokens).collect();
     if cands.is_empty() {
-        cands.push(((ih.round_ties_even() as usize).max(1), (iw.round_ties_even() as usize).max(1)));
+        // One dimension is below a block. Keep it at one and bound the long side.
+        cands.push(if ih < iw { (1, max_tokens) } else { (max_tokens, 1) });
     }
     let want = height as f64 / width as f64;
     let mut best = cands[0];
