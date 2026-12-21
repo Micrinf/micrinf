@@ -53,7 +53,7 @@ function applyLocale() {
   loc($('s-nomatch'), 'textContent', '일치하는 설정이 없습니다.');
   loc($('s-kv-label'), 'textContent', 'KV 캐시');
   loc(opt('s-kv', 'int8'), 'textContent', 'int8 (문맥 메모리 절반)');
-  loc(opt('s-kv', 'f16'), 'textContent', 'f16 (비트 동일 기준)');
+  loc(opt('s-kv', 'f16'), 'textContent', '16비트 (Qwen4 FP16, Muse BF16)');
   loc($('s-port-label'), 'textContent', '포트');
   loc($('s-key-label'), 'textContent', 'API 키');
   loc($('s-key'), 'placeholder', '없음 (인증 안 함)');

@@ -59,9 +59,9 @@ pub struct Inject {
 
 pub struct Model {
     pub cfg: MuseConfig,
+    kv_mode: KvMode,
     pub gpu: Gpu,
     pub(crate) pipes: Pipes,
-    weights: Weights,
     pub(crate) embed: Linear,
     pub(crate) head: Linear,
     layers: Vec<Layer>,
@@ -90,6 +90,8 @@ pub struct Model {
     only: std::cell::Cell<Option<&'static str>>,
     /// Forces the route of a pass (Some(true): the Neural Engine, Some(false): the GPU) while the first start measures them
     route: std::cell::Cell<Option<bool>>,
+    // Declared last so Metal no-copy buffers drop and unpin before munmap.
+    weights: Weights,
 }
 
 /// The stages [`Model::profile`] times one by one: every kernel of a pass belongs to one.
@@ -155,6 +157,10 @@ fn f32_buffer(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
 impl Model {
     /// Loads the text model of the folder `dir` (the vision shard, if present, is mapped but never read).
     pub fn load(dir: &Path) -> Result<Model> {
+        Self::load_with_kv(dir, KvMode::Int8)
+    }
+
+    pub(super) fn load_with_kv(dir: &Path, kv_mode: KvMode) -> Result<Model> {
         let cfg = MuseConfig::load(dir)?;
         let gpu = Gpu::new()?;
         let weights = Weights::open(dir)?;
@@ -164,6 +170,8 @@ impl Model {
                 dir.display()
             )));
         }
+        crate::muse::codes::Book::C5.check_int8_range()?;
+        crate::muse::codes::Book::C8.check_int8_range()?;
         let mut pipes = Pipes::new(&gpu)?;
         // every segment size of the edition (the quantized draft model has 8-bit matrices the target does not)
         pipes.enable_trellis(&gpu, &[192, 256, 320, 384, 448, 512, 640, 1024])?;
@@ -215,6 +223,7 @@ impl Model {
         // (MICRINF_MUSE_ANE=0: every product on the GPU)
         let ane = std::env::var("MICRINF_MUSE_ANE").as_deref() != Ok("0");
         let mut model = Model {
+            kv_mode,
             ane: None,
             images: Vec::new(),
             inject_pass: Vec::new(),
@@ -253,9 +262,9 @@ impl Model {
         self.weights.total_bytes()
     }
 
-    /// How the global layers store their K / V rows: INT8 (the way the edition's quality was measured).
+    /// How the global layers store their K / V rows: INT8 by default, BF16 for the 16-bit cache.
     pub fn kv_mode(&self) -> KvMode {
-        KvMode::Int8
+        self.kv_mode
     }
 
     pub fn new_kv(&self, capacity: usize) -> Result<Kv> {

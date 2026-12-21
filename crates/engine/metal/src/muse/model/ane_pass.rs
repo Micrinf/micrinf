@@ -10,16 +10,25 @@ use crate::device::measured::Costs;
 use micrinf_engine_common::{Error, Result};
 
 use super::{Layer, LayerParams, Model, MAX_ROWS};
-use crate::muse::ane::{Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDEN, INNER, KV_WIDTH, QKVG_WIDTH, ROWS};
+use crate::muse::ane::{xw, Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDEN, INNER, KV_WIDTH, QKVG_WIDTH, ROWS};
 use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
 use crate::muse::weights::{Format, Linear};
 
-/// Products per layer.
-const JOBS: u64 = 11;
-
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
+/// Called only after both GPU queues have drained. A failed command may have skipped its signal.
+fn drain_products(runner: &Runner, failed: bool, inputs: u64, n: u64, pushed: u64, timeout_ms: u64) -> bool {
+    if runner.done.value() >= pushed {
+        return true;
+    }
+    if failed {
+        runner.inputs.signal(inputs);
+        runner.weights.signal(n);
+    }
+    runner.done.wait(pushed, timeout_ms)
+}
+
 /// Weight surfaces per graph shape: the GPU decodes that many products ahead.
 const SLOTS: [usize; 3] = [4, 2, 2];
 
@@ -27,7 +36,7 @@ const SLOTS: [usize; 3] = [4, 2, 2];
 /// of its tokens adds, and of 16 tokens on the GPU. A Mac measures its own at the first start ([`Model::tune_ane`]); this is what
 /// a Mac that was not measured (pressed, or a table that was nonsense) plans with, the GPU's seconds scaled by the chip's name.
 pub(super) fn builtin_costs(chip: &str) -> Costs {
-    Costs::builtin(&ROWS, &[0.92, 1.35, 2.2, 3.9], 0.0006, 0.094, chip)
+    Costs::builtin(&ROWS, &[0.85, 1.35, 2.2, 3.9], 0.0006, 0.094, chip)
 }
 
 struct Pipes {
@@ -68,6 +77,7 @@ pub struct AnePass {
     decode: Gpu,
     /// per shape, the decoded weights; and which product used each last
     weights: [Vec<Surface>; 3],
+    weights_xw: bool,
     last_use: [Vec<u64>; 3],
     sizes: Vec<Sized>,
     /// one scale per row of each input
@@ -92,8 +102,12 @@ fn at(buf: &Buffer, offset: usize) -> Arg<'_> {
 
 impl Sized {
     fn new(gpu: &Gpu, rows: usize) -> Result<Sized> {
-        let src =
-            format!("#define ROWS {rows}\n{}\n{}", crate::muse::kernels::TRELLIS_SRC, crate::muse::kernels::ANE_SRC);
+        let src = format!(
+            "#define ROWS {rows}\n#define ANE_XW {}\n{}\n{}",
+            u8::from(xw(rows)),
+            crate::muse::kernels::TRELLIS_SRC,
+            crate::muse::kernels::ANE_SRC
+        );
         let lib = gpu.compile(&src)?;
         let mut decode = std::collections::HashMap::new();
         for nb in [192, 256, 320, 384, 448, 512, 640] {
@@ -120,7 +134,8 @@ impl Memory {
     fn new(gpu: &Gpu, rows: usize) -> Result<Memory> {
         let x = |k: usize| Surface::new(gpu, rows, k, false);
         let y = |n: usize| -> Result<[Surface; 2]> {
-            Ok([Surface::new(gpu, n, rows, true)?, Surface::new(gpu, n, rows, true)?])
+            let (h, w) = if xw(rows) { (rows, n) } else { (n, rows) };
+            Ok([Surface::new(gpu, h, w, true)?, Surface::new(gpu, h, w, true)?])
         };
         Ok(Memory {
             x: [x(HIDDEN)?, x(ATTENTION_WIDTH)?, x(HIDDEN)?, x(HIDDEN)?, x(HIDDEN)?],
@@ -152,6 +167,7 @@ impl AnePass {
             decode: gpu.share_new_queue()?,
             last_use: [0, 1, 2].map(|i| vec![0; SLOTS[i]]),
             weights,
+            weights_xw: false,
             sizes: ROWS.iter().map(|&r| Sized::new(gpu, r)).collect::<Result<_>>()?,
             xs: [f(CHUNK)?, f(CHUNK)?, f(CHUNK)?, f(CHUNK)?, f(CHUNK)?, f(CHUNK)?],
             sums: f(CHUNK * HIDDEN)?,
@@ -214,7 +230,8 @@ impl Ctx<'_> {
     /// The whole result of `w` from the outputs `from`.. of a product with input `i`.
     fn store(&self, enc: &Encoder, y: &[Surface; 2], from: usize, i: usize, w: &Linear, out: &Buffer) -> Result<()> {
         let (_, scale, _, _) = trellis(w)?;
-        let d = self.params.u32s(&[from as u32, 0, w.n as u32])?;
+        let width = if i == 0 { QKVG_WIDTH } else { HIDDEN };
+        let d = self.params.u32s(&[from as u32, 0, w.n as u32, width as u32])?;
         let args = [(&y[0].buf).into(), (&y[1].buf).into(), (&self.xs[i]).into(), scale, out.into(), self.params.at(d)];
         enc.dispatch(&self.s.pipes.store, &args, self.grid(w.n), [16, 16, 1])
     }
@@ -275,37 +292,8 @@ impl Model {
         head: Option<super::HeadParams>,
     ) -> Result<()> {
         let mut a = self.ane.take().ok_or_else(|| Error("the Neural Engine's pass is off".into()))?;
-        let r = self.ane_run(&mut a, kv, t, embed, lps, head);
-        self.ane = Some(a);
-        r
-    }
-
-    fn ane_run(
-        &mut self,
-        a: &mut AnePass,
-        kv: &Kv,
-        t: usize,
-        embed: (usize, usize),
-        lps: &[LayerParams],
-        head: Option<super::HeadParams>,
-    ) -> Result<()> {
         let mut pending = Vec::new();
-        let r = self.ane_encode(a, kv, t, embed, lps, head, &mut pending);
-        // whatever was queued is waited for, also after an error: the buffers are used until then. (An encoding error can leave
-        // command buffers waiting for products that never come: raising the events lets them finish)
-        if r.is_err() {
-            a.n += JOBS;
-            a.inputs += 2 * JOBS;
-            a.runner.inputs.signal(a.inputs);
-            a.runner.weights.signal(a.n);
-            // the products already queued run to their end first (their inputs and weights are raised: they compute what is thrown
-            // away): `done` is raised past them only then, so the runner's own signals cannot take it back, and no product of the
-            // next pass starts while one of this is still writing to the surfaces
-            if !a.runner.done.wait(a.pushed, PRODUCTS_END_MS) {
-                eprintln!("warning: the Neural Engine's products of a failed pass did not end in {PRODUCTS_END_MS} ms");
-            }
-            a.runner.done.signal(a.n);
-        }
+        let r = self.ane_encode(&mut a, kv, t, embed, lps, head, &mut pending);
         let mut first = r.err();
         let steps = pending.len().max(1);
         for (i, p) in pending.into_iter().enumerate() {
@@ -316,8 +304,14 @@ impl Model {
             }
         }
         self.progress.store(0, std::sync::atomic::Ordering::Relaxed);
+        if !drain_products(&a.runner, first.is_some(), a.inputs, a.n, a.pushed, PRODUCTS_END_MS) {
+            // Never reuse surfaces a stalled prediction might still write. Leave the model on the GPU.
+            a.runner.detach();
+            return Err(Error(format!("timed out draining Neural Engine product {}", a.pushed)));
+        }
         let (failed, busy) = a.runner.take();
         a.busy += busy;
+        self.ane = Some(a);
         match first.or(failed.map(Error)) {
             Some(e) => Err(e),
             None => Ok(()),
@@ -335,7 +329,21 @@ impl Model {
         head: Option<super::HeadParams>,
         pending: &mut Vec<Pending>,
     ) -> Result<()> {
-        let AnePass { runner, decode, weights, last_use, sizes, xs, sums, n, inputs, pushed, fail_after, .. } = a;
+        let AnePass {
+            runner,
+            decode,
+            weights,
+            weights_xw,
+            last_use,
+            sizes,
+            xs,
+            sums,
+            n,
+            inputs,
+            pushed,
+            fail_after,
+            ..
+        } = a;
         let (params, gpu) = (&self.params, &self.gpu);
         let i = sizes.iter().position(|s| s.rows >= t).ok_or_else(|| Error(format!("{t} tokens in one pass")))?;
         if sizes[i].mem.is_none() {
@@ -349,6 +357,22 @@ impl Model {
         }
         sizes[i].used = *n + 1;
         let s = &sizes[i];
+        // Every previous pass has drained. Only rectangular IOSurfaces change shape between layouts.
+        if *weights_xw != xw(s.rows) {
+            let mut next = [Vec::new(), Vec::new(), Vec::new()];
+            for (j, shape) in Shape::ALL.into_iter().enumerate() {
+                let (k, n) = shape.dims();
+                if k != n {
+                    let (h, w) = if xw(s.rows) { (k, n) } else { (n, k) };
+                    for _ in 0..SLOTS[j] {
+                        next[j].push(Surface::new(gpu, h, w, false)?);
+                    }
+                }
+            }
+            next[0] = std::mem::take(&mut weights[0]);
+            *weights = next;
+            *weights_xw = xw(s.rows);
+        }
         let m = s.mem.as_ref().ok_or_else(|| Error("no surfaces".into()))?;
         let cx = Ctx { params, s, m, xs, t };
         // decodes the next product's weights into a free surface and queues the product
@@ -361,8 +385,8 @@ impl Model {
          -> Result<u64> {
             *n += 1;
             let slot = (0..SLOTS[shape]).min_by_key(|&i| last_use[shape][i]).unwrap_or(0);
-            let free = std::mem::replace(&mut last_use[shape][slot], *n);
-            let (w, (take, _)) = (&weights[shape][slot], Shape::ALL[shape].dims());
+            let free = last_use[shape][slot];
+            let (w, (take, width)) = (&weights[shape][slot], Shape::ALL[shape].dims());
             pending.push(decode.submit_between(&[(&runner.done, free)], Some((&runner.weights, *n)), |enc| {
                 let mut to = 0;
                 for p in parts {
@@ -372,12 +396,13 @@ impl Model {
                         (p.first / 128) as u32,
                         (p.w.k / 128) as u32,
                         (take / 128) as u32,
+                        width as u32,
                     ])?;
                     let pipe =
                         s.pipes.decode.get(&nbits).ok_or_else(|| Error(format!("no decoder for {nbits} bits")))?;
                     enc.dispatch(
                         pipe,
-                        &[words, at(&w.buf, to * take), params.at(d)],
+                        &[words, at(&w.buf, if xw(s.rows) { to } else { to * take }), params.at(d)],
                         [p.rows, take / 128, 1],
                         [32, 4, 1],
                     )?;
@@ -393,6 +418,8 @@ impl Model {
                 *k -= 1;
             }
             runner.push(*n, x_ready, &s.graphs[shape], &m.x[X[x]], w, y)?;
+            // Never leave a future decode waiting on a product that failed to queue.
+            last_use[shape][slot] = *n;
             *pushed = *n;
             Ok(*n)
         };
@@ -423,8 +450,8 @@ impl Model {
             pending.push(gpu.submit_between(&[(&runner.done, q)], Some((&runner.inputs, ready)), |enc| {
                 cx.store(enc, &m.qkvg, 0, 0, &l.q, &sc.q)?;
                 cx.store(enc, &m.qkvg, ATTENTION_WIDTH, 0, &l.gate, &sc.g)?;
-                cx.store(enc, &m.qkvg, 8192, 0, &l.k, &sc.k)?;
-                cx.store(enc, &m.qkvg, 8448, 0, &l.v, &sc.v)?;
+                cx.store(enc, &m.qkvg, 2 * ATTENTION_WIDTH, 0, &l.k, &sc.k)?;
+                cx.store(enc, &m.qkvg, 2 * ATTENTION_WIDTH + KV_WIDTH, 0, &l.v, &sc.v)?;
                 self.ane_attention(enc, kv, i, lp, t)?;
                 cx.rotate(enc, &sc.ao, &l.o, 1, 0)
             })?);
@@ -443,15 +470,10 @@ impl Model {
                 product(0, &part(&l.ffn_gate), 2, ready, &m.ffn[j], pending)?;
                 *up = product(0, &part(&l.ffn_up), 2, ready, &m.ffn[3 + j], pending)?;
             }
-            // the products of down are queued with the inputs' numbers before the GPU's work that makes them: it waits only for
-            // products queued above
+            // Submit every input producer before queueing the down products. An error
+            // can then never leave a runner waiting for an input that was not submitted.
             let first = *inputs;
             *inputs += 3;
-            let mut down = [0; 3];
-            for (j, down) in down.iter_mut().enumerate() {
-                let parts = [Part { w: &l.ffn_down, row: 0, rows: HIDDEN, first: j * HIDDEN }];
-                *down = product(0, &parts, 3 + j, first + 1 + j as u64, &m.ffn[j], pending)?;
-            }
             for (j, up) in up.iter().enumerate() {
                 pending.push(gpu.submit_between(
                     &[(&runner.done, *up)],
@@ -459,7 +481,7 @@ impl Model {
                     |enc| {
                         let (_, gs, _, _) = trellis(&l.ffn_gate)?;
                         let (_, us, _, _) = trellis(&l.ffn_up)?;
-                        let d = params.u32s(&[0, (j * HIDDEN) as u32, (INNER) as u32])?;
+                        let d = params.u32s(&[0, (j * HIDDEN) as u32, INNER as u32, HIDDEN as u32])?;
                         let (g, u) = (&m.ffn[j], &m.ffn[3 + j]);
                         let args = [
                             (&g[0].buf).into(),
@@ -476,6 +498,11 @@ impl Model {
                         cx.rotate(enc, &sc.ff_a, &l.ffn_down, 3 + j, j * HIDDEN)
                     },
                 )?);
+            }
+            let mut down = [0; 3];
+            for (j, down) in down.iter_mut().enumerate() {
+                let parts = [Part { w: &l.ffn_down, row: 0, rows: HIDDEN, first: j * HIDDEN }];
+                *down = product(0, &parts, 3 + j, first + 1 + j as u64, &m.ffn[j], pending)?;
             }
             for (j, d) in down[..2].iter().enumerate() {
                 pending
@@ -497,7 +524,7 @@ impl Model {
     /// Piece `j` of `down` joins the sum.
     fn ane_add(&self, enc: &Encoder, cx: &Ctx, sums: &Buffer, l: &Layer, j: usize) -> Result<()> {
         let (_, scale, _, _) = trellis(&l.ffn_down)?;
-        let d = cx.params.u32s(&[[1, 0, 2][j], 0, HIDDEN as u32])?;
+        let d = cx.params.u32s(&[[1, 0, 2][j], 0, HIDDEN as u32, HIDDEN as u32])?;
         let y = &cx.m.ffn[j];
         let args = [
             (&y[0].buf).into(),
@@ -577,6 +604,22 @@ impl Model {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_pass_unblocks_both_producers_and_bounds_the_wait() -> Result<()> {
+        if std::env::var("MICRINF_GPU_TESTS").as_deref() == Ok("0") {
+            eprintln!("skipped: MICRINF_GPU_TESTS=0");
+            return Ok(());
+        }
+        let runner = Runner::new(&Gpu::new()?, "muse-drain-test")?;
+        // No job will signal completion. The drain must time out without faking it.
+        assert!(!drain_products(&runner, true, 4, 8, 7, 1));
+        assert_eq!((runner.inputs.value(), runner.weights.value(), runner.done.value()), (4, 8, 0));
+        runner.done.signal(7);
+        assert!(drain_products(&runner, true, 5, 9, 7, 1));
+        assert_eq!((runner.inputs.value(), runner.weights.value()), (4, 8));
+        Ok(())
+    }
+
     /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not
     /// send it to a graph of seconds); a forced route is kept.
     #[test]
@@ -609,5 +652,102 @@ mod tests {
         // a few tokens over a graph go to the GPU
         assert_eq!(cut(2060), [2048, 12]);
         assert_eq!(costs.one_pass(12).0, None);
+    }
+
+    // The unchanged 1024-row graph runs two 512-row blocks with W @ Xᵀ. Compare its prefix with the
+    // 256-row X @ W graph, including the raw halves before BF16 rounding can hide a difference.
+    #[test]
+    fn short_products_match_long_layout() -> Result<()> {
+        if std::env::var("MICRINF_GPU_TESTS").as_deref() == Ok("0") {
+            eprintln!("skipped: MICRINF_GPU_TESTS=0");
+            return Ok(());
+        }
+        let gpu = Gpu::new()?;
+        if !crate::device::choose::matrix_units(&gpu) {
+            eprintln!("skipped: requires M5 or later");
+            return Ok(());
+        }
+        assert!(xw(256));
+        assert!(!xw(512) && !xw(1024) && !xw(2048));
+        let runner = Runner::new(&gpu, "muse-products-test")?;
+        let mut job = 0;
+        let mut run = |rows: usize| -> Result<Vec<Vec<u16>>> {
+            let size = Sized::new(&gpu, rows)?;
+            let mut results = Vec::new();
+            let mut seed = 42u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed
+            };
+            for (index, shape) in Shape::ALL.into_iter().enumerate() {
+                let (k, n) = shape.dims();
+                let w = if xw(rows) { Surface::new(&gpu, k, n, false)? } else { Surface::new(&gpu, n, k, false)? };
+                let y = || if xw(rows) { Surface::new(&gpu, rows, n, true) } else { Surface::new(&gpu, n, rows, true) };
+                let y = [y()?, y()?];
+                let x = Surface::new(&gpu, rows, k, false)?;
+                let packed = gpu.buffer_from(&(0..n * k / 128 * 10).map(|_| next()).collect::<Vec<_>>())?;
+                let dims = gpu.buffer_from(&[0u32, 0, (k / 128) as u32, (k / 128) as u32, n as u32])?;
+                gpu.run(|e| {
+                    e.dispatch(
+                        &size.pipes.decode[&320],
+                        &[(&packed).into(), (&w.buf).into(), (&dims).into()],
+                        [n, k / 128, 1],
+                        [32, 4, 1],
+                    )
+                })?;
+                // SAFETY: this fresh surface has no other view in use and has not been submitted.
+                for v in unsafe { x.buf.as_mut_slice::<u8>() } {
+                    *v = (next() >> 24) as u8;
+                }
+                // Consume the same random stream for each shape regardless of graph padding.
+                for _ in rows * k..1024 * k {
+                    next();
+                }
+                job += 1;
+                runner.weights.signal(job);
+                runner.push(job, 0, &size.graphs[index], &x, &w, &y)?;
+                assert!(runner.done.wait(job, PRODUCTS_END_MS));
+                assert_eq!(runner.take().0, None);
+                let t = rows.min(256);
+                for half in &y {
+                    let bits = half.buf.to_vec::<u16>();
+                    results.push((0..t * n).map(|i| bits[if xw(rows) { i } else { (i % n) * rows + i / n }]).collect());
+                }
+                let xs = gpu.buffer_from(&vec![0.001f32; t])?;
+                let scale = gpu.buffer_from(&vec![0.01f32; n])?;
+                let out = gpu.buffer(t * n * 2)?;
+                let acc = gpu.buffer(t * n * 4)?;
+                let (a, b) = ((&y[0].buf).into(), (&y[1].buf).into());
+                let (x, s, o) = ((&xs).into(), (&scale).into(), (&out).into());
+                let grid = [n / 4, t / 4, 1];
+                for mode in [0u32, 1, 2] {
+                    let d = gpu.buffer_from(&[mode, 0, n as u32, n as u32])?;
+                    gpu.run(|e| {
+                        if mode == 0 {
+                            e.dispatch(&size.pipes.store, &[a, b, x, s, o, (&d).into()], grid, [16, 16, 1])
+                        } else {
+                            e.dispatch(&size.pipes.add, &[a, b, x, s, o, (&d).into(), (&acc).into()], grid, [16, 16, 1])
+                        }
+                    })?;
+                    if mode != 1 {
+                        results.push(out.to_vec());
+                    }
+                    if mode == 0 {
+                        gpu.run(|e| {
+                            e.dispatch(&size.pipes.gate, &[a, b, b, a, x, s, s, o, (&d).into()], grid, [16, 16, 1])
+                        })?;
+                        results.push(out.to_vec());
+                    }
+                }
+            }
+            Ok(results)
+        };
+        let reference = run(1024)?;
+        for (i, actual) in run(256)?.iter().enumerate() {
+            assert!(actual.iter().any(|&v| v != 0));
+            let differences = actual.iter().zip(&reference[i]).filter(|(a, b)| a != b).count();
+            assert_eq!(differences, 0, "rows 256, result {i}");
+        }
+        Ok(())
     }
 }

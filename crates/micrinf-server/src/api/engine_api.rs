@@ -624,9 +624,9 @@ pub async fn context(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
     let cap = n.div_ceil(memory::CAP_STEP) * memory::CAP_STEP;
     // the KV pool follows the per-request context (at least 128K with several requests at once)
     let (pool_prev, pool) = (es.kv_pool.map_or_else(|| pool_of(&st, prev), |p| p.0), pool_of(&st, cap));
-    // growing only: shrinking never needs more memory than the engine already holds
-    if let (false, true, Some((_, budget))) = (st.info.skip_checks, pool > pool_prev, context_budget()) {
-        let files = context_files(&st);
+    let files = context_files(&st);
+    let allocates = pool > pool_prev || (files.token.is_some() && pool != pool_prev);
+    if let (false, true, Some((_, budget))) = (st.info.skip_checks, allocates, context_budget()) {
         let (kv, mtp) = (st.info.kv_cache, st.info.mtp);
         let peak = memory::resize_peak(&files, pool_prev, pool, kv, mtp);
         if peak > budget {
@@ -718,6 +718,7 @@ pub async fn context_plan(
         })
         .collect();
     Json(json!({
+        "family":st.tpl.dialect().family().profile().key,
         "max_context": cur,
         "live_tokens": st.engine.status().live_tokens,
         "kv_cache": kv.to_string(),

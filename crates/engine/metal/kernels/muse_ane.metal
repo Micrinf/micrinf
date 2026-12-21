@@ -1,7 +1,7 @@
 // Muse Glimmer 1.5 kernels: the GPU's part of a prompt pass whose weight products run on the Neural Engine (src/ane.rs,
 // src/model/ane_pass.rs). Compiled after muse_trellis.metal (its codebook and segment helpers) with
 //   ROWS the rows of the pass's graphs.
-// The Neural Engine multiplies INT8 rows by INT8 weights and leaves, for a piece [n outputs], two fp16 halves [n][ROWS] holding
+// The Neural Engine multiplies INT8 rows by INT8 weights and leaves, for a piece [n outputs], two fp16 halves [ROWS][n] (ANE_XW) or [n][ROWS] holding
 // 2^-18 of the integer sum over the first and the second half of the inputs. These kernels decode the weights, rotate and quantize
 // the inputs, add the halves and apply the scales.
 
@@ -12,6 +12,7 @@ struct DecDims {
     uint seg0;     // first segment (128 columns) of a row
     uint segs;     // segments per row of the matrix
     uint take;     // segments per row of the piece
+    uint width;    // outputs in the whole graph
 };
 
 // rows row0.. and segments seg0.. of a trellis matrix as INT8 rows [rows][take * 128]. A lane takes a row.
@@ -24,10 +25,20 @@ kernel void ane_decode(
     uint2 id [[thread_position_in_grid]]) {
     uint w[NB / 32];
     load_segment<NB>(W, d.row0 + id.x, d.seg0 + id.y, d.segs, w);
+#if ANE_XW
+    // Adjacent lanes write adjacent outputs of each input column.
+    device uchar* dst = reinterpret_cast<device uchar*>(out) + id.x + id.y * 128 * d.width;
+    _Pragma("clang loop unroll(full)")
+    for (uint t = 0; t < 128; t += 4) {
+        const uchar4 c = as_type<uchar4>(codes4<NB>(w, t));
+        for (uint j = 0; j < 4; j++) dst[(t + j) * d.width] = c[j];
+    }
+#else
     device uint4* o = out + ((ulong)id.x * d.take + id.y) * 8;
     _Pragma("clang loop unroll(full)")
     for (uint t = 0; t < 128; t += 16)
         o[t / 16] = uint4(codes4<NB>(w, t), codes4<NB>(w, t + 4), codes4<NB>(w, t + 8), codes4<NB>(w, t + 12));
+#endif
 }
 
 #define ANE_DECODE(NB)                                           \
@@ -66,19 +77,24 @@ kernel void muse_ane_rotate(
 }
 
 // outputs 4 n4.. of rows 4 t4.. of a piece: the integer sums, r[row][output]
-inline float4x4 ane_sums(device const half4* a, device const half4* b, uint n4, uint t4) {
+inline float4x4 ane_sums(device const half4* a, device const half4* b, uint n4, uint t4, uint width) {
     float4x4 r;
     for (uint i = 0; i < 4; i++) {
+#if ANE_XW
+        const ulong at = (ulong)(t4 * 4 + i) * (width / 4) + n4;
+#else
         const ulong at = (ulong)(n4 * 4 + i) * (ROWS / 4) + t4;
+#endif
         r[i] = (float4(a[at]) + float4(b[at])) * SUM;
     }
-    return transpose(r);
+    return ANE_XW ? r : transpose(r);
 }
 
 struct OutDims {
     uint from;    // first output of the matrix in the piece
     uint to;      // where the outputs go: first column of the result
     uint stride;  // columns of the result
+    uint width;   // outputs of the graph
 };
 
 // a matrix with its result complete in one piece: y[row][output] = sum * scale. Grid (n / 4, rows / 4)
@@ -90,7 +106,7 @@ kernel void muse_ane_store(
     device bfloat4* out [[buffer(4)]],
     constant OutDims& d [[buffer(5)]],
     uint2 id [[thread_position_in_grid]]) {
-    const float4x4 r = ane_sums(a, b, d.from / 4 + id.x, id.y);
+    const float4x4 r = ane_sums(a, b, d.from / 4 + id.x, id.y, d.width);
     const float4 x = xs[id.y] * UNIT, sc = scale[id.x];
     for (uint i = 0; i < 4; i++) out[((ulong)(id.y * 4 + i) * d.stride + d.to) / 4 + id.x] = bfloat4(r[i] * sc * x[i]);
 }
@@ -107,7 +123,7 @@ kernel void muse_ane_gate(
     device bfloat4* out [[buffer(7)]],
     constant OutDims& d [[buffer(8)]],
     uint2 id [[thread_position_in_grid]]) {
-    const float4x4 g = ane_sums(g0, g1, id.x, id.y), u = ane_sums(u0, u1, id.x, id.y);
+    const float4x4 g = ane_sums(g0, g1, id.x, id.y, d.width), u = ane_sums(u0, u1, id.x, id.y, d.width);
     const uint at = d.to / 4 + id.x;
     const float4 x = xs[id.y] * UNIT;
     for (uint i = 0; i < 4; i++) {
@@ -127,7 +143,7 @@ kernel void muse_ane_add(
     constant OutDims& d [[buffer(5)]],
     device float4* acc [[buffer(6)]],
     uint2 id [[thread_position_in_grid]]) {
-    const float4x4 r = ane_sums(a, b, id.x, id.y);
+    const float4x4 r = ane_sums(a, b, id.x, id.y, d.width);
     for (uint i = 0; i < 4; i++) {
         const ulong at = (ulong)(id.y * 4 + i) * (d.stride / 4) + id.x;
         const float4 v = r[i] * xs[id.y][i] + (d.from == 1 ? float4(0.0f) : acc[at]);

@@ -5,6 +5,14 @@ use micrinf_engine_common::vision::muse_image::*;
 use micrinf_engine_common::vision::muse_tables::*;
 
 #[test]
+fn thin_images_stay_within_the_token_limit() {
+    for (h, w) in [(10000, 20), (200000, 1), (1, 200000)] {
+        let (a, b) = smart_resize(h, w, MAX_TOKENS).unwrap();
+        assert!(a > 0 && b > 0 && a * b <= MAX_TOKENS * (PATCH * MERGE).pow(2));
+    }
+}
+
+#[test]
 fn smart_resize_matches_the_processor() {
     let mut n = 0;
     for l in include_str!("fixtures/muse_resize.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {

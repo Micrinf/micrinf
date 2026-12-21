@@ -99,8 +99,8 @@ pub struct ChatArgs {
     )]
     #[arg(long, default_value_t = model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
-    /// KV cache format of an in-process engine or of a server started here: int8 (half the memory per token) or f16
-    /// (bit-identical to the reference)
+    /// KV cache format of an in-process engine or of a server started here: int8 (default) or f16
+    /// (BF16 on Muse, FP16 on Qwen4)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
     /// Language mode of a model with two output heads (Mac): korean (vocabulary tuned for Korean, English and code,

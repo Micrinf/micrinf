@@ -3,7 +3,7 @@
 //! Supported: `generate` (progress inside a prefill pass through [`MetalBackend::progress_handle`], cancel in the
 //! prefill and the decode), the live state, `snap`, named slots (a full copy of the cache), checkpoints at given
 //! prompt positions (the sliding layers' rings and the length; the global rows stay in the cache), `reset`, `resize`,
-//! one sequence. Answered "not supported": images, MTP, the SSD tier (swap, persist), generations in work units
+//! images, one sequence. Answered "not supported": MTP, the SSD tier (swap, persist), generations in work units
 //! (`start` / `run`) and merged passes.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -30,6 +30,7 @@ const KEPT_BYTES: usize = 256 << 20;
 
 pub struct MuseWorker {
     engine: Engine,
+    tower: Option<Tower>,
     /// where the image part's file (`vision-codes.safetensors`) is: `vision/` of the model folder
     vision_dir: std::path::PathBuf,
     /// the rows of the last pictures by digest, most recent last
@@ -47,7 +48,7 @@ pub fn arithmetic() -> &'static str {
 
 /// Loads the model of `opts.model_dir` (and the DFlash2 draft of `opts.dflash`, when given and present).
 pub fn open(opts: &EngineOpts, progress: Arc<AtomicUsize>) -> Result<MuseWorker> {
-    let mut model = Model::load(&opts.model_dir)?;
+    let mut model = Model::load_with_kv(&opts.model_dir, opts.kv_cache.into())?;
     model.progress = progress;
     let mut drafts = 0;
     let draft = match &opts.dflash {
@@ -64,7 +65,7 @@ pub fn open(opts: &EngineOpts, progress: Arc<AtomicUsize>) -> Result<MuseWorker>
     let vision_dir = std::env::var_os("MICRINF_MUSE_VISION_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| opts.model_dir.join("vision"));
-    Ok(MuseWorker { engine, vision_dir, kept: Vec::new(), drafts, texts: opts.token_bytes.clone() })
+    Ok(MuseWorker { engine, tower: None, vision_dir, kept: Vec::new(), drafts, texts: opts.token_bytes.clone() })
 }
 
 impl Worker for MuseWorker {
@@ -76,11 +77,17 @@ impl Worker for MuseWorker {
         true
     }
 
+    fn uses_gpu(cmd: &Cmd, _cancel: &AtomicBool) -> bool {
+        matches!(cmd, Cmd::Gen { .. } | Cmd::Save(..) | Cmd::Load(..) | Cmd::LoadCheckpoint(..) | Cmd::Resize(..))
+    }
+
     fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool {
+        let work = Self::uses_gpu(&cmd, cancel);
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, end, events } => {
-                warm.active();
+                // A late cancel for the previous generation must not cancel this one.
                 cancel.store(false, Ordering::SeqCst);
+                warm.active();
                 let r = guard(|| {
                     let Some(pictures) = self.pictures(&ids, &images, cancel, &events)? else {
                         // cancelled while the pictures were made: nothing of the prompt was read
@@ -125,6 +132,9 @@ impl Worker for MuseWorker {
                 reply(tx, Ok(()));
             }
             Cmd::Resize(cap, tx) => {
+                if self.tower.take().is_some() {
+                    self.gpu().sync_residency();
+                }
                 let t = Instant::now();
                 let kept = self.engine.len();
                 let r = guard(|| self.engine.resize(cap)).map(|(capacity, dropped)| Resized {
@@ -173,8 +183,44 @@ impl Worker for MuseWorker {
                 let _ = tx.send(Err(unsupported("persisting the cache")));
             }
         }
-        true
+        work
     }
+}
+
+#[test]
+fn only_gpu_work_resumes_locks() {
+    use std::sync::mpsc::channel;
+    let flag = AtomicBool::new(false);
+    let work = |cmd: &Cmd| MuseWorker::uses_gpu(cmd, &flag);
+    assert!(!work(&Cmd::Reset(channel().0)));
+    assert!(!work(&Cmd::SlotBytes("s".into(), channel().0)));
+    assert!(!work(&Cmd::Pool(channel().0)));
+    assert!(work(&Cmd::Resize(1024, channel().0)));
+    assert!(work(&Cmd::Load("s".into(), channel().0)));
+    let generate = Cmd::Gen {
+        from: From::Live,
+        ids: vec![1],
+        max_new: 1,
+        sampling: Sampling {
+            temperature: 0.,
+            top_p: 1.,
+            top_k: 0,
+            presence_penalty: 0.,
+            script_penalty: 0.,
+            foreign: Default::default(),
+            ban: Default::default(),
+            repeat: Default::default(),
+            seed: None,
+        },
+        mask: None,
+        checkpoints: vec![],
+        images: vec![],
+        end: vec![],
+        events: channel().0,
+    };
+    assert!(work(&generate));
+    flag.store(true, Ordering::SeqCst);
+    assert!(work(&generate));
 }
 
 fn reply(tx: Sender<Result<()>>, r: Result<()>) {
@@ -268,7 +314,7 @@ impl MuseWorker {
     }
 
     /// The rows of the pictures of a prompt, placed at their runs of the image token in `ids`. The tower is opened for the pictures
-    /// that are not kept and given back before the prompt is read (the two are not in memory together); `cancel` stops between
+    /// that are not kept and retained only on large Macs with room to spare. `cancel` stops between
     /// and inside pictures (None). Progress counts the pictures' tokens.
     fn pictures(
         &mut self,
@@ -298,7 +344,7 @@ impl MuseWorker {
             )));
         }
         let total: usize = images.iter().map(|(im, _)| im.grid.h * im.grid.w / 4).sum();
-        let (mut done, mut tower, mut out) = (0usize, None::<Tower>, Vec::new());
+        let (mut done, mut tower, mut out) = (0usize, self.tower.take(), Vec::new());
         let progress = self.engine.model.progress.clone();
         for ((im, ord), &(at, count)) in images.iter().zip(&runs) {
             let tokens = im.grid.h * im.grid.w / 4;
@@ -343,9 +389,39 @@ impl MuseWorker {
             out.push(Inject { rows: rows.buf, at, src: *ord, count });
         }
         progress.store(0, Ordering::Relaxed);
-        if tower.take().is_some() {
-            self.engine.model.gpu.sync_residency();
+        if tower.is_some() {
+            let gpu = self.gpu();
+            if keep_tower(
+                crate::device::mlock::sysctl_u64("hw.memsize"),
+                crate::device::gpu::recommended_working_set(),
+                gpu.allocated_bytes(),
+            ) {
+                self.tower = tower;
+            } else {
+                drop(tower);
+            }
+            self.gpu().sync_residency();
         }
         Ok(Some(out))
     }
+}
+
+/// Allocated bytes already include the tower. Leave room for scratch and text passes.
+fn keep_tower(physical: Option<u64>, working_set: Option<u64>, allocated: u64) -> bool {
+    physical.is_some_and(|p| p >= 48 << 30)
+        && working_set.is_some_and(|w| w.saturating_sub(allocated) >= crate::device::mlock::HEADROOM)
+}
+
+#[test]
+fn tower_requires_large_memory_and_metal_headroom() {
+    let keep = |gb, used| keep_tower(Some(gb << 30), Some(38 << 30), used << 30);
+    for gb in [24u64, 32, 36] {
+        assert!(!keep(gb, 16u64));
+    }
+    for gb in [48, 64, 128] {
+        assert!(keep(gb, 35));
+        assert!(!keep(gb, 36));
+    }
+    assert!(!keep_tower(None, Some(38 << 30), 0));
+    assert!(!keep_tower(Some(64 << 30), None, 0));
 }

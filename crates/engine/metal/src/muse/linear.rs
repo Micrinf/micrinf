@@ -2,7 +2,7 @@
 use crate::device::gpu::{Arg, Buffer, Encoder, Gpu};
 use micrinf_engine_common::{Error, Result};
 
-use crate::muse::kernels::Pipes;
+use crate::muse::kernels::{Pipes, Product};
 use crate::muse::weights::{Format, Linear};
 
 /// Small constant buffers of one forward pass (dimensions, attention parameters): written before the pass is
@@ -12,7 +12,7 @@ pub struct Params {
     at: std::cell::Cell<usize>,
     /// the rotated inputs of the trellis products: INT8 codes `[rows][k]` and their steps `[piece][rows]` (`Params::enable_rotation`)
     rot: Option<(Buffer, Buffer)>,
-    /// the sums of the pieces of a matrix before they are joined, `[piece][16][n]`
+    /// the sums of the pieces of a matrix before they are joined, `[piece][16 or 32][n]`
     sums: Option<Buffer>,
 }
 
@@ -22,6 +22,14 @@ const SLOT: usize = 256;
 /// Columns of a rotated input that share a step (the width of the Neural Engine's pieces, and what fits threadgroup memory).
 pub const PIECE: usize = crate::muse::ane::HIDDEN;
 
+fn tile_rows(m: usize) -> usize {
+    if m <= 16 {
+        16
+    } else {
+        32
+    }
+}
+
 impl Params {
     pub fn new(gpu: &Gpu) -> Result<Params> {
         Ok(Params { buf: gpu.buffer(1 << 20)?, at: std::cell::Cell::new(0), rot: None, sums: None })
@@ -29,9 +37,10 @@ impl Params {
 
     /// Room for the rotated inputs of `rows` rows of `k` values (the trellis format).
     pub fn enable_rotation(&mut self, gpu: &Gpu, rows: usize, k: usize) -> Result<()> {
-        let rows = rows.next_multiple_of(16); // the products read whole groups of 16 rows
+        let tile = tile_rows(rows);
+        let rows = rows.next_multiple_of(tile); // NAX reads a complete tile, even for the last few rows
         self.rot = Some((gpu.buffer(rows * k)?, gpu.buffer(rows * k.div_ceil(PIECE) * 4)?));
-        self.sums = Some(gpu.buffer(k.div_ceil(PIECE) * 16 * PIECE * 4)?);
+        self.sums = Some(gpu.buffer(k.div_ceil(PIECE) * tile * PIECE * 4)?);
         Ok(())
     }
 
@@ -138,18 +147,24 @@ impl Linear {
         let dims = params.at(params.u32s(&[m as u32, self.n as u32, self.k as u32, 0])?);
         let (codes, steps) = params.rotation()?;
         let pieces = self.k.div_ceil(PIECE);
+        let tile = tile_rows(m);
         match &params.sums {
             // a matrix of few rows and several pieces: the pieces side by side
-            Some(sums) if m <= 16 && pieces > 1 && self.n <= PIECE => {
+            Some(sums) if m <= tile && pieces > 1 && self.n <= PIECE => {
                 let args = [codes.into(), words.arg(), sums.into(), dims];
-                enc.dispatch(t.piece(*nbits)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
+                enc.dispatch(t.piece(*nbits, tile)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
                 enc.barrier();
                 let join = if f32_out { &t.join_f32 } else { &t.join_bf16 };
                 enc.dispatch(join, &[sums.into(), steps.into(), scale.arg(), out, dims], [self.n, m, 1], [64, 4, 1])
             }
             _ => {
                 let args = [codes.into(), steps.into(), words.arg(), scale.arg(), out, dims];
-                enc.dispatch(t.product(*nbits, f32_out)?, &args, [self.n, m.div_ceil(16), 1], [64, 1, 1])
+                let product = match (tile, pieces) {
+                    (16, _) => Product::Rows16,
+                    (_, 1) => Product::Rows32,
+                    _ => Product::Rows32Many,
+                };
+                enc.dispatch(t.product(*nbits, f32_out, product)?, &args, [self.n, m.div_ceil(tile), 1], [64, 1, 1])
             }
         }
     }
@@ -169,5 +184,78 @@ mod tests {
         let e = p.put(&[3u8; SLOT + 1]).unwrap_err();
         assert!(e.0.contains("do not fit"), "{e:?}");
         assert_eq!(p.put(&[4u8; 1]).unwrap(), 2 * SLOT, "the failed put took no slot");
+    }
+
+    /// Compare the production dispatch (including split pieces and the join) with repeated 16-row tiles.
+    #[test]
+    fn trellis_32_rows_match_16_bit_for_bit() -> Result<()> {
+        use crate::muse::weights::Slice;
+        let Ok(gpu) = Gpu::new() else {
+            eprintln!("skipped: no Metal GPU");
+            return Ok(());
+        };
+        if !crate::device::choose::matrix_units(&gpu) {
+            eprintln!("skipped: no matrix units");
+            return Ok(());
+        }
+        let bits = [256, 320, 384];
+        let mut pipes = Pipes::new(&gpu)?;
+        pipes.enable_trellis(&gpu, &bits)?;
+        let t = pipes.trellis.as_ref().unwrap();
+        let slice = |buf: Buffer| Slice { len: buf.len(), buf, off: 0 };
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let n = 128;
+        for k in [PIECE, 3 * PIECE] {
+            let signs = slice(gpu.buffer_from(&vec![1i8; k])?);
+            let scale = slice(gpu.buffer_from(&(0..n).map(|i| (i + 1) as f32 / 731.0).collect::<Vec<_>>())?);
+            let input: Vec<_> = (0..144 * k).map(|_| ((next() as i32 as f32).to_bits() >> 16) as u16).collect();
+            let x = gpu.buffer_from(&input)?;
+            for nbits in bits {
+                let packed: Vec<_> = (0..n * (k / 128) * (nbits / 32)).map(|_| next()).collect();
+                let words = slice(gpu.buffer_from(&packed)?);
+                let fmt = Format::Trellis {
+                    words: words.clone(),
+                    scale: scale.clone(),
+                    signs: signs.clone(),
+                    nbits,
+                    rows1: false,
+                };
+                let linear = Linear { fmt, n, k };
+                for m in [16usize, 17, 24, 32, 48, 64, 128, 144] {
+                    let mut params = Params::new(&gpu)?;
+                    params.enable_rotation(&gpu, m, k)?;
+                    let (codes, steps) = params.rotation()?;
+                    let dims = params.at(params.u32s(&[m as u32, n as u32, k as u32, 0])?);
+                    for f32_out in [false, true] {
+                        let bytes = m * n * if f32_out { 4 } else { 2 };
+                        let expected = gpu.buffer(bytes)?;
+                        let actual = gpu.buffer(bytes)?;
+                        gpu.run(|enc| {
+                            linear.rotate(enc, &pipes, &params, (&x).into(), m)?;
+                            enc.barrier();
+                            let args = [codes.into(), steps.into(), words.arg(), scale.arg(), (&expected).into(), dims];
+                            enc.dispatch(
+                                t.product(nbits, f32_out, Product::Rows16)?,
+                                &args,
+                                [n, m.div_ceil(16), 1],
+                                [64, 1, 1],
+                            )?;
+                            linear.apply_rotated(enc, &pipes, &params, (&actual).into(), m, f32_out)
+                        })?;
+                        let want = expected.to_vec::<u8>();
+                        let got = actual.to_vec::<u8>();
+                        assert!(want.iter().any(|&b| b != 0));
+                        if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
+                            panic!("m={m} k={k} bits={nbits} f32={f32_out} byte {i}: {} != {}", got[i], want[i]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -51,6 +51,13 @@ impl Book {
         }
     }
 
+    /// Verifies every codebook value fits signed INT8 after scaling by 32
+    /// (the branchless `fma(q, 32.0h, 1536.0h)` conversion assumes `|q| * 32 < 127.5`).
+    pub fn check_int8_range(self) -> Result<f32> {
+        let max_abs = self.table().iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        check_int8_bound(self, max_abs)
+    }
+
     /// `CB_raw[state]` for the 65536 states (the fp16 values as f32).
     pub fn table(self) -> &'static [f32] {
         static C5: OnceLock<Vec<f32>> = OnceLock::new();
@@ -66,6 +73,14 @@ impl Book {
                 })
                 .collect()
         })
+    }
+}
+
+fn check_int8_bound(book: Book, max_abs: f32) -> Result<f32> {
+    if max_abs.is_finite() && max_abs * 32.0 < 127.5 {
+        Ok(max_abs)
+    } else {
+        Err(Error(format!("{book:?} codebook exceeds signed INT8 range after *32: max |q| = {max_abs}")))
     }
 }
 
@@ -500,7 +515,13 @@ mod tests {
             // the codebook is normalized by its rms
             let ms = t.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 65536.0;
             assert!((ms.sqrt() - book.rms()).abs() < 2e-3, "{book:?}: rms {}", ms.sqrt());
+            // every value must fit signed INT8 after multiplying by 32
+            assert!(book.check_int8_range().is_ok(), "{book:?} exceeds INT8 range");
         }
+        assert!(check_int8_bound(Book::C5, 127.4 / 32.0).is_ok());
+        assert!(check_int8_bound(Book::C5, 127.5 / 32.0).is_err());
+        assert!(check_int8_bound(Book::C8, f32::NAN).is_err());
+        assert!(check_int8_bound(Book::C8, f32::INFINITY).is_err());
     }
 
     /// States of a segment by the released definition: `sym_t` on top, then `sym_(t-1)`, .. (cyclic).

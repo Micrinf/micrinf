@@ -29,6 +29,23 @@ impl Family {
     }
 }
 
+/// Global KV bytes per token. Sliding layers are included in the fixed memory estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBytes {
+    pub int8: u64,
+    pub full: u64,
+}
+
+impl CacheBytes {
+    pub fn for_precision(self, full: bool) -> u64 {
+        if full {
+            self.full
+        } else {
+            self.int8
+        }
+    }
+}
+
 /// What differs between the families that the server, the app and the CLI decide with, as data: sizes of the context,
 /// what a token costs, whether the SSD tier and the speculation choices exist, where the tokenizer is.
 #[derive(Debug, Clone, Copy)]
@@ -42,8 +59,10 @@ pub struct Profile {
     pub default_context: usize,
     /// the sizes to recommend, the first that fits memory comfortably
     pub context_choices: [usize; 3],
-    /// the cache bytes of a token when they do not depend on the engine's options; None: they do (the engine says)
-    pub token_bytes: Option<u64>,
+    /// cache sizes by precision, or None when the engine computes them
+    pub token_bytes: Option<CacheBytes>,
+    /// sliding-window ring bytes held by each saved slot (`(bytes_per_token, max_tokens)`), when slots copy rings
+    pub slot_ring: Option<(u64, usize)>,
     /// contexts beyond memory on the SSD
     pub ssd_tier: bool,
     /// requests at once share a KV pool larger than one context
@@ -82,6 +101,7 @@ impl Family {
                 default_context: QWEN4_DEFAULT_CONTEXT,
                 context_choices: [131_072, 65_536, 65_536],
                 token_bytes: None,
+                slot_ring: None,
                 ssd_tier: true,
                 shared_pool: true,
                 shrinks_to_fit: true,
@@ -100,7 +120,8 @@ impl Family {
                 max_context: MUSE_MAX_CONTEXT,
                 default_context: MUSE_DEFAULT_CONTEXT,
                 context_choices: [262_144, 131_072, 65_536],
-                token_bytes: Some(MUSE_TOKEN_BYTES),
+                token_bytes: Some(CacheBytes { int8: MUSE_TOKEN_BYTES, full: MUSE_BF16_TOKEN_BYTES }),
+                slot_ring: Some((MUSE_RING_TOKEN_BYTES, MUSE_RING_SLOTS)),
                 ssd_tier: false,
                 shared_pool: false,
                 shrinks_to_fit: true,
@@ -122,18 +143,38 @@ impl Family {
     }
 }
 
-/// A usable Muse Glimmer folder: the text weights (the first three shards; the fourth, with the vision tower, is not
-/// needed yet), the tokenizer and the chat template, and no half-done download.
+/// The original three text shards or the per-layer Trellis edition. Vision is optional.
 pub fn muse_complete(dir: &Path) -> bool {
-    let shards = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors")).count())
-        .unwrap_or(0);
-    let part = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".part")))
-        .unwrap_or(false);
-    shards >= 3
-        && !part
-        && ["config.json", "tokenizer.json", "chat_template.jinja"].iter().all(|f| dir.join(f).is_file())
+    let has = |files: &[&str]| files.iter().all(|f| dir.join(f).is_file());
+    if !has(&["config.json", "tokenizer.json", "chat_template.jinja"]) || crate::pending(dir) {
+        return false;
+    }
+    if !dir.join("head.safetensors").exists() {
+        return (1..=3).all(|i| {
+            dir.join(format!("model-{i}.safetensors")).is_file()
+                || dir.join(format!("model-{i:05}-of-00004.safetensors")).is_file()
+        });
+    }
+    let config = |path: &Path| {
+        std::fs::read(path.join("config.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .unwrap_or_default()
+    };
+    let layers = |path: &Path, cfg: &serde_json::Value, width: usize| {
+        cfg["num_hidden_layers"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && (0..n).all(|i| path.join(format!("L{i:0width$}.safetensors")).is_file()))
+    };
+    if !has(&["embed.safetensors", "head.safetensors", "norms.safetensors"])
+        || !layers(dir, &config(dir)["text_config"], 2)
+    {
+        return false;
+    }
+    let draft = dir.join(crate::DRAFT_DIR);
+    !draft.exists()
+        || (has(&["dflash2/bf16_tensors.safetensors", "dflash2/fc.safetensors", "dflash2/selector.safetensors"])
+            && layers(&draft, &config(&draft), 1))
 }
 
 /// Context of the Muse Glimmer server when nothing is said (tried up to 214,000 tokens). A token takes little memory: most layers
@@ -144,6 +185,12 @@ pub const MUSE_DEFAULT_CONTEXT: usize = 262_144;
 pub const MUSE_MAX_CONTEXT: usize = 1 << 20;
 /// Cache bytes of a token: 13 global layers, 2 KV heads, a key and a value of 130 bytes each.
 pub const MUSE_TOKEN_BYTES: u64 = 13 * 2 * 2 * 130;
+/// The same global layers with 128 BF16 values per row and no scales.
+pub const MUSE_BF16_TOKEN_BYTES: u64 = 13 * 2 * 2 * 128 * 2;
+/// Sliding-window ring bytes per token in a saved slot: 39 sliding layers, 2 KV heads, K and V of 128 BF16 values.
+pub const MUSE_RING_TOKEN_BYTES: u64 = 39 * 2 * 2 * 128 * 2;
+/// Most positions a saved slot's sliding-window rings hold (`sliding_window + CHUNK`).
+pub const MUSE_RING_SLOTS: usize = 2048 + 2048;
 
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
 /// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens).
@@ -155,7 +202,7 @@ pub fn muse_bytes(dir: &Path) -> u64 {
             .filter_map(|p| p.metadata().ok().map(|m| m.len()))
             .sum()
     };
-    // (the image part: its tower takes about 1.8 GB while a picture is computed and gives it back after, so the
+    // (the image part: its tower takes about 1.8 GB while a picture is computed including any retained weights, so the
     // estimate counts it as a peak when the folder has it)
     let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
     weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 4_600_000_000 + picture
@@ -179,6 +226,9 @@ mod tests {
         let (q, m) = (Family::Qwen4.profile(), Family::MuseGlimmer.profile());
         assert_eq!((q.default_context, m.default_context), (65_536, 262_144));
         assert!(q.token_bytes.is_none() && m.token_bytes.is_some() && q.ssd_tier && !m.ssd_tier);
+        assert_eq!(q.slot_ring, None);
+        assert_eq!(m.slot_ring, Some((MUSE_RING_TOKEN_BYTES, MUSE_RING_SLOTS)));
+        assert_eq!(MUSE_RING_TOKEN_BYTES * MUSE_RING_SLOTS as u64, 39 * 2 * 2 * 4096 * 128 * 2);
         // both take the default context as 0 and shrink it to what fits the memory
         assert!(q.shrinks_to_fit && m.shrinks_to_fit);
     }

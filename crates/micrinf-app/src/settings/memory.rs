@@ -106,7 +106,7 @@ impl Files {
         let per_token = kv + 2048 + 1 + if self.mtp > 0 { 8 } else { 0 };
         let cap = context.div_ceil(2048) * 2048;
         if let Some(token) = self.profile.token_bytes {
-            return self.dense + token * cap as u64;
+            return self.dense + token.for_precision(kv_cache == "f16") * cap as u64;
         }
         self.experts + self.dense + self.mtp + self.draft + 83_886_080 + per_token * cap as u64
     }
@@ -242,6 +242,7 @@ pub fn context_plan(kv_cache: &str, concurrency: u16, files: &Files, mac: Mac, t
     let sizes = files.profile.context_choices;
     let recommended = sizes.into_iter().find(|&c| roomy(c)).or(max.map(|_| MIN_CONTEXT));
     json!({
+        "family":files.profile.key,
         "points": (MIN_CONTEXT..=top).step_by(CONTEXT_STEP)
             .map(|c| context_point(c, concurrency, kv_cache, files, mac, tier)).collect::<Vec<_>>(),
         "recommended": recommended,
@@ -275,6 +276,9 @@ fn mac_max(max_fits: u64) -> Option<u64> {
 
 /// The running server knows better how far it can grow without a restart (`max_context_fits`): the slider ends there.
 pub fn merge_server_plan(plan: &mut Value, server: &Value) {
+    if plan["family"] != server["family"] {
+        return;
+    }
     let Some(max) = server["max_context_fits"].as_u64().and_then(mac_max) else { return };
     plan["mac_max"] = json!(max);
     if plan["ssd"] != json!(true) {

@@ -208,9 +208,8 @@ pub struct ThinkBudget {
     pub close: u32,
     /// the text that ends it ([`crate::text::qwen4::EARLY_STOP`]) tokenized; it holds `close`
     pub forced: Vec<u32>,
-    /// A response that begins with these ids has no reasoning to limit (Muse: a reply that goes straight to the user);
-    /// empty: the reasoning is open from the first token.
-    pub no_reasoning: Vec<u32>,
+    /// Decode the first recipient when the prompt leaves the message header open.
+    pub(crate) recipient: Option<crate::text::dialect::Recipient>,
     /// for the log line
     pub effort: String,
 }
@@ -219,6 +218,7 @@ pub struct ThinkBudget {
 struct ThinkRun {
     b: ThinkBudget,
     hint: Option<Box<crate::text::think_hint::Hint>>,
+    recipient: Option<crate::text::dialect::RecipientDecoder>,
     /// tokens of the response checked for `</think>`
     seen: usize,
     /// the reasoning ended (`</think>` generated or forced)
@@ -229,12 +229,25 @@ struct ThinkRun {
 impl ThinkRun {
     /// Interrupt at a work-unit boundary for one hint or the hard budget.
     fn due(&mut self, generated: &[u32]) -> bool {
-        if self.closed || (!self.b.no_reasoning.is_empty() && generated.starts_with(&self.b.no_reasoning)) {
+        if self.closed {
             return false;
         }
         let new = &generated[self.seen.min(generated.len())..];
         self.seen = generated.len();
         self.closed = new.contains(&self.b.close);
+        if let Some(src) = &self.b.recipient {
+            if self.closed {
+                return false;
+            }
+            let dec = self.recipient.get_or_insert_with(|| src.decoder());
+            let Some(reasoning) = dec.push(new) else {
+                return false;
+            };
+            self.closed = !reasoning;
+            self.b.recipient = None;
+            self.recipient = None;
+            return !self.closed && generated.len() >= self.b.budget as usize;
+        }
         !self.closed
             && (generated.len() >= self.b.budget as usize
                 || self
@@ -789,6 +802,90 @@ fn recover(backend: &mut dyn Backend, cache: &mut StateCache) {
 #[cfg(test)]
 mod pass_tests {
     use super::*;
+
+    #[test]
+    fn budget_only_interrupts_a_reasoning_recipient() {
+        let path = std::env::temp_dir().join(format!("micrinf-budget-{}.json", std::process::id()));
+        let tokenizer = serde_json::json!({
+            "version":"1.0","decoder":{"type":"Fuse"},
+            "model":{"type":"WordLevel","unk_token":"?", "vocab":{
+                " to=":0,"self":1,"<|message|>":2,"user":3,"commentary":4,"lookup":5," to=self":6
+            }}
+        });
+        std::fs::write(&path, tokenizer.to_string()).unwrap();
+        let tok = Arc::new(crate::text::tokenizer::Tok::load(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        for (ids, due) in [
+            (vec![0, 1, 2], true),
+            (vec![6, 2], true),
+            (vec![0, 1], false),
+            (vec![0, 3, 2], false),
+            (vec![0, 4, 2], false),
+            (vec![0, 5, 2], false),
+            (vec![6, 2, 7], false),
+        ] {
+            let b = ThinkBudget {
+                hint: None,
+                budget: 2,
+                close: 7,
+                forced: vec![7],
+                recipient: Some(crate::text::dialect::Recipient { tok: crate::text::think_hint::Source(tok.clone()) }),
+                effort: "low".into(),
+            };
+            let mut run = ThinkRun { b, hint: None, recipient: None, seen: 0, closed: false, budget_hit: false };
+            if ids.len() > 2 && ids[0] == 0 {
+                assert!(!run.due(&ids[..2]));
+            }
+            assert_eq!(run.due(&ids), due, "{ids:?}");
+        }
+        // Incremental decoding splits `<|message|>` across calls and resolves once complete even past budget.
+        let tok2_path = std::env::temp_dir().join(format!("micrinf-budget-inc-{}.json", std::process::id()));
+        let tok2_json = serde_json::json!({
+            "version":"1.0","decoder":{"type":"Fuse"},
+            "model":{"type":"WordLevel","unk_token":"?", "vocab":{
+                " to=":0,"self":1,"<|":2,"message":3,"|>":4,"a":5,"user":6
+            }}
+        });
+        std::fs::write(&tok2_path, tok2_json.to_string()).unwrap();
+        let tok2 = Arc::new(crate::text::tokenizer::Tok::load(&tok2_path).unwrap());
+        std::fs::remove_file(tok2_path).unwrap();
+        let make_run = |budget| ThinkRun {
+            b: ThinkBudget {
+                hint: None,
+                budget,
+                close: 99,
+                forced: vec![99],
+                recipient: Some(crate::text::dialect::Recipient { tok: crate::text::think_hint::Source(tok2.clone()) }),
+                effort: "low".into(),
+            },
+            hint: None,
+            recipient: None,
+            seen: 0,
+            closed: false,
+            budget_hit: false,
+        };
+        let mut r = make_run(2);
+        let seq_self = [0, 1, 2, 3, 4];
+        for len in 1..5 {
+            assert!(!r.due(&seq_self[..len]), "len {len} before header closes");
+        }
+        assert!(r.due(&seq_self));
+        assert!(r.b.recipient.is_none() && r.recipient.is_none());
+
+        let mut r = make_run(10);
+        assert!(!r.due(&seq_self));
+        assert!(r.b.recipient.is_none() && r.recipient.is_none());
+        let extended = [0, 1, 2, 3, 4, 5, 5, 5, 5, 5];
+        assert!(!r.due(&extended[..9]));
+        assert!(r.due(&extended));
+
+        let mut r = make_run(2);
+        let seq_user = [0, 6, 2, 3, 4, 5];
+        for len in 1..=seq_user.len() {
+            assert!(!r.due(&seq_user[..len]));
+        }
+        assert!(r.closed);
+    }
 
     /// The status moves inside a pass: the tokens through are added to those of the finished passes, and never pass the
     /// prompt; a sequence that is not reading its prompt has no clock.

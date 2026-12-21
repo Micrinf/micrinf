@@ -126,6 +126,7 @@ pub(super) fn prepare_job(
     let _ = job.events.send(WorkerEvent::Started { reused: cached, base: source.clone() });
     let think = job.think.take().map(|mut b| ThinkRun {
         hint: b.hint.take().and_then(|src| crate::text::think_hint::Hint::new(src.0)).map(Box::new),
+        recipient: None,
         b,
         seen: 0,
         closed: false,

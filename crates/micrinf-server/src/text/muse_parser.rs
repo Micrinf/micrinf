@@ -49,10 +49,31 @@ pub struct Parser {
     schemas: HashMap<String, Value>,
     stops: Vec<String>,
     text_started: bool,
-    /// a stop sequence matched in the text: the rest is ignored
-    stopped: bool,
     /// a reasoning message was opened
     opened: bool,
+}
+
+/// Finds the earliest user stop in `body` that does not overlap an internal `<|start|>` or `<|message|>` tag.
+fn find_stop<'a>(body: &str, stops: &'a [String]) -> Option<(usize, &'a String)> {
+    let mut ctrl = [START, MSG].iter().flat_map(|m| body.match_indices(m).map(|(i, _)| (i, i + m.len()))).peekable();
+    let has_ctrl = ctrl.peek().is_some();
+    let spans: Vec<(usize, usize)> = if has_ctrl { ctrl.collect() } else { Vec::new() };
+    stops
+        .iter()
+        .filter_map(|s| {
+            let mut from = 0;
+            while let Some(rel) = body[from..].find(s.as_str()) {
+                let i = from + rel;
+                let j = i + s.len();
+                if let Some(&(_, end)) = spans.iter().find(|&&(a, b)| i < b && j > a) {
+                    from = end;
+                } else {
+                    return Some((i, s));
+                }
+            }
+            None
+        })
+        .min_by_key(|(i, _)| *i)
 }
 
 impl Parser {
@@ -68,7 +89,6 @@ impl Parser {
             schemas: tool_schemas,
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             text_started: false,
-            stopped: false,
             opened: start == Start::Reasoning,
         }
     }
@@ -80,6 +100,11 @@ impl Parser {
             "commentary" | "user" | "" => To::Text,
             _ => To::Tool,
         }
+    }
+
+    /// Only an explicit reasoning header may be interrupted by a thinking budget.
+    pub(crate) fn starts_reasoning(decoded: &str) -> Option<bool> {
+        decoded.split_once(MSG).map(|(header, _)| Self::recipient(header) == To::Reasoning)
     }
 
     fn feed(&mut self, s: &str) -> Vec<ParseEvent> {
@@ -104,18 +129,32 @@ impl Parser {
                 }
                 State::Body(to) => {
                     let end = [EOM, EOT].iter().filter_map(|m| self.buf.find(m).map(|i| (i, m.len()))).min();
+                    // Search the whole current message before holding back partial stops, excluding any trailing prefix
+                    // of an internal `<|...|>` control tag so a stop like `<|` cannot fire on a split tag.
+                    // A complete stop can itself end in a proper prefix of a stop.
+                    if to == To::Text && !self.stops.is_empty() {
+                        let hold = if end.is_some() { 0 } else { held_back(&self.buf, &[EOM, EOT, START, MSG]) };
+                        let body = &self.buf[..end.map_or(self.buf.len() - hold, |(i, _)| i)];
+                        if let Some((i, stop)) = find_stop(body, &self.stops) {
+                            let stop = stop.clone();
+                            let text = body[..i].to_string();
+                            self.push_text(&text, &mut out);
+                            out.push(ParseEvent::StopSequence(stop));
+                            self.state = State::Done;
+                            continue;
+                        }
+                    }
                     if let Some((i, n)) = end {
                         let body = self.buf[..i].to_string();
                         let eot = self.buf[i..].starts_with(EOT);
                         self.buf.drain(..i + n);
                         self.emit(to, &body, true, &mut out);
-                        if self.state != State::Done {
-                            self.state = if eot { State::Done } else { State::Header };
-                        }
+                        self.state = if eot { State::Done } else { State::Header };
                         continue;
                     }
                     let mut markers = vec![EOM, EOT, START];
-                    if to == To::Text {
+                    if to == To::Text && !self.stops.is_empty() {
+                        markers.push(MSG);
                         markers.extend(self.stops.iter().map(String::as_str));
                     }
                     let keep = held_back(&self.buf, &markers);
@@ -139,21 +178,7 @@ impl Parser {
                     out.push(ParseEvent::Thinking(text.to_string()));
                 }
             }
-            To::Text => {
-                // (a stop sequence can only be found in text that is held until it is complete: the held-back
-                // prefix keeps one that arrives in pieces)
-                let mut t = text.to_string();
-                if let Some((i, s)) = self.stops.iter().filter_map(|s| t.find(s.as_str()).map(|i| (i, s.clone()))).min()
-                {
-                    t.truncate(i);
-                    self.push_text(&t, out);
-                    out.push(ParseEvent::StopSequence(s));
-                    self.stopped = true;
-                    self.state = State::Done;
-                    return;
-                }
-                self.push_text(&t, out);
-            }
+            To::Text => self.push_text(text, out),
             To::Tool => {
                 self.call.push_str(text);
                 if end {
@@ -211,21 +236,26 @@ fn parse_calls(body: &str, schemas: &HashMap<String, Value>) -> Vec<ParseEvent> 
     let mut calls = Vec::new();
     let mut rest = body;
     while let Some(i) = rest.find("<atem:invoke name=\"") {
+        let unfinished = &rest[i..];
+        let incomplete = |mut calls: Vec<ParseEvent>| {
+            calls.push(ParseEvent::IncompleteToolCall(unfinished.into()));
+            calls
+        };
         rest = &rest[i + 19..];
-        let Some(q) = rest.find("\">") else { break };
+        let Some(q) = rest.find("\">") else { return incomplete(calls) };
         let name = rest[..q].to_string();
         rest = &rest[q + 2..];
-        let end = rest.find("</atem:invoke>").unwrap_or(rest.len());
+        let Some(end) = rest.find("</atem:invoke>") else { return incomplete(calls) };
         let mut inner = &rest[..end];
         let mut args = Map::new();
         while let Some(j) = inner.find("<atem:parameter name=\"") {
             inner = &inner[j + 22..];
-            let Some(q) = inner.find("\">") else { break };
+            let Some(q) = inner.find("\">") else { return incomplete(calls) };
             let key = inner[..q].to_string();
             inner = &inner[q + 2..];
-            let e = inner.find("</atem:parameter>").unwrap_or(inner.len());
+            let Some(e) = inner.find("</atem:parameter>") else { return incomplete(calls) };
             let raw = &inner[..e];
-            inner = &inner[(e + 17).min(inner.len())..];
+            inner = &inner[e + "</atem:parameter>".len()..];
             let is_string = schemas
                 .get(&name)
                 .and_then(|s| s.get("properties"))
@@ -278,6 +308,60 @@ mod tests {
 
     fn pieces(s: &str, size: usize) -> Vec<String> {
         s.chars().collect::<Vec<_>>().chunks(size).map(|c| c.iter().collect()).collect()
+    }
+
+    #[test]
+    fn only_a_complete_self_header_starts_reasoning() {
+        for to in ["user", "commentary", "lookup", "self_check", "self"] {
+            let header = format!(" to={to}{MSG}");
+            for i in 0..header.len() {
+                assert_eq!(Parser::starts_reasoning(&header[..i]), None);
+            }
+            assert_eq!(Parser::starts_reasoning(&header), Some(to == "self"));
+        }
+    }
+
+    #[test]
+    fn stop_sequence_does_not_match_split_control_tags() {
+        // `<|` split across chunks forming EOM, EOT, START or `<|message|>` must not fire stop `<|`.
+        for (a, b) in [
+            ("hi <|", "eom|><|start|>assistant to=user<|message|>next"),
+            ("hi <|e", "om|><|start|>assistant to=user<|message|>next"),
+            ("hi <|", "eot|>"),
+            ("hi <|m", "essage|>after"),
+            ("hi <|st", "art|>after"),
+        ] {
+            let v = all_with(Start::Text, &["<|"], HashMap::new(), &[a, b]);
+            assert!(!v.iter().any(|e| matches!(e, ParseEvent::StopSequence(_))), "false stop on ({a:?}, {b:?}): {v:?}");
+        }
+        // A real `<|` that does not complete a control tag still fires the stop.
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["hi <|", "foo"]);
+        assert_eq!(v, vec![ParseEvent::Text("hi ".into()), ParseEvent::StopSequence("<|".into())]);
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["hi <|e", "x"]);
+        assert_eq!(v, vec![ParseEvent::Text("hi ".into()), ParseEvent::StopSequence("<|".into())]);
+        // A complete `<|message|>` followed by a literal `<|` stops only on the literal `<|`.
+        let v = all_with(Start::Text, &["<|"], HashMap::new(), &["a<|message|>b<|x"]);
+        assert_eq!(v, vec![ParseEvent::Text("a<|message|>b".into()), ParseEvent::StopSequence("<|".into())]);
+    }
+
+    #[test]
+    fn overlapping_stops_are_recognized_on_the_last_character() {
+        for stop in ["\n\n", "---", "```"] {
+            for i in 1..stop.len() {
+                let mut p = Parser::new(Start::Text, vec![stop.into()], HashMap::new());
+                assert_eq!(p.push(&format!("ok{}", &stop[..i])), vec![ParseEvent::Text("ok".into())]);
+                assert_eq!(p.push(&stop[i..]), vec![ParseEvent::StopSequence(stop.into())]);
+                assert!(p.push("after").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_invocations_are_incomplete() {
+        for suffix in ["", "</atem:parameter>", "</atem:invoke>"] {
+            let call = format!(r#"<atem:invoke name="f"><atem:parameter name="x">42{suffix}"#);
+            assert_eq!(all(&[" to=f<|message|>", &call]), vec![ParseEvent::IncompleteToolCall(call)]);
+        }
     }
 
     #[test]

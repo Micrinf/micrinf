@@ -35,14 +35,21 @@ pub struct AttentionNaxPipes {
     pub few_i8: Pipeline,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Product {
+    Rows16,
+    Rows32,
+    Rows32Many,
+}
+
 /// The products of the trellis format (2.5-bit edition): one pipeline per segment size (bits) present in the model.
 pub struct TrellisPipes {
     pub rotate: Pipeline,
     pub embed: Pipeline,
-    /// `(bits, f32 output)`: 16 tokens x 64 rows per threadgroup
-    product: std::collections::HashMap<(usize, bool), Pipeline>,
-    /// `bits`: one piece of 6656 columns, for matrices of several
-    piece: std::collections::HashMap<usize, Pipeline>,
+    /// `(bits, f32 output, tile)`: 64 weight rows per threadgroup
+    product: std::collections::HashMap<(usize, bool, Product), Pipeline>,
+    /// `(bits, tokens per tile)`: one piece of 6656 columns, for matrices of several
+    piece: std::collections::HashMap<(usize, usize), Pipeline>,
     pub join_bf16: Pipeline,
     pub join_f32: Pipeline,
 }
@@ -53,9 +60,18 @@ impl TrellisPipes {
         let (mut product, mut piece) = (std::collections::HashMap::new(), std::collections::HashMap::new());
         for &nb in bits {
             for (f32_out, t) in [(false, "bf16"), (true, "f32")] {
-                product.insert((nb, f32_out), gpu.pipeline(&lib, &format!("muse_trellis_product_{nb}_{t}_nax"))?);
+                for (tile, name) in [
+                    (Product::Rows16, "product"),
+                    (Product::Rows32, "product32"),
+                    (Product::Rows32Many, "product32_many"),
+                ] {
+                    product
+                        .insert((nb, f32_out, tile), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_{t}_nax"))?);
+                }
             }
-            piece.insert(nb, gpu.pipeline(&lib, &format!("muse_trellis_piece_{nb}_nax"))?);
+            for (rows, name) in [(16, "piece"), (32, "piece32")] {
+                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_nax"))?);
+            }
         }
         Ok(TrellisPipes {
             rotate: gpu.pipeline(&lib, "muse_trellis_rotate_nax")?,
@@ -67,12 +83,12 @@ impl TrellisPipes {
         })
     }
 
-    pub fn product(&self, bits: usize, f32_out: bool) -> Result<&Pipeline> {
-        self.product.get(&(bits, f32_out)).ok_or_else(|| missing(bits))
+    pub fn product(&self, bits: usize, f32_out: bool, tile: Product) -> Result<&Pipeline> {
+        self.product.get(&(bits, f32_out, tile)).ok_or_else(|| missing(bits))
     }
 
-    pub fn piece(&self, bits: usize) -> Result<&Pipeline> {
-        self.piece.get(&bits).ok_or_else(|| missing(bits))
+    pub fn piece(&self, bits: usize, rows: usize) -> Result<&Pipeline> {
+        self.piece.get(&(bits, rows)).ok_or_else(|| missing(bits))
     }
 }
 

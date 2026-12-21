@@ -154,6 +154,9 @@ impl Engine {
         if let Some(r) = m {
             self.kv.restore_rings(&self.model.gpu, &self.model.cfg, r)?;
         }
+        if let Some(d) = &mut self.draft {
+            d.restore(len);
+        }
         self.kv.len = len;
         Ok(())
     }
@@ -219,13 +222,16 @@ impl Engine {
     /// are returned; so is the snapshot, silently); below the live length it fails and nothing changes.
     pub fn resize(&mut self, capacity: usize) -> Result<(usize, Vec<String>)> {
         let capacity = capacity.next_multiple_of(crate::muse::kv::CHUNK);
+        if capacity == self.kv.capacity {
+            return Ok((capacity, vec![]));
+        }
         if capacity < self.kv.len {
             return Err(Error(format!("{} tokens are live: the capacity cannot go below that", self.kv.len)));
         }
         let (gpu, cfg, mode) = (&self.model.gpu, &self.model.cfg, self.model.kv_mode());
         // (the rows of a checkpoint or the snapshot above the live length are carried over too)
         let rows = self.marks.longest_within(capacity);
-        self.kv = self.kv.resized(gpu, cfg, mode, capacity, rows)?;
+        self.kv.resize(gpu, cfg, mode, capacity, rows)?;
         let mut dropped = self.marks.shrink(capacity);
         let gone: Vec<String> = self.slots.iter().filter(|(_, s)| s.len > capacity).map(|(n, _)| n.clone()).collect();
         for n in gone {

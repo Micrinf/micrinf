@@ -148,7 +148,6 @@ pub struct Draft {
     /// (cleared above [`SUCC_ROWS_MAX`] entries: a long server life sees most of the vocabulary)
     succ_rows: std::cell::RefCell<std::collections::HashMap<u32, Vec<f32>>>,
     pub cfg: DraftConfig,
-    weights: Weights,
     fc: Linear,
     hidden_norm: Buffer,
     norm: Buffer,
@@ -160,6 +159,8 @@ pub struct Draft {
     slots: usize,
     /// positions whose context rows are in the ring (the next context row is at this position)
     pub ctx_len: usize,
+    /// First committed row still present, accounting for speculative writes too.
+    ctx_start: usize,
     anchor: u32,
     /// GPU seconds of the passes so far (command buffers' timestamps), for the benchmarks
     pub gpu_s: f64,
@@ -167,6 +168,8 @@ pub struct Draft {
     pub head_s: f64,
     /// Profiling: when set, `propose` encodes only the kernels of this stage ([`STAGES`]).
     only: std::cell::Cell<Option<&'static str>>,
+    // Declared last so Metal no-copy buffers drop and unpin before munmap.
+    weights: Weights,
 }
 
 /// The stages [`Draft::profile`] times one by one.
@@ -192,6 +195,14 @@ const SUCC_ROWS_MAX: usize = 8192;
 fn bound_cache<V>(rows: &mut std::collections::HashMap<u32, V>, max: usize) {
     if rows.len() > max {
         rows.clear();
+    }
+}
+
+fn retained_start(start: usize, end: usize, pos: usize) -> usize {
+    if (start..=end).contains(&pos) {
+        start
+    } else {
+        pos
     }
 }
 
@@ -276,6 +287,7 @@ impl Draft {
             s,
             slots,
             ctx_len: 0,
+            ctx_start: 0,
             anchor: 0,
             gpu_s: 0.0,
             head_s: 0.0,
@@ -287,6 +299,12 @@ impl Draft {
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+        self.ctx_start = 0;
+    }
+
+    pub(super) fn restore(&mut self, pos: usize) {
+        self.ctx_start = retained_start(self.ctx_start, self.ctx_len, pos);
+        self.ctx_len = pos;
     }
 
     /// Appends the context rows of `rows` committed target positions (`pos0..`): their captured features are the
@@ -349,7 +367,9 @@ impl Draft {
                 Ok(())
             })
             .map_err(|e| Error(e.0))?;
+        self.restore(pos0);
         self.ctx_len = pos0 + rows;
+        self.ctx_start = self.ctx_start.max(self.ctx_len.saturating_sub(self.slots));
         Ok(())
     }
 
@@ -357,6 +377,10 @@ impl Draft {
     /// tokens.
     pub fn propose(&mut self, model: &mut Model, anchor: u32, pos: usize, drafts: usize) -> Result<Proposal> {
         let rows = drafts + 1;
+        self.restore(pos);
+        self.ctx_start = self.ctx_start.max((pos + rows).saturating_sub(self.slots));
+        // Keep the original window on an intact prefix, including the first block.
+        let window = if self.ctx_start == 0 { self.cfg.window } else { self.cfg.window.min(pos + 1 - self.ctx_start) };
         self.anchor = anchor;
         let (cfg, s) = (&self.cfg, &self.s);
         let h = cfg.hidden;
@@ -400,8 +424,7 @@ impl Draft {
         };
         let at = {
             let mut bytes = Vec::new();
-            for x in
-                [rows as u32, pos as u32, cfg.window as u32, self.slots as u32, cfg.heads as u32, cfg.kv_heads as u32]
+            for x in [rows as u32, pos as u32, window as u32, self.slots as u32, cfg.heads as u32, cfg.kv_heads as u32]
             {
                 bytes.extend(x.to_le_bytes());
             }
@@ -686,6 +709,15 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewinds_keep_only_surviving_context() {
+        let start = 9000 - 4096;
+        assert_eq!(super::retained_start(start, 9000, 8000), start);
+        assert_eq!(super::retained_start(start, 9000, 3000), 3000);
+        assert_eq!(super::retained_start(0, 0, 3000), 3000);
+        assert_eq!(super::retained_start(2000, 3000, 4000), 4000);
+    }
 
     #[test]
     fn a_cache_of_rows_is_bounded() {

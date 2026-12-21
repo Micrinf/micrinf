@@ -2175,6 +2175,7 @@ dependencies = [
  "objc2-metal",
  "serde_json",
  "sha2",
+ "tempfile",
  "zune-core",
  "zune-jpeg",
 ]

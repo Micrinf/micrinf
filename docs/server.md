@@ -80,6 +80,8 @@ and the `dflash2/` draft) is served by the same command, API and app with `--mod
 family from the folder. What differs from Qwen4:
 
 - **Context:** 256K (262,144 tokens) by default, up to 1M (1,048,576 tokens). Adjust it live with `micrinf context`.
+- The default `--kv-cache int8` uses 6,760 bytes per token for global layers. Use `--kv-cache f16` for BF16
+  (13,312 bytes per token). Sliding layers always use BF16. Changing precision can change generated answers.
 - **One request at a time:** the others wait in the queue; the prompt cache keeps recent conversations (up to 2 GB of cache) and
   reuses a conversation's start as for Qwen4.
 - **No SSD tier, no language modes, no structured output (`response_format`), no `/v1/completions` suffix:** each is
@@ -88,7 +90,9 @@ family from the folder. What differs from Qwen4:
   ([api.md](api.md#muse-glimmer)).
 - **Speed-up:** DFlash 2 drafts with the model's own draft, no MTP.
 - **Images:** a `vision/vision-codes.safetensors` file in the model folder lets it read images (up to 2,560 rows each;
-  [api.md](api.md#images)). While a picture is computed the server holds about 1.8 GB more.
+  [api.md](api.md#images)). While a picture is computed the server holds about 1.8 GB more. On Macs with
+  at least 48 GiB of memory and 3 GiB free in the Metal working set after processing, it keeps the tower weights
+  for the next picture. Resizing the context releases them.
 - **Guards:** the loop stop only; DRY, system hints, script-switch penalty and bans are off by default.
 
 ## Serve options

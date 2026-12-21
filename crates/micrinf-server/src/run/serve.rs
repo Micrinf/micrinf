@@ -125,7 +125,7 @@ pub struct ServeArgs {
     )]
     #[arg(long, default_value_t = crate::run::model::MAX_CONTEXT_ARG)]
     pub max_context: usize,
-    /// KV cache format: int8 (half the memory per token) or f16 (bit-identical to the reference)
+    /// KV cache format: int8 (default) or f16 (BF16 on Muse, FP16 on Qwen4)
     #[arg(long, default_value = "int8")]
     pub kv_cache: micrinf_engine::kv::KvCache,
     /// Language mode of a model with two output heads: korean (vocabulary tuned for Korean, English and code,
@@ -360,6 +360,12 @@ fn images_on(kind: &str, model_dir: &Path) -> bool {
     engine && micrinf_engine_common::vision::vision_in(model_dir).is_some()
 }
 
+fn context_warning(context: usize, default: usize) -> Option<String> {
+    let tested = 131072.max(default);
+    (context > tested)
+        .then(|| format!("note: contexts above {tested} tokens are experimental (not validated on the real model)"))
+}
+
 fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'static str> {
     let found = || a.draft.clone().or_else(|| micrinf_models::draft_in(model_dir));
     let dflash = match a.speculate.as_str() {
@@ -490,8 +496,8 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     let (long_pool, pool): (Option<usize>, usize) = (None, max_context);
     let estimate = if kind == "metal" {
         let e = model::check_memory(&paths.model_dir, pool, a.kv_cache, a.mtp > 0, a.skip_checks, true)?;
-        if max_context > 131072.max(profile.default_context) {
-            eprintln!("note: contexts above 131072 tokens are experimental (not validated on the real model)");
+        if let Some(note) = context_warning(max_context, profile.default_context) {
+            eprintln!("{note}");
         }
         if let Some(p) = long_pool {
             let files = crate::run::memory::Files::read(&paths.model_dir);
@@ -608,7 +614,13 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         .with_capacity(if long_pool.is_some() { max_context } else { pool });
     // (slots of a family whose conversations are large together take 2 GB at most; checkpoints are the cheap way)
     let cache = match profile.token_bytes {
-        Some(t) => cache.with_slot_memory(t, 2 << 30),
+        Some(t) => {
+            let c = cache.with_slot_memory(t.for_precision(a.kv_cache == micrinf_engine::kv::KvCache::F16), 2 << 30);
+            match profile.slot_ring {
+                Some((per_token, max_tokens)) => c.with_slot_rings(per_token, max_tokens),
+                None => c,
+            }
+        }
         None => cache,
     };
     let sched = crate::scheduler::SchedConfig {
@@ -924,6 +936,14 @@ mod tests {
         assert_eq!((r.multiplier, r.loop_stop, r.base), (0.5, 0, 1.75));
         let r = get(&["--dry-multiplier", "0", "--dry-allowed-length", "4"], &q);
         assert_eq!((r.multiplier, r.allowed_len, r.loop_stop), (0.0, 4, 8));
+    }
+
+    #[test]
+    fn context_warning_names_the_threshold() {
+        for (default, limit) in [(65536, 131072), (262144, 262144)] {
+            assert!(context_warning(limit, default).is_none());
+            assert!(context_warning(limit + 1, default).unwrap().contains(&limit.to_string()));
+        }
     }
 
     #[test]
