@@ -3,8 +3,15 @@
 
 <h1 align="center">Micrinf</h1>
 
-<p align="center"><strong>로컬 LLM을 위한 가볍고 빠른 런타임</strong><br>
-<sub>Qwen4-35B-A3B · Muse Glimmer (Mac) · Mac (Apple M5+) · Linux NVIDIA</sub></p>
+<p align="center"><strong>내 컴퓨터에서 가볍고 빠르게 돌아가는 AI 추론 엔진.</strong><br>
+<span lang="en">A lightweight, high-performance inference engine for local AI.</span></p>
+
+<p align="center">채팅 · 선택하고 질문하기 · 캡처하고 질문하기 · 문서 OCR · 문서 기반 질의응답 &nbsp; · &nbsp; <strong>모두 내 Mac에서 처리</strong><br>
+<span lang="en">Chat · Select &amp; Ask · Capture &amp; Ask · Document OCR · Document Q&amp;A &nbsp; · &nbsp; <strong>All on your Mac</strong></span></p>
+
+<p align="center">Qwen4-35B-A3B · Muse Glimmer 1.5 30B · PaddleOCR-VL 1.8<br>
+<sub>Apple M5 이상 · 통합 메모리 24 GB 이상 권장</sub></p>
+
 <p align="center">
   <a href="https://github.com/Micrinf/micrinf/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Micrinf/micrinf?label=release"></a>
   <img alt="macOS 26 · Apple M5+" src="https://img.shields.io/badge/macOS%2026-Apple%20M5%2B-black">
@@ -15,32 +22,47 @@
 
 <p align="center"><b>한국어</b> · <a href="README.md" lang="en">English</a></p>
 
----
+<p align="center"><a href="#mac"><b>Mac에 설치</b></a> · <a href="#linux"><b>Linux에 설치</b></a> · <a href="docs/api.md">API</a> · <a href="#mac-speeds-ko">Mac 성능</a> · <a href="#rtx-3080-speeds-ko">CUDA 성능</a></p>
 
-## 왜 Micrinf인가요?
+<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 39.9 tok/s</strong><br>
+<sub>32 GB M5 MacBook Air에서 Python 코드 생성 · Qwen4 3.8비트(생각 끔) · Muse 2.5비트(Low) · <a href="#mac-speeds-ko">한국어·영어 성능과 측정 조건</a></sub></p>
 
-- **가볍고 빠른 로컬 LLM 런타임.** Rust로 만든 경량 런타임 · 런타임 7~38 MB, Docker 이미지 약 1 GB (vLLM 이미지 약 38 GB). Mac에서는 Apple M5+용 Metal 커널과 DFlash 2 트리 검증을 사용합니다. 32 GB M5 MacBook Air에서 Qwen4-35B-A3B 3.8비트 모델은 **64~75 tok/s**를 기록했고, 모델 시작에는 약 **5초**가 걸렸습니다. [모델별 실측 보기](#mac-speeds-ko)
-- **Mac에서 Muse Glimmer 1.5 30B.** Meta의 30B Dense 모델을 2.5비트로 줄인 판입니다 (이미지 부분과 DFlash 2 초안 모델을 합쳐 약 12 GB). 이미지, 256K 문맥(최대 1M), low부터 xhigh까지의 생각 강도를 지원합니다. 앱의 설정 › 모델이나 `micrinf download`에서 고르면 됩니다. 요청은 한 번에 하나씩 처리하며, 이 문서의 나머지는 Qwen4-35B-A3B 기준입니다. [자세히](docs/server.md#muse-glimmer)
-- **400K 토큰 문맥(기본 64K)과 동시 요청.** 400K 문맥을 설정할 수 있으며, 사용 가능한 길이는 모델과 메모리에 따라 달라집니다. SSD를 사용하는 실험 모드에서는 최대 1M 토큰을 지원합니다. 앱과 코딩 에이전트에서 최대 4개 요청을 처리하고, 공통 프롬프트는 캐시를 공유합니다.
-- **언어 혼용과 반복 루프 방지.** 한국어 버전은 한국어·영어·코드에 최적화하며, 중국어·일본어 등 다른 언어 토큰의 출력을 제한합니다. 채팅에서는 언어 전환과 반복 구절을 억제하고, 생성이 루프에 빠지면 중단하거나 한 번 복구를 시도합니다. 전체 어휘는 `global` 모드에서 사용할 수 있습니다.
-- **Micrinf가 직접 설계한 계층형 양자화.** 가중치별 오차를 측정해 expert 텐서에 서로 다른 비트 폭을 배정합니다. 자체 평가에서는 원본 BF16과 다음 토큰 분포를 비교하고, [KLD와 과제 정확도](#quantization-quality)를 공개합니다.
+## Mac 앱으로 논문 읽기
+
+*Attention Is All You Need*.pdf의 그림 1과 표 2를 Micrinf에 물어봤습니다.
 
 <table>
 <tr>
-<td width="50%" align="center"><img src="assets/screenshots/chat.png" alt="채팅"><br><sub><b>채팅 앱</b><br>설치하고 바로 대화</sub></td>
-<td width="50%" align="center"><img src="assets/screenshots/claude-code.png" alt="Claude Code"><br><sub><b>Claude Code</b><br>API 비용 없이 로컬 코딩</sub></td>
+<td width="50%" align="center" valign="top"><b>선택하고 질문하기</b><br><img src="assets/demos/select.gif" alt="선택하고 질문하기"><br><sub>글을 선택하고 <kbd>⌥⇧Space</kbd>를 누르세요.</sub></td>
+<td width="50%" align="center" valign="top"><b>캡처하고 질문하기</b><br><img src="assets/demos/capture.gif" alt="캡처하고 질문하기"><br><sub><kbd>⌥⇧4</kbd>를 누르고 궁금한 그림을 드래그하세요.</sub></td>
 </tr>
 <tr>
-<td width="50%" align="center"><img src="assets/screenshots/zed.png" alt="Zed"><br><sub><b>Zed</b><br>에디터의 로컬 에이전트</sub></td>
-<td width="50%" align="center"><img src="assets/screenshots/menubar.png" alt="메뉴 막대"><br><sub><b>메뉴 막대</b><br>상태와 메모리를 한눈에</sub></td>
+<td width="50%" align="center" valign="top"><b>문서 OCR</b><br><img src="assets/demos/ocr.gif" alt="문서 OCR"><br><sub>PDF 원본과 추출한 그림·표를 나란히 비교하세요.</sub></td>
+<td width="50%" align="center" valign="top"><b>문서에 질문하기</b><br><img src="assets/demos/documents.gif" alt="문서에 질문하기"><br><sub>실험 결과를 물어보고 출처를 눌러 원문을 확인하세요.</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top"><b>일반 채팅</b><br><img src="assets/demos/chat.gif" alt="일반 채팅"><br><sub>Transformer를 두 문장으로 설명해 달라고 해 보세요.</sub></td>
+<td width="50%" align="center" valign="top"><b>실행 상태</b><br><img src="assets/demos/status.gif" alt="실행 상태"><br><sub>메뉴 막대에서 모델과 메모리 사용량을 확인하세요.</sub></td>
 </tr>
 </table>
+
+<sub>편집한 시연 영상입니다. 채팅에는 Qwen4-35B-A3B 3.8비트 모델과 Low 설정을 사용했고, 일부 마우스 움직임과 메뉴 조작은 재현했습니다.</sub>
 
 ## 시작하기
 
 ### Mac
 
-**준비물** · Apple M5+ · macOS 26 · 기본 모델 기준 메모리 32 GB, 여유 공간 약 46 GB. v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행됩니다(32 GB 미만의 실제 Mac에서는 아직 시험하지 않았습니다).
+**Apple M5 이상 · macOS 26 · 통합 메모리 24 GB 이상 권장**
+
+Mac의 메모리에 맞춰 Qwen4 모델을 고르세요.
+
+| 통합 메모리 | 권장 Qwen4 모델 | 디스크 여유 공간 |
+|---|---|---|
+| 24 GB | 2.5비트 | 약 39 GB |
+| 32 GB | 3.8비트(기본) | 약 46 GB |
+| 48 GB 이상 | 원본에 더 가까운 5.2비트 | 약 52 GB |
+
+v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행할 수 있습니다. 24 GB 권장 사양은 앱의 모델 선택 기준을 따릅니다. 실측에는 32 GB Mac을 사용했고, 32 GB 미만인 Mac에서는 아직 시험하지 않았습니다.
 
 1. **앱 설치** — 터미널에 아래 명령을 입력하거나 [Releases](https://github.com/Micrinf/micrinf/releases)에서 **Micrinf.dmg**를 받습니다.
    ```sh
@@ -60,14 +82,14 @@
 
    </details>
 
-2. **모델 받기** — 1.9비트(24.6 GB), 2.5비트(38.7 GB), 3.8비트(기본, 45.7 GB), 5.2비트(51.4 GB) 중 하나를 고르고 **다운로드**를 누릅니다. [모델별 속도 비교](#mac-speeds-ko)
+2. **모델 받기** — Qwen4는 1.9비트(24.6 GB), 2.5비트(38.7 GB), 3.8비트(기본, 45.7 GB), 5.2비트(51.4 GB) 중 하나를 골라 **다운로드**를 누릅니다. Muse Glimmer 1.5 30B는 2.5비트를 선택하세요. [모델별 속도 비교](#mac-speeds-ko)
 3. **사용 시작** — 바로 채팅하거나, 앱의 **설정 › 다른 앱 연결**에서 Claude Code·Zed를 연결합니다.
 
 > Apple Silicon M4 이하 지원은 곧 추가할 예정입니다.
 
-### Linux · NVIDIA (RTX 30xx 이상)
+<a id="linux"></a>
 
-**VRAM·RAM 계층형 오프로딩.** CUDA 엔진은 밀집 가중치와 KV 캐시를 VRAM에 두고, 자주 쓰이는 expert에 GPU 캐시를 우선 배정합니다. expert 가중치는 시스템 RAM에 보관하며, GPU 캐시에 없는 expert는 GPU로 옮기거나 전송·연산 비용에 따라 CPU에서 처리합니다. RAM이 부족하면 가장 적게 쓰이는 expert는 SSD에서 필요할 때 읽습니다. [CUDA 오프로딩 구현](https://github.com/Micrinf/micrinf/blob/main/crates/engine/cuda/src/offload.rs)
+### Linux · NVIDIA (RTX 30xx 이상)
 
 **준비물:** RTX 30xx 이상(VRAM 10 GB 이상) · RAM 32 GB · x86_64(AVX2) · NVIDIA 드라이버 525 이상 · 여유 공간 약 34–50 GB(모델에 따라, 기본 3.8-bit는 약 44 GB)
 
@@ -81,9 +103,51 @@
   ```
 - 자세한 내용: [docs/cuda.md](docs/cuda.md) · [RTX 3080 속도 비교](#rtx-3080-speeds-ko)
 
+<a id="모델-고르기"></a>
+
+## 지원 모델
+
+| 채팅 모델 | 실행 환경 | 입력 | 양자화 | 기본 문맥 |
+|---|---|---|---|---|
+| [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) | Apple M5 이상 · Metal | 글, 이미지 | 1.9, 2.5, **3.8**(기본), 5.2비트 | 64K |
+| [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) | Linux · NVIDIA RTX (CUDA) | 글 | 1.9, 2.5, **3.8**(기본), 5.2비트 | 128K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | Apple M5 이상 · Metal | 글, 이미지 | 2.5비트 | 256K |
+
+**Mac 문서 OCR**에는 [PaddleOCR-VL 1.8과 PP-DocLayoutV4](https://huggingface.co/Micrinf/PaddleOCR-VL-1.8-Mac)를 씁니다. **설정 › 모델**에서 두 모델을 한 번에 내려받을 수 있습니다(약 1.2 GB).
+
+**Qwen4-35B-A3B**의 기본 3.8비트 모델은 32 GB M5 MacBook Air에서 약 5초 만에 불러옵니다. Mac에서는 앱과 코딩 에이전트가 동시에 보낸 요청을 최대 4개까지 처리하고, 프롬프트 앞부분이 같으면 캐시를 공유합니다. 문맥은 기본 64K 토큰이며 메모리가 충분하면 400K까지, 실험용 SSD 모드에서는 1M까지 늘릴 수 있습니다.
+
+여러 언어를 쓴다면 전체 어휘를 지원하는 `global` 모드를 선택하세요. 한국어 버전은 중국어·일본어 등 다른 언어의 출력 토큰을 제한해 한국어·영어·코드에 집중합니다. 채팅 중에 언어가 바뀌거나 같은 구절이 반복되는 현상을 줄이고, 반복이 계속되면 생성을 멈추거나 한 번 더 시도합니다.
+
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)**는 Mac에서 쓸 수 있습니다. Meta의 Dense 모델을 2.5비트로 줄여 이미지 처리 모델과 DFlash 2 초안 모델을 합쳐 약 12 GB입니다. 한 번에 요청 하나를 처리하며 이미지 입력을 지원합니다. 문맥은 기본 256K, 최대 1M 토큰이고 생각 강도는 low부터 xhigh까지입니다. [PR #44](https://github.com/Micrinf/micrinf/pull/44)에서 상한을 늘렸으며 256K를 넘는 문맥은 아직 실제 모델로 시험하지 않았습니다. **설정 › 모델**에서 고르거나 `micrinf download`를 실행하세요.
+
+## Mac 앱과 개발 도구
+
+- **모델과 생성 설정.** 앱에서 1.9·2.5·3.8·5.2비트 모델을 고르고 다운로드합니다. 중단된 다운로드는 검증된 지점부터 이어집니다. 문맥 길이, 언어 모드, 생각 수준, 그리디 생성도 앱에서 설정합니다.
+- **실행 상태.** [대화 화면](assets/screenshots/chat.png)에서 프롬프트 처리 속도, 캐시된 토큰, 생성 속도를 봅니다. [메뉴 막대](assets/screenshots/menubar.png)에서는 서버 상태와 진행 중인 요청을 확인합니다. 기본 설정에서는 10분간 요청이 없으면 메모리 잠금을 풀고, 새 요청이 들어오면 다시 실행합니다.
+- **선택하고 질문하기.** 어느 앱에서든 글을 선택하고 ⌥⇧Space를 누르면 번역, 추가 설명, 재작성을 요청하거나 직접 질문할 수 있습니다. 같은 대화에서 질문을 이어가려면 Shift+Enter를 누르세요. 선택한 글을 읽으려면 손쉬운 사용 권한이 필요합니다.
+- **캡처하고 질문하기.** ⌥⇧4를 누르고 화면 영역을 끌어 고른 뒤 번역, 설명, 글자 추출을 하거나 직접 질문합니다. 찍은 그림은 복사하거나 저장하고, 대화는 채팅으로 이어갈 수 있습니다. 단축키와 버튼은 설정에서 바꿉니다. 처음 캡처할 때 macOS가 화면 기록 권한을 묻고, 허용한 뒤에는 앱을 다시 열어야 합니다.
+- **문서 읽기 (OCR, Mac, v0.5.0부터).** 문서 패널(⌘D)에 PDF, PNG, JPEG를 끌어다 놓거나 `micrinf ocr file.pdf`를 실행하면 글, 표, 수식, 그림을 Markdown으로 바꿉니다. 앱에서 원본 페이지와 결과를 나란히 봅니다. Markdown 파일은 변환하지 않고 그대로 보관합니다. 문서를 켜 두면 채팅이 그 문서를 검색하고 읽어, 어느 문서의 몇 쪽인지 밝히며 답합니다. 모델은 따로 내려받습니다. 설정 › 모델에서 받거나 `micrinf download --repo Micrinf/PaddleOCR-VL-1.8-Mac`을 실행하세요. 저장 형식은 [OCR 문서](docs/ocr-documents.md)에 있습니다.
+- **도구 연결.** 앱 설정에서 Claude Code와 Zed를 연결합니다. 다른 클라이언트는 [OpenAI 및 Anthropic 호환 API](docs/api.md)를 쓸 수 있습니다.
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="assets/screenshots/claude-code.png" alt="Claude Code"><br><sub><b>Claude Code</b><br>API 비용 없이 로컬 코딩</sub></td>
+<td width="50%" align="center"><img src="assets/screenshots/zed.png" alt="Zed"><br><sub><b>Zed</b><br>에디터의 로컬 에이전트</sub></td>
+</tr>
+</table>
+
+## 개인정보 보호
+
+모델을 내려받으면 인터넷 연결 없이 Mac에서 채팅, 선택한 글 번역, 화면 분석, OCR, 문서 검색을 할 수 있습니다. Micrinf는 기본적으로 Hugging Face에서 모델을 내려받고 하루 한 번 GitHub에서 새 버전을 확인합니다. 새 버전 확인은 **설정 › 업데이트**에서 끌 수 있습니다. 터미널에서는 `MICRINF_NO_UPDATE_CHECK=1`을 설정하세요.
+
 <a id="mac-speeds-ko"></a>
 
 ## Mac 성능
+
+Rust로 만든 Micrinf 런타임은 모델 가중치를 제외하면 7~38 MB입니다. Apple M5 이상에서는 Metal 커널과 DFlash 2 트리 검증을 사용합니다. 두 모델 모두 32 GB M5 MacBook Air에서 측정했습니다.
+
+### Qwen4-35B-A3B
 
 기본 모델은 **3.8비트**입니다. 2.5비트와 5.2비트는 v0.3.1부터, 1.9비트는 v0.3.3부터 선택할 수 있습니다. 아래 수치는 메모리 32GB인 M5 MacBook Air에서 요청 하나를 처리할 때의 속도입니다. 단위는 초당 토큰입니다.
 
@@ -118,9 +182,23 @@
 
 </details>
 
+### Muse Glimmer 1.5 30B
+
+| 모델 | 입력 2K | 입력 20K | 한국어 생성 | 영어 생성 | 코드 생성 |
+|:--|--:|--:|--:|--:|--:|
+| [2.5비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 419 | 375 | 19.8 | 28.6 | **39.9** |
+
+[PR #43](https://github.com/Micrinf/micrinf/pull/43)에서 Mac이 식은 상태로 측정한 초당 토큰 수입니다. [속도 테스트](tools/test/speed.py)의 한국어·영어 해시맵 설명과 Python 날짜 파서 작성 과제에서 그리디 방식으로 각각 512토큰을 생성했습니다. Muse는 항상 추론하므로 생각 강도를 **Low**로 설정했고, Qwen4는 생각을 **끔**으로 설정했습니다.
+
+별도로 같은 클라이언트에서 생각 강도를 Low로 맞춰 128토큰씩 생성했습니다. 이때 Micrinf의 생성 속도는 Meta의 ExecuTorch `metal-int4-text` 모델을 실행한 Muse Inference 0.1.0rc6의 **1.2~2.1배**였습니다. [비교 조건 보기](https://github.com/Micrinf/micrinf/pull/43)
+
 <a id="rtx-3080-speeds-ko"></a>
 
 ## RTX 3080 성능
+
+**VRAM·RAM 계층형 오프로딩.** CUDA 엔진은 밀집 가중치와 KV 캐시를 VRAM에 두고, 자주 쓰이는 expert에 GPU 캐시를 우선 배정합니다. expert 가중치는 시스템 RAM에 보관하며, GPU 캐시에 없는 expert는 GPU로 옮기거나 전송·연산 비용에 따라 CPU에서 처리합니다. RAM이 부족하면 가장 적게 쓰이는 expert는 SSD에서 필요할 때 읽습니다. [CUDA 오프로딩 구현](crates/engine/cuda/src/offload/offload.rs)
+
+Docker 이미지 크기는 Micrinf가 약 1 GB, vLLM이 약 38 GB입니다.
 
 기본 모델은 **3.8비트**입니다. 아래 수치는 RTX 3080(10 GB)과 RAM 32 GB(x86_64, AVX2) 장비에서 요청 하나를 MTP 없이 처리할 때의 속도입니다. 단위는 초당 토큰입니다.
 
@@ -156,6 +234,8 @@
 <a id="quantization-quality"></a>
 
 ### 양자화 품질 · Micrinf 자체 평가
+
+Micrinf는 expert 텐서마다 양자화 오차를 측정해 비트 폭을 다르게 배정합니다.
 
 KLD-11은 11개 영역의 문서 382개에서 전체 어휘를 사용해 vLLM BF16의 다음 토큰 분포와 비교합니다. 표에는 각 Micrinf Mac 모델과 본체 가중치 크기가 가장 가까운 GGUF를 나란히 놓았습니다.
 
@@ -217,14 +297,6 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
 
 ¹ 12월 13일 Micrinf 단독 실측. 4K 문맥, MTP 끔, 영어·한국어·코드별 프롬프트 8개에서 각각 256토큰을 생성했습니다. 위 비교와 측정 조건이 다릅니다.
 
-## Mac 앱과 개발 도구
-
-- **모델과 생성 설정.** 앱에서 1.9·2.5·3.8·5.2비트 모델을 고르고 다운로드합니다. 중단된 다운로드는 검증된 지점부터 이어집니다. 문맥 길이, 언어 모드, 생각 수준, 그리디 생성도 앱에서 설정합니다.
-- **실행 상태.** 대화 화면에서 프롬프트 처리 속도, 캐시된 토큰, 생성 속도를 봅니다. 메뉴 막대에서는 서버 상태와 진행 중인 요청을 확인합니다. 기본 설정에서는 10분간 요청이 없으면 메모리 잠금을 풀고, 새 요청이 들어오면 다시 실행합니다.
-- **캡처하고 질문하기.** ⌥⇧4를 누르고 화면 영역을 끌어 고른 뒤 번역, 설명, 글자 추출을 하거나 직접 질문합니다. 찍은 그림은 복사하거나 저장하고, 대화는 채팅으로 이어갈 수 있습니다. 단축키와 버튼은 설정에서 바꿉니다. 처음 캡처할 때 macOS가 화면 기록 권한을 묻고, 허용한 뒤에는 앱을 다시 열어야 합니다.
-- **문서 읽기 (OCR, Mac, v0.5.0부터).** 문서 패널(⌘D)에 PDF, PNG, JPEG를 끌어다 놓거나 `micrinf ocr file.pdf`를 실행하면 글, 표, 수식, 그림을 Markdown으로 바꿉니다. 앱에서 원본 페이지와 결과를 나란히 봅니다. Markdown 파일은 변환하지 않고 그대로 보관합니다. 문서를 켜 두면 채팅이 그 문서를 검색하고 읽어, 어느 문서의 몇 쪽인지 밝히며 답합니다. 모델은 따로 내려받습니다. 설정 › 모델에서 받거나 `micrinf download --repo Micrinf/PaddleOCR-VL-1.8-Mac`을 실행하세요. 저장 형식은 [OCR 문서](docs/ocr-documents.md)에 있습니다.
-- **도구 연결.** 앱 설정에서 Claude Code와 Zed를 연결합니다. 다른 클라이언트는 [OpenAI 및 Anthropic 호환 API](docs/api.md)를 쓸 수 있습니다.
-
 ## 자세히 보기
 
 <details>
@@ -237,7 +309,7 @@ Linux에서도 동시 요청(우선순위), 공유 프롬프트, 디스크에 �
   ```
   첫 질문은 Claude Code의 시스템 프롬프트(약 20K 토큰)를 읽느라 20초 안팎이 걸리고, 이후에는 2–8초 안에 답합니다.
   셸 명령은 macOS 샌드박스 안에서 묻지 않고 실행됩니다(쓰기는 프로젝트 폴더 안, 네트워크는 패키지 저장소만). 프로젝트 편집은 자동 승인되고, 샌드박스 밖이 필요한 명령은 물어봅니다. auto mode와 웹 검색은 Claude 모델이 필요해서 쓰지 않습니다.
-- **모델 선택** — 네 모델 모두 korean 모드와 global 모드를 지원합니다. 1.9비트는 가장 작은 대신 품질이 가장 낮습니다. 5.2비트는 메모리 48 GB 이상을 권장합니다. 앱의 **설정 › 모델**이나 터미널의 `micrinf download --help`에서 확인하세요.
+- **모델 선택** — Qwen4 네 모델 모두 `korean` 모드와 `global` 모드를 지원합니다. 1.9비트는 가장 작은 대신 품질이 가장 낮습니다. 5.2비트는 메모리 48 GB 이상을 권장합니다. 앱의 **설정 › 모델**이나 터미널의 `micrinf download --help`에서 확인하세요.
 - **업데이트 알림:** 앱과 `micrinf`가 하루 한 번 api.github.com에 새 버전이 있는지 묻고(버전 정보만 보냄), 있으면 업그레이드 방법(`brew upgrade --cask micrinf`)을 알려 줍니다. 자동으로 받거나 설치하지 않습니다. 끄기: **설정 › 업데이트** 또는 `MICRINF_NO_UPDATE_CHECK=1`.
 - **터미널 명령 `micrinf`:** 채팅 `micrinf`, 한 번 묻기 `micrinf -p "질문"`, 서버 `micrinf start | stop`, 모델 받기 `micrinf download`. brew로 설치하면 바로 쓸 수 있고, dmg로 설치했다면 한 번 연결합니다: `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/Micrinf.app/Contents/MacOS/micrinf /usr/local/bin/`
 
