@@ -20,6 +20,10 @@ pub(crate) trait Worker {
     fn is_idle(&self) -> bool;
     /// the memory-lock release (idle) drops what only helps the next generation (read-ahead of the SSD tier)
     fn release_idle(&mut self) {}
+    /// Whether to resume memory locking before dispatching this command.
+    fn uses_gpu(cmd: &Cmd, _cancel: &AtomicBool) -> bool {
+        !matches!(cmd, Cmd::Pool(_) | Cmd::SlotBytes(..) | Cmd::Drop(..))
+    }
     /// runs `cmd` and answers it; `cancel` is the flag of [`super::MetalBackend::cancel_handle`]. false: it did no work
     /// on the GPU (the idle and lock-retry timers are left as they were)
     fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool;
@@ -85,7 +89,7 @@ fn serve<W: Worker>(mut w: W, rx: Receiver<Cmd>, cancel: &AtomicBool) {
                 Err(_) => break,
             },
         };
-        let work = !matches!(cmd, Cmd::Pool(_));
+        let work = W::uses_gpu(&cmd, cancel);
         if work && mlock::paused() {
             mlock::resume();
             pin = PinRetry::new();

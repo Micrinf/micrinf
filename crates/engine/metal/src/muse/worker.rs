@@ -77,13 +77,25 @@ impl Worker for MuseWorker {
         true
     }
 
+    fn uses_gpu(cmd: &Cmd, cancel: &AtomicBool) -> bool {
+        match cmd {
+            Cmd::Gen { .. } => !cancel.load(Ordering::SeqCst),
+            Cmd::Save(..) | Cmd::Load(..) | Cmd::LoadCheckpoint(..) => true,
+            _ => false,
+        }
+    }
+
     fn command(&mut self, cmd: Cmd, warm: &mut KeepWarm, cancel: &AtomicBool) -> bool {
+        let work = Self::uses_gpu(&cmd, cancel);
         match cmd {
             Cmd::Gen { from, ids, max_new, sampling, mask, checkpoints, images, end, events } => {
-                warm.active();
-                cancel.store(false, Ordering::SeqCst);
+                let cancelled = cancel.swap(false, Ordering::SeqCst);
+                if !cancelled {
+                    warm.active();
+                }
                 let r = guard(|| {
-                    let Some(pictures) = self.pictures(&ids, &images, cancel, &events)? else {
+                    let pictures = if cancelled { None } else { self.pictures(&ids, &images, cancel, &events)? };
+                    let Some(pictures) = pictures else {
                         // cancelled while the pictures were made: nothing of the prompt was read
                         return Ok(End {
                             reason: EndReason::Cancelled,
@@ -101,6 +113,9 @@ impl Worker for MuseWorker {
                     self.generate(from, &ids, max_new, &sampling, mask, &checkpoints, &pictures, &end, cancel, &events)
                 });
                 let _ = events.send(Ev::Done(r));
+                if cancelled {
+                    return false;
+                }
                 warm.active();
             }
             Cmd::Save(n, tx) => reply(tx, guard(|| self.engine.save(&n).map(|_| ()))),
@@ -177,8 +192,43 @@ impl Worker for MuseWorker {
                 let _ = tx.send(Err(unsupported("persisting the cache")));
             }
         }
-        true
+        work
     }
+}
+
+#[test]
+fn only_gpu_work_resumes_locks() {
+    use std::sync::mpsc::channel;
+    let flag = AtomicBool::new(false);
+    let work = |cmd: &Cmd| MuseWorker::uses_gpu(cmd, &flag);
+    assert!(!work(&Cmd::Reset(channel().0)));
+    assert!(!work(&Cmd::SlotBytes("s".into(), channel().0)));
+    assert!(!work(&Cmd::Pool(channel().0)));
+    assert!(work(&Cmd::Load("s".into(), channel().0)));
+    let generate = Cmd::Gen {
+        from: From::Live,
+        ids: vec![1],
+        max_new: 1,
+        sampling: Sampling {
+            temperature: 0.,
+            top_p: 1.,
+            top_k: 0,
+            presence_penalty: 0.,
+            script_penalty: 0.,
+            foreign: Default::default(),
+            ban: Default::default(),
+            repeat: Default::default(),
+            seed: None,
+        },
+        mask: None,
+        checkpoints: vec![],
+        images: vec![],
+        end: vec![],
+        events: channel().0,
+    };
+    assert!(work(&generate));
+    flag.store(true, Ordering::SeqCst);
+    assert!(!work(&generate));
 }
 
 fn reply(tx: Sender<Result<()>>, r: Result<()>) {
