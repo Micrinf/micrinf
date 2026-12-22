@@ -56,7 +56,7 @@ pub struct TrellisPipes {
 
 impl TrellisPipes {
     pub fn new(gpu: &Gpu, bits: &[usize]) -> Result<TrellisPipes> {
-        let lib = gpu.compile(TRELLIS_SRC)?;
+        let lib = gpu.compile(&format!("{TRELLIS_SRC}\n{}", include_str!("../../kernels/muse_trellis_nax.metal")))?;
         let (mut product, mut piece) = (std::collections::HashMap::new(), std::collections::HashMap::new());
         for &nb in bits {
             for (f32_out, t) in [(false, "bf16"), (true, "f32")] {
@@ -74,8 +74,8 @@ impl TrellisPipes {
             }
         }
         Ok(TrellisPipes {
-            rotate: gpu.pipeline(&lib, "muse_trellis_rotate_nax")?,
-            embed: gpu.pipeline(&lib, "muse_trellis_embed_nax")?,
+            rotate: gpu.pipeline(&lib, "muse_trellis_rotate")?,
+            embed: gpu.pipeline(&lib, "muse_trellis_embed")?,
             product,
             piece,
             join_bf16: gpu.pipeline(&lib, "muse_trellis_join_bf16_nax")?,

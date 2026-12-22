@@ -1,0 +1,238 @@
+// Compiled after muse_trellis.metal.
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+template <uint NB>
+inline void unpack_segment(device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint g, uint lane) {
+    uint v[NB / 32];
+    load_segment<NB>(W, n0 + lane, g, d.k / 128, v);
+    threadgroup uint4* o = Ws + lane * 8;
+    _Pragma("clang loop unroll(full)")
+    for (uint t = 0; t < 128; t += 16)
+        o[t / 16] = uint4(codes4<NB>(v, t), codes4<NB>(v, t + 4), codes4<NB>(v, t + 8), codes4<NB>(v, t + 12));
+}
+
+// ---- the product, 16 tokens per threadgroup on the matrix units: a simdgroup takes 32 rows of W, a lane unpacks the 128 codes of its
+// row of a segment, then the segment is multiplied. One small buffer per simdgroup: many are in flight, and while some unpack others
+// multiply (a second buffer, unpacked ahead, made this 1.3 times slower). `first`, `end`: the segments; piece(p, sums) gets the whole sums of every
+// piece of PIECE segments.
+template <uint NB, typename F>
+inline void multiply(
+    device const char* xq, device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint m0, uint first, uint end,
+    uint lane, thread ushort* mi, thread ushort* ni, F piece) {
+    using E = dextents<int32_t, 2>;
+    using S = metal::array<int32_t, 2>;
+    tensor<device int8_t, E, tensor_inline> x((device int8_t*)xq + (ulong)m0 * d.k, E(int(d.k), 16), S{1, int(d.k)});
+    tensor<threadgroup int8_t, E, tensor_inline> w((threadgroup int8_t*)Ws, E(128, 32), S{1, 128});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto b = w.template slice<128, 32>(0, 0);
+    using A = decltype(x.template slice<128, 16>(0, 0));
+    auto c = op.template get_destination_cooperative_tensor<A, decltype(b), int32_t>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < 16; i++) {
+        const auto q = c.get_multidimensional_index(i);
+        ni[i] = ushort(q[0]);
+        mi[i] = ushort(q[1]);
+        c[i] = 0;
+    }
+    for (uint g = first; g < end; g++) {
+        unpack_segment<NB>(W, Ws, d, n0, g, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = x.template slice<128, 16>(int(g * 128), 0);
+        op.run(a, b, c);
+        if ((g + 1) % PIECE == 0 || g + 1 == end) {
+            int sum[16];
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < 16; i++) {
+                sum[i] = c[i];
+                c[i] = 0;
+            }
+            piece(g / PIECE, sum);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// all columns of W. Grid (n, ceil(m / 16)), threadgroup 64.
+template <uint NB, typename O>
+kernel void trellis_product(
+    device const char* xq [[buffer(0)]],
+    device const float* steps [[buffer(1)]],
+    device const uint* W [[buffer(2)]],
+    device const float* scale [[buffer(3)]],
+    device O* out [[buffer(4)]],
+    constant TDims& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 buf[2 * 32 * 8];
+    const uint n0 = (tg.x * 2 + sg) * 32, m0 = tg.y * 16;
+    float acc[16] = {};
+    ushort mi[16], ni[16];
+    multiply<NB>(xq, W, buf + sg * 256, d, n0, m0, 0, d.k / 128, lane, mi, ni, [&](uint p, thread const int* sum) {
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0; i < 16; i++)
+            if (m0 + mi[i] < d.m) acc[i] = fma(float(sum[i]), steps[p * d.m + m0 + mi[i]], acc[i]);
+    });
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 16; i++) {
+        const uint m = m0 + mi[i], r = n0 + ni[i];
+        if (m < d.m) out[(ulong)m * d.n + r] = O(acc[i] * scale[r] * UNIT);
+    }
+}
+
+// up to 16 tokens and a W of several pieces: the pieces side by side (a W of few rows gives the GPU too few threadgroups otherwise), their whole
+// sums to `sums` [piece][16][n], joined by trellis_join to the bits of trellis_product. Grid (n, pieces), threadgroup 64.
+template <uint NB>
+kernel void trellis_piece(
+    device const char* xq [[buffer(0)]],
+    device const uint* W [[buffer(1)]],
+    device int* sums [[buffer(2)]],
+    constant TDims& d [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 buf[2 * 32 * 8];
+    const uint n0 = (tg.x * 2 + sg) * 32, first = tg.y * PIECE;
+    ushort mi[16], ni[16];
+    multiply<NB>(xq, W, buf + sg * 256, d, n0, 0, first, min(first + PIECE, d.k / 128), lane, mi, ni, [&](uint p, thread const int* sum) {
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0; i < 16; i++) sums[((ulong)p * 16 + mi[i]) * d.n + n0 + ni[i]] = sum[i];
+    });
+}
+
+// Larger batches reuse the same 4 KiB of weights for 32 tokens. Look up coordinates only at piece
+// boundaries, so neither indices nor a floating-point accumulator for a single piece span the segment loop.
+template <uint NB, bool SINGLE_PIECE, typename F>
+inline void multiply32(
+    device const char* xq, device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint m0,
+    uint first, uint end, uint lane, F piece) {
+    using E = dextents<int32_t, 2>;
+    using S = metal::array<int32_t, 2>;
+    tensor<device int8_t, E, tensor_inline> x((device int8_t*)xq + (ulong)m0 * d.k, E(int(d.k), 32), S{1, int(d.k)});
+    tensor<threadgroup int8_t, E, tensor_inline> w((threadgroup int8_t*)Ws, E(128, 32), S{1, 128});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto b = w.template slice<128, 32>(0, 0);
+    using A = decltype(x.template slice<128, 32>(0, 0));
+    auto c = op.template get_destination_cooperative_tensor<A, decltype(b), int32_t>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < 32; i++) c[i] = 0;
+
+    for (uint g = first; g < end; g++) {
+        unpack_segment<NB>(W, Ws, d, n0, g, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = x.template slice<128, 32>(int(g * 128), 0);
+        op.run(a, b, c);
+        if (!SINGLE_PIECE) {
+            if ((g + 1) % PIECE == 0 || g + 1 == end) {
+                piece(g / PIECE, c);
+                _Pragma("clang loop unroll(full)")
+                for (uint16_t i = 0; i < 32; i++) c[i] = 0;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (SINGLE_PIECE) {
+        piece(first / PIECE, c);
+    }
+}
+
+template <uint NB, typename O, bool SINGLE>
+kernel void trellis_product32(
+    device const char* xq [[buffer(0)]],
+    device const float* steps [[buffer(1)]],
+    device const uint* W [[buffer(2)]],
+    device const float* scale [[buffer(3)]],
+    device O* out [[buffer(4)]],
+    constant TDims& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 buf[2 * 32 * 8];
+    const uint n0 = (tg.x * 2 + sg) * 32, m0 = tg.y * 32;
+    float acc[32] = {};
+    multiply32<NB, SINGLE>(xq, W, buf + sg * 256, d, n0, m0, 0, d.k / 128, lane,
+        [&](uint p, thread auto& c) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < 32; i++) {
+                const auto q = c.get_multidimensional_index(i);
+                const uint r = n0 + ushort(q[0]);
+                const uint m = m0 + ushort(q[1]);
+                if (m < d.m) {
+                    const float value = fma(float(c[i]), steps[p * d.m + m], SINGLE ? 0.0f : acc[i]);
+                    if (!SINGLE) acc[i] = value;
+                    if (SINGLE || (p + 1) * PIECE * 128 >= d.k)
+                        out[(ulong)m * d.n + r] = O(value * scale[r] * UNIT);
+                }
+            }
+        });
+}
+
+template <uint NB>
+kernel void trellis_piece32(
+    device const char* xq [[buffer(0)]],
+    device const uint* W [[buffer(1)]],
+    device int* sums [[buffer(2)]],
+    constant TDims& d [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 buf[2 * 32 * 8];
+    const uint n0 = (tg.x * 2 + sg) * 32, first = tg.y * PIECE;
+    multiply32<NB, true>(xq, W, buf + sg * 256, d, n0, 0, first, min(first + PIECE, d.k / 128), lane,
+        [&](uint p, thread auto& c) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < 32; i++) {
+                const auto q = c.get_multidimensional_index(i);
+                const uint r = n0 + ushort(q[0]);
+                const uint m = ushort(q[1]);
+                if (m < d.m) sums[((ulong)p * 32 + m) * d.n + r] = c[i];
+            }
+        });
+}
+
+template <typename O>
+kernel void trellis_join(
+    device const int* sums [[buffer(0)]],
+    device const float* steps [[buffer(1)]],
+    device const float* scale [[buffer(2)]],
+    device O* out [[buffer(3)]],
+    constant TDims& d [[buffer(4)]],
+    uint2 id [[thread_position_in_grid]]) {
+    const uint stride = d.m <= 16 ? 16 : 32;
+    float acc = 0.0f;
+    for (uint p = 0; p * PIECE * 128 < d.k; p++)
+        acc = fma(float(sums[((ulong)p * stride + id.y) * d.n + id.x]), steps[p * d.m + id.y], acc);
+    out[(ulong)id.y * d.n + id.x] = O(acc * scale[id.x] * UNIT);
+}
+template [[host_name("muse_trellis_join_bf16_nax")]] kernel void trellis_join<bfloat>(
+    device const int*, device const float*, device const float*, device bfloat*, constant TDims&, uint2);
+template [[host_name("muse_trellis_join_f32_nax")]] kernel void trellis_join<float>(
+    device const int*, device const float*, device const float*, device float*, constant TDims&, uint2);
+
+#define TRELLIS_T(NB, O, T)                                                                                          \
+    template [[host_name("muse_trellis_product_" #NB "_" #T "_nax")]] kernel void trellis_product<NB, O>(                        \
+        device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
+    template [[host_name("muse_trellis_product32_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, true>( \
+        device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
+    template [[host_name("muse_trellis_product32_many_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, false>( \
+        device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint);
+#define TRELLIS(NB)                                                                                                  \
+    TRELLIS_T(NB, bfloat, bf16)                                                                                      \
+    TRELLIS_T(NB, float, f32)                                                                                        \
+    template [[host_name("muse_trellis_piece_" #NB "_nax")]] kernel void trellis_piece<NB>(                                      \
+        device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint); \
+    template [[host_name("muse_trellis_piece32_" #NB "_nax")]] kernel void trellis_piece32<NB>(                                      \
+        device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint);
+TRELLIS(192)
+TRELLIS(256)
+TRELLIS(320)
+TRELLIS(384)
+TRELLIS(448)
+TRELLIS(512)
+TRELLIS(640)
+TRELLIS(1024)
