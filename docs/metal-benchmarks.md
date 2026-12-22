@@ -23,4 +23,5 @@ answers before adopting a tuning change.
 - **Concurrency.** Measure aggregate throughput, per-request latency and peak memory with
   one through four Qwen4 requests. The app limit matches the four-sequence engine layout.
   Raising it also requires reviewing verification scratch, KV rings, scheduler limits and
-  merged passes (`SMAX` 4, `MMAX` 8). Muse serves one sequence at a time.
+  merged passes (`SMAX` 4, `MMAX` 8). Muse serves up to four sequences: merged decode passes with batched
+  DFlash2 drafts (up to 3 per sequence), sequences 1-3 made at their first use.
