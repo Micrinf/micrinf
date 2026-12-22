@@ -8,10 +8,11 @@ fn failed_pass_unblocks_both_producers_and_bounds_the_wait() -> Result<()> {
     }
     let runner = Runner::new(&Gpu::new()?, "muse-drain-test")?;
     // No job will signal completion. The drain must time out without faking it.
-    assert!(!drain_products(&runner, true, 4, 8, 7, 1));
+    assert!(!drain_products(&runner, true, (4, 3), 8, 7, 1));
     assert_eq!((runner.inputs.value(), runner.weights.value(), runner.done.value()), (4, 8, 0));
+    assert_eq!(runner.aux.value(), 3);
     runner.done.signal(7);
-    assert!(drain_products(&runner, true, 5, 9, 7, 1));
+    assert!(drain_products(&runner, true, (5, 4), 9, 7, 1));
     assert_eq!((runner.inputs.value(), runner.weights.value()), (4, 8));
     Ok(())
 }
@@ -134,24 +135,110 @@ fn joined_norm_and_rotation_match_the_kernels_apart() -> Result<()> {
     Ok(())
 }
 
+/// The last piece of down over two halves of the rows (a split pass's gap) gives the bits of one call over all rows: the running
+/// sum, and the result.
+#[test]
+fn the_last_piece_of_down_by_halves_matches_all_rows() -> Result<()> {
+    if std::env::var("MICRINF_GPU_TESTS").as_deref() == Ok("0") {
+        eprintln!("skipped: MICRINF_GPU_TESTS=0");
+        return Ok(());
+    }
+    let gpu = Gpu::new()?;
+    if !crate::device::choose::matrix_units(&gpu) {
+        eprintln!("skipped: requires M5 or later");
+        return Ok(());
+    }
+    for rows in [256usize, 2048] {
+        let src = format!(
+            "#define ROWS {rows}\n#define ANE_XW {}\n{}\n{}",
+            u8::from(xw(rows)),
+            crate::muse::kernels::TRELLIS_SRC,
+            crate::muse::kernels::ANE_SRC
+        );
+        let lib = gpu.compile(&src)?;
+        let add = gpu.pipeline(&lib, "muse_ane_add")?;
+        let (n, t) = (HIDDEN, rows - 4);
+        let mut seed = 11u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5
+        };
+        let half = |v: f32| -> u16 {
+            // fp16 bits of a small value (exact enough: any bits are a valid input)
+            let b = v.to_bits();
+            (((b >> 16) & 0x8000) | (((b >> 23) & 0xff).saturating_sub(112).min(30) << 10) | ((b >> 13) & 0x3ff)) as u16
+        };
+        let y: Vec<Vec<u16>> = (0..2).map(|_| (0..rows * n).map(|_| half(next() * 0.01)).collect()).collect();
+        let (y0, y1) = (gpu.buffer_from(&y[0])?, gpu.buffer_from(&y[1])?);
+        let xs = gpu.buffer_from(&(0..rows).map(|_| next() + 1.0).collect::<Vec<f32>>())?;
+        let scale = gpu.buffer_from(&(0..n).map(|_| next() + 1.0).collect::<Vec<f32>>())?;
+        let acc0: Vec<f32> = (0..rows * n).map(|_| next() * 1000.0).collect();
+        let d = gpu.buffer_from(&[2u32, 0, n as u32, n as u32])?;
+        let run = |parts: &[(usize, usize)]| -> Result<Vec<u16>> {
+            let (out, acc) = (gpu.buffer(rows * n * 2)?, gpu.buffer_from(&acc0)?);
+            gpu.run(|e| {
+                for &(row0, t) in parts {
+                    let [y_at, xs_at, out_at, acc_at] = add_offsets(xw(rows), row0, n);
+                    let args = [
+                        Arg { buf: &y0, offset: y_at },
+                        Arg { buf: &y1, offset: y_at },
+                        Arg { buf: &xs, offset: xs_at },
+                        (&scale).into(),
+                        Arg { buf: &out, offset: out_at },
+                        (&d).into(),
+                        Arg { buf: &acc, offset: acc_at },
+                    ];
+                    e.dispatch(&add, &args, [n / 4, t.div_ceil(4), 1], [16, 16, 1])?;
+                }
+                Ok(())
+            })?;
+            Ok(out.to_vec::<u16>()[..t * n].to_vec())
+        };
+        let whole = run(&[(0, t)])?;
+        let halves = run(&[(0, rows / 2), (rows / 2, t - rows / 2)])?;
+        assert!(whole.iter().any(|&v| v != 0), "rows {rows}: all zero");
+        assert_eq!(whole.iter().zip(&halves).filter(|(a, b)| a != b).count(), 0, "rows {rows}");
+    }
+    Ok(())
+}
+
 /// A decoding waits for the input of the product after the surface's last one, so it never fills a gap of the Neural Engine.
 #[test]
 fn decodes_wait_for_the_next_products_input() {
     let mut s = Starts::default();
-    assert_eq!(s.after(0), 0);
-    // product 1 (q / k / v), its input 1; 2 (o) waits for the attention, input 2; 3 (ffn gate) input 3
-    for (n, ready) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+    assert_eq!(s.after(0), (0, 0));
+    // product 1 (q / k / v), its input 1; 2 (o) waits for the attention (aux 1), 3 (ffn gate) input 3
+    for (n, ready) in [(1, (1, 0)), (2, (1, 1)), (3, (3, 0)), (4, (3, 0))] {
         s.record(n, ready);
     }
-    assert_eq!(s.after(1), 2, "the surface of q / k / v: once o can start");
-    assert_eq!(s.after(3), 3);
-    assert_eq!(s.after(4), 0, "the product after is not queued yet: no wait");
+    assert_eq!(s.after(1), (1, 1), "the surface of q / k / v: once o can start");
+    assert_eq!(s.after(3), (3, 0));
+    assert_eq!(s.after(4), (0, 0), "the product after is not queued yet: no wait");
     for n in 5..100 {
-        s.record(n, n);
+        s.record(n, (n, 0));
     }
     assert_eq!(s.recent.len(), Starts::KEEP);
-    assert_eq!(s.after(1), 0, "a product long gone: its input was signalled");
-    assert_eq!(s.after(98), 99);
+    assert_eq!(s.after(1), (0, 0), "a product long gone: its input was signalled");
+    assert_eq!(s.after(98), (99, 0));
+}
+
+/// The attention's slices cover the rows from multiples of the slice on, and none has so few rows that it would take the kernel
+/// of few rows (whose results are the other kernel's only to within rounding, and whose runs of keys count from its position).
+#[test]
+fn attention_slices_never_take_the_kernel_of_few_rows() {
+    for t in [1usize, 16, 17, 255, 256, 257, 272, 273, 519, 512, 513, 528, 529, 1024, 1039, 1040] {
+        let s = slice_rows(t);
+        assert_eq!(s.iter().map(|x| x.1).sum::<usize>(), t, "{t}");
+        let mut at = 0;
+        for &(first, n) in &s {
+            assert_eq!(first, at, "{t}: {s:?}");
+            assert!(first % SLICE == 0, "{t}: {s:?}");
+            assert!(n > FEW_ROWS || t <= FEW_ROWS, "{t}: {s:?}");
+            at += n;
+        }
+    }
+    assert_eq!(slice_rows(519), [(0, 256), (256, 263)]);
+    assert_eq!(slice_rows(529), [(0, 256), (256, 256), (512, 17)]);
 }
 
 /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not

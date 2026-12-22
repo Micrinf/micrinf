@@ -32,7 +32,8 @@ fn tile_rows(m: usize) -> usize {
 
 impl Params {
     pub fn new(gpu: &Gpu) -> Result<Params> {
-        Ok(Params { buf: gpu.buffer(1 << 20)?, at: std::cell::Cell::new(0), rot: None, sums: None })
+        // 8192 slots: a pass of 2048 rows split in halves far into the context takes about 3,300 (its slices' dims among them)
+        Ok(Params { buf: gpu.buffer(1 << 21)?, at: std::cell::Cell::new(0), rot: None, sums: None })
     }
 
     /// Room for the rotated inputs of `rows` rows of `k` values (the trellis format).

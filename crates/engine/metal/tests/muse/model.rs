@@ -278,6 +278,85 @@ fn a_failed_neural_engine_pass_does_not_disturb_the_next_one() {
     assert!(worst < KL_ANE_VS_GPU, "the pass after the failed one is {worst:.5} nats away from the GPU's");
 }
 
+/// A pass the Neural Engine takes whole in two halves of a graph of 2048 rows whose second half's attention, in slices of 256
+/// rows, leaves a remainder of 16 rows or fewer (it joins the slice before): 1793 to 1808 rows, as the Mac's table cuts.
+fn halves_with_a_remainder(model: &Model) -> Option<usize> {
+    (1793..=1808).find(|&t| model.passes(t) == [t])
+}
+
+/// The pass in two halves of rows: from position 0 and far into the context, where the global layers' ffn runs in halves beside
+/// the attention in slices and the layer before is interleaved (after 8192: its second half's attention ends in a slice of more
+/// than 256 rows). The last 16 rows against the GPU's pass.
+#[test]
+fn the_neural_engine_pass_in_halves_follows_the_gpu_pass() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    let Some(t) = halves_with_a_remainder(&model) else {
+        println!("skipped: the Neural Engine is off (or does not take such a pass whole)");
+        return;
+    };
+    let long = prompt(8192 + t);
+    let run = |model: &mut Model, ids: &[u32], first: usize| -> Vec<Vec<f64>> {
+        let mut kv = model.new_kv(ids.len() + 16).unwrap();
+        if first > 0 {
+            model.forward(&mut kv, &ids[..first], Want::Nothing, None).unwrap();
+        }
+        model.forward(&mut kv, &ids[first..], Want::Rows(16), None).unwrap();
+        (0..16).map(|r| log_softmax(&model.logits_vec(r))).collect()
+    };
+    let short = prompt(t);
+    let ane = [run(&mut model, &short, 0), run(&mut model, &long, 8192)];
+    model.disable_ane();
+    let gpu = [run(&mut model, &short, 0), run(&mut model, &long, 8192)];
+    for (case, (a, g)) in [format!("{t} rows from 0"), format!("{t} rows from 8192")].iter().zip(ane.iter().zip(&gpu)) {
+        let worst = a
+            .iter()
+            .zip(g)
+            .map(|(a, g)| g.iter().zip(a).map(|(lg, la)| lg.exp() * (lg - la)).sum::<f64>())
+            .fold(0f64, f64::max);
+        println!("{case}: KL(gpu || ane) at most {worst:.5}");
+        assert!(worst < KL_ANE_VS_GPU, "{case}: the Neural Engine's pass is {worst:.5} nats away from the GPU's");
+    }
+}
+
+/// A pass far into the context that fails while its products are queued, at the points where the attention's queue waits for the
+/// main queue (the interleaved start of a global layer, its first half's o): the pass ends in an error, nothing waits for ever,
+/// and the pass after it gives the same bits as before the failures.
+#[test]
+fn a_failed_pass_in_halves_does_not_hang_or_disturb_the_next_one() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    let Some(t) = halves_with_a_remainder(&model) else {
+        println!("skipped: the Neural Engine is off (or does not take such a pass whole)");
+        return;
+    };
+    let ids = prompt(8192 + t);
+    let mut kv = model.new_kv(ids.len() + 16).unwrap();
+    model.forward(&mut kv, &ids[..8192], Want::Nothing, None).unwrap();
+    let mut pass = |model: &mut Model| -> Result<Vec<u32>, String> {
+        kv.len = 8192;
+        model.forward(&mut kv, &ids[8192..], Want::Rows(16), None).map_err(|e| e.0)?;
+        Ok((0..16).flat_map(|r| model.logits_vec(r)).map(f32::to_bits).collect())
+    };
+    let want = pass(&mut model).unwrap();
+    let t = std::time::Instant::now();
+    // products of the pass: 11 for each of layers 0 and 1; layer 2 (before the first global one): q 22, o1 23, its first half's
+    // ffn 24-32, o2 33, the global layer's q1 34, the second half's ffn 35-43, q2 44; layer 3: o1 45 (its second half's attention
+    // not yet submitted), the first half's ffn 46-54, o2 55
+    for after in [22, 34, 44, 45, 55] {
+        model.inject_ane_failure(after);
+        let failed = pass(&mut model);
+        assert!(failed.as_ref().is_err_and(|e| e.contains("injected")), "{after}: {failed:?}");
+    }
+    let again = pass(&mut model).expect("the pass after the failed ones");
+    assert!(
+        t.elapsed().as_secs() < 120,
+        "the passes took {:?}: something waited for a command that never came",
+        t.elapsed()
+    );
+    assert!(again == want, "the pass after the failed ones differs from the one before");
+}
+
 /// The trellis products and the embedding lookup of the first layer against the CPU decoder of `codes.rs`.
 #[test]
 fn the_trellis_products_match_the_cpu_decoder() {
