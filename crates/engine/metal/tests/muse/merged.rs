@@ -112,7 +112,7 @@ fn conversations_decoded_together_get_their_own_answers() {
         let mut alone = Vec::new();
         for p in &ps {
             engine.select(0).unwrap();
-            engine.release();
+            engine.release().unwrap();
             let mut toks = Vec::new();
             let mut sampler = Sampler::new(SampleOpts::default());
             engine
@@ -127,7 +127,7 @@ fn conversations_decoded_together_get_their_own_answers() {
         let mut tasks = Vec::new();
         for (q, p) in ps.iter().enumerate() {
             engine.select(q).unwrap();
-            engine.release();
+            engine.release().unwrap();
             let t = engine.start(false, p, new, drafts, &[], &[], &[], Sampler::new(SampleOpts::default())).unwrap();
             tasks.push((q, t));
         }

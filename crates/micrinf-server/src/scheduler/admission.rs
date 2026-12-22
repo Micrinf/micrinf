@@ -167,12 +167,16 @@ impl Sched {
     /// then the least recently used.
     fn place(&self, ids: &[u32]) -> Option<usize> {
         let shared: Vec<usize> = (0..self.n()).map(|j| self.shared_from(j, ids).map_or(0, |c| c.1.len())).collect();
+        // a cold sequence (no buffers of its own yet: the backend makes them at its first use) only when no warm one is
+        // idle: one request at a time stays on the sequences that exist
+        let cold = self.backend.pool().map(|p| p.cold).unwrap_or_default();
         (0..self.n()).filter(|&i| self.acts[i].is_none()).max_by_key(|&i| {
             let own = self.caches[i].reusable(ids);
             let other = (0..self.n()).filter(|&j| j != i).map(|j| shared[j]).max().unwrap_or(0);
             let live = self.caches[i].live_len();
             let keeps = live == 0 || own == live;
-            (own.max(other), keeps, std::cmp::Reverse(self.used[i]), std::cmp::Reverse(i))
+            let warm = !cold.get(i).copied().unwrap_or(false);
+            (own.max(other), warm, keeps, std::cmp::Reverse(self.used[i]), std::cmp::Reverse(i))
         })
     }
 

@@ -2,12 +2,15 @@
 //! own fields (`kv`, its marks, the draft's context), so the prefill, decode and draft code is that of one
 //! conversation; the others are parked here, and [`Engine::select`] exchanges handles (no copies).
 //!
-//! Memory: the global layers' rows of all sequences together stay within the pool the server planned the memory for
-//! (`budget`, the capacity the engine was made with). A sequence's cache grows when a pass needs the room
-//! ([`Engine::reserve`]): from the free rows, else after the parked sequences are cut to the rows they hold; a released
-//! sequence gives its buffers back. Each sequence that holds rows has its own sliding rings (163 MB) and, with the
-//! draft, its own draft context. With one sequence the cache is the whole pool from the start, as before there were
-//! several.
+//! Memory: the first sequence is made when the engine opens, as with one sequence: its cache holds the whole pool, so a
+//! server used by one request at a time is the server of one sequence. Another sequence's own buffers (its sliding
+//! rings, 163 MB; with the draft its draft context, 84 MB; the scratch of merged passes) are made at its first use, when
+//! requests run at once, and written once so that their pages are in memory before a pass uses them; they stay. The
+//! pool reports the sequences not made yet (`PoolInfo::cold`): the scheduler places a new conversation on a sequence
+//! that is made before it makes another one. The global layers' rows of all sequences together stay within the pool
+//! the server planned (`budget`): a sequence's cache grows when a pass needs the room ([`Engine::reserve`]), from the
+//! free rows, else after the parked sequences are cut to the rows they hold (at least [`CHUNK`]); the rows it grows by
+//! are written once too. A released sequence keeps its buffers and [`CHUNK`] rows.
 use crate::backend::{PoolInfo, Region};
 use crate::muse::draft::{Context, Draft};
 use crate::muse::engine::{Engine, Mark};
@@ -21,10 +24,10 @@ pub const MAX_SEQS: usize = 4;
 
 /// A sequence that is not the selected one.
 pub(super) struct Parked {
-    /// None: it holds no rows (never used, or released)
+    /// None only while it is the selected one (its cache is the engine's)
     kv: Option<Kv>,
     marks: Marks<Mark>,
-    /// the draft's context of it (made at its first turn)
+    /// the draft's context of it (made at its first use)
     draft: Option<Context>,
 }
 
@@ -61,18 +64,15 @@ fn kept_rows(kv: &Kv, marks: &Marks<Mark>, limit: usize) -> usize {
 }
 
 /// Cuts `kv` to the rows it holds ([`kept_rows`]) and the rows of one more decode cycle (a sequence that has room for
-/// its next cycle keeps it), rounded up to [`CHUNK`], at most `limit` (a multiple of it); None when it holds none (its
-/// buffers go).
-fn trimmed(model: &Model, mut kv: Kv, marks: &Marks<Mark>, limit: usize) -> Result<Option<Kv>> {
+/// its next cycle keeps it), rounded up to [`CHUNK`] (at least that), at most `limit` (a multiple of it). The rings
+/// stay.
+fn trimmed(model: &Model, mut kv: Kv, marks: &Marks<Mark>, limit: usize) -> Result<Kv> {
     let keep = kept_rows(&kv, marks, limit);
-    if keep == 0 {
-        return Ok(None);
-    }
     let cap = (kv.len + crate::muse::task::CYCLE_ROWS).max(keep).next_multiple_of(CHUNK).min(limit).max(keep);
     if cap < kv.capacity {
         kv.resize(&model.gpu, &model.cfg, model.kv_mode(), cap, keep)?;
     }
-    Ok(Some(kv))
+    Ok(kv)
 }
 
 impl Engine {
@@ -95,12 +95,8 @@ impl Engine {
         if q >= self.seqs() {
             return Err(Error(format!("no sequence {q}: the engine has {}", self.seqs())));
         }
-        // the draft's context of `q` first: nothing has moved when it cannot be made
-        let mut ctx = match (&self.draft, self.seqs.parked[q].draft.take()) {
-            (Some(_), Some(c)) => Some(c),
-            (Some(d), None) => Some(d.new_context(&self.model)?),
-            (None, _) => None,
-        };
+        // (a sequence not used yet has an empty draft context: [`Engine::reserve`] makes its rings with its cache)
+        let mut ctx = self.draft.as_ref().map(|_| self.seqs.parked[q].draft.take().unwrap_or_default());
         let p = std::mem::replace(&mut self.seqs.parked[q], Parked::new());
         let kv = std::mem::replace(&mut self.kv, p.kv.unwrap_or_else(Kv::empty));
         let marks = std::mem::replace(&mut self.marks, p.marks);
@@ -138,11 +134,20 @@ impl Engine {
         }
         let cap = need.max((self.kv.capacity * 3 / 2).next_multiple_of(CHUNK)).min(budget - others);
         let (gpu, cfg, mode) = (&self.model.gpu, &self.model.cfg, self.model.kv_mode());
+        // (the rows it grows by are written once: their pages are in memory before a pass writes them)
         if self.kv.allocated() {
             let keep = self.marks.longest_within(cap);
             self.kv.resize(gpu, cfg, mode, cap, keep)?;
+            self.kv.touch_rows_from(cfg, keep.max(self.kv.len));
         } else {
+            // a sequence's first use: its cache, and its draft context (written once too)
+            if let Some(d) = self.draft.as_mut().filter(|d| !d.has_context()) {
+                let c = d.new_context(&self.model)?;
+                d.put_context(c);
+            }
+            let (gpu, cfg) = (&self.model.gpu, &self.model.cfg);
             self.kv = Kv::new(gpu, cfg, cap, mode)?;
+            self.kv.touch();
         }
         gpu.sync_residency();
         Ok(true)
@@ -152,21 +157,24 @@ impl Engine {
     fn trim_others(&mut self) -> Result<()> {
         for p in &mut self.seqs.parked {
             if let Some(kv) = p.kv.take() {
-                p.kv = trimmed(&self.model, kv, &p.marks, self.seqs.budget)?;
+                p.kv = Some(trimmed(&self.model, kv, &p.marks, self.seqs.budget)?);
             }
         }
         self.model.gpu.sync_residency();
         Ok(())
     }
 
-    /// Frees the selected sequence's state: with several sequences its buffers too (its checkpoints go with them).
-    pub fn release(&mut self) {
-        if self.seqs() > 1 {
-            self.kv = Kv::empty();
+    /// Frees the selected sequence's state: with several sequences its rows of the pool too, all but [`CHUNK`] (its
+    /// checkpoints go with them; its own buffers stay).
+    pub fn release(&mut self) -> Result<()> {
+        self.reset();
+        if self.seqs() > 1 && self.kv.allocated() {
             self.marks.clear();
+            let kv = std::mem::replace(&mut self.kv, Kv::empty());
+            self.kv = trimmed(&self.model, kv, &self.marks, self.seqs.budget)?;
             self.model.gpu.sync_residency();
         }
-        self.reset();
+        Ok(())
     }
 
     /// With several sequences, the pool becomes `capacity` rows (rounded up to [`CHUNK`]): refused when a sequence
@@ -188,11 +196,13 @@ impl Engine {
         for p in &mut self.seqs.parked {
             dropped.extend(p.marks.shrink(cap));
             if let Some(kv) = p.kv.take() {
-                p.kv = trimmed(&self.model, kv, &p.marks, cap)?;
+                p.kv = Some(trimmed(&self.model, kv, &p.marks, cap)?);
             }
         }
-        let kv = std::mem::replace(&mut self.kv, Kv::empty());
-        self.kv = trimmed(&self.model, kv, &self.marks, cap)?.unwrap_or_else(Kv::empty);
+        if self.kv.allocated() {
+            let kv = std::mem::replace(&mut self.kv, Kv::empty());
+            self.kv = trimmed(&self.model, kv, &self.marks, cap)?;
+        }
         self.seqs.budget = cap;
         self.model.gpu.sync_residency();
         Ok(dropped)
@@ -204,16 +214,28 @@ impl Engine {
 
     /// Occupancy of the pool: per sequence the rows its cache has and the tokens it holds.
     pub fn pool(&self) -> PoolInfo {
-        let caches =
-            (0..self.seqs()).map(|q| if q == self.seqs.sel { Some(&self.kv) } else { self.seqs.parked[q].kv.as_ref() });
-        let seqs: Vec<(Region, usize)> =
-            caches.map(|k| (Region { base: 0, len: k.map_or(0, |k| k.capacity) }, k.map_or(0, |k| k.len))).collect();
-        let used: usize = if self.seqs() == 1 { self.kv.len } else { seqs.iter().map(|s| s.0.len).sum() };
+        let caches = (0..self.seqs()).map(|q| match q == self.seqs.sel {
+            true => (Some(&self.kv), &self.marks),
+            false => (self.seqs.parked[q].kv.as_ref(), &self.seqs.parked[q].marks),
+        });
+        // (a sequence that holds no conversation reports no rows: releasing it would free none, its [`CHUNK`] stay)
+        let several = self.seqs() > 1;
+        let mut used = 0;
+        let mut seqs = Vec::with_capacity(self.seqs());
+        let mut cold = Vec::with_capacity(self.seqs());
+        for (k, m) in caches {
+            let (cap, len) = k.map_or((0, 0), |k| (k.capacity, k.len));
+            used += if several { cap } else { len };
+            let holds = !several || k.is_some_and(|k| kept_rows(k, m, self.seqs.budget) > 0);
+            seqs.push((Region { base: 0, len: if holds { cap } else { 0 } }, len));
+            cold.push(!k.is_some_and(Kv::allocated));
+        }
         PoolInfo {
             capacity: self.seqs.budget,
             seqs,
             free_rows: self.seqs.budget.saturating_sub(used),
             page: 1,
+            cold: if several { cold } else { Vec::new() },
             ..Default::default()
         }
     }
@@ -269,7 +291,7 @@ impl Engine {
         for &q in qs {
             let c = match q == sel {
                 true => Ok(d.take_context()),
-                false => match self.seqs.parked[q].draft.take() {
+                false => match self.seqs.parked[q].draft.take().filter(|c| !c.is_empty()) {
                     Some(c) => Ok(c),
                     None => d.new_context(&self.model),
                 },

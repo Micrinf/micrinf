@@ -243,6 +243,41 @@ async fn two_requests_interleave() {
     assert_eq!(text(&b), format!("{rb}<|im_end|>"));
 }
 
+/// With sequences made at their first use (`MICRINF_FAKE_LAZY`, as the Muse engine's), requests one after another stay
+/// on the first sequence, also another conversation (a warm sequence before a cold one), and requests at once take
+/// another one. Without it, the second conversation goes to an empty sequence (the cached one stays).
+#[tokio::test]
+async fn requests_one_at_a_time_stay_on_the_sequences_that_exist() {
+    let gens = |s: &Server| -> Vec<u64> {
+        s.log().iter().filter(|c| c["cmd"] == "gen").map(|c| c["seq"].as_u64().unwrap()).collect()
+    };
+    let (ra, rb) = ("a</think>x x".to_string(), "b</think>y y".to_string());
+    let (ia, ib) = (ids_with(&ra, 4, "pad"), ids_with(&rb, 5, "other"));
+    for lazy in ["1", "0"] {
+        let env = [("MICRINF_FAKE_TOKEN_DELAY_MS", "10"), ("MICRINF_FAKE_LAZY", lazy)];
+        let s = Server::start(&format!("lazy{lazy}"), &["--max-concurrency", "4"], &env);
+        let a = generate(&s, ia.clone(), 50, None, None).await;
+        let b = generate(&s, ib.clone(), 50, None, None).await;
+        assert_eq!((text(&a), text(&b)), (format!("{ra}<|im_end|>"), format!("{rb}<|im_end|>")));
+        let seqs = gens(&s);
+        if lazy == "1" {
+            assert_eq!(seqs, [0, 0], "one at a time: the first sequence");
+            // two at once: the second request takes a sequence of its own
+            let (rc, rd) = (format!("c</think>{}", "z ".repeat(60)), format!("d</think>{}", "w ".repeat(60)));
+            let (ic, id) = (ids_with(&rc, 6, "third"), ids_with(&rd, 7, "fourth"));
+            let (c, d) = tokio::join!(generate(&s, ic, 500, None, None), async {
+                s.works(2).await;
+                generate(&s, id, 500, None, None).await
+            });
+            assert_eq!((text(&c), text(&d)), (format!("{rc}<|im_end|>"), format!("{rd}<|im_end|>")));
+            let seqs = gens(&s);
+            assert_ne!(seqs[2], seqs[3], "at once: two sequences ({seqs:?})");
+        } else {
+            assert_ne!(seqs[0], seqs[1], "every sequence warm: the second conversation goes to an empty one");
+        }
+    }
+}
+
 /// Queued jobs start by priority (interactive before side), and a running interactive job gets most of the time.
 #[tokio::test]
 async fn priorities_order_the_queue_and_share_the_time() {

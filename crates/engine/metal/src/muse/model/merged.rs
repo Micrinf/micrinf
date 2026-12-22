@@ -26,10 +26,7 @@ impl Model {
                 )));
             }
         }
-        while self.merged_parts.len() + 1 < n {
-            let part = crate::muse::attention::partial_buffer(&self.gpu, self.cfg.heads)?;
-            self.merged_parts.push(part);
-        }
+        self.reserve_merged(n)?;
         let flat = ids.concat();
         // SAFETY: the GPU is idle (every pass is waited for before it returns); no other view of the buffer
         unsafe { self.tokens.as_mut_slice::<u32>()[..t].copy_from_slice(&flat) };
@@ -85,6 +82,17 @@ impl Model {
         }
         for (kv, x) in kvs.iter_mut().zip(ids) {
             kv.len += x.len();
+        }
+        Ok(())
+    }
+
+    /// Makes the attention scratch of merged passes of up to `n` sequences now (not at the first such pass).
+    pub fn reserve_merged(&mut self, n: usize) -> Result<()> {
+        while self.merged_parts.len() + 1 < n {
+            let part = crate::muse::attention::partial_buffer(&self.gpu, self.cfg.heads)?;
+            // SAFETY: a new buffer no pass uses yet; no other view
+            unsafe { part.as_mut_slice::<u8>().fill(0) };
+            self.merged_parts.push(part);
         }
         Ok(())
     }

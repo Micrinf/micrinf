@@ -213,8 +213,7 @@ impl Worker for MuseWorker {
             Cmd::Release(tx) => {
                 let seq = self.engine.selected();
                 self.jobs[seq] = None;
-                self.engine.release();
-                reply(tx, Ok(()));
+                reply(tx, guard(|| self.engine.release()));
             }
             Cmd::PrefillSoon { .. } => {} // (a hint for the SSD tier)
             Cmd::Pool(tx) => {

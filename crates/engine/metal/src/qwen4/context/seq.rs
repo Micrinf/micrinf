@@ -46,6 +46,9 @@ pub struct PoolInfo {
     pub long: Option<usize>,
     /// largest context of a beyond-RAM sequence ([`super::EngineOpts::long`]; 0: off)
     pub long_max: usize,
+    /// per sequence: it has no buffers of its own yet (a family that makes them at a sequence's first use: Muse); a
+    /// new conversation placed there costs memory and a cold start. Empty: none is cold.
+    pub cold: Vec<bool>,
 }
 
 impl PoolInfo {
@@ -369,6 +372,8 @@ impl Engine {
             cow_pages: self.kvp.cow,
             long: self.long.as_ref().map(|_| self.slot),
             long_max: self.long_cfg.as_ref().map_or(0, |c| c.max_tokens),
+            // (every sequence's page table is made with the engine)
+            cold: Vec::new(),
         }
     }
 

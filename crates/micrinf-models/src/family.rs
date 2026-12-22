@@ -129,8 +129,9 @@ impl Family {
                 speculation_choice: false,
                 mtp: false,
                 lang_modes: false,
-                // (the engine's sequences share one pool of cache rows; each holding rows adds its sliding rings, 163 MB)
-                max_sequences: 4,
+                // (the engine's sequences share one pool of cache rows; the ones beyond the first are made when requests
+                // run at once: about 0.26 GB each with the draft)
+                max_sequences: MUSE_SEQUENCES as u16,
                 complete: Some(muse_complete),
                 tokenizer_dir: "",
                 dense_bytes: |dir| Some(muse_bytes(dir)),
@@ -193,9 +194,13 @@ pub const MUSE_RING_TOKEN_BYTES: u64 = 39 * 2 * 2 * 128 * 2;
 /// Most positions a saved slot's sliding-window rings hold (`sliding_window + CHUNK`).
 pub const MUSE_RING_SLOTS: usize = 2048 + 2048;
 
+/// Requests a Muse Glimmer server runs at once, at most (the default of `--max-concurrency`).
+pub const MUSE_SEQUENCES: usize = 4;
+
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
-/// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens),
-/// and [`MUSE_ANE_HALVES`].
+/// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition and one sequence: 17.2 GB
+/// at 214,000 tokens), and [`MUSE_ANE_HALVES`]. The other [`MUSE_SEQUENCES`] are made only when requests run at once, and
+/// are not counted.
 /// The measured part, beside the weights: [`MUSE_PASSES_BYTES`].
 pub fn muse_bytes(dir: &Path) -> u64 {
     let weights = |d: &Path| -> u64 {

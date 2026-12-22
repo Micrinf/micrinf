@@ -135,10 +135,7 @@ impl Draft {
         if blocks.is_empty() || total > BLOCK {
             return Err(Error(format!("a block pass of {total} rows in {} blocks", blocks.len())));
         }
-        while self.more_parts.len() + 1 < blocks.len() {
-            let part = crate::muse::attention::partial_buffer(&model.gpu, self.cfg.heads)?;
-            self.more_parts.push(part);
-        }
+        self.reserve_blocks(model, blocks.len())?;
         // per block: its first row, and the window its rows see
         let mut row0 = Vec::with_capacity(blocks.len());
         let mut windows = Vec::with_capacity(blocks.len());

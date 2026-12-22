@@ -126,14 +126,15 @@ impl Engine {
         Self::with_seqs(model, draft, capacity, 1)
     }
 
-    /// `seqs` sequences (1 to [`crate::muse::seqs::MAX_SEQS`]) sharing a pool of `capacity` rows: one has them all
-    /// from the start; with several, each cache grows as its conversation needs ([`Engine::reserve`]).
+    /// `seqs` sequences (1 to [`crate::muse::seqs::MAX_SEQS`]) sharing a pool of `capacity` rows: the first has them
+    /// all from the start, as with one; the others are made at their first use and their caches grow as their
+    /// conversations need ([`Engine::reserve`]), the first giving back the rows it does not hold.
     pub fn with_seqs(mut model: Model, draft: Option<Draft>, capacity: usize, seqs: usize) -> Result<Engine> {
         if let Some(d) = &draft {
             model.enable_capture(&d.cfg.target_layers)?;
         }
         let budget = capacity.max(1).next_multiple_of(crate::muse::kv::CHUNK);
-        let kv = model.new_kv(if seqs > 1 { crate::muse::kv::CHUNK } else { capacity })?;
+        let kv = model.new_kv(capacity)?;
         Ok(Engine {
             model,
             kv,

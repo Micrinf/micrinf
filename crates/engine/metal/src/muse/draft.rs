@@ -186,6 +186,11 @@ pub struct Context {
 }
 
 impl Context {
+    /// It has no rings yet (a sequence not used yet).
+    pub fn is_empty(&self) -> bool {
+        self.rings.is_empty()
+    }
+
     /// The positions from `pos` on are gone (a rewind, or a block written from there).
     fn restore(&mut self, pos: usize) {
         self.start = retained_start(self.start, self.len, pos);
@@ -322,6 +327,17 @@ impl Draft {
         self.ctx.start = 0;
     }
 
+    /// Makes the attention scratch of block passes over up to `n` conversations now (not at the first such pass).
+    pub fn reserve_blocks(&mut self, model: &Model, n: usize) -> Result<()> {
+        while self.more_parts.len() + 1 < n {
+            let part = crate::muse::attention::partial_buffer(&model.gpu, self.cfg.heads)?;
+            // SAFETY: a new buffer no pass uses yet; no other view
+            unsafe { part.as_mut_slice::<u8>().fill(0) };
+            self.more_parts.push(part);
+        }
+        Ok(())
+    }
+
     /// The candidates of the last proposal of the conversation it continues.
     pub fn lattice(&self) -> &Lattice {
         &self.ctx.lattice
@@ -333,6 +349,13 @@ impl Draft {
         let rings = (0..self.layers.len())
             .map(|_| Ok((model.gpu.buffer(bytes)?, model.gpu.buffer(bytes)?)))
             .collect::<Result<Vec<_>>>()?;
+        for (k, v) in &rings {
+            // SAFETY: new buffers no pass uses yet; no other view (the pages are in memory before a pass writes them)
+            unsafe {
+                k.as_mut_slice::<u8>().fill(0);
+                v.as_mut_slice::<u8>().fill(0);
+            }
+        }
         Ok(Context { rings, ..Default::default() })
     }
 
@@ -346,6 +369,11 @@ impl Draft {
     /// [`Draft::put_context`]): a block pass over several conversations takes all of theirs at once.
     pub fn take_context(&mut self) -> Context {
         std::mem::take(&mut self.ctx)
+    }
+
+    /// Whether the context of the conversation it continues has its rings ([`Draft::new_context`]).
+    pub fn has_context(&self) -> bool {
+        !self.ctx.is_empty()
     }
 
     /// Gives back the context [`Draft::take_context`] took.
