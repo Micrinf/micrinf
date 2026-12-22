@@ -67,6 +67,16 @@ impl Kv {
         Self::allocate(gpu, c, capacity, mode, None)
     }
 
+    /// A cache that holds no rows and no memory (a sequence of several that has none yet, or gave its rows back).
+    pub fn empty() -> Kv {
+        Kv { layers: Vec::new(), capacity: 0, len: 0 }
+    }
+
+    /// Whether the cache has buffers (see [`Kv::empty`]).
+    pub fn allocated(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
     fn allocate(gpu: &Gpu, c: &MuseConfig, capacity: usize, mode: KvMode, reuse: Option<&Kv>) -> Result<Kv> {
         let capacity = capacity.next_multiple_of(CHUNK);
         let mut layers = Vec::with_capacity(c.layers);
@@ -254,6 +264,59 @@ impl Kv {
             b.extend([&s[0], &s[2]]);
         }
         b
+    }
+
+    /// Copies the first `rows` rows of every global layer of `src` (another conversation's cache, which holds them) into
+    /// this cache, which must have room for them; the rings and the length are not touched.
+    pub fn copy_rows_from(&mut self, gpu: &Gpu, c: &MuseConfig, src: &Kv, rows: usize) -> Result<()> {
+        use crate::device::gpu::Arg;
+        if rows > self.capacity || rows > src.capacity {
+            return Err(micrinf_engine_common::Error(format!(
+                "{rows} rows do not fit the caches ({} and {})",
+                src.capacity, self.capacity
+            )));
+        }
+        let mut copies = Vec::new();
+        let global = src.layers.iter().zip(&self.layers).enumerate().filter(|(i, _)| !c.sliding[*i]);
+        for (s, d) in global.map(|(_, p)| p) {
+            for (a, b) in Self::row_buffers(s).into_iter().zip(Self::row_buffers(d)) {
+                let w = a.len() / (c.kv_heads * s.slots);
+                for h in 0..c.kv_heads {
+                    let from = Arg { buf: a, offset: h * s.slots * w };
+                    copies.push((from, Arg { buf: b, offset: h * d.slots * w }, rows * w));
+                }
+            }
+        }
+        if rows > 0 {
+            gpu.copy(&copies)?;
+        }
+        Ok(())
+    }
+
+    /// Writes zeros over every buffer of a cache that holds nothing yet, so that its pages are in memory before a pass
+    /// first writes them (the cache of a sequence's first use, made while serving). The GPU must be idle.
+    pub fn touch(&self) {
+        for l in &self.layers {
+            for b in [&l.k, &l.v].into_iter().chain(l.scales.iter().flatten()) {
+                // SAFETY: the GPU is idle (the caller's contract) and the cache holds nothing to keep; no other view
+                unsafe { b.as_mut_slice::<u8>().fill(0) };
+            }
+        }
+    }
+
+    /// Writes zeros over the rows from `from` on of every global layer (the rows a growing cache did not copy), so that
+    /// their pages are in memory before a pass writes them. The GPU must be idle.
+    pub fn touch_rows_from(&self, c: &MuseConfig, from: usize) {
+        for (_, l) in self.layers.iter().enumerate().filter(|(i, _)| !c.sliding[*i]) {
+            for b in Self::row_buffers(l) {
+                let w = b.len() / (c.kv_heads * l.slots);
+                // SAFETY: the GPU is idle (the caller's contract); the rows from `from` on hold nothing; no other view
+                let bytes = unsafe { b.as_mut_slice::<u8>() };
+                for h in 0..c.kv_heads {
+                    bytes[(h * l.slots + from.min(l.slots)) * w..(h + 1) * l.slots * w].fill(0);
+                }
+            }
+        }
     }
 
     /// Copies the state: the rings and the `self.len` rows of every global layer. The GPU must be idle.

@@ -113,6 +113,8 @@ pub struct FakeConfig {
     pub units: bool,
     /// `Backend::arithmetic` (MICRINF_FAKE_ARITHMETIC)
     pub arithmetic: String,
+    /// the sequences but the first are cold until their first use (MICRINF_FAKE_LAZY=1; as the Muse engine's)
+    pub lazy: bool,
 }
 
 impl FakeConfig {
@@ -139,6 +141,7 @@ impl FakeConfig {
                 "MICRINF_FAKE_LONG_TOKENS" => c.long_tokens = v.parse().unwrap_or(0),
                 "MICRINF_FAKE_UNITS" => c.units = v == "1",
                 "MICRINF_FAKE_ARITHMETIC" => c.arithmetic = v.to_string(),
+                "MICRINF_FAKE_LAZY" => c.lazy = v == "1",
                 _ => {}
             }
         }
@@ -297,6 +300,8 @@ pub struct FakeBackend {
     soon: Option<(Vec<u32>, Vec<u32>)>,
     /// the images of the next generation's prompt (`set_images`)
     images: Vec<Arc<crate::vision::PromptImage>>,
+    /// per sequence: used once (`FakeConfig::lazy`: the others are cold)
+    warm: Vec<bool>,
 }
 
 impl FakeBackend {
@@ -333,6 +338,7 @@ impl FakeBackend {
             long: None,
             soon: None,
             images: Vec::new(),
+            warm: (0..n).map(|i| i == 0).collect(),
         }
     }
 
@@ -358,6 +364,7 @@ impl FakeBackend {
 
     /// Ok(false): the KV pool cannot give the selected sequence `tokens` rows.
     fn grow(&mut self, tokens: usize) -> bool {
+        self.warm[self.sel] = true;
         if self.long == Some(self.sel) {
             // the whole pool is its page cache, the context on the "SSD"
             return tokens <= self.cfg.long_tokens;
@@ -668,6 +675,7 @@ impl Backend for FakeBackend {
     }
 
     fn start(&mut self, from: From, ids: &[u32], max_new: u32, s: &Sampling) -> Result<()> {
+        self.warm[self.sel] = true;
         let from_s = if from == From::Snap { "snap" } else { "live" };
         let mut opts = vec![
             format!("temp={}", s.temperature),
@@ -838,6 +846,7 @@ impl Backend for FakeBackend {
             seqs,
             long: self.long,
             long_max: if self.cfg.kv_tokens > 0 { self.cfg.long_tokens } else { 0 },
+            cold: if self.cfg.lazy { self.warm.iter().map(|w| !w).collect() } else { Vec::new() },
             ..Default::default()
         })
     }

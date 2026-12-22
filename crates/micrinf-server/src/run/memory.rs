@@ -492,6 +492,13 @@ pub fn check(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool, lim: &Li
 // calibrated on the Metal engine (no CUDA prefill buffers)
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    /// The requests a Muse Glimmer server runs at once (the profile) are the sequences its engine has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn muse_requests_at_once_are_the_engine_sequences() {
+        assert_eq!(micrinf_models::family::MUSE_SEQUENCES, micrinf_engine::muse::seqs::MAX_SEQS);
+    }
+
     use super::*;
 
     /// this Mac class: 32 GB M5, recommendedMaxWorkingSetSize 26,800,603,136

@@ -455,7 +455,7 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     }
     let paths = model::resolve(a.model.as_deref())?;
     let profile = paths.family().profile();
-    // (what the family has not: no MTP head, one request at a time)
+    // (what the family has not: no MTP head; its most requests at once)
     if !profile.mtp {
         a.mtp = 0;
     }

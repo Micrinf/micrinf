@@ -142,6 +142,9 @@ pub struct Quota {
 pub struct PoolStatus {
     pub capacity: usize,
     pub seqs: Vec<(usize, usize)>,
+    /// per sequence: it has no buffers of its own yet (made at its first use); empty: none is cold. A new conversation
+    /// goes to a sequence that is not cold before it makes one cold sequence warm (`scheduler::admission`).
+    pub cold: Vec<bool>,
     /// free rows, when the backend knows them (a paged pool: rows shared by several sequences count once)
     pub free: Option<usize>,
     /// rows of pages shared by several sequences (counted once)
@@ -594,6 +597,7 @@ impl Backend for MetalEngine {
             shared: p.shared_rows,
             long: p.long,
             long_max: p.long_max,
+            cold: p.cold,
         })
     }
 }
@@ -853,6 +857,7 @@ impl Backend for CudaEngine {
             shared: p.shared_rows,
             long: None,
             long_max: 0,
+            cold: Vec::new(),
         })
     }
     fn merged(&self) -> bool {

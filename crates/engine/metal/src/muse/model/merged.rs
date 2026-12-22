@@ -1,0 +1,105 @@
+//! A merged pass: the rows of several sequences (conversations), each with its own cache, in one pass over the weights.
+//! Decoding reads every weight once per pass whatever the rows (up to 16), so four conversations decoding together cost
+//! about what one costs alone. The products, norms, activation and head take all rows at once; the cache writes and the
+//! attention run per sequence, on its rows against its own cache. A row gets the bits it gets in a pass of its own
+//! sequence: the products give a row the same result for any number of rows up to a tile ([`Linear::apply_rotated`]) and
+//! the attention of a row does not depend on the rows beside it ([`crate::muse::attention::RUNS`]).
+use super::*;
+
+impl Model {
+    /// Runs `ids[j]` at the positions `kvs[j].len..` of sequence j, for every j, in one pass of at most [`MAX_ROWS`] rows
+    /// in all (no tree, no images), and appends each sequence's K/V to its own cache. Leaves the logits and the captured
+    /// features of every row, the sequences' rows one after the other: row `r` of sequence `j` is row
+    /// `ids[..j]` (their lengths summed) `+ r`.
+    pub fn forward_merged(&mut self, kvs: &mut [&mut Kv], ids: &[&[u32]]) -> Result<()> {
+        let t: usize = ids.iter().map(|x| x.len()).sum();
+        let n = ids.len();
+        if kvs.len() != n || n == 0 || t > MAX_ROWS || ids.iter().any(|x| x.is_empty()) || self.tree.is_some() {
+            return Err(Error(format!("a merged pass of {t} rows in {n} sequences ({} caches)", kvs.len())));
+        }
+        for (kv, x) in kvs.iter().zip(ids) {
+            if kv.len + x.len() > kv.capacity {
+                return Err(Error(format!(
+                    "context of {} tokens exceeds the capacity {}",
+                    kv.len + x.len(),
+                    kv.capacity
+                )));
+            }
+        }
+        self.reserve_merged(n)?;
+        let flat = ids.concat();
+        // SAFETY: the GPU is idle (every pass is waited for before it returns); no other view of the buffer
+        unsafe { self.tokens.as_mut_slice::<u32>()[..t].copy_from_slice(&flat) };
+        self.params.reset();
+        let h = self.cfg.hidden;
+        let embed = (self.params.u32s(&[t as u32, 0, h as u32, 0])?, self.params.f32s(&[self.cfg.rms_eps])?);
+        self.inject_now.clear();
+        // per layer: the parameters of all rows (their dimensions; the attention's, made with the first cache's position,
+        // are never read: no check of room in them), then each sequence's
+        let layers = self.cfg.layers;
+        let (mut all, mut own) = (Vec::with_capacity(layers), Vec::with_capacity(layers * n));
+        for i in 0..layers {
+            all.push(self.layer_params(kvs[0], i, t, kvs[0].len)?);
+            for (kv, x) in kvs.iter().zip(ids) {
+                own.push(self.layer_params(kv, i, x.len(), kv.len)?);
+            }
+        }
+        let head = self.head_params(t, t)?;
+        let starts: Vec<usize> = ids.iter().scan(0, |at, x| Some(std::mem::replace(at, *at + x.len()))).collect();
+        let per = layers.div_ceil(LAUNCHES);
+        let mut pending = Vec::new();
+        {
+            let kvs: &[&mut Kv] = kvs;
+            for first in (0..layers).step_by(per) {
+                pending.push(
+                    self.gpu
+                        .submit_concurrent(|enc| {
+                            if first == 0 {
+                                self.encode_embed(enc, t, embed)?;
+                            }
+                            for i in first..(first + per).min(layers) {
+                                let seqs: Vec<SeqRows> = (0..n)
+                                    .map(|j| SeqRows {
+                                        kv: kvs[j],
+                                        lp: &own[i * n + j],
+                                        row: starts[j],
+                                        rows: ids[j].len(),
+                                        part: if j == 0 { &self.s.part } else { &self.merged_parts[j - 1] },
+                                    })
+                                    .collect();
+                                self.encode_layer_of(enc, i, t, &all[i], &seqs)?;
+                            }
+                            if first + per >= layers {
+                                self.encode_head(enc, t, head)?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| Error(e.0))?,
+                );
+            }
+        }
+        for p in pending {
+            self.gpu_seconds += p.wait().map_err(|e| Error(e.0))?.seconds;
+        }
+        for (kv, x) in kvs.iter_mut().zip(ids) {
+            kv.len += x.len();
+        }
+        Ok(())
+    }
+
+    /// Makes the attention scratch of merged passes of up to `n` sequences now (not at the first such pass).
+    pub fn reserve_merged(&mut self, n: usize) -> Result<()> {
+        while self.merged_parts.len() + 1 < n {
+            let part = crate::muse::attention::partial_buffer(&self.gpu, self.cfg.heads)?;
+            // SAFETY: a new buffer no pass uses yet; no other view
+            unsafe { part.as_mut_slice::<u8>().fill(0) };
+            self.merged_parts.push(part);
+        }
+        Ok(())
+    }
+
+    /// Bytes of one row of the captured features ([`Model::features`]): the offset of row `r` is `r` times this.
+    pub fn feature_row_bytes(&self) -> usize {
+        self.capture.as_ref().map_or(0, |(ids, _)| ids.len() * self.cfg.hidden * 2)
+    }
+}

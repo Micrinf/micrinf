@@ -82,8 +82,10 @@ family from the folder. What differs from Qwen4:
 - **Context:** 256K (262,144 tokens) by default, up to 1M (1,048,576 tokens). Adjust it live with `micrinf context`.
 - The default `--kv-cache int8` uses 6,760 bytes per token for global layers. Use `--kv-cache f16` for BF16
   (13,312 bytes per token). Sliding layers always use BF16. Changing precision can change generated answers.
-- **One request at a time:** the others wait in the queue; the prompt cache keeps recent conversations (up to 2 GB of cache) and
-  reuses a conversation's start as for Qwen4.
+- **Several requests at once:** up to `--max-concurrency` (4), as for Qwen4 ([below](#several-requests-at-once)). One
+  request at a time uses the memory of one; each further request that runs at the same time takes about 0.26 GB more
+  (its own sliding-window cache and draft context, made when it is first needed and kept). The prompt cache keeps recent
+  conversations (up to 2 GB of cache) and reuses a conversation's start as for Qwen4.
 - **No SSD tier, no language modes, no structured output (`response_format`), no `/v1/completions` suffix:** each is
   refused with a sentence that says so.
 - **Thinking:** the model always thinks; efforts `low`, `medium`, `high`, `xhigh`, with the same thinking budgets as Qwen4
@@ -114,7 +116,7 @@ Pass them to `micrinf serve`, or to `micrinf start` after `--`.
 | `--force-sampling` | | Ignore the request's sampling values (Claude Code sends `temperature: 1`). |
 | `--no-system-hint`, `--script-penalty 0`, `--foreign-penalty 0`, `--dry-multiplier 0`, `--loop-stop 0` | | Turn off the guards described in [api.md](api.md#built-in-guards-chat-requests). Without them the defaults of the model apply: Qwen4 the DRY penalty (0.8) and the loop stop (8 repeats), Muse Glimmer the loop stop only (DRY off). The `--dry-*` and `--loop-stop` options set either model's value. |
 | `--kv-tier ssd` | off | Contexts larger than memory, with the attention cache on the SSD ([below](#contexts-beyond-memory-experimental)). Mac only, Qwen4 only. |
-| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)); Muse Glimmer answers one at a time. The app starts the server with its setting (4 by default). On Linux with RTX, the default is 2. See [cuda.md](cuda.md). |
+| `--max-concurrency` | `4` | Requests answered at once, 1-4 ([below](#several-requests-at-once)), for both models. The app starts the server with its setting (4 by default). On Linux with RTX, the default is 2. See [cuda.md](cuda.md). |
 | `--slots` | `4` | Conversations kept in the cache. |
 | `--stats` | | Collect usage statistics (`micrinf stats`). |
 | `--idle-unlock-minutes` | `10` | On Mac, release memory locks after this many idle minutes. Set to 0 to keep locks. The server retains the prefix cache and resumes automatically on the next request. Paging may delay the first response. |
@@ -153,7 +155,7 @@ For example `micrinf start -- --speculate mtp` uses the MTP head even when the m
 
 ## Several requests at once
 
-Qwen4 only (Muse Glimmer answers one request at a time, the others wait in a queue). With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
+With `--max-concurrency 2`-`4` (`micrinf start -- --max-concurrency 4`; the app's **Settings › Requests at once**),
 that many requests are answered side by side and the rest wait in a queue. Prompts are read in turns, so a short
 question no longer waits for a long one to finish, and answers being written are computed together in one pass, each
 with its own DFlash 2 drafts: the total speed is higher than one at a time, but each answer is slower while several
@@ -161,7 +163,10 @@ run. On the Mac, an answer without sampling is the same as when it is written al
 `--max-context` tokens; together they share room for `--max-context` tokens, at least 128K when several run at once.
 Requests that start with the same text (Claude Code's subagents and side requests share a ~20K-token system prompt)
 share that part instead of holding a copy each. When the room is full, a new request waits, and an idle conversation
-is moved to the SSD ([below](#conversations-on-disk)).
+is moved to the SSD ([below](#conversations-on-disk)); Muse Glimmer, without the SSD tier, lets it go instead. With Muse
+Glimmer, requests one after another stay on the first of its sequences (no memory for the others), and up to 4 answers
+being written share one pass with up to 3 drafts each (`MICRINF_MUSE_MERGED_DRAFTS=0`: one row each, to compare;
+`MICRINF_MERGED=0`: no shared passes, for both models).
 
 The header `x-micrinf-priority` sets a request's place:
 

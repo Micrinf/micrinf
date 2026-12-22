@@ -17,11 +17,11 @@ use micrinf_engine_metal::muse::Model;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn lock() -> MutexGuard<'static, ()> {
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn model_dir() -> Option<PathBuf> {
+pub(crate) fn model_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("MICRINF_TEST_MUSE_MODEL").map(PathBuf::from);
     if dir.is_none() {
         println!("skipped: MICRINF_TEST_MUSE_MODEL is not set");
@@ -30,7 +30,7 @@ fn model_dir() -> Option<PathBuf> {
 }
 
 /// `n` token ids that look like text to the model's embedding table, the same on every run.
-fn prompt(n: usize) -> Vec<u32> {
+pub(crate) fn prompt(n: usize) -> Vec<u32> {
     let mut seed = 20240901u64;
     (0..n)
         .map(|_| {
@@ -124,7 +124,7 @@ fn a_tree_pass_is_the_pass_of_each_path() {
     let mut anchor = argmax(&model.logits_vec(0));
     for cycle in 0..4 {
         draft.propose(&mut model, anchor, pos, 15).unwrap();
-        let lat = draft.lattice.clone();
+        let lat = draft.lattice().clone();
         let scores = |prev: u32, d: usize| {
             Ok(lat.cands.get(d).map(|c| (c.iter().map(|x| x.1).collect(), draft.scores(&lat, d, prev).unwrap())))
         };

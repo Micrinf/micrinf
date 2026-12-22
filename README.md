@@ -118,7 +118,7 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 
 Use `global` for the full vocabulary. The Korean edition favors Korean, English and code by restricting tokens from other languages, including Chinese and Japanese. Micrinf also discourages language switching and repetition and can stop or retry once if generation loops.
 
-**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac. Our 2.5-bit edition of Meta’s dense model takes about 12 GB including vision and the DFlash 2 draft model. It handles one request at a time, supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. Select it in **Settings › Models** or run `micrinf download`.
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac. Our 2.5-bit edition of Meta’s dense model takes about 12 GB including vision and the DFlash 2 draft model. It handles up to four requests at once (the answers being written share one pass), supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. Select it in **Settings › Models** or run `micrinf download`.
 
 ## Mac App and Integrations
 

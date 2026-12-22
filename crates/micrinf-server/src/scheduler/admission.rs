@@ -163,16 +163,26 @@ impl Sched {
     }
 
     /// The free sequence for `ids`: most prompt tokens reused (its own cache, or a prefix another sequence holds:
-    /// copied, see `borrow_prefix`), then one whose conversation is not displaced (empty, or continued by `ids`),
-    /// then the least recently used.
+    /// copied, see `borrow_prefix`), then a warm sequence before a cold one (`PoolStatus::cold`), then one whose
+    /// conversation is not displaced (empty, or continued by `ids`), then the least recently used.
+    ///
+    /// Warm before kept, on purpose: with a backend that makes a sequence at its first use, requests one after another
+    /// stay on the sequences that exist and wake none (about 0.26 GB each for Muse Glimmer). The price: a new
+    /// conversation can displace the cached conversation of an idle warm sequence (A, then B, then A again reads A's
+    /// prompt again, apart from what checkpoints and slots keep), where an empty cold sequence would have kept it.
+    /// Without cold sequences (Qwen4, CUDA) the order is the one before.
     fn place(&self, ids: &[u32]) -> Option<usize> {
         let shared: Vec<usize> = (0..self.n()).map(|j| self.shared_from(j, ids).map_or(0, |c| c.1.len())).collect();
+        // a cold sequence (no buffers of its own yet: the backend makes them at its first use) only when no warm one is
+        // idle: one request at a time stays on the sequences that exist
+        let cold = self.backend.pool().map(|p| p.cold).unwrap_or_default();
         (0..self.n()).filter(|&i| self.acts[i].is_none()).max_by_key(|&i| {
             let own = self.caches[i].reusable(ids);
             let other = (0..self.n()).filter(|&j| j != i).map(|j| shared[j]).max().unwrap_or(0);
             let live = self.caches[i].live_len();
             let keeps = live == 0 || own == live;
-            (own.max(other), keeps, std::cmp::Reverse(self.used[i]), std::cmp::Reverse(i))
+            let warm = !cold.get(i).copied().unwrap_or(false);
+            (own.max(other), warm, keeps, std::cmp::Reverse(self.used[i]), std::cmp::Reverse(i))
         })
     }
 

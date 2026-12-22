@@ -138,6 +138,8 @@ pub(crate) enum Cmd {
         mask: Option<Box<dyn TokenMask>>,
         checkpoints: Vec<(usize, String)>,
         images: Vec<(Arc<ImageSource>, usize)>,
+        /// [`MetalBackend::set_end_tokens`] (a family that knows its own end tokens ignores them, as in `Gen`)
+        end: Vec<u32>,
         reply: Sender<Result<()>>,
     },
     PrefillSoon {
@@ -244,21 +246,21 @@ impl Family {
     }
 }
 
-/// The error of a call a family does not have.
-pub(crate) fn unsupported(what: &str) -> Error {
-    Error(format!("not supported by Muse Glimmer: {what}"))
-}
-
 impl MetalBackend {
     /// Loads the model of `opts.model_dir` on its own thread (the family is the folder's: [`Family::of`]); returns
     /// once it is ready (or failed to load).
     /// Qwen4: with `opts.mtp > 0` the MTP head (mtp/mtp-int8.safetensors) is loaded too and every generation runs
     /// speculative decoding with `opts.mtp` drafts per cycle.
     /// Muse Glimmer: `opts.dflash` (the drafter's folder, drafts per cycle, tree rows) switches the DFlash2 draft on;
-    /// `opts.capacity`, `opts.kv_cache` (f16 selects BF16) and `opts.token_bytes` apply here too; the other options are Qwen4's and are ignored.
+    /// `opts.capacity` (the pool the sequences share), `opts.seqs` (1 to 4), `opts.kv_cache` (f16 selects BF16) and
+    /// `opts.token_bytes` apply here too; the other options are Qwen4's and are ignored.
     pub fn spawn(opts: EngineOpts) -> Result<MetalBackend> {
         let family = Family::of(&opts.model_dir)?;
-        let (nseq, chunk) = (if family == Family::Qwen4 { opts.seqs.max(1) } else { 1 }, opts.prefill_rows);
+        let nseq = match family {
+            Family::Qwen4 => opts.seqs.max(1),
+            Family::Muse => opts.seqs.clamp(1, crate::muse::seqs::MAX_SEQS),
+        };
+        let chunk = opts.prefill_rows;
         let (tx, rx) = channel::<Cmd>();
         let (ready_tx, ready_rx) = channel::<Result<()>>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -298,10 +300,10 @@ impl MetalBackend {
         }
     }
 
-    /// Whether [`MetalBackend::start`] / [`MetalBackend::run`] (generations in work units, several sequences) work:
-    /// Qwen4 yes, Muse no (one sequence, [`MetalBackend::generate`] only).
+    /// Whether [`MetalBackend::start`] / [`MetalBackend::run`] (generations in work units, several sequences) are
+    /// used: Qwen4 always, Muse with several sequences (with one, [`MetalBackend::generate`] runs each request whole).
     pub fn stepwise(&self) -> bool {
-        self.family == Family::Qwen4
+        self.family == Family::Qwen4 || self.seqs > 1
     }
 
     /// Tokens of the running pass that are through (the prompt of a prefill, about: it moves inside a pass), for a
@@ -446,8 +448,8 @@ impl MetalBackend {
         checkpoints: Vec<(usize, String)>,
     ) -> Result<()> {
         let (ids, sampling) = (ids.to_vec(), sampling.clone());
-        let images = std::mem::take(&mut self.images);
-        self.simple(|reply| Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, reply })
+        let (images, end) = (std::mem::take(&mut self.images), self.end_tokens.clone());
+        self.simple(|reply| Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, end, reply })
     }
     /// Hint, before the calls that prepare a sequence for a generation (saving the old conversation, restoring a
     /// prefix, [`MetalBackend::start`]): it will prefill `ids`, after the tokens `before`, in chunks of `rows` rows
@@ -471,10 +473,11 @@ impl MetalBackend {
             }
         }
     }
-    /// One merged decode pass (track C2, run/merged.rs) over the generations of `seqs` (2..=4 sequences, each in
-    /// its decode phase, not constrained): one row each, every sequence emits one token (greedy or sampled from its
-    /// row's logits, as its own decode step would). Per sequence: `Yield` (continues), `Blocked` (no KV room: it was
-    /// left out of the pass) or `Done`.
+    /// One merged decode pass (track C2: Qwen4 run/merged.rs, Muse muse/merged.rs) over the generations of `seqs`
+    /// (2..=4 sequences, each in its decode phase, not constrained): every sequence emits one token (greedy or sampled
+    /// from its row's logits, as its own decode step would), or with the drafts several (the tokens its own verify of
+    /// the same drafts would give). Per sequence: `Yield` (continues), `Blocked` (no KV room: it was left out of the
+    /// pass) or `Done`.
     pub fn run_merged(&mut self, seqs: &[usize], on_event: &mut dyn FnMut(usize, GenEvent)) -> Result<Vec<RunOut>> {
         let (tx, rx) = channel();
         self.send(Cmd::RunMerged { seqs: seqs.to_vec(), events: tx })?;
