@@ -193,7 +193,9 @@ pub const MUSE_RING_TOKEN_BYTES: u64 = 39 * 2 * 2 * 128 * 2;
 pub const MUSE_RING_SLOTS: usize = 2048 + 2048;
 
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
-/// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens).
+/// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition: 17.2 GB at 214,000 tokens),
+/// and [`MUSE_ANE_HALVES`].
+/// The measured part, beside the weights: [`MUSE_PASSES_BYTES`].
 pub fn muse_bytes(dir: &Path) -> u64 {
     let weights = |d: &Path| -> u64 {
         let files = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
@@ -205,8 +207,17 @@ pub fn muse_bytes(dir: &Path) -> u64 {
     // (the image part: its tower takes about 1.8 GB while a picture is computed including any retained weights, so the
     // estimate counts it as a peak when the folder has it)
     let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
-    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + 4_600_000_000 + picture
+    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + MUSE_PASSES_BYTES + MUSE_ANE_HALVES + picture
 }
+
+/// The passes, the sliding windows, the Neural Engine and the embedding pages in use, as measured (2.5-bit edition: 17.2 GB at 214,000
+/// tokens) before the Neural Engine's pass ran in halves.
+pub const MUSE_PASSES_BYTES: u64 = 4_600_000_000;
+
+/// What the Neural Engine's prompt pass in two halves of rows holds beyond [`MUSE_PASSES_BYTES`] (computed from the surfaces): the
+/// halves' inputs and results of 1024 rows (148 MB) and, from position 8192 on, their ffn's (382 MB). (A split pass of 2048 rows does
+/// not make the q / k / v / gate results of the whole rows, 71 MB, but a pass of 1025 to 1535 rows does: not counted off.)
+pub const MUSE_ANE_HALVES: u64 = 530_000_000;
 
 /// Memory the image tower takes while a picture of the most rows (2,560) is computed: 1.07 GB for the weights plus the
 /// scratch, which grows with the rows (0.14 GB at 560, 0.20 at 768, 1.05 at 4,096), about 0.7 GB at 2,560.

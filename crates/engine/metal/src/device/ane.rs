@@ -160,6 +160,8 @@ struct Job {
     y1: Obj,
     /// the value of the event `inputs` from which `x` is ready
     x_ready: u64,
+    /// and of the event `aux` (0: none)
+    aux_ready: u64,
 }
 
 /// The thread of the Neural Engine, and the events that order it with the GPU.
@@ -172,6 +174,9 @@ pub struct Runner {
     pub weights: Event,
     /// raised by the runner: product n is done
     pub done: Event,
+    /// raised by a second GPU queue whose inputs a product may also wait for ([`Runner::push_after`]): its own values, so that
+    /// two queues never raise one event out of order
+    pub aux: Event,
     /// the first failure: the products after it are skipped (and still counted as done, so nothing waits for ever)
     failed: Arc<Mutex<Option<String>>>,
     /// seconds the Neural Engine's calls took
@@ -181,8 +186,8 @@ pub struct Runner {
 /// How long a product waits for the GPU before it gives up.
 const WAIT_MS: u64 = 60_000;
 
-fn run(job: &Job, inputs: &Event, weights: &Event, busy: &Mutex<f64>) -> std::result::Result<(), String> {
-    if !inputs.wait(job.x_ready, WAIT_MS) || !weights.wait(job.n, WAIT_MS) {
+fn run(job: &Job, inputs: &Event, aux: &Event, weights: &Event, busy: &Mutex<f64>) -> std::result::Result<(), String> {
+    if !inputs.wait(job.x_ready, WAIT_MS) || !aux.wait(job.aux_ready, WAIT_MS) || !weights.wait(job.n, WAIT_MS) {
         return Err(format!("product {}: the GPU did not deliver its inputs", job.n));
     }
     let t = std::time::Instant::now();
@@ -230,9 +235,10 @@ fn run(job: &Job, inputs: &Event, weights: &Event, busy: &Mutex<f64>) -> std::re
 impl Runner {
     pub fn new(gpu: &Gpu, thread_name: &str) -> Result<Runner> {
         let (tx, rx) = mpsc::channel::<Job>();
-        let (inputs, weights, done) = (gpu.event()?, gpu.event()?, gpu.event()?);
+        let (inputs, weights, done, aux) = (gpu.event()?, gpu.event()?, gpu.event()?, gpu.event()?);
         let (failed, busy) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(0.0)));
-        let (i, w, d, f, b) = (inputs.clone(), weights.clone(), done.clone(), failed.clone(), busy.clone());
+        let (i, w, d, f, b, x) =
+            (inputs.clone(), weights.clone(), done.clone(), failed.clone(), busy.clone(), aux.clone());
         let thread = std::thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
@@ -242,7 +248,7 @@ impl Runner {
                     let mut slot = f.lock().unwrap_or_else(|e| e.into_inner());
                     if slot.is_none() {
                         drop(slot);
-                        let r = objc2::rc::autoreleasepool(|_| run(&job, &i, &w, &b));
+                        let r = objc2::rc::autoreleasepool(|_| run(&job, &i, &x, &w, &b));
                         slot = f.lock().unwrap_or_else(|e| e.into_inner());
                         if let Err(e) = r {
                             *slot = Some(e);
@@ -253,7 +259,7 @@ impl Runner {
                 }
             })
             .map_err(|e| Error(format!("the Neural Engine's thread: {e}")))?;
-        Ok(Runner { jobs: Some(tx), thread: Some(thread), inputs, weights, done, failed, busy })
+        Ok(Runner { jobs: Some(tx), thread: Some(thread), inputs, weights, done, aux, failed, busy })
     }
 
     /// Abandon a timed-out runner without joining its thread. Each queued job retains its graph
@@ -270,6 +276,19 @@ impl Runner {
 
     /// Queues product `n` (counted from 1, in order): it starts when its weights are decoded and the event `inputs` has reached `x_ready`.
     pub fn push(&self, n: u64, x_ready: u64, model: &Graph, x: &Surface, w: &Surface, y: &[Surface; 2]) -> Result<()> {
+        self.push_after(n, (x_ready, 0), model, x, w, y)
+    }
+
+    /// As [`Runner::push`], the input ready once `inputs` has reached `ready.0` and `aux` `ready.1`.
+    pub fn push_after(
+        &self,
+        n: u64,
+        (x_ready, aux_ready): (u64, u64),
+        model: &Graph,
+        x: &Surface,
+        w: &Surface,
+        y: &[Surface; 2],
+    ) -> Result<()> {
         let dict = |k: [&str; 2], v: [&Obj; 2]| -> Retained<NSDictionary<NSString, AnyObject>> {
             let k = k.map(NSString::from_str);
             NSDictionary::from_retained_objects(&[&*k[0], &*k[1]], &[v[0].0.clone(), v[1].0.clone()])
@@ -294,6 +313,7 @@ impl Runner {
             y0: y[0].array.clone(),
             y1: y[1].array.clone(),
             x_ready,
+            aux_ready,
         };
         self.jobs
             .as_ref()

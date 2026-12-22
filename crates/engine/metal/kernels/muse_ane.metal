@@ -76,6 +76,95 @@ kernel void muse_ane_rotate(
     if (t == 0) steps[tg.y] = st;
 }
 
+// Dims of muse_ops.metal's norms: k the columns of a row.
+struct RowDims {
+    uint m;
+    uint n;
+    uint k;
+    uint pad;
+};
+
+// a sum over the threadgroup of 256 threads in the order of tg_sum (muse_ops.metal), so that a norm here gives its bits
+inline float row_sum(float v, threadgroup float* tmp, uint sg, uint lane) {
+    v = simd_sum(v);
+    if (lane == 0) tmp[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (uint i = 0; i < 8; i++) s += tmp[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+// muse_rms_norm of a row of x, then muse_ane_rotate of the whole normalized row (d.k columns, one piece): the same bits, without
+// the normalized row in memory. Grid (256, rows), threadgroup 256.
+kernel void muse_ane_norm_rotate(
+    device const bfloat* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const char* signs [[buffer(2)]],
+    device float* steps [[buffer(3)]],
+    device char4* out [[buffer(4)]],
+    constant RowDims& d [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float v[PIECE * 128];
+    threadgroup float red[8];
+    device const bfloat* xr = x + (ulong)tg.y * d.k;
+    float ss = 0.0f;
+    for (uint c = t; c < d.k; c += 256) {
+        const float a = float(xr[c]);
+        ss += a * a;
+    }
+    const float inv = 1.0f / sqrt(row_sum(ss, red, sg, lane) / float(d.k) + eps);
+    for (uint c = t; c < d.k; c += 256) v[c] = float(bfloat(float(xr[c]) * inv * w[c])) * float(signs[c]);
+    const float st = rotate_loaded(out + (ulong)tg.y * (d.k / 4), d.k, v, red, t, sg, lane);
+    if (t == 0) steps[tg.y] = st;
+}
+
+// muse_norm_add (h += bf16(norm(a) * wa)), then muse_ane_norm_rotate of the new row of h with w: the same bits, without the
+// normalized row in memory and with h read once. Grid (256, rows), threadgroup 256.
+kernel void muse_ane_norm_add_rotate(
+    device const bfloat* a [[buffer(0)]],
+    device const float* wa [[buffer(1)]],
+    device bfloat* h [[buffer(2)]],
+    device const float* w [[buffer(3)]],
+    device const char* signs [[buffer(4)]],
+    device float* steps [[buffer(5)]],
+    device char4* out [[buffer(6)]],
+    constant RowDims& d [[buffer(7)]],
+    constant float& add_eps [[buffer(8)]],
+    constant float& eps [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float v[PIECE * 128];
+    threadgroup float red[8];
+    const ulong row = (ulong)tg.y * d.k;
+    device const bfloat* ar = a + row;
+    device bfloat* hr = h + row;
+    float ss = 0.0f;
+    for (uint c = t; c < d.k; c += 256) {
+        const float x = float(ar[c]);
+        ss += x * x;
+    }
+    const float ia = 1.0f / sqrt(row_sum(ss, red, sg, lane) / float(d.k) + add_eps);
+    float sh = 0.0f;
+    for (uint c = t; c < d.k; c += 256) {
+        const float n = float(bfloat(float(ar[c]) * ia * wa[c]));
+        const float y = float(bfloat(float(hr[c]) + n));
+        hr[c] = bfloat(y);
+        v[c] = y;
+        sh += y * y;
+    }
+    const float inv = 1.0f / sqrt(row_sum(sh, red, sg, lane) / float(d.k) + eps);
+    for (uint c = t; c < d.k; c += 256) v[c] = float(bfloat(v[c] * inv * w[c])) * float(signs[c]);
+    const float st = rotate_loaded(out + (ulong)tg.y * (d.k / 4), d.k, v, red, t, sg, lane);
+    if (t == 0) steps[tg.y] = st;
+}
+
 // outputs 4 n4.. of rows 4 t4.. of a piece: the integer sums, r[row][output]
 inline float4x4 ane_sums(device const half4* a, device const half4* b, uint n4, uint t4, uint width) {
     float4x4 r;
