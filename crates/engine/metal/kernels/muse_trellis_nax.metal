@@ -3,12 +3,13 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 // Rotate only inside an integer sum. Keep steps and floating-point joins in piece order.
+// Step 5 is coprime with both piece lengths (52 for 6656-wide and 32 for 4096-wide).
 template <uint NB>
 inline uint segment_index(uint index, uint end, uint rg) {
-    if constexpr (NB >= 32) return index;
+    if constexpr (NB >= 32 && NB < 384) return index;
     const uint start = index / PIECE * PIECE;
     const uint segs = min(PIECE, end - start);
-    const uint g0 = (rg * 13) % segs;
+    const uint g0 = (rg * 5) % segs;
     uint g = g0 + (index - start);
     if (g >= segs) g -= segs;
     return start + g;
