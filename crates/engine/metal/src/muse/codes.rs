@@ -345,25 +345,38 @@ impl Trellis {
 
     /// The weights of row `r` in the model's domain (f64): the blockwise Hadamard transform and the signs.
     pub fn weight_row(&self, r: usize) -> Vec<f64> {
-        let q: Vec<f64> = self.rotated_row(r).into_iter().map(f64::from).collect();
-        let mut w = Vec::with_capacity(self.cols);
-        for b in q.chunks(self.blk) {
-            let mut h = b.to_vec();
-            let mut len = 1;
-            while len < h.len() {
-                for i in (0..h.len()).step_by(2 * len) {
-                    for j in i..i + len {
-                        let (a, c) = (h[j], h[j + len]);
-                        h[j] = a + c;
-                        h[j + len] = a - c;
-                    }
-                }
-                len *= 2;
-            }
-            w.extend(h);
-        }
-        w.iter().zip(&self.signs).map(|(v, &s)| v * s as f64).collect()
+        unrotate(&self.rotated_row(r), self.blk, &self.signs)
     }
+}
+
+/// The blocks of the rotation of a matrix of `cols` columns.
+pub fn rotation_block(cols: usize) -> usize {
+    if cols.is_multiple_of(512) {
+        512
+    } else {
+        256
+    }
+}
+
+/// A row in the model's domain from its rotated-domain values `q` (f64): the blockwise Hadamard transform, then the signs.
+pub fn unrotate(q: &[f32], blk: usize, signs: &[i8]) -> Vec<f64> {
+    let mut w = Vec::with_capacity(q.len());
+    for b in q.chunks(blk) {
+        let mut h: Vec<f64> = b.iter().map(|&v| f64::from(v)).collect();
+        let mut len = 1;
+        while len < h.len() {
+            for i in (0..h.len()).step_by(2 * len) {
+                for j in i..i + len {
+                    let (a, c) = (h[j], h[j + len]);
+                    h[j] = a + c;
+                    h[j + len] = a - c;
+                }
+            }
+            len *= 2;
+        }
+        w.extend(h);
+    }
+    w.iter().zip(signs).map(|(v, &s)| v * s as f64).collect()
 }
 
 /// One tensor to write.
@@ -462,7 +475,7 @@ pub fn read_converted(path: &Path, base: &str) -> Result<Trellis> {
         cols: segs * SEG,
         nbits,
         book: if nbits == 1024 { Book::C8 } else { Book::C5 },
-        blk: if sgs[0] % 512 == 0 { 512 } else { 256 },
+        blk: rotation_block(sgs[0]),
         layout,
         words: w.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         scale: sc.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),

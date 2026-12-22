@@ -357,14 +357,15 @@ fn a_failed_pass_in_halves_does_not_hang_or_disturb_the_next_one() {
     assert!(again == want, "the pass after the failed ones differs from the one before");
 }
 
-/// The trellis products and the embedding lookup of the first layer against the CPU decoder of `codes.rs`.
+/// The trellis products and the embedding lookup of the first layer against the CPU decoder of `codes.rs`; a matrix that
+/// a BCQ overlay (`MICRINF_BCQ_OVERLAY_DIR`) replaces, against the CPU decoder of `bcq.rs` and the overlay's words.
 #[test]
 fn the_trellis_products_match_the_cpu_decoder() {
     use micrinf_engine_metal::device::gpu::Gpu;
     use micrinf_engine_metal::muse::codes::read_converted;
     use micrinf_engine_metal::muse::kernels::Pipes;
     use micrinf_engine_metal::muse::linear::Params;
-    use micrinf_engine_metal::muse::weights::Weights;
+    use micrinf_engine_metal::muse::weights::{Format, Weights};
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
     let gpu = Gpu::new().unwrap();
     let weights = Weights::open(&dir).unwrap();
@@ -387,7 +388,18 @@ fn the_trellis_products_match_the_cpu_decoder() {
         let t = read_converted(&shard, name).unwrap();
         let lin = weights.linear(&gpu, name, t.rows, t.cols).unwrap();
         let rows: Vec<usize> = (0..48).map(|i| (i * 7919 + i * i * 13) % t.rows).collect();
-        let dense: Vec<Vec<f64>> = rows.iter().map(|&r| t.weight_row(r)).collect();
+        let dense: Vec<Vec<f64>> = match &lin.fmt {
+            Format::Bcq { kind, .. } => {
+                let overlay = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map_or_else(|| dir.clone(), PathBuf::from);
+                let b = micrinf_engine_metal::muse::bcq::read(&overlay.join("bcq_L00.safetensors"), name)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{name}: BCQ on the GPU, none in the overlay"));
+                assert_eq!((b.kind, b.rows, b.cols), (*kind, t.rows, t.cols), "{name}");
+                println!("{name}: BCQ {} (overlay)", kind.name());
+                rows.iter().map(|&r| b.weight_row(r)).collect()
+            }
+            _ => rows.iter().map(|&r| t.weight_row(r)).collect(),
+        };
         // every kernel variant: 1 to 64 tokens
         for m in [1usize, 2, 3, 4, 5, 8, 9, 16, 31, 33, 64] {
             let x: Vec<u16> = (0..m * t.cols).map(|i| bf16(rnd() * if i % 97 == 0 { 40.0 } else { 1.0 })).collect();
