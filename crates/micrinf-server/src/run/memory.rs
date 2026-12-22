@@ -523,7 +523,8 @@ mod tests {
         assert_eq!((f.token, f.most), (p.token_bytes, p.max_context));
         let e = estimate(&f, 262_144, KvCache::Int8, false);
         assert_eq!(e.per_token, micrinf_models::family::MUSE_TOKEN_BYTES);
-        assert_eq!(e.gpu(), 1000 + 4_600_000_000 + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
+        let fixed = micrinf_models::family::MUSE_PASSES_BYTES + micrinf_models::family::MUSE_ANE_HALVES;
+        assert_eq!(e.gpu(), 1000 + fixed + micrinf_models::family::MUSE_TOKEN_BYTES * 262_144);
         let full = estimate(&f, 262_144, KvCache::F16, false);
         assert_eq!(full.per_token, 13_312);
         assert_eq!(full.snapshot, 13_312 * 262_144);
