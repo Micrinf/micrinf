@@ -16,6 +16,7 @@ pub mod linear;
 pub mod marks;
 pub mod model;
 pub mod sample;
+pub mod task;
 pub mod vision;
 pub mod weights;
 pub mod worker;
