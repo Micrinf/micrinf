@@ -32,6 +32,37 @@ fn drain_products(runner: &Runner, failed: bool, inputs: u64, n: u64, pushed: u6
 /// Weight surfaces per graph shape: the GPU decodes that many products ahead.
 const SLOTS: [usize; 3] = [4, 2, 2];
 
+/// The inputs of the last products: when the Neural Engine can take each. The decoding into a surface waits for the product
+/// that used it last and also until the Neural Engine can go on with the product after that one: so it runs beside a product,
+/// never in a gap where the Neural Engine waits for the GPU (the attention, the norms), which it would make longer. (With
+/// [`SLOTS`] it is still far ahead of its own product.)
+#[derive(Default)]
+struct Starts {
+    /// (product, the value of the event `inputs` from which its input is ready), the last [`Starts::KEEP`]
+    recent: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl Starts {
+    /// more than the products between a surface's two uses
+    const KEEP: usize = 32;
+
+    fn record(&mut self, n: u64, x_ready: u64) {
+        self.recent.push_back((n, x_ready));
+        if self.recent.len() > Self::KEEP {
+            self.recent.pop_front();
+        }
+    }
+
+    /// What the decoding into a surface last used by product `free` waits for on the event `inputs` (0: nothing; a fresh surface,
+    /// or a product of an earlier pass, whose inputs were all signalled).
+    fn after(&self, free: u64) -> u64 {
+        if free == 0 {
+            return 0;
+        }
+        self.recent.iter().find(|&&(n, _)| n == free + 1).map_or(0, |&(_, ready)| ready)
+    }
+}
+
 /// What a pass costs on the two paths, as measured on an M5 (32 GB, without a fan): seconds of a pass by the rows of its graph, what each
 /// of its tokens adds, and of 16 tokens on the GPU. A Mac measures its own at the first start ([`Model::tune_ane`]); this is what
 /// a Mac that was not measured (pressed, or a table that was nonsense) plans with, the GPU's seconds scaled by the chip's name.
@@ -42,6 +73,8 @@ pub(super) fn builtin_costs(chip: &str) -> Costs {
 struct Pipes {
     decode: std::collections::HashMap<usize, Pipeline>,
     rotate: Pipeline,
+    norm_rotate: Pipeline,
+    norm_add_rotate: Pipeline,
     store: Pipeline,
     gate: Pipeline,
     add: Pipeline,
@@ -79,6 +112,7 @@ pub struct AnePass {
     weights: [Vec<Surface>; 3],
     weights_xw: bool,
     last_use: [Vec<u64>; 3],
+    starts: Starts,
     sizes: Vec<Sized>,
     /// one scale per row of each input
     xs: [Buffer; 6],
@@ -117,6 +151,8 @@ impl Sized {
         let pipes = Pipes {
             decode,
             rotate: p("muse_ane_rotate")?,
+            norm_rotate: p("muse_ane_norm_rotate")?,
+            norm_add_rotate: p("muse_ane_norm_add_rotate")?,
             store: p("muse_ane_store")?,
             gate: p("muse_ane_gate")?,
             add: p("muse_ane_add")?,
@@ -166,6 +202,7 @@ impl AnePass {
             runner: Runner::new(gpu, "muse-ane")?,
             decode: gpu.share_new_queue()?,
             last_use: [0, 1, 2].map(|i| vec![0; SLOTS[i]]),
+            starts: Starts::default(),
             weights,
             weights_xw: false,
             sizes: ROWS.iter().map(|&r| Sized::new(gpu, r)).collect::<Result<_>>()?,
@@ -221,6 +258,53 @@ impl Ctx<'_> {
         let d = self.params.u32s(&[w.k as u32, first as u32, width as u32])?;
         let args = [x.into(), signs, (&self.xs[i]).into(), (&self.m.x[X[i]].buf).into(), self.params.at(d)];
         enc.dispatch(&self.s.pipes.rotate, &args, [256, self.t, 1], [256, 1, 1])
+    }
+
+    /// As `rms_norm` of `x` with `w` into a row, then [`Ctx::rotate`] of that row for input `i` (a whole hidden row): the same
+    /// bits in one kernel.
+    fn norm_rotate(
+        &self,
+        enc: &Encoder,
+        x: &Buffer,
+        w: &Buffer,
+        lp: &LayerParams,
+        lin: &Linear,
+        i: usize,
+    ) -> Result<()> {
+        let (_, _, signs, _) = trellis(lin)?;
+        let p = self.params;
+        let args =
+            [x.into(), w.into(), signs, (&self.xs[i]).into(), (&self.m.x[X[i]].buf).into(), p.at(lp.dh), p.at(lp.eps)];
+        enc.dispatch(&self.s.pipes.norm_rotate, &args, [256, self.t, 1], [256, 1, 1])
+    }
+
+    /// `h += norm(a) * wa` (`norm_add`), then [`Ctx::norm_rotate`] of the new `h` with `w` for input `i`: the same bits in one kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_add_rotate(
+        &self,
+        enc: &Encoder,
+        (a, wa): (&Buffer, &Buffer),
+        h: &Buffer,
+        w: &Buffer,
+        lp: &LayerParams,
+        lin: &Linear,
+        i: usize,
+    ) -> Result<()> {
+        let (_, _, signs, _) = trellis(lin)?;
+        let p = self.params;
+        let args = [
+            a.into(),
+            wa.into(),
+            h.into(),
+            w.into(),
+            signs,
+            (&self.xs[i]).into(),
+            (&self.m.x[X[i]].buf).into(),
+            p.at(lp.dh),
+            p.at(lp.peps),
+            p.at(lp.eps),
+        ];
+        enc.dispatch(&self.s.pipes.norm_add_rotate, &args, [256, self.t, 1], [256, 1, 1])
     }
 
     fn grid(&self, n: usize) -> [usize; 3] {
@@ -335,7 +419,8 @@ impl Model {
         enc.dispatch(&cx.s.pipes.add, &args, cx.grid(HIDDEN), [16, 16, 1])
     }
 
-    /// The end of layer `i`: the last piece of `down`, the residual, the draft's features.
+    /// The end of the last layer `i`: the last piece of `down`, the residual, the draft's features (the end of another layer is
+    /// joined with the start of the next).
     #[allow(clippy::too_many_arguments)]
     fn ane_finish(
         &self,
@@ -349,6 +434,11 @@ impl Model {
     ) -> Result<()> {
         self.ane_add(enc, cx, sums, l, 2)?;
         self.ane_norm_add(enc, &l.post_ffn_norm, lp, t)?;
+        self.ane_capture(enc, lp, i, t)
+    }
+
+    /// The draft's features of layer `i` (its residual is complete).
+    fn ane_capture(&self, enc: &Encoder, lp: &LayerParams, i: usize, t: usize) -> Result<()> {
         if let Some((ids, feats)) = &self.capture {
             if ids.contains(&i) {
                 let args = [(&self.s.h).into(), feats.into(), self.params.at(lp.cap)];
@@ -356,11 +446,6 @@ impl Model {
             }
         }
         Ok(())
-    }
-
-    fn ane_norm(&self, enc: &Encoder, w: &Buffer, x: &Buffer, out: &Buffer, lp: &LayerParams, t: usize) -> Result<()> {
-        let args = [x.into(), w.into(), out.into(), self.params.at(lp.dh), self.params.at(lp.eps)];
-        enc.dispatch(&self.pipes.rms_norm, &args, [t * 256, 1, 1], [256, 1, 1])
     }
 
     /// `h += norm(proj)`

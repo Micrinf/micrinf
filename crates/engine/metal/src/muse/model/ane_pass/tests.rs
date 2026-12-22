@@ -16,6 +16,144 @@ fn failed_pass_unblocks_both_producers_and_bounds_the_wait() -> Result<()> {
     Ok(())
 }
 
+/// The kernels that join a norm (and the residual) with the rotation give the bits of the kernels they replace: the new
+/// residual, the steps and every code.
+#[test]
+fn joined_norm_and_rotation_match_the_kernels_apart() -> Result<()> {
+    if std::env::var("MICRINF_GPU_TESTS").as_deref() == Ok("0") {
+        eprintln!("skipped: MICRINF_GPU_TESTS=0");
+        return Ok(());
+    }
+    let gpu = Gpu::new()?;
+    if !crate::device::choose::matrix_units(&gpu) {
+        eprintln!("skipped: requires M5 or later");
+        return Ok(());
+    }
+    let ops = crate::muse::kernels::Pipes::new(&gpu)?;
+    let src = format!(
+        "#define ROWS 256\n#define ANE_XW 1\n{}\n{}",
+        crate::muse::kernels::TRELLIS_SRC,
+        crate::muse::kernels::ANE_SRC
+    );
+    let lib = gpu.compile(&src)?;
+    let pipe = |n: &str| gpu.pipeline(&lib, n);
+    let (rotate, norm_rotate, norm_add_rotate) =
+        (pipe("muse_ane_rotate")?, pipe("muse_ane_norm_rotate")?, pipe("muse_ane_norm_add_rotate")?);
+    let (t, k) = (37usize, HIDDEN);
+    let mut seed = 7u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    // bf16 values of a spread like the model's: a few large columns among small ones
+    let mut bf16 = |scale: f32| -> Vec<u16> {
+        (0..t * k)
+            .map(|i| {
+                let big = if i % 977 == 3 { 40.0 } else { 1.0 };
+                ((next() * scale * big).to_bits() >> 16) as u16
+            })
+            .collect()
+    };
+    let (a, h0, x) = (bf16(3.0), bf16(8.0), bf16(5.0));
+    let mut weights = |base: f32| -> Vec<f32> { (0..k).map(|_| base + next() * 0.5).collect() };
+    let (wa, w) = (weights(1.0), weights(1.2));
+    let signs: Vec<i8> = (0..k).map(|i| if (i * 2654435761usize) >> 7 & 1 == 0 { 1 } else { -1 }).collect();
+    let b = |v: &[u16]| gpu.buffer_from(v);
+    let (a, x, wa, w, signs) = (b(&a)?, b(&x)?, gpu.buffer_from(&wa)?, gpu.buffer_from(&w)?, gpu.buffer_from(&signs)?);
+    let dims = gpu.buffer_from(&[t as u32, 0, k as u32, 0])?;
+    let rot = gpu.buffer_from(&[k as u32, 0, k as u32])?;
+    let (eps, add_eps) = (gpu.buffer_from(&[1e-5f32])?, gpu.buffer_from(&[1e-8f32])?);
+    let out = || -> Result<(Buffer, Buffer, Buffer, Buffer)> {
+        Ok((b(&h0)?, gpu.buffer(t * k * 2)?, gpu.buffer(t * 4)?, gpu.buffer(t * k)?))
+    };
+    // apart: norm_add, rms_norm, rotate; and rms_norm, rotate
+    let (h1, xn, st1, c1) = out()?;
+    let (_, xn2, st2, c2) = out()?;
+    gpu.run(|e| {
+        e.dispatch(
+            &ops.norm_add,
+            &[(&a).into(), (&wa).into(), (&h1).into(), (&dims).into(), (&add_eps).into()],
+            [t * 256, 1, 1],
+            [256, 1, 1],
+        )?;
+        e.dispatch(
+            &ops.rms_norm,
+            &[(&h1).into(), (&w).into(), (&xn).into(), (&dims).into(), (&eps).into()],
+            [t * 256, 1, 1],
+            [256, 1, 1],
+        )?;
+        e.dispatch(
+            &rotate,
+            &[(&xn).into(), (&signs).into(), (&st1).into(), (&c1).into(), (&rot).into()],
+            [256, t, 1],
+            [256, 1, 1],
+        )?;
+        e.dispatch(
+            &ops.rms_norm,
+            &[(&x).into(), (&w).into(), (&xn2).into(), (&dims).into(), (&eps).into()],
+            [t * 256, 1, 1],
+            [256, 1, 1],
+        )?;
+        e.dispatch(
+            &rotate,
+            &[(&xn2).into(), (&signs).into(), (&st2).into(), (&c2).into(), (&rot).into()],
+            [256, t, 1],
+            [256, 1, 1],
+        )
+    })?;
+    // joined
+    let (h3, _, st3, c3) = out()?;
+    let (_, _, st4, c4) = out()?;
+    gpu.run(|e| {
+        let args = [
+            (&a).into(),
+            (&wa).into(),
+            (&h3).into(),
+            (&w).into(),
+            (&signs).into(),
+            (&st3).into(),
+            (&c3).into(),
+            (&dims).into(),
+            (&add_eps).into(),
+            (&eps).into(),
+        ];
+        e.dispatch(&norm_add_rotate, &args, [256, t, 1], [256, 1, 1])?;
+        let args =
+            [(&x).into(), (&w).into(), (&signs).into(), (&st4).into(), (&c4).into(), (&dims).into(), (&eps).into()];
+        e.dispatch(&norm_rotate, &args, [256, t, 1], [256, 1, 1])
+    })?;
+    assert_eq!(h1.to_vec::<u16>(), h3.to_vec::<u16>(), "the residual");
+    for (what, (st_a, c_a), (st_b, c_b)) in
+        [("norm_add_rotate", (&st1, &c1), (&st3, &c3)), ("norm_rotate", (&st2, &c2), (&st4, &c4))]
+    {
+        assert_eq!(st_a.to_vec::<u32>(), st_b.to_vec::<u32>(), "{what}: steps");
+        let (ca, cb) = (c_a.to_vec::<i8>(), c_b.to_vec::<i8>());
+        assert!(ca.iter().any(|&v| v != 0), "{what}: codes all zero");
+        assert_eq!(ca.iter().zip(&cb).filter(|(p, q)| p != q).count(), 0, "{what}: codes");
+    }
+    Ok(())
+}
+
+/// A decoding waits for the input of the product after the surface's last one, so it never fills a gap of the Neural Engine.
+#[test]
+fn decodes_wait_for_the_next_products_input() {
+    let mut s = Starts::default();
+    assert_eq!(s.after(0), 0);
+    // product 1 (q / k / v), its input 1; 2 (o) waits for the attention, input 2; 3 (ffn gate) input 3
+    for (n, ready) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+        s.record(n, ready);
+    }
+    assert_eq!(s.after(1), 2, "the surface of q / k / v: once o can start");
+    assert_eq!(s.after(3), 3);
+    assert_eq!(s.after(4), 0, "the product after is not queued yet: no wait");
+    for n in 5..100 {
+        s.record(n, n);
+    }
+    assert_eq!(s.recent.len(), Starts::KEEP);
+    assert_eq!(s.after(1), 0, "a product long gone: its input was signalled");
+    assert_eq!(s.after(98), 99);
+}
+
 /// A decode or verify pass (16 rows or fewer) is the GPU's, whatever a table says (a table with an inflated GPU time must not
 /// send it to a graph of seconds); a forced route is kept.
 #[test]

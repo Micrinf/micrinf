@@ -20,6 +20,7 @@ impl Model {
             weights,
             weights_xw,
             last_use,
+            starts,
             sizes,
             xs,
             sums,
@@ -72,7 +73,8 @@ impl Model {
             let slot = (0..SLOTS[shape]).min_by_key(|&i| last_use[shape][i]).unwrap_or(0);
             let free = last_use[shape][slot];
             let (w, (take, width)) = (&weights[shape][slot], Shape::ALL[shape].dims());
-            pending.push(decode.submit_between(&[(&runner.done, free)], Some((&runner.weights, *n)), |enc| {
+            let waits = [(&runner.done, free), (&runner.inputs, starts.after(free))];
+            pending.push(decode.submit_between(&waits, Some((&runner.weights, *n)), |enc| {
                 let mut to = 0;
                 for p in parts {
                     let (words, _, _, nbits) = trellis(p.w)?;
@@ -103,6 +105,7 @@ impl Model {
                 *k -= 1;
             }
             runner.push(*n, x_ready, &s.graphs[shape], &m.x[X[x]], w, y)?;
+            starts.record(*n, x_ready);
             // Never leave a future decode waiting on a product that failed to queue.
             last_use[shape][slot] = *n;
             *pushed = *n;
@@ -122,11 +125,18 @@ impl Model {
             let ready = *inputs;
             pending.push(gpu.submit_between(&[(&runner.done, after)], Some((&runner.inputs, ready)), |enc| {
                 match prev {
-                    Some((pl, plp, j)) => self.ane_finish(enc, &cx, sums, pl, plp, j, t)?,
-                    None => self.encode_embed(enc, t, embed)?,
+                    // the end of the layer before and the start of this one: its last piece of down, its residual with this
+                    // layer's norm and the rotation for q in one kernel, then its features
+                    Some((pl, plp, j)) => {
+                        self.ane_add(enc, &cx, sums, pl, 2)?;
+                        cx.norm_add_rotate(enc, (&sc.proj, &pl.post_ffn_norm), &sc.h, &l.input_norm, lp, &l.q, 0)?;
+                        self.ane_capture(enc, plp, j, t)
+                    }
+                    None => {
+                        self.encode_embed(enc, t, embed)?;
+                        cx.norm_rotate(enc, &sc.h, &l.input_norm, lp, &l.q, 0)
+                    }
                 }
-                self.ane_norm(enc, &l.input_norm, &sc.h, &sc.xn, lp, t)?;
-                cx.rotate(enc, &sc.xn, &l.q, 0, 0)
             })?);
             let q = product(1, &[whole(&l.q), whole(&l.gate), whole(&l.k), whole(&l.v)], 0, ready, &m.qkvg, pending)?;
             // attention, then the input of o
@@ -145,9 +155,7 @@ impl Model {
             let ready = *inputs;
             pending.push(gpu.submit_between(&[(&runner.done, o)], Some((&runner.inputs, ready)), |enc| {
                 cx.store(enc, &m.ffn[3], 0, 1, &l.o, &sc.proj)?;
-                self.ane_norm_add(enc, &l.post_attn_norm, lp, t)?;
-                self.ane_norm(enc, &l.pre_ffn_norm, &sc.h, &sc.xn, lp, t)?;
-                cx.rotate(enc, &sc.xn, &l.ffn_gate, 2, 0)
+                cx.norm_add_rotate(enc, (&sc.proj, &l.post_attn_norm), &sc.h, &l.pre_ffn_norm, lp, &l.ffn_gate, 2)
             })?);
             let mut up = [0; 3];
             for (j, up) in up.iter_mut().enumerate() {
