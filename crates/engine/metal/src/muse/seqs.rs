@@ -63,16 +63,38 @@ fn kept_rows(kv: &Kv, marks: &Marks<Mark>, limit: usize) -> usize {
     kv.len.max(marks.longest_within(kv.capacity.min(limit)))
 }
 
-/// Cuts `kv` to the rows it holds ([`kept_rows`]) and the rows of one more decode cycle (a sequence that has room for
-/// its next cycle keeps it), rounded up to [`CHUNK`] (at least that), at most `limit` (a multiple of it). The rings
-/// stay.
-fn trimmed(model: &Model, mut kv: Kv, marks: &Marks<Mark>, limit: usize) -> Result<Kv> {
-    let keep = kept_rows(&kv, marks, limit);
-    let cap = (kv.len + crate::muse::task::CYCLE_ROWS).max(keep).next_multiple_of(CHUNK).min(limit).max(keep);
+/// The rows a cut cache keeps: those it holds (`keep`, at least `len`) and the rows of one more decode cycle, rounded up
+/// to [`CHUNK`] (at least that), at most `limit` (a multiple of it). A sequence that has room for its next cycle keeps
+/// it: a merged pass reserves the room of every sequence in turn, and one's reserve may cut the others
+/// ([`Engine::reserve`]); a cycle of a merged pass needs `1 + drafts_per_seq(n)` rows, at most [`CYCLE_ROWS`].
+///
+/// [`CYCLE_ROWS`]: crate::muse::task::CYCLE_ROWS
+fn trimmed_capacity(len: usize, keep: usize, limit: usize) -> usize {
+    (len + crate::muse::task::CYCLE_ROWS).max(keep).next_multiple_of(CHUNK).min(limit).max(keep)
+}
+
+/// The capacity a cache of `cap` rows grows to for `rows` rows, when the others hold `others` rows of a pool of
+/// `budget` (multiples of [`CHUNK`]): by half at least, within the free rows; None: the free rows are too few.
+fn grown_capacity(rows: usize, cap: usize, budget: usize, others: usize) -> Option<usize> {
+    let need = rows.next_multiple_of(CHUNK);
+    (rows <= budget && others + need <= budget)
+        .then(|| need.max((cap * 3 / 2).next_multiple_of(CHUNK)).min(budget - others))
+}
+
+/// Cuts `kv` to [`trimmed_capacity`]; the rings stay. On an error (no memory for the smaller copy) the cache is as it
+/// was ([`Kv::resize`] replaces it only once the copy is made).
+fn trim(model: &Model, kv: &mut Kv, marks: &Marks<Mark>, limit: usize) -> Result<()> {
+    let keep = kept_rows(kv, marks, limit);
+    let cap = trimmed_capacity(kv.len, keep, limit);
     if cap < kv.capacity {
         kv.resize(&model.gpu, &model.cfg, model.kv_mode(), cap, keep)?;
     }
-    Ok(kv)
+    Ok(())
+}
+
+/// Whether caches that keep `kept` rows each (rounded as their caches are, to [`CHUNK`]) fit a pool of `cap` rows.
+fn pool_holds(kept: &[usize], cap: usize) -> bool {
+    kept.iter().map(|k| k.next_multiple_of(CHUNK)).sum::<usize>() <= cap
 }
 
 impl Engine {
@@ -114,7 +136,8 @@ impl Engine {
 
     /// Makes the selected sequence's cache hold at least `rows` rows (it keeps what it has); false: the pool has no
     /// room for them now. A cache grows by half at least, within the free rows, so that a long answer does not copy
-    /// its rows every few thousand tokens.
+    /// its rows every few thousand tokens. (Growing and cutting copy a cache on the engine thread while the GPU is idle:
+    /// with the pool nearly full, two sequences that grow in turn copy their rows about every [`CHUNK`] tokens.)
     pub fn reserve(&mut self, rows: usize) -> Result<bool> {
         let rows = rows.max(1);
         if rows <= self.kv.capacity {
@@ -124,15 +147,12 @@ impl Engine {
         if rows > budget {
             return Ok(false);
         }
-        let need = rows.next_multiple_of(CHUNK);
-        if self.held_by_others() + need > budget {
+        if grown_capacity(rows, self.kv.capacity, budget, self.held_by_others()).is_none() {
             self.trim_others()?;
         }
-        let others = self.held_by_others();
-        if others + need > budget {
+        let Some(cap) = grown_capacity(rows, self.kv.capacity, budget, self.held_by_others()) else {
             return Ok(false);
-        }
-        let cap = need.max((self.kv.capacity * 3 / 2).next_multiple_of(CHUNK)).min(budget - others);
+        };
         let (gpu, cfg, mode) = (&self.model.gpu, &self.model.cfg, self.model.kv_mode());
         // (the rows it grows by are written once: their pages are in memory before a pass writes them)
         if self.kv.allocated() {
@@ -156,8 +176,8 @@ impl Engine {
     /// Cuts every parked sequence's cache to the rows it holds.
     fn trim_others(&mut self) -> Result<()> {
         for p in &mut self.seqs.parked {
-            if let Some(kv) = p.kv.take() {
-                p.kv = Some(trimmed(&self.model, kv, &p.marks, self.seqs.budget)?);
+            if let Some(kv) = p.kv.as_mut() {
+                trim(&self.model, kv, &p.marks, self.seqs.budget)?;
             }
         }
         self.model.gpu.sync_residency();
@@ -165,13 +185,13 @@ impl Engine {
     }
 
     /// Frees the selected sequence's state: with several sequences its rows of the pool too, all but [`CHUNK`] (its
-    /// checkpoints go with them; its own buffers stay).
+    /// checkpoints go with them; its own buffers stay). Afterwards it is as a sequence not used yet: empty, its
+    /// snapshot the empty cache.
     pub fn release(&mut self) -> Result<()> {
         self.reset();
         if self.seqs() > 1 && self.kv.allocated() {
-            self.marks.clear();
-            let kv = std::mem::replace(&mut self.kv, Kv::empty());
-            self.kv = trimmed(&self.model, kv, &self.marks, self.seqs.budget)?;
+            self.marks = fresh_marks();
+            trim(&self.model, &mut self.kv, &self.marks, self.seqs.budget)?;
             self.model.gpu.sync_residency();
         }
         Ok(())
@@ -188,20 +208,20 @@ impl Engine {
         // (the rows every sequence keeps, rounded as their caches are, must fit the new pool together)
         let caches = std::iter::once((&self.kv, &self.marks))
             .chain(self.seqs.parked.iter().filter_map(|p| p.kv.as_ref().map(|k| (k, &p.marks))));
-        let held: usize = caches.map(|(k, m)| kept_rows(k, m, cap).next_multiple_of(CHUNK)).sum();
-        if held > cap {
+        let held: Vec<usize> = caches.map(|(k, m)| kept_rows(k, m, cap)).collect();
+        if !pool_holds(&held, cap) {
+            let held: usize = held.iter().map(|k| k.next_multiple_of(CHUNK)).sum();
             return Err(Error(format!("the sequences hold {held} rows together: the capacity cannot go below that")));
         }
         let mut dropped = self.marks.shrink(cap);
         for p in &mut self.seqs.parked {
             dropped.extend(p.marks.shrink(cap));
-            if let Some(kv) = p.kv.take() {
-                p.kv = Some(trimmed(&self.model, kv, &p.marks, cap)?);
+            if let Some(kv) = p.kv.as_mut() {
+                trim(&self.model, kv, &p.marks, cap)?;
             }
         }
         if self.kv.allocated() {
-            let kv = std::mem::replace(&mut self.kv, Kv::empty());
-            self.kv = trimmed(&self.model, kv, &self.marks, cap)?;
+            trim(&self.model, &mut self.kv, &self.marks, cap)?;
         }
         self.seqs.budget = cap;
         self.model.gpu.sync_residency();
@@ -358,12 +378,53 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::muse::merged::drafts_per_seq;
+    use crate::muse::task::CYCLE_ROWS;
 
     #[test]
-    fn a_fresh_sequence_returns_to_the_empty_cache() {
-        let m = fresh_marks();
-        assert_eq!(m.snap().map(|s| s.0), Some(0));
+    fn a_pool_of_n_sequences_is_clamped_to_one_to_max() {
+        // (a sequence not used yet, and one released, return to the empty cache)
+        assert_eq!(fresh_marks().snap().map(|s| s.0), Some(0));
         assert_eq!(Seqs::new(9, 4096).parked.len(), MAX_SEQS);
         assert_eq!(Seqs::new(0, 4096).parked.len(), 1);
+    }
+
+    /// A cut cache keeps what it holds and room for one more cycle, in whole chunks, never above the pool; an empty one
+    /// keeps a chunk.
+    #[test]
+    fn a_cut_cache_keeps_its_rows_and_one_cycle() {
+        let pool = 8 * CHUNK;
+        assert_eq!(trimmed_capacity(0, 0, pool), CHUNK);
+        assert_eq!(trimmed_capacity(3000, 3000, pool), 2 * CHUNK);
+        assert_eq!(trimmed_capacity(CHUNK - 8, CHUNK - 8, pool), 2 * CHUNK, "the next cycle's rows");
+        assert_eq!(trimmed_capacity(100, 5000, pool), 3 * CHUNK, "a mark's rows");
+        assert_eq!(trimmed_capacity(pool - 4, pool - 4, pool), pool, "never above the pool");
+        for len in [0, 1, 2047, 2048, 5000] {
+            assert!(trimmed_capacity(len, len, pool) >= len + CYCLE_ROWS);
+        }
+        // the room a merged pass reserved for a sequence survives the cut another sequence's reserve makes
+        for n in 2..=MAX_SEQS {
+            assert!(drafts_per_seq(n) < CYCLE_ROWS, "a cycle of n sequences: the anchor and its drafts");
+        }
+    }
+
+    /// A cache grows by half at least, within the free rows; when the others hold too much the sequence is blocked.
+    #[test]
+    fn a_cache_grows_by_half_within_the_free_rows() {
+        let pool = 8 * CHUNK;
+        assert_eq!(grown_capacity(100, 0, pool, 0), Some(CHUNK), "a first use: one chunk");
+        assert_eq!(grown_capacity(2 * CHUNK + 1, 2 * CHUNK, pool, 0), Some(3 * CHUNK));
+        assert_eq!(grown_capacity(4 * CHUNK + 1, 4 * CHUNK, pool, 0), Some(6 * CHUNK), "by half");
+        assert_eq!(grown_capacity(4 * CHUNK + 1, 4 * CHUNK, pool, 3 * CHUNK), Some(5 * CHUNK), "within the free rows");
+        assert_eq!(grown_capacity(4 * CHUNK + 1, 4 * CHUNK, pool, 4 * CHUNK), None, "blocked");
+        assert_eq!(grown_capacity(pool + 1, 0, pool, 0), None, "more than the pool");
+    }
+
+    /// A smaller pool must hold what every sequence keeps, each rounded to whole chunks.
+    #[test]
+    fn a_smaller_pool_must_hold_every_sequence() {
+        assert!(pool_holds(&[CHUNK, 1, 0], 3 * CHUNK));
+        assert!(!pool_holds(&[CHUNK + 1, 1], 2 * CHUNK));
+        assert!(pool_holds(&[], CHUNK));
     }
 }

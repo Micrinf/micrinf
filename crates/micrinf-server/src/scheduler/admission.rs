@@ -163,8 +163,14 @@ impl Sched {
     }
 
     /// The free sequence for `ids`: most prompt tokens reused (its own cache, or a prefix another sequence holds:
-    /// copied, see `borrow_prefix`), then one whose conversation is not displaced (empty, or continued by `ids`),
-    /// then the least recently used.
+    /// copied, see `borrow_prefix`), then a warm sequence before a cold one (`PoolStatus::cold`), then one whose
+    /// conversation is not displaced (empty, or continued by `ids`), then the least recently used.
+    ///
+    /// Warm before kept, on purpose: with a backend that makes a sequence at its first use, requests one after another
+    /// stay on the sequences that exist and wake none (about 0.26 GB each for Muse Glimmer). The price: a new
+    /// conversation can displace the cached conversation of an idle warm sequence (A, then B, then A again reads A's
+    /// prompt again, apart from what checkpoints and slots keep), where an empty cold sequence would have kept it.
+    /// Without cold sequences (Qwen4, CUDA) the order is the one before.
     fn place(&self, ids: &[u32]) -> Option<usize> {
         let shared: Vec<usize> = (0..self.n()).map(|j| self.shared_from(j, ids).map_or(0, |c| c.1.len())).collect();
         // a cold sequence (no buffers of its own yet: the backend makes them at its first use) only when no warm one is

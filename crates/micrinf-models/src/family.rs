@@ -199,8 +199,11 @@ pub const MUSE_SEQUENCES: usize = 4;
 
 /// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
 /// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition and one sequence: 17.2 GB
-/// at 214,000 tokens), and [`MUSE_ANE_HALVES`]. The other [`MUSE_SEQUENCES`] are made only when requests run at once, and
-/// are not counted.
+/// at 214,000 tokens), and [`MUSE_ANE_HALVES`]. The other [`MUSE_SEQUENCES`] are not counted, on purpose: they are made
+/// only when requests run at once (about 0.26 GB each with the draft: sliding rings, draft context, scratch), so one
+/// request at a time costs no more than one sequence. The price: on a Mac whose context was fitted tightly, the second to
+/// fourth request at once can find no memory for its sequence; it then waits (the pool's `reserve` says no room) or
+/// fails, at run time rather than at start.
 /// The measured part, beside the weights: [`MUSE_PASSES_BYTES`].
 pub fn muse_bytes(dir: &Path) -> u64 {
     let weights = |d: &Path| -> u64 {

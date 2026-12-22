@@ -138,7 +138,7 @@ pub(crate) enum Cmd {
         mask: Option<Box<dyn TokenMask>>,
         checkpoints: Vec<(usize, String)>,
         images: Vec<(Arc<ImageSource>, usize)>,
-        /// [`MetalBackend::set_end_tokens`]
+        /// [`MetalBackend::set_end_tokens`] (a family that knows its own end tokens ignores them, as in `Gen`)
         end: Vec<u32>,
         reply: Sender<Result<()>>,
     },

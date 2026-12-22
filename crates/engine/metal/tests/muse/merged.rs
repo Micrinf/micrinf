@@ -233,3 +233,57 @@ fn batched_draft_passes_have_the_bits_of_their_own() {
         }
     }
 }
+
+/// Two sequences in a pool of 3 x 2048 rows: the second is made at its first use (cold before); a checkpoint copied from
+/// the first one's rows (`Rows::Seq`) continues as the first one continues it; and a prompt the pool has no room for
+/// beside the first one's conversation is blocked until that conversation is released (its sequence then reports no
+/// rows).
+#[test]
+fn sequences_share_a_pool_and_are_made_at_first_use() {
+    use micrinf_engine_metal::muse::engine::Rows;
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let model = Model::load(&dir).unwrap();
+    let mut engine = Engine::with_seqs(model, None, 3 * 2048, 2).unwrap();
+    assert_eq!(engine.pool().cold, [false, true]);
+    let p = prompt(3200);
+    let gen = |e: &mut Engine, ids: &[u32], stops: &[(usize, String)]| -> Vec<u32> {
+        let (mut out, mut s) = (Vec::new(), Sampler::new(SampleOpts::default()));
+        e.generate(false, ids, 8, 0, &[], stops, &[], &mut s, &AtomicBool::new(false), &mut |ev| {
+            if let Event::Token(t) = ev {
+                out.push(t)
+            }
+        })
+        .unwrap();
+        out
+    };
+    // sequence 0: a long conversation with a checkpoint after 1,000 tokens
+    gen(&mut engine, &p[..2500], &[(1000, "cp".to_string())]);
+    // sequence 1, made now: the checkpoint over sequence 0's rows, then 200 more tokens
+    engine.select(1).unwrap();
+    engine.load_checkpoint_over("cp", Rows::Seq(0)).unwrap();
+    assert_eq!(engine.pool().cold, [false, false]);
+    let copied = gen(&mut engine, &p[1000..1200], &[]);
+    // sequence 0: the same checkpoint over its own rows, the same 200 tokens
+    engine.select(0).unwrap();
+    engine.load_checkpoint_over("cp", Rows::Live).unwrap();
+    let own = gen(&mut engine, &p[1000..1200], &[]);
+    assert_eq!(copied, own, "a checkpoint over another sequence's rows");
+    // sequence 0 grows to 2,600 tokens: 2 of the 3 chunks; sequence 1's 3,000-token prompt needs 2 more
+    gen(&mut engine, &p[1200..2600], &[]);
+    engine.select(1).unwrap();
+    engine.reset();
+    let mut t = engine.start(false, &p[..3000], 4, 0, &[], &[], &[], Sampler::new(SampleOpts::default())).unwrap();
+    let run = |e: &mut Engine, t: &mut Task| loop {
+        match e.unit(t, &mut |_| {}).unwrap() {
+            Step::More => {}
+            s => return s,
+        }
+    };
+    assert!(matches!(run(&mut engine, &mut t), Step::Blocked(_)), "no room beside sequence 0");
+    engine.select(0).unwrap();
+    engine.release().unwrap();
+    engine.select(1).unwrap();
+    assert!(matches!(run(&mut engine, &mut t), Step::Done(_)), "room once sequence 0 is released");
+    let pool = engine.pool();
+    assert_eq!((pool.seqs[0].0.len, pool.seqs[0].1), (0, 0), "a released sequence holds no rows");
+}

@@ -46,8 +46,8 @@ pub struct PoolInfo {
     pub long: Option<usize>,
     /// largest context of a beyond-RAM sequence ([`super::EngineOpts::long`]; 0: off)
     pub long_max: usize,
-    /// per sequence: it has no buffers of its own yet (a family that makes them at a sequence's first use: Muse); a
-    /// new conversation placed there costs memory and a cold start. Empty: none is cold.
+    /// per sequence: it has no buffers of its own yet (an engine that makes them at a sequence's first use); a new
+    /// conversation placed there costs memory and a cold start. Empty: none is cold.
     pub cold: Vec<bool>,
 }
 
