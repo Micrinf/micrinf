@@ -32,8 +32,10 @@ kernel void scalar_product(
         device const char4*, device const float*, device const uint*, device const float*, device bfloat*, constant TDims&, uint2); \
     template [[host_name("muse_bcq_rows_" #NB "_f32")]] kernel void scalar_product<NB, float>( \
         device const char4*, device const float*, device const uint*, device const float*, device float*, constant TDims&, uint2);
-SCALAR(10)
+SCALAR(7)
+SCALAR(9)
 SCALAR(11)
+SCALAR(14)
 SCALAR(192)
 SCALAR(256)
 SCALAR(320)

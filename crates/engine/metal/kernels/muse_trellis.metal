@@ -58,36 +58,78 @@ inline ushort biased(uint v) {
     return as_type<ushort>(fma(half(h.x + h.y), 32.0h, 1536.0h));
 }
 
-// Template keys below 32 denote the word count of a BCQ segment. Trellis keys are bit counts.
-constant constexpr uint H8U = 10, R16U = 11;
+// BCQ segments. Template keys below 32 are the words of a segment (NW), trellis keys are bit counts. A segment of 128
+// weights is the CW words of the coded low bit-planes (the core), then the free planes; weight i sits in byte lane i % 4
+// of output word i / 4, block b = i / 8. A weight's level is z = c0 + 2 c1 + 4 f (h8: z = c0 + 2 f) and its code
+// K + W0 c0 + W1 c1 + WF f - 128 (the radix map; a uniform map of spacing s is W0 = s, W1 = 2s, WF = 4s). Thor's packer
+// encodes with the same tables.
+//   h8   (CW 2): c0 in [8,4,4], four information bits per block at bit 8j + b % 8 of word b / 8
+//   r16  (CW 3): c0 = one coset bit per 16 weights; c1 in RM(2,4) = (u | u ^ v), u in [8,7,2] (words 0..1), v in [8,4,4] (word 2)
+//   bw16 (CW 5): c0 in RM(1,4) = (u | u ^ v), u in [8,4,4] (word 4), v the 16th bit of c1's word; c1 in [16,15,2] (words 0..3)
+// Free planes after the core (output word o = i / 4): F1 one bit at 8j + o % 8 of word o / 8; F2 two bits at 8j + 2 (o % 4)
+// of word o / 4; F3 = F2, then F1 from word 8.
+enum BcqCore : uint { BCQ_H8 = 0, BCQ_R16 = 1, BCQ_BW16 = 2 };
+template <uint NW> struct Bcq;
+template <> struct Bcq<7> { enum : uint { CORE = BCQ_R16, CW = 3, F = 1, K = 2, W0 = 36, W1 = 72, WF = 144 }; };   // r16_1_u
+template <> struct Bcq<9> { enum : uint { CORE = BCQ_BW16, CW = 5, F = 1, K = 20, W0 = 35, W1 = 65, WF = 115 }; }; // bw16_1_x1
+template <> struct Bcq<11> { enum : uint { CORE = BCQ_R16, CW = 3, F = 2, K = 26, W0 = 24, W1 = 60, WF = 40 }; };  // r16_2_x1
+template <> struct Bcq<14> { enum : uint { CORE = BCQ_H8, CW = 2, F = 3, K = 4, W0 = 65, W1 = 0, WF = 26 }; };     // h8_3_x1
 template <uint NB> constexpr uint word_count() { return NB < 32 ? NB : NB / 32; }
 
-// Four simultaneous byte lanes. H8 extends four information bits by XOR with their parity.
+// Four byte lanes at once. [8,4,4] extends four information bits by XOR with their parity.
 constant constexpr uint ONES = 0x01010101u;
 inline uint parity4(uint x) { return ((x * ONES) >> 24) & 1u; }
 inline uint hamming(uint info, bool second) {
     return second ? info ^ (parity4(info) * ONES) : info;
 }
 
-template <uint NW>
-inline uint bcq_codes(thread const uint* w, uint t) {
-    const uint b = t / 8;
-    const bool second = (t & 4) != 0;
-    const uint free_bits = (w[t / 16] >> (2 * ((t / 4) & 3))) & 0x03030303u;
-    // Bias by 128 before mapping to signed bytes so arithmetic cannot carry between lanes.
-    if constexpr (NW == H8U) {
-        const uint info = (w[8 + b / 8] >> (b & 7)) & ONES;
-        const uint z = hamming(info, second) | (free_bits << 1);
-        return (36u * z + 2u * ONES) ^ 0x80808080u;
-    } else {
-        // Each pair carries u and u XOR v. The last bit of u stores the repeated low bit.
-        const uint k = b / 2, raw = w[8 + k / 4] >> (2 * (k & 3));
+// The core planes c0, c1 of the four weights of half `second` of block b.
+template <uint CORE>
+inline void bcq_core(thread const uint* w, uint b, bool second, thread uint& c0, thread uint& c1) {
+    if constexpr (CORE == BCQ_H8) {
+        c0 = hamming((w[b / 8] >> (b & 7)) & ONES, second);
+        c1 = 0;
+    } else if constexpr (CORE == BCQ_R16) {
+        // u of a pair of blocks: A lanes at bit 2 (k % 4), B lanes one higher; B's lane 3 holds the coset bit and u's
+        // eighth coordinate is the parity of the other seven.
+        const uint k = b / 2, raw = w[k / 4] >> (2 * (k & 3));
         const uint a = raw & ONES, low = (raw >> 1) & 0x00010101u;
         const uint u = second ? low | (parity4(a ^ low) << 24) : a;
-        const uint v = (b & 1) ? hamming((w[10] >> k) & ONES, second) : 0;
-        const uint z = (((raw >> 25) & 1) * ONES) | ((u ^ v) << 1) | (free_bits << 2);
-        return (16u * z + 8u * ONES) ^ 0x80808080u;
+        const uint v = (b & 1) ? hamming((w[2] >> k) & ONES, second) : 0;
+        c0 = ((raw >> 25) & 1) * ONES;
+        c1 = u ^ v;
+    } else {
+        // the 16 raw bits of c1 of a pair of blocks; the 16th is v of c0 and c1's 16th coordinate is the parity of 15
+        const uint k = b / 2, raw = w[k / 2] >> (4 * (k & 1));
+        const uint r0a = raw & ONES, r0b = (raw >> 1) & ONES, r1a = (raw >> 2) & ONES, r1b = (raw >> 3) & ONES;
+        const uint low = r1b & 0x00FFFFFFu, info = hamming((w[4] >> k) & ONES, second);
+        if (b & 1) {
+            c0 = info ^ ((r1b >> 24) * ONES);
+            c1 = second ? low | (parity4(r0a ^ r0b ^ r1a ^ low) << 24) : r1a;
+        } else {
+            c0 = info;
+            c1 = second ? r0b : r0a;
+        }
     }
+}
+
+// The free planes of output word o, one level index per byte.
+template <uint F>
+inline uint bcq_free(thread const uint* f, uint o) {
+    if constexpr (F == 1) return (f[o / 8] >> (o & 7)) & ONES;
+    const uint two = (f[o / 4] >> (2 * (o & 3))) & 0x03030303u;
+    if constexpr (F == 2) return two;
+    return two | (((f[8 + o / 8] >> (o & 7)) & ONES) << 2);
+}
+
+template <uint NW>
+inline uint bcq_codes(thread const uint* w, uint t) {
+    using B = Bcq<NW>;
+    uint c0, c1;
+    bcq_core<B::CORE>(w, t / 8, (t & 4) != 0, c0, c1);
+    const uint f = bcq_free<B::F>(w + B::CW, t / 4);
+    // Every lane stays within 1..255, so the sum cannot carry into the next; biased by 128, then read as signed bytes.
+    return (B::K * ONES + c0 * B::W0 + c1 * B::W1 + f * B::WF) ^ 0x80808080u;
 }
 
 // the codes of states t .. t + 3, one per byte

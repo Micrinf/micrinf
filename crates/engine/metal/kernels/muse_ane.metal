@@ -15,7 +15,7 @@ struct DecDims {
     uint width;    // outputs in the whole graph
 };
 
-// rows row0.. and segments seg0.. of a trellis matrix as INT8 rows [rows][take * 128]. A lane takes a row.
+// rows row0.. and segments seg0.. of a trellis or BCQ matrix as INT8 rows [rows][take * 128]. A lane takes a row.
 // Grid (rows, take), threadgroup 32 wide.
 template <uint NB>
 kernel void ane_decode(
@@ -51,10 +51,11 @@ ANE_DECODE(384)
 ANE_DECODE(448)
 ANE_DECODE(512)
 ANE_DECODE(640)
-template [[host_name("muse_bcq_decode_h8u")]] kernel void ane_decode<H8U>(
-    device const uint*, device uint4*, constant DecDims&, uint2);
-template [[host_name("muse_bcq_decode_r16u")]] kernel void ane_decode<R16U>(
-    device const uint*, device uint4*, constant DecDims&, uint2);
+// BCQ segments by their word count (muse_trellis.metal)
+ANE_DECODE(7)
+ANE_DECODE(9)
+ANE_DECODE(11)
+ANE_DECODE(14)
 
 struct RotDims {
     uint k;      // columns of x

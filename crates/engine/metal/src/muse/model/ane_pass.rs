@@ -239,11 +239,9 @@ impl Sized {
         );
         let lib = gpu.compile(&src)?;
         let mut decode = std::collections::HashMap::new();
-        for nb in [192, 256, 320, 384, 448, 512, 640] {
-            decode.insert(nb, gpu.pipeline(&lib, &format!("muse_ane_decode_{nb}"))?);
-        }
-        for kind in BcqKind::ALL {
-            decode.insert(kind as usize, gpu.pipeline(&lib, &format!("muse_bcq_decode_{}", kind.name()))?);
+        // trellis segment bits, then BCQ segment words
+        for key in [192, 256, 320, 384, 448, 512, 640].into_iter().chain(BcqKind::ALL.map(|kind| kind as usize)) {
+            decode.insert(key, gpu.pipeline(&lib, &format!("muse_ane_decode_{key}"))?);
         }
         let p = |n: &str| gpu.pipeline(&lib, n);
         let pipes = Pipes {

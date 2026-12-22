@@ -5,6 +5,7 @@
 // Rotate only inside an integer sum. Keep steps and floating-point joins in piece order.
 // Use 4 quarter-phases (step = 13 for 52-segment 6656-wide pieces, 8 for 32-segment 4096-wide pieces):
 // breaks DRAM channel camping while keeping 4x L1/L2 activation cache sharing (step 5 was 15-50% slower in orig layout).
+// Every BCQ format (NB < 32, rows of words) and trellis segments of 384 bits and more rotate; smaller trellis ones do not.
 template <uint NB>
 inline uint segment_index(uint index, uint end, uint rg) {
     if constexpr (NB >= 32 && NB < 384) return index;
@@ -253,5 +254,7 @@ PRODUCTS(trellis, 448)
 PRODUCTS(trellis, 512)
 PRODUCTS(trellis, 640)
 PRODUCTS(trellis, 1024)
-PRODUCTS(bcq, 10)
+PRODUCTS(bcq, 7)
+PRODUCTS(bcq, 9)
 PRODUCTS(bcq, 11)
+PRODUCTS(bcq, 14)

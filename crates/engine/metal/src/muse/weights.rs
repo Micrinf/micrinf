@@ -61,21 +61,35 @@ impl Slice {
     }
 }
 
-/// Pipeline keys below 32 are BCQ word counts. Trellis keys are segment bit counts.
+/// The BCQ formats (Muse v3-C, kernels/muse_trellis.metal), named as in the overlay tensor `<name>.weight_bcq_<format>`. The
+/// value is the word count of a segment of 128 weights and the key of the format's pipelines (trellis keys are bit counts,
+/// 192 and more).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BcqKind {
-    H8u = 10,
-    R16u = 11,
+    /// `r16_1_u`, 1.75 bits per weight: 8 uniform levels
+    R16F1U = 7,
+    /// `bw16_1_x1`, 2.25 bits per weight: 8 radix levels
+    Bw16F1X1 = 9,
+    /// `r16_2_x1`, 2.75 bits per weight: 16 radix levels
+    R16F2X1 = 11,
+    /// `h8_3_x1`, 3.5 bits per weight: 16 radix levels
+    H8F3X1 = 14,
 }
 
 impl BcqKind {
-    pub const ALL: [Self; 2] = [Self::H8u, Self::R16u];
+    pub const ALL: [Self; 4] = [Self::R16F1U, Self::Bw16F1X1, Self::R16F2X1, Self::H8F3X1];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::H8u => "h8u",
-            Self::R16u => "r16u",
+            Self::R16F1U => "r16_1_u",
+            Self::Bw16F1X1 => "bw16_1_x1",
+            Self::R16F2X1 => "r16_2_x1",
+            Self::H8F3X1 => "h8_3_x1",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 }
 
@@ -164,8 +178,13 @@ impl Weights {
                 if i >= base && !n.contains(".weight_bcq_") {
                     continue;
                 }
-                if n.contains(".weight_bcq_") && tensors.contains_key(n) {
-                    return Err(Error(format!("duplicate BCQ tensor {n}")));
+                if let Some((_, tag)) = n.split_once(".weight_bcq_") {
+                    if BcqKind::from_name(tag).is_none() {
+                        return Err(Error(format!("{}: {n} has an unknown BCQ format", p.display())));
+                    }
+                    if tensors.contains_key(n) {
+                        return Err(Error(format!("duplicate BCQ tensor {n}")));
+                    }
                 }
                 tensors.insert(n.clone(), (i, t.begin, t.end, t.dtype.clone(), t.shape.clone()));
             }
