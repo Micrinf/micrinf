@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.2 - 2026-12-22
+
+Muse Glimmer on the Mac reads prompts faster and answers up to four requests at once.
+
+Mac:
+
+- Muse Glimmer answers up to `--max-concurrency` (4) requests at once: the answers being written share one decode pass,
+  and their DFlash 2 drafts one draft pass. Four requests together run about 2.05–2.3× as fast as before. One request
+  at a time stays on the first sequence and takes no more memory at the start; each further sequence is made at its
+  first use (about 0.26 GB). [PR #48](https://github.com/Micrinf/micrinf/pull/48)
+- Muse Glimmer reads prompts on the Neural Engine with less waiting: the GPU work between its products runs in fused
+  kernels, a pass runs in two halves of rows so the halves overlap, and far into a long context the attention of the
+  global layers runs beside the products. The logits are the same as before, bit for bit; a 2,048-token prompt reads at
+  up to 447.8 tok/s (was 384) on an empty context, and at a 16K context the Neural Engine waits 0.87 s instead of
+  2.62 s. [PR #47](https://github.com/Micrinf/micrinf/pull/47)
+
 ## 0.6.1 - 2026-12-21
 
 Mac:
