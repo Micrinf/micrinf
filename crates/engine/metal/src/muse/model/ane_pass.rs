@@ -127,8 +127,9 @@ struct Starts {
 }
 
 impl Starts {
-    /// more than the products between a surface's two uses
-    const KEEP: usize = 32;
+    /// More than the products between a surface's two uses, including the long-context interleaved mode (up to ~28 products per
+    /// layer, so a 2-slot qkvg/o surface can be reused ~56 products later).
+    const KEEP: usize = 128;
 
     fn record(&mut self, n: u64, x_ready: (u64, u64)) {
         self.recent.push_back((n, x_ready));

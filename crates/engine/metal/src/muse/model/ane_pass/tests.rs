@@ -214,12 +214,13 @@ fn decodes_wait_for_the_next_products_input() {
     assert_eq!(s.after(1), (1, 1), "the surface of q / k / v: once o can start");
     assert_eq!(s.after(3), (3, 0));
     assert_eq!(s.after(4), (0, 0), "the product after is not queued yet: no wait");
-    for n in 5..100 {
+    for n in 5..200 {
         s.record(n, (n, 0));
     }
     assert_eq!(s.recent.len(), Starts::KEEP);
     assert_eq!(s.after(1), (0, 0), "a product long gone: its input was signalled");
-    assert_eq!(s.after(98), (99, 0));
+    assert_eq!(s.after(140), (141, 0), "still kept across ~56 products of an interleaved pass");
+    assert_eq!(s.after(198), (199, 0));
 }
 
 /// The attention's slices cover the rows from multiples of the slice on, and none has so few rows that it would take the kernel
