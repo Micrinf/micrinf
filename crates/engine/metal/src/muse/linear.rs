@@ -178,6 +178,8 @@ mod tests {
     /// A slot holds 256 bytes: more is an error, not a write over the next slot.
     #[test]
     fn a_parameter_slot_refuses_more_than_it_holds() {
+        // not while mlock's tests count locked GPU bytes (their lock_pending would lock these buffers too)
+        let _g = crate::device::mlock::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = Gpu::new() else { return };
         let p = Params::new(&gpu).unwrap();
         assert_eq!(p.put(&[1u8; SLOT]).unwrap(), 0);
@@ -191,6 +193,8 @@ mod tests {
     #[test]
     fn trellis_32_rows_match_16_bit_for_bit() -> Result<()> {
         use crate::muse::weights::Slice;
+        // not while mlock's tests count locked GPU bytes (their lock_pending would lock these buffers too)
+        let _g = crate::device::mlock::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = Gpu::new() else {
             eprintln!("skipped: no Metal GPU");
             return Ok(());
