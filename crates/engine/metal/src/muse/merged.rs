@@ -6,12 +6,14 @@
 //! bits, so the same token, greedy or sampled with its own random numbers). With the draft (every sequence of the pass
 //! drafts), each sequence has its anchor and a line of drafts, `16 / sequences - 1` of them at most (4 sequences: 3
 //! each); each line is verified as its own line cycle would verify it (greedy: the same tokens as without drafts;
-//! sampled: speculative sampling, the same distribution). The draft's passes stay one per sequence (the draft is small).
+//! sampled: speculative sampling, the same distribution). The draft proposes the lines of all sequences in one block
+//! pass and takes their kept rows into their contexts in one pass ([`crate::muse::draft::Draft::propose_blocks`],
+//! [`crate::muse::draft::Draft::push_rows`]), each row with the bits of its own sequence's pass.
 use std::time::Instant;
 
 use micrinf_engine_common::{Error, Result};
 
-use crate::muse::draft::BLOCK;
+use crate::muse::draft::{Block, ContextRows, BLOCK};
 use crate::muse::engine::{room_for_drafts, Engine, Event, ADAPTIVE};
 use crate::muse::model::MAX_ROWS;
 use crate::muse::task::{Step, Task};
@@ -51,9 +53,8 @@ impl Engine {
             && self.draft.is_some()
             && parts.iter().all(|(_, t)| t.drafts > 0 && !t.sampler.plain())
             && drafts_per_seq(n) > 0;
-        // the rows of each sequence that has room: its anchor and its drafts
-        let mut rows: Vec<Option<Vec<u32>>> = vec![None; n];
-        let (mut alts, mut at): (Vec<Vec<u32>>, Vec<usize>) = (vec![Vec::new(); n], vec![0; n]);
+        // the room of each sequence and its drafts (a sequence without room is left out of the pass)
+        let (mut ks, mut at) = (vec![None::<usize>; n], vec![0; n]);
         for (g, (q, t)) in parts.iter_mut().enumerate() {
             self.select(*q)?;
             let pos = self.kv.len;
@@ -68,59 +69,95 @@ impl Engine {
                 out[g] = Step::Blocked(need);
                 continue;
             }
-            let k = room_for_drafts(want, self.kv.capacity, pos);
-            let anchor = t.anchor().expect("checked");
-            let mut block = vec![anchor];
-            if k > 0 {
-                let t0 = Instant::now();
-                let d = self.draft.as_mut().expect("checked");
-                let prop = d.propose(&mut self.model, anchor, pos, k)?;
-                block.extend_from_slice(&prop.tokens[..k]);
-                alts[g] = prop.alts;
-                t.st.draft_s += t0.elapsed().as_secs_f64();
-            }
-            rows[g] = Some(block);
+            ks[g] = Some(room_for_drafts(want, self.kv.capacity, pos));
             at[g] = pos;
         }
-        let in_pass: Vec<usize> = (0..n).filter(|&g| rows[g].is_some()).collect();
+        let in_pass: Vec<usize> = (0..n).filter(|&g| ks[g].is_some()).collect();
         if in_pass.is_empty() {
             return Ok(out);
         }
         let qs: Vec<usize> = in_pass.iter().map(|&g| parts[g].0).collect();
-        let blocks: Vec<&[u32]> = in_pass.iter().map(|&g| rows[g].as_deref().unwrap()).collect();
+        // the blocks: each sequence's anchor and its drafts, proposed in one draft pass for all
+        let mut rows: Vec<Vec<u32>> = in_pass.iter().map(|&g| vec![parts[g].1.anchor().expect("checked")]).collect();
+        let mut alts: Vec<Vec<u32>> = vec![Vec::new(); in_pass.len()];
+        let drafting: Vec<usize> = (0..in_pass.len()).filter(|&j| ks[in_pass[j]].is_some_and(|k| k > 0)).collect();
+        if !drafting.is_empty() {
+            let t0 = Instant::now();
+            let dq: Vec<usize> = drafting.iter().map(|&j| qs[j]).collect();
+            let props = self.with_draft_contexts(&dq, |d, model, ctxs| {
+                let mut blocks: Vec<Block> = ctxs
+                    .iter_mut()
+                    .zip(&drafting)
+                    .map(|(ctx, &j)| Block {
+                        ctx,
+                        anchor: rows[j][0],
+                        pos: at[in_pass[j]],
+                        drafts: ks[in_pass[j]].unwrap(),
+                    })
+                    .collect();
+                d.propose_blocks(model, &mut blocks)
+            })?;
+            let draft_s = t0.elapsed().as_secs_f64() / drafting.len() as f64;
+            for (&j, p) in drafting.iter().zip(props) {
+                rows[j].extend_from_slice(&p.tokens[..ks[in_pass[j]].unwrap()]);
+                alts[j] = p.alts;
+                parts[in_pass[j]].1.st.draft_s += draft_s;
+            }
+        }
+        let blocks: Vec<&[u32]> = rows.iter().map(|x| &x[..]).collect();
         let t0 = Instant::now();
         self.with_caches(&qs, |model, kvs| model.forward_merged(kvs, &blocks))?;
         let verify_s = t0.elapsed().as_secs_f64() / qs.len() as f64;
-        let mut row0 = 0;
+        // each sequence's verify of its line: the drafts it accepts and its next token
+        let mut row0 = Vec::with_capacity(qs.len());
+        let mut kept = Vec::with_capacity(qs.len());
+        let mut r = 0;
         for (j, &g) in in_pass.iter().enumerate() {
-            let (q, t) = &mut parts[g];
-            let block = blocks[j];
-            self.select(*q)?;
-            let ev = &mut |e| on_event(*q, e);
-            let k = block.len() - 1;
-            out[g] = if k == 0 {
-                if let Some(d) = &mut self.draft {
-                    let feats = self.model.features().expect("capture").clone();
-                    let from = crate::device::gpu::Arg { buf: &feats, offset: row0 * self.model.feature_row_bytes() };
-                    d.push_context_from(&mut self.model, from, 1, at[g])?;
-                }
-                let next = t.sampler.pick(&self.row_logits(row0));
-                t.go_on(None, next, ev)
+            let t = &mut *parts[g].1;
+            let (block, k) = (blocks[j], blocks[j].len() - 1);
+            row0.push(r);
+            kept.push(if k == 0 {
+                (0, t.sampler.pick(&self.row_logits(r)))
             } else {
-                let (a, next) = self.accept_line(t, block, row0);
+                let (a, next) = self.accept_line(t, block, r);
                 t.st.verify_s += verify_s;
                 t.st.cycles += 1;
                 t.st.accepted += a;
                 t.length.note(a);
                 if a < k {
                     t.st.rejected += 1;
-                    t.st.runner_up += usize::from(alts[g].get(a) == Some(&next));
+                    t.st.runner_up += usize::from(alts[j].get(a) == Some(&next));
                 }
-                self.kv.len = at[g] + a + 1;
-                let ended = self.emit_accepted(t, block, a, at[g], row0, ev)?;
-                t.go_on(ended, next, ev)
-            };
-            row0 += block.len();
+                (a, next)
+            });
+            r += block.len();
+        }
+        // the draft's contexts take the rows each sequence keeps, in one pass for all
+        if self.draft.is_some() {
+            let t0 = Instant::now();
+            let feats = self.model.features().expect("capture").clone();
+            self.with_draft_contexts(&qs, |d, model, ctxs| {
+                let mut parts: Vec<ContextRows> = ctxs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(j, ctx)| ContextRows { ctx, row0: row0[j], rows: kept[j].0 + 1, pos0: at[in_pass[j]] })
+                    .collect();
+                d.push_rows(model, (&feats).into(), r, &mut parts)
+            })?;
+            let context_s = t0.elapsed().as_secs_f64() / qs.len() as f64;
+            for &g in &in_pass {
+                parts[g].1.st.context_s += context_s;
+            }
+        }
+        // the tokens: the accepted drafts, then the next token
+        for (j, &g) in in_pass.iter().enumerate() {
+            let (q, t) = &mut parts[g];
+            let (a, next) = kept[j];
+            self.select(*q)?;
+            self.kv.len = at[g] + a + 1;
+            let ev = &mut |e| on_event(*q, e);
+            let ended = self.emit_drafts(t, blocks[j], a, at[g], ev);
+            out[g] = t.go_on(ended, next, ev);
         }
         Ok(out)
     }

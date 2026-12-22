@@ -124,7 +124,7 @@ fn a_tree_pass_is_the_pass_of_each_path() {
     let mut anchor = argmax(&model.logits_vec(0));
     for cycle in 0..4 {
         draft.propose(&mut model, anchor, pos, 15).unwrap();
-        let lat = draft.lattice.clone();
+        let lat = draft.lattice().clone();
         let scores = |prev: u32, d: usize| {
             Ok(lat.cands.get(d).map(|c| (c.iter().map(|x| x.1).collect(), draft.scores(&lat, d, prev).unwrap())))
         };

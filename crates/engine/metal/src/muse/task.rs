@@ -267,7 +267,7 @@ impl Engine {
             let a = path.len() - 1;
             t.st.cycles += 1;
             t.st.accepted += a;
-            let ended = self.emit_accepted(t, &block, a, pos, 0, on_event)?;
+            let ended = self.emit_accepted(t, &block, a, pos, on_event)?;
             return Ok(t.go_on(ended, next, on_event));
         }
         t.st.draft_s += t0.elapsed().as_secs_f64();
@@ -284,7 +284,7 @@ impl Engine {
             t.st.runner_up += usize::from(prop.alts[a] == next);
         }
         self.kv.len = pos + a + 1;
-        let ended = self.emit_accepted(t, &block, a, pos, 0, on_event)?;
+        let ended = self.emit_accepted(t, &block, a, pos, on_event)?;
         Ok(t.go_on(ended, next, on_event))
     }
 
@@ -315,32 +315,44 @@ impl Engine {
         }
     }
 
-    /// The end of a cycle: the draft's context takes the `a + 1` rows kept from `pos` (their features are rows `row0..`
-    /// of the last pass), and the accepted drafts `block[1..=a]` are emitted. The reason when the generation ends here.
-    pub(super) fn emit_accepted(
+    /// The end of a cycle: the draft's context takes the `a + 1` rows kept from `pos` (their features are the first
+    /// rows of the last pass), and the accepted drafts `block[1..=a]` are emitted. The reason when the generation ends
+    /// here.
+    fn emit_accepted(
         &mut self,
         t: &mut Task,
         block: &[u32],
         a: usize,
         pos: usize,
-        row0: usize,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Option<Reason>> {
         let t0 = Instant::now();
         let feats = self.model.features().expect("capture").clone();
-        let from = crate::device::gpu::Arg { buf: &feats, offset: row0 * self.model.feature_row_bytes() };
         let d = self.draft.as_mut().expect("checked");
-        d.push_context_from(&mut self.model, from, a + 1, pos)?;
+        d.push_context(&mut self.model, &feats, a + 1, pos)?;
         t.st.context_s += t0.elapsed().as_secs_f64();
+        Ok(self.emit_drafts(t, block, a, pos, on_event))
+    }
+
+    /// Emits the accepted drafts `block[1..=a]` of a cycle from `pos` (the draft's context already has their rows):
+    /// the reason when the generation ends here (the cache then keeps the rows before the last token emitted).
+    pub(super) fn emit_drafts(
+        &mut self,
+        t: &mut Task,
+        block: &[u32],
+        a: usize,
+        pos: usize,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Option<Reason> {
         for (j, &tok) in block[1..=a].iter().enumerate() {
             // (a loop is looked for token by token on the accepted path, as plain decoding does: what follows is cut)
             if let Some(r) = t.emit(tok, on_event) {
                 // rows kept: the anchor and the drafts before this one; `tok` is the unconsumed last token
                 self.kv.len = pos + j + 1;
-                return Ok(Some(r));
+                return Some(r);
             }
         }
-        Ok(None)
+        None
     }
 
     /// Appends `ids` to the cache (after returning to the snapshot when `from_snap`), prefills them and generates up to

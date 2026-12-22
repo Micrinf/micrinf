@@ -9,7 +9,7 @@
 //! draft, its own draft context. With one sequence the cache is the whole pool from the start, as before there were
 //! several.
 use crate::backend::{PoolInfo, Region};
-use crate::muse::draft::Context;
+use crate::muse::draft::{Context, Draft};
 use crate::muse::engine::{Engine, Mark};
 use crate::muse::kv::{Kv, CHUNK};
 use crate::muse::marks::Marks;
@@ -254,6 +254,52 @@ impl Engine {
         let from = self.seqs.parked[src].kv.as_ref().filter(|k| src != self.seqs.sel && k.capacity >= rows);
         let from = from.ok_or_else(|| Error(format!("sequence {src} does not hold {rows} rows")))?;
         self.kv.copy_rows_from(&self.model.gpu, &self.model.cfg, from, rows)
+    }
+
+    /// Runs `f` with the draft and the draft's contexts of the distinct sequences `qs`, in that order (a sequence
+    /// without one gets an empty one). Without the draft: an error.
+    pub(super) fn with_draft_contexts<R>(
+        &mut self,
+        qs: &[usize],
+        f: impl FnOnce(&mut Draft, &mut Model, &mut [&mut Context]) -> Result<R>,
+    ) -> Result<R> {
+        let sel = self.seqs.sel;
+        let d = self.draft.as_mut().ok_or_else(|| Error("no draft model".into()))?;
+        let mut taken = Vec::with_capacity(qs.len());
+        for &q in qs {
+            let c = match q == sel {
+                true => Ok(d.take_context()),
+                false => match self.seqs.parked[q].draft.take() {
+                    Some(c) => Ok(c),
+                    None => d.new_context(&self.model),
+                },
+            };
+            match c {
+                Ok(c) => taken.push(c),
+                Err(e) => {
+                    for (&q, c) in qs.iter().zip(taken) {
+                        if q == sel {
+                            d.put_context(c);
+                        } else {
+                            self.seqs.parked[q].draft = Some(c);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let r = {
+            let mut refs: Vec<&mut Context> = taken.iter_mut().collect();
+            f(d, &mut self.model, &mut refs)
+        };
+        for (&q, c) in qs.iter().zip(taken) {
+            if q == sel {
+                d.put_context(c);
+            } else {
+                self.seqs.parked[q].draft = Some(c);
+            }
+        }
+        r
     }
 
     /// Runs `f` with the caches of the distinct sequences `qs`, in that order (each must hold rows).

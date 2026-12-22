@@ -139,3 +139,97 @@ fn conversations_decoded_together_get_their_own_answers() {
         }
     }
 }
+
+/// The draft's block pass over three conversations at once, and its context rows for them in one pass, against one
+/// pass per conversation: the same drafts, the same candidates (the logits bit for bit), and contexts that propose the
+/// same next blocks.
+#[test]
+fn batched_draft_passes_have_the_bits_of_their_own() {
+    use micrinf_engine_metal::device::gpu::Arg;
+    use micrinf_engine_metal::muse::draft::{Block, Context, ContextRows};
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    if !dir.join("dflash2").join("config.json").is_file() {
+        println!("skipped: the model folder has no dflash2/");
+        return;
+    }
+    let mut draft = Draft::load(&dir.join("dflash2"), &model).unwrap();
+    model.enable_capture(&draft.cfg.target_layers).unwrap();
+    let ps = prompts();
+    // per conversation: its cache, a context for each way, its position and its last token
+    let (mut kvs, mut alone, mut together, mut pos, mut anchor) = (vec![], vec![], vec![], vec![], vec![]);
+    for p in &ps {
+        let mut kv = model.new_kv(4096).unwrap();
+        let mut two: Vec<Context> = (0..2).map(|_| draft.new_context(&model).unwrap()).collect();
+        // (the prompt in passes of 256 tokens, each pass's features into both contexts, as a prefill does)
+        for chunk in p.chunks(256) {
+            let pos0 = kv.len;
+            model.forward(&mut kv, chunk, Want::Rows(1), None).unwrap();
+            let f = model.features().unwrap().clone();
+            for c in two.iter_mut() {
+                draft.swap_context(c);
+                draft.push_context(&mut model, &f, chunk.len(), pos0).unwrap();
+                draft.swap_context(c);
+            }
+        }
+        together.push(two.pop().unwrap());
+        alone.push(two.pop().unwrap());
+        anchor.push(model.logits_vec(0).iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32);
+        pos.push(p.len());
+        kvs.push(kv);
+    }
+    let lattice_bits =
+        |d: &Draft| -> Vec<(u32, u32)> { d.lattice().cands.iter().flatten().map(|&(v, t)| (v.to_bits(), t)).collect() };
+    let drafts = [3usize, 4, 3];
+    for round in 0..3 {
+        // one block pass per conversation
+        let mut want = Vec::new();
+        for j in 0..ps.len() {
+            draft.swap_context(&mut alone[j]);
+            let p = draft.propose(&mut model, anchor[j], pos[j], drafts[j]).unwrap();
+            want.push((p.tokens, p.alts, lattice_bits(&draft)));
+            draft.swap_context(&mut alone[j]);
+        }
+        // one for all
+        let got = {
+            let mut blocks: Vec<Block> = together
+                .iter_mut()
+                .enumerate()
+                .map(|(j, ctx)| Block { ctx, anchor: anchor[j], pos: pos[j], drafts: drafts[j] })
+                .collect();
+            draft.propose_blocks(&mut model, &mut blocks).unwrap()
+        };
+        for (j, (p, w)) in got.into_iter().zip(&want).enumerate() {
+            assert_eq!((&p.tokens, &p.alts), (&w.0, &w.1), "round {round}: the drafts of conversation {j}");
+            draft.swap_context(&mut together[j]);
+            assert!(lattice_bits(&draft) == w.2, "round {round}: the candidates of conversation {j}");
+            draft.swap_context(&mut together[j]);
+        }
+        // the target verifies the blocks; each conversation keeps a few rows (as many as its acceptance would)
+        let blocks: Vec<Vec<u32>> = (0..ps.len()).map(|j| [vec![anchor[j]], want[j].0.clone()].concat()).collect();
+        let refs: Vec<&[u32]> = blocks.iter().map(|b| &b[..]).collect();
+        let mut kv_refs: Vec<_> = kvs.iter_mut().collect();
+        model.forward_merged(&mut kv_refs, &refs).unwrap();
+        let f = model.features().unwrap().clone();
+        let width = model.feature_row_bytes();
+        let keep: Vec<usize> = (0..ps.len()).map(|j| (round + j) % blocks[j].len() + 1).collect();
+        let row0: Vec<usize> = blocks.iter().scan(0, |at, b| Some(std::mem::replace(at, *at + b.len()))).collect();
+        let total: usize = blocks.iter().map(Vec::len).sum();
+        for j in 0..ps.len() {
+            draft.swap_context(&mut alone[j]);
+            draft.push_context_from(&mut model, Arg { buf: &f, offset: row0[j] * width }, keep[j], pos[j]).unwrap();
+            draft.swap_context(&mut alone[j]);
+        }
+        let mut parts: Vec<ContextRows> = together
+            .iter_mut()
+            .enumerate()
+            .map(|(j, ctx)| ContextRows { ctx, row0: row0[j], rows: keep[j], pos0: pos[j] })
+            .collect();
+        draft.push_rows(&mut model, (&f).into(), total, &mut parts).unwrap();
+        for j in 0..ps.len() {
+            anchor[j] = blocks[j][keep[j] - 1].wrapping_add(1 + round as u32) % 30000 + 2000;
+            pos[j] += keep[j];
+            kvs[j].len = pos[j];
+        }
+    }
+}

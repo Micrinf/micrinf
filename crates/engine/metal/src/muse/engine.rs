@@ -324,7 +324,7 @@ impl Engine {
     /// The tree of drafts of the last proposal, at most `rows` rows. A pass costs about the same for 2 and for 16 rows, so it is always full.
     pub(super) fn grow(&self, anchor: u32, rows: usize, sampler: &Sampler) -> Result<TreeDraft> {
         let d = self.draft.as_ref().ok_or_else(|| Error("no draft model".into()))?;
-        let lat = &d.lattice;
+        let lat = d.lattice();
         let o = &sampler.opts;
         let sampled =
             (!sampler.greedy()).then_some(Sampled { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p });

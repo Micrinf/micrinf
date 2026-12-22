@@ -22,6 +22,7 @@ use crate::muse::model::{Model, TARGET_TAPS};
 use crate::muse::weights::{Linear, Weights};
 
 mod pass;
+pub use pass::{Block, ContextRows};
 
 pub const BLOCK: usize = 16;
 const TAPS: usize = 2;
@@ -99,8 +100,6 @@ struct DLayer {
     post_norm: Buffer,
     q_norm: Buffer,
     k_norm: Buffer,
-    kcache: Buffer,
-    vcache: Buffer,
 }
 
 struct Scratch {
@@ -144,8 +143,6 @@ pub struct Lattice {
 }
 
 pub struct Draft {
-    /// of the last proposal
-    pub lattice: Lattice,
     /// rows of the successor codebook used so far
     /// (cleared above [`SUCC_ROWS_MAX`] entries: a long server life sees most of the vocabulary)
     succ_rows: std::cell::RefCell<std::collections::HashMap<u32, Vec<f32>>>,
@@ -158,12 +155,11 @@ pub struct Draft {
     selector: Option<(crate::muse::codes::Trellis, crate::muse::codes::Trellis)>,
     layers: Vec<DLayer>,
     s: Scratch,
+    /// the attention scratch of the second and later blocks of a block pass over several conversations
+    more_parts: Vec<Buffer>,
     slots: usize,
-    /// positions whose context rows are in the ring (the next context row is at this position)
-    pub ctx_len: usize,
-    /// First committed row still present, accounting for speculative writes too.
-    ctx_start: usize,
-    anchor: u32,
+    /// the context of the conversation it continues now
+    ctx: Context,
     /// GPU seconds of the passes so far (command buffers' timestamps), for the benchmarks
     pub gpu_s: f64,
     /// GPU seconds of the last head pass (the target's lm_head over the drafted rows)
@@ -174,14 +170,27 @@ pub struct Draft {
     weights: Weights,
 }
 
-/// The draft's context of a conversation that is not the one it continues now (several sequences): the context rings
-/// of its layers, the positions they hold, and its last proposal ([`Draft::swap_context`]).
+/// The draft's context of one conversation: the context rings (K, V) of its layers, the positions they hold, and its
+/// last proposal. The draft holds the one of the conversation it continues; the others are kept apart (several
+/// sequences, [`Draft::swap_context`]), and a block pass over several conversations takes theirs
+/// ([`Draft::propose_blocks`]).
+#[derive(Default)]
 pub struct Context {
     rings: Vec<(Buffer, Buffer)>,
-    ctx_len: usize,
-    ctx_start: usize,
+    /// positions whose context rows are in the ring (the next context row is at this position)
+    len: usize,
+    /// first committed row still present, accounting for speculative writes too
+    start: usize,
     anchor: u32,
     lattice: Lattice,
+}
+
+impl Context {
+    /// The positions from `pos` on are gone (a rewind, or a block written from there).
+    fn restore(&mut self, pos: usize) {
+        self.start = retained_start(self.start, self.len, pos);
+        self.len = pos;
+    }
 }
 
 /// The stages [`Draft::profile`] times one by one.
@@ -250,8 +259,6 @@ impl Draft {
                 post_norm: f32s(model, &w, &format!("{p}post_attention_layernorm.weight"))?,
                 q_norm: f32s(model, &w, &format!("{p}self_attn.q_norm.weight"))?,
                 k_norm: f32s(model, &w, &format!("{p}self_attn.k_norm.weight"))?,
-                kcache: model.gpu.buffer(cfg.kv_heads * slots * cfg.head_dim * 2)?,
-                vcache: model.gpu.buffer(cfg.kv_heads * slots * cfg.head_dim * 2)?,
             });
         }
         let nf = cfg.target_layers.len();
@@ -287,8 +294,10 @@ impl Draft {
         } else {
             None
         };
+        let ring = cfg.kv_heads * slots * cfg.head_dim * 2;
+        let rings = (0..layers.len()).map(|_| Ok((model.gpu.buffer(ring)?, model.gpu.buffer(ring)?)));
+        let ctx = Context { rings: rings.collect::<Result<Vec<_>>>()?, ..Default::default() };
         Ok(Draft {
-            lattice: Lattice::default(),
             succ_rows: Default::default(),
             selector,
             fc: w.linear(&model.gpu, "fc", h, nf * h)?,
@@ -297,10 +306,9 @@ impl Draft {
             hproj: w.linear(&model.gpu, "candidate_selector.hidden_projection", cfg.rank, h)?,
             layers,
             s,
+            more_parts: Vec::new(),
             slots,
-            ctx_len: 0,
-            ctx_start: 0,
-            anchor: 0,
+            ctx,
             gpu_s: 0.0,
             head_s: 0.0,
             only: std::cell::Cell::new(None),
@@ -310,8 +318,13 @@ impl Draft {
     }
 
     pub fn reset(&mut self) {
-        self.ctx_len = 0;
-        self.ctx_start = 0;
+        self.ctx.len = 0;
+        self.ctx.start = 0;
+    }
+
+    /// The candidates of the last proposal of the conversation it continues.
+    pub fn lattice(&self) -> &Lattice {
+        &self.ctx.lattice
     }
 
     /// An empty context for another conversation: rings of the same size, no positions.
@@ -320,25 +333,28 @@ impl Draft {
         let rings = (0..self.layers.len())
             .map(|_| Ok((model.gpu.buffer(bytes)?, model.gpu.buffer(bytes)?)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Context { rings, ctx_len: 0, ctx_start: 0, anchor: 0, lattice: Lattice::default() })
+        Ok(Context { rings, ..Default::default() })
     }
 
     /// Exchanges the draft's context with `c` (the handles of the rings, no copies): the draft then continues `c`'s
     /// conversation, and `c` holds the one it had.
     pub fn swap_context(&mut self, c: &mut Context) {
-        for (l, (k, v)) in self.layers.iter_mut().zip(&mut c.rings) {
-            std::mem::swap(&mut l.kcache, k);
-            std::mem::swap(&mut l.vcache, v);
-        }
-        std::mem::swap(&mut self.ctx_len, &mut c.ctx_len);
-        std::mem::swap(&mut self.ctx_start, &mut c.ctx_start);
-        std::mem::swap(&mut self.anchor, &mut c.anchor);
-        std::mem::swap(&mut self.lattice, &mut c.lattice);
+        std::mem::swap(&mut self.ctx, c);
+    }
+
+    /// The context of the conversation it continues, taken out (the draft holds an empty one until
+    /// [`Draft::put_context`]): a block pass over several conversations takes all of theirs at once.
+    pub fn take_context(&mut self) -> Context {
+        std::mem::take(&mut self.ctx)
+    }
+
+    /// Gives back the context [`Draft::take_context`] took.
+    pub fn put_context(&mut self, c: Context) {
+        self.ctx = c;
     }
 
     pub(super) fn restore(&mut self, pos: usize) {
-        self.ctx_start = retained_start(self.ctx_start, self.ctx_len, pos);
-        self.ctx_len = pos;
+        self.ctx.restore(pos);
     }
 }
 
