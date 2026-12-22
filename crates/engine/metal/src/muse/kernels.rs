@@ -50,27 +50,43 @@ pub struct TrellisPipes {
     product: std::collections::HashMap<(usize, bool, Product), Pipeline>,
     /// `(bits, tokens per tile)`: one piece of 6656 columns, for matrices of several
     piece: std::collections::HashMap<(usize, usize), Pipeline>,
-    pub join_bf16: Pipeline,
-    pub join_f32: Pipeline,
+    pub join: Option<[Pipeline; 2]>,
 }
 
 impl TrellisPipes {
     pub fn new(gpu: &Gpu, bits: &[usize]) -> Result<TrellisPipes> {
-        let lib = gpu.compile(&format!("{TRELLIS_SRC}\n{}", include_str!("../../kernels/muse_trellis_nax.metal")))?;
+        let nax = crate::device::choose::matrix_units(gpu);
+        let products = if nax {
+            include_str!("../../kernels/muse_trellis_nax.metal")
+        } else {
+            include_str!("../../kernels/muse_bcq.metal")
+        };
+        let lib = gpu.compile(&format!("{TRELLIS_SRC}\n{products}"))?;
         let (mut product, mut piece) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for &nb in bits {
+        for nb in bits.iter().copied().chain(super::weights::BcqKind::ALL.map(|kind| kind as usize)) {
+            let family = if nb < 32 { "bcq" } else { "trellis" };
             for (f32_out, t) in [(false, "bf16"), (true, "f32")] {
+                if !nax {
+                    let pipe = gpu.pipeline(&lib, &format!("muse_bcq_rows_{nb}_{t}"))?;
+                    product.insert((nb, f32_out, Product::Rows16), pipe);
+                    continue;
+                }
                 for (tile, name) in [
                     (Product::Rows16, "product"),
                     (Product::Rows32, "product32"),
                     (Product::Rows32Many, "product32_many"),
                 ] {
-                    product
-                        .insert((nb, f32_out, tile), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_{t}_nax"))?);
+                    product.insert(
+                        (nb, f32_out, tile),
+                        gpu.pipeline(&lib, &format!("muse_{family}_{name}_{nb}_{t}_nax"))?,
+                    );
                 }
             }
+            if !nax {
+                continue;
+            }
             for (rows, name) in [(16, "piece"), (32, "piece32")] {
-                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_nax"))?);
+                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_{family}_{name}_{nb}_nax"))?);
             }
         }
         Ok(TrellisPipes {
@@ -78,8 +94,14 @@ impl TrellisPipes {
             embed: gpu.pipeline(&lib, "muse_trellis_embed")?,
             product,
             piece,
-            join_bf16: gpu.pipeline(&lib, "muse_trellis_join_bf16_nax")?,
-            join_f32: gpu.pipeline(&lib, "muse_trellis_join_f32_nax")?,
+            join: if nax {
+                Some([
+                    gpu.pipeline(&lib, "muse_trellis_join_bf16_nax")?,
+                    gpu.pipeline(&lib, "muse_trellis_join_f32_nax")?,
+                ])
+            } else {
+                None
+            },
         })
     }
 

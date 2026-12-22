@@ -98,7 +98,7 @@ impl Linear {
         f32_out: bool,
     ) -> Result<()> {
         match &self.fmt {
-            Format::Trellis { .. } => {
+            Format::Trellis { .. } | Format::Bcq { .. } => {
                 // alone: rotate the input, then the product, one after the other (the layers rotate once for the matrices that
                 // share an input and call `rotate` / `apply_rotated` themselves)
                 self.rotate(enc, pipes, params, x, m)?;
@@ -119,16 +119,25 @@ impl Linear {
 }
 
 impl Linear {
+    pub(super) fn quantized(&self) -> Result<(Arg<'_>, Arg<'_>, Arg<'_>, usize)> {
+        match &self.fmt {
+            Format::Trellis { words, scale, signs, nbits, rows1: false } => {
+                Ok((words.arg(), scale.arg(), signs.arg(), *nbits))
+            }
+            Format::Bcq { words, scale, signs, kind } => Ok((words.arg(), scale.arg(), signs.arg(), *kind as usize)),
+            _ => Err(Error("expected quantized product weights".into())),
+        }
+    }
+
     /// Writes the rotated input `x' = blockwise H512 (signs * x)` of the `m` rows of `x` (bf16 `[m][k]`) as INT8 codes to the
     /// rotation buffers of `params`; matrices of one layer that read the same `x` (q, k, v and the attention gate; the ffn gate and up)
     /// share their signs, so one call serves them all.
     pub fn rotate(&self, enc: &Encoder, pipes: &Pipes, params: &Params, x: Arg, m: usize) -> Result<()> {
-        let (Some(t), Format::Trellis { signs, .. }) = (&pipes.trellis, &self.fmt) else {
-            return Err(Error("rotate needs trellis weights and pipelines".into()));
-        };
+        let t = pipes.trellis.as_ref().ok_or_else(|| Error("missing rotation pipeline".into()))?;
+        let (_, _, signs, _) = self.quantized()?;
         let dims = params.u32s(&[m as u32, self.n as u32, self.k as u32, 0])?;
         let (codes, steps) = params.rotation()?;
-        let args = [x, signs.arg(), codes.into(), steps.into(), params.at(dims)];
+        let args = [x, signs, codes.into(), steps.into(), params.at(dims)];
         enc.dispatch(&t.rotate, &args, [self.k.div_ceil(PIECE) * 256, m, 1], [256, 1, 1])
     }
 
@@ -142,30 +151,32 @@ impl Linear {
         m: usize,
         f32_out: bool,
     ) -> Result<()> {
-        let (Some(t), Format::Trellis { words, scale, nbits, rows1: false, .. }) = (&pipes.trellis, &self.fmt) else {
-            return Err(Error("apply_rotated needs trellis weights in the products' order and pipelines".into()));
-        };
+        let t = pipes.trellis.as_ref().ok_or_else(|| Error("missing product pipelines".into()))?;
+        let (words, scale, _, key) = self.quantized()?;
         let dims = params.at(params.u32s(&[m as u32, self.n as u32, self.k as u32, 0])?);
         let (codes, steps) = params.rotation()?;
+        let args = [codes.into(), steps.into(), words, scale, out, dims];
+        let Some(join) = &t.join else {
+            return enc.dispatch(t.product(key, f32_out, Product::Rows16)?, &args, [self.n, m, 1], [64, 1, 1]);
+        };
         let pieces = self.k.div_ceil(PIECE);
         let tile = tile_rows(m);
         match &params.sums {
             // a matrix of few rows and several pieces: the pieces side by side
             Some(sums) if m <= tile && pieces > 1 && self.n <= PIECE => {
-                let args = [codes.into(), words.arg(), sums.into(), dims];
-                enc.dispatch(t.piece(*nbits, tile)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
+                let args = [codes.into(), words, sums.into(), dims];
+                enc.dispatch(t.piece(key, tile)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
                 enc.barrier();
-                let join = if f32_out { &t.join_f32 } else { &t.join_bf16 };
-                enc.dispatch(join, &[sums.into(), steps.into(), scale.arg(), out, dims], [self.n, m, 1], [64, 4, 1])
+                let join = &join[usize::from(f32_out)];
+                enc.dispatch(join, &[sums.into(), steps.into(), scale, out, dims], [self.n, m, 1], [64, 4, 1])
             }
             _ => {
-                let args = [codes.into(), steps.into(), words.arg(), scale.arg(), out, dims];
                 let product = match (tile, pieces) {
                     (16, _) => Product::Rows16,
                     (_, 1) => Product::Rows32,
                     _ => Product::Rows32Many,
                 };
-                enc.dispatch(t.product(*nbits, f32_out, product)?, &args, [self.n, m.div_ceil(tile), 1], [64, 1, 1])
+                enc.dispatch(t.product(key, f32_out, product)?, &args, [self.n, m.div_ceil(tile), 1], [64, 1, 1])
             }
         }
     }

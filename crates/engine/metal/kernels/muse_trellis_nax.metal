@@ -2,9 +2,21 @@
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
+// Rotate only inside an integer sum. Keep steps and floating-point joins in piece order.
+template <uint NB>
+inline uint segment_index(uint index, uint end, uint rg) {
+    if constexpr (NB >= 32) return index;
+    const uint start = index / PIECE * PIECE;
+    const uint segs = min(PIECE, end - start);
+    const uint g0 = (rg * 13) % segs;
+    uint g = g0 + (index - start);
+    if (g >= segs) g -= segs;
+    return start + g;
+}
+
 template <uint NB>
 inline void unpack_segment(device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint g, uint lane) {
-    uint v[NB / 32];
+    uint v[word_count<NB>()];
     load_segment<NB>(W, n0 + lane, g, d.k / 128, v);
     threadgroup uint4* o = Ws + lane * 8;
     _Pragma("clang loop unroll(full)")
@@ -37,12 +49,13 @@ inline void multiply(
         mi[i] = ushort(q[1]);
         c[i] = 0;
     }
-    for (uint g = first; g < end; g++) {
+    for (uint index = first; index < end; index++) {
+        const uint g = segment_index<NB>(index, end, n0 / 32);
         unpack_segment<NB>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 16>(int(g * 128), 0);
         op.run(a, b, c);
-        if ((g + 1) % PIECE == 0 || g + 1 == end) {
+        if ((index + 1) % PIECE == 0 || index + 1 == end) {
             int sum[16];
             _Pragma("clang loop unroll(full)")
             for (uint16_t i = 0; i < 16; i++) {
@@ -122,13 +135,14 @@ inline void multiply32(
     _Pragma("clang loop unroll(full)")
     for (uint16_t i = 0; i < 32; i++) c[i] = 0;
 
-    for (uint g = first; g < end; g++) {
+    for (uint index = first; index < end; index++) {
+        const uint g = segment_index<NB>(index, end, n0 / 32);
         unpack_segment<NB>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 32>(int(g * 128), 0);
         op.run(a, b, c);
         if (!SINGLE_PIECE) {
-            if ((g + 1) % PIECE == 0 || g + 1 == end) {
+            if ((index + 1) % PIECE == 0 || index + 1 == end) {
                 piece(g / PIECE, c);
                 _Pragma("clang loop unroll(full)")
                 for (uint16_t i = 0; i < 32; i++) c[i] = 0;
@@ -214,25 +228,27 @@ template [[host_name("muse_trellis_join_bf16_nax")]] kernel void trellis_join<bf
 template [[host_name("muse_trellis_join_f32_nax")]] kernel void trellis_join<float>(
     device const int*, device const float*, device const float*, device float*, constant TDims&, uint2);
 
-#define TRELLIS_T(NB, O, T)                                                                                          \
-    template [[host_name("muse_trellis_product_" #NB "_" #T "_nax")]] kernel void trellis_product<NB, O>(                        \
+#define PRODUCT_T(FAMILY, NB, O, T)                                                                                          \
+    template [[host_name("muse_" #FAMILY "_product_" #NB "_" #T "_nax")]] kernel void trellis_product<NB, O>(                        \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_trellis_product32_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, true>( \
+    template [[host_name("muse_" #FAMILY "_product32_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, true>( \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_trellis_product32_many_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, false>( \
+    template [[host_name("muse_" #FAMILY "_product32_many_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, false>( \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint);
-#define TRELLIS(NB)                                                                                                  \
-    TRELLIS_T(NB, bfloat, bf16)                                                                                      \
-    TRELLIS_T(NB, float, f32)                                                                                        \
-    template [[host_name("muse_trellis_piece_" #NB "_nax")]] kernel void trellis_piece<NB>(                                      \
+#define PRODUCTS(FAMILY, NB)                                                                                                  \
+    PRODUCT_T(FAMILY, NB, bfloat, bf16)                                                                                      \
+    PRODUCT_T(FAMILY, NB, float, f32)                                                                                        \
+    template [[host_name("muse_" #FAMILY "_piece_" #NB "_nax")]] kernel void trellis_piece<NB>(                                      \
         device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_trellis_piece32_" #NB "_nax")]] kernel void trellis_piece32<NB>(                                      \
+    template [[host_name("muse_" #FAMILY "_piece32_" #NB "_nax")]] kernel void trellis_piece32<NB>(                                      \
         device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint);
-TRELLIS(192)
-TRELLIS(256)
-TRELLIS(320)
-TRELLIS(384)
-TRELLIS(448)
-TRELLIS(512)
-TRELLIS(640)
-TRELLIS(1024)
+PRODUCTS(trellis, 192)
+PRODUCTS(trellis, 256)
+PRODUCTS(trellis, 320)
+PRODUCTS(trellis, 384)
+PRODUCTS(trellis, 448)
+PRODUCTS(trellis, 512)
+PRODUCTS(trellis, 640)
+PRODUCTS(trellis, 1024)
+PRODUCTS(bcq, 10)
+PRODUCTS(bcq, 11)

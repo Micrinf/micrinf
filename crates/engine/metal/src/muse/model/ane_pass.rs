@@ -14,7 +14,7 @@ use crate::muse::ane::{xw, Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDE
 use crate::muse::attention::FEW_ROWS;
 use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
-use crate::muse::weights::{Format, Linear};
+use crate::muse::weights::{BcqKind, Linear};
 
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
@@ -242,6 +242,9 @@ impl Sized {
         for nb in [192, 256, 320, 384, 448, 512, 640] {
             decode.insert(nb, gpu.pipeline(&lib, &format!("muse_ane_decode_{nb}"))?);
         }
+        for kind in BcqKind::ALL {
+            decode.insert(kind as usize, gpu.pipeline(&lib, &format!("muse_bcq_decode_{}", kind.name()))?);
+        }
         let p = |n: &str| gpu.pipeline(&lib, n);
         let pipes = Pipes {
             decode,
@@ -326,12 +329,19 @@ fn ane_wanted(costs: &Costs, route: Option<bool>, t: usize) -> bool {
     route.unwrap_or_else(|| t > MAX_ROWS && costs.one_pass(t).0.is_some())
 }
 
-fn trellis(w: &Linear) -> Result<(Arg<'_>, Arg<'_>, Arg<'_>, usize)> {
-    match &w.fmt {
-        Format::Trellis { words, scale, signs, nbits, rows1: false } => {
-            Ok((words.arg(), scale.arg(), signs.arg(), *nbits))
-        }
-        _ => Err(Error("the Neural Engine's pass needs trellis matrices".into())),
+impl Linear {
+    fn decode_int8(
+        &self,
+        enc: &Encoder,
+        decode: &std::collections::HashMap<usize, Pipeline>,
+        out: Arg,
+        dims: Arg,
+        rows: usize,
+        segments: usize,
+    ) -> Result<()> {
+        let (words, _, _, key) = self.quantized()?;
+        let pipe = decode.get(&key).ok_or_else(|| Error(format!("no decoder for format {key}")))?;
+        enc.dispatch(pipe, &[words, out, dims], [rows, segments, 1], [32, 4, 1])
     }
 }
 
@@ -376,7 +386,7 @@ impl<'a> Ctx<'a> {
 
     /// Input `i` (see [`Sized::x`]) into `to`: columns `first`.. of `x [t][k]`, rotated for `w`.
     fn rotate(&self, enc: &Encoder, x: &Buffer, w: &Linear, i: usize, first: usize, to: Arg) -> Result<()> {
-        let (_, _, signs, _) = trellis(w)?;
+        let (_, _, signs, _) = w.quantized()?;
         let width = if i == 1 { ATTENTION_WIDTH } else { HIDDEN };
         let d = self.params.u32s(&[w.k as u32, first as u32, width as u32])?;
         let args = [self.rows(x, w.k), signs, self.steps(i), to, self.params.at(d)];
@@ -396,7 +406,7 @@ impl<'a> Ctx<'a> {
         i: usize,
         to: Arg,
     ) -> Result<()> {
-        let (_, _, signs, _) = trellis(lin)?;
+        let (_, _, signs, _) = lin.quantized()?;
         let p = self.params;
         let args = [self.rows(x, HIDDEN), w.into(), signs, self.steps(i), to, p.at(lp.dh), p.at(lp.eps)];
         enc.dispatch(&self.s.pipes.norm_rotate, &args, [256, self.t, 1], [256, 1, 1])
@@ -415,7 +425,7 @@ impl<'a> Ctx<'a> {
         i: usize,
         to: Arg,
     ) -> Result<()> {
-        let (_, _, signs, _) = trellis(lin)?;
+        let (_, _, signs, _) = lin.quantized()?;
         let p = self.params;
         let args = [
             self.rows(a, HIDDEN),
@@ -438,7 +448,7 @@ impl<'a> Ctx<'a> {
 
     /// The whole result of `w` from the outputs `from`.. of a product with input `i`.
     fn store(&self, enc: &Encoder, y: &[Surface; 2], from: usize, i: usize, w: &Linear, out: &Buffer) -> Result<()> {
-        let (_, scale, _, _) = trellis(w)?;
+        let (_, scale, _, _) = w.quantized()?;
         let width = if i == 0 { QKVG_WIDTH } else { HIDDEN };
         let d = self.params.u32s(&[from as u32, 0, w.n as u32, width as u32])?;
         let args =
@@ -541,7 +551,7 @@ impl Model {
         y: &[Surface; 2],
         own: bool,
     ) -> Result<()> {
-        let (_, scale, _, _) = trellis(&l.ffn_down)?;
+        let (_, scale, _, _) = l.ffn_down.quantized()?;
         let d = cx.params.u32s(&[[1, 0, 2][j], 0, HIDDEN as u32, HIDDEN as u32])?;
         let [y_at, xs_at, out_at, acc_at] = add_offsets(xw(cx.s.rows), cx.row0, HIDDEN);
         let y_at = if own { 0 } else { y_at };
@@ -672,3 +682,6 @@ impl Model {
 mod encode;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bcq;

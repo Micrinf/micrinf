@@ -23,7 +23,7 @@ kernel void ane_decode(
     device uint4* out [[buffer(1)]],
     constant DecDims& d [[buffer(2)]],
     uint2 id [[thread_position_in_grid]]) {
-    uint w[NB / 32];
+    uint w[word_count<NB>()];
     load_segment<NB>(W, d.row0 + id.x, d.seg0 + id.y, d.segs, w);
 #if ANE_XW
     // Adjacent lanes write adjacent outputs of each input column.
@@ -51,6 +51,10 @@ ANE_DECODE(384)
 ANE_DECODE(448)
 ANE_DECODE(512)
 ANE_DECODE(640)
+template [[host_name("muse_bcq_decode_h8u")]] kernel void ane_decode<H8U>(
+    device const uint*, device uint4*, constant DecDims&, uint2);
+template [[host_name("muse_bcq_decode_r16u")]] kernel void ane_decode<R16U>(
+    device const uint*, device uint4*, constant DecDims&, uint2);
 
 struct RotDims {
     uint k;      // columns of x

@@ -58,17 +58,57 @@ inline ushort biased(uint v) {
     return as_type<ushort>(fma(half(h.x + h.y), 32.0h, 1536.0h));
 }
 
+// Template keys below 32 denote the word count of a BCQ segment. Trellis keys are bit counts.
+constant constexpr uint H8U = 10, R16U = 11;
+template <uint NB> constexpr uint word_count() { return NB < 32 ? NB : NB / 32; }
+
+// Four simultaneous byte lanes. H8 extends four information bits by XOR with their parity.
+constant constexpr uint ONES = 0x01010101u;
+inline uint parity4(uint x) { return ((x * ONES) >> 24) & 1u; }
+inline uint hamming(uint info, bool second) {
+    return second ? info ^ (parity4(info) * ONES) : info;
+}
+
+template <uint NW>
+inline uint bcq_codes(thread const uint* w, uint t) {
+    const uint b = t / 8;
+    const bool second = (t & 4) != 0;
+    const uint free_bits = (w[t / 16] >> (2 * ((t / 4) & 3))) & 0x03030303u;
+    // Bias by 128 before mapping to signed bytes so arithmetic cannot carry between lanes.
+    if constexpr (NW == H8U) {
+        const uint info = (w[8 + b / 8] >> (b & 7)) & ONES;
+        const uint z = hamming(info, second) | (free_bits << 1);
+        return (36u * z + 2u * ONES) ^ 0x80808080u;
+    } else {
+        // Each pair carries u and u XOR v. The last bit of u stores the repeated low bit.
+        const uint k = b / 2, raw = w[8 + k / 4] >> (2 * (k & 3));
+        const uint a = raw & ONES, low = (raw >> 1) & 0x00010101u;
+        const uint u = second ? low | (parity4(a ^ low) << 24) : a;
+        const uint v = (b & 1) ? hamming((w[10] >> k) & ONES, second) : 0;
+        const uint z = (((raw >> 25) & 1) * ONES) | ((u ^ v) << 1) | (free_bits << 2);
+        return (16u * z + 8u * ONES) ^ 0x80808080u;
+    }
+}
+
 // the codes of states t .. t + 3, one per byte
 template <uint NB>
 inline uint codes4(thread const uint* w, uint t) {
-    return as_type<uint>(uchar4(ushort4(
+    if constexpr (NB < 32) return bcq_codes<NB>(w, t);
+    else return as_type<uint>(uchar4(ushort4(
         biased(value<NB>(w, t)), biased(value<NB>(w, t + 1)), biased(value<NB>(w, t + 2)), biased(value<NB>(w, t + 3)))));
 }
 
 // The words of segment g of row `row` of a matrix with `segs` segments per row.
 template <uint NB>
 inline void load_segment(device const uint* W, uint row, uint g, uint segs, thread uint* w) {
-    constexpr uint NW = NB / 32;
+    constexpr uint NW = word_count<NB>();
+    if constexpr (NB < 32) {
+        // The shard already stores [row / 32][segment][row % 32][word].
+        device const uint* src = W + (((ulong)(row / 32) * segs + g) * 32 + row % 32) * NW;
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0; i < NW; i++) w[i] = src[i];
+        return;
+    }
     device const uint* p = W + (ulong)((row >> 5) * segs + g) * NW * 32 + (row & 31);
     _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < NW; i++) w[i] = p[i * 32];
