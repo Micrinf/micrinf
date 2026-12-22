@@ -67,6 +67,16 @@ impl Kv {
         Self::allocate(gpu, c, capacity, mode, None)
     }
 
+    /// A cache that holds no rows and no memory (a sequence of several that has none yet, or gave its rows back).
+    pub fn empty() -> Kv {
+        Kv { layers: Vec::new(), capacity: 0, len: 0 }
+    }
+
+    /// Whether the cache has buffers (see [`Kv::empty`]).
+    pub fn allocated(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
     fn allocate(gpu: &Gpu, c: &MuseConfig, capacity: usize, mode: KvMode, reuse: Option<&Kv>) -> Result<Kv> {
         let capacity = capacity.next_multiple_of(CHUNK);
         let mut layers = Vec::with_capacity(c.layers);
@@ -254,6 +264,33 @@ impl Kv {
             b.extend([&s[0], &s[2]]);
         }
         b
+    }
+
+    /// Copies the first `rows` rows of every global layer of `src` (another conversation's cache, which holds them) into
+    /// this cache, which must have room for them; the rings and the length are not touched.
+    pub fn copy_rows_from(&mut self, gpu: &Gpu, c: &MuseConfig, src: &Kv, rows: usize) -> Result<()> {
+        use crate::device::gpu::Arg;
+        if rows > self.capacity || rows > src.capacity {
+            return Err(micrinf_engine_common::Error(format!(
+                "{rows} rows do not fit the caches ({} and {})",
+                src.capacity, self.capacity
+            )));
+        }
+        let mut copies = Vec::new();
+        let global = src.layers.iter().zip(&self.layers).enumerate().filter(|(i, _)| !c.sliding[*i]);
+        for (s, d) in global.map(|(_, p)| p) {
+            for (a, b) in Self::row_buffers(s).into_iter().zip(Self::row_buffers(d)) {
+                let w = a.len() / (c.kv_heads * s.slots);
+                for h in 0..c.kv_heads {
+                    let from = Arg { buf: a, offset: h * s.slots * w };
+                    copies.push((from, Arg { buf: b, offset: h * d.slots * w }, rows * w));
+                }
+            }
+        }
+        if rows > 0 {
+            gpu.copy(&copies)?;
+        }
+        Ok(())
     }
 
     /// Copies the state: the rings and the `self.len` rows of every global layer. The GPU must be idle.

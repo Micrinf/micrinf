@@ -1,116 +1,352 @@
-//! A generation on top of the engine: the prefill of a prompt, decode cycles with and without the draft, and the end
-//! of a cycle.
+//! A generation as a task of work units: a prefill pass, or a decode cycle (one decode step, or the draft's block and the
+//! target's verify pass). `start` prepares it, `unit` runs the next unit; [`Engine::generate`] runs the units to the end
+//! and the shared engine thread runs them in turns with other sequences' (`start` / `run`), or several sequences'
+//! decode steps in one pass ([`crate::muse::merged`]). The units do what one call over the whole generation did, in the
+//! same order, so the answers do not depend on how they are run.
+//!
+//! Between units the state of a task is: the prompt read up to `done` (prefill), or the last token emitted (`anchor`),
+//! which the cache does not hold yet (decode).
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use micrinf_engine_common::{Error, Result};
 
 use crate::muse::draft::BLOCK;
-use crate::muse::engine::{mark_bytes, room_for_drafts, DraftLength, Engine, Event, Reason, Stats, ADAPTIVE};
+use crate::muse::engine::{room_for_drafts, DraftLength, Engine, Event, Reason, Stats, ADAPTIVE};
 use crate::muse::model::{Inject, Want};
 use crate::muse::sample::Sampler;
 
+/// Rows a decode cycle may write from the position on: the anchor and up to `BLOCK - 1` drafts.
+pub const CYCLE_ROWS: usize = BLOCK;
+
+pub struct Task {
+    pub sampler: Sampler,
+    pub st: Stats,
+    pub(super) max_new: usize,
+    /// drafts per cycle: 0 none, [`ADAPTIVE`], or a fixed number
+    pub(super) drafts: usize,
+    eos: Vec<u32>,
+    ids: Vec<u32>,
+    stops: Vec<(usize, String)>,
+    pictures: Vec<Inject>,
+    pub(super) phase: Phase,
+    pub(super) length: DraftLength,
+    t0: Instant,
+    t1: Option<Instant>,
+}
+
+pub(super) enum Phase {
+    /// `done` tokens of the prompt read; `passes`: those left before the next end in `cuts` (a checkpoint, the last
+    /// is the prompt's end)
+    Prefill {
+        done: usize,
+        passes: Vec<usize>,
+        cuts: Vec<usize>,
+    },
+    /// `anchor` was emitted; the cache does not hold it yet
+    Decode {
+        anchor: u32,
+    },
+    Done(Reason),
+}
+
+/// What a unit ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    More,
+    /// the pool has no room for the unit's rows (the sequence needs this many): nothing was done
+    Blocked(usize),
+    Done(Reason),
+}
+
+impl Task {
+    /// The token the cache does not hold yet, while decoding.
+    pub fn anchor(&self) -> Option<u32> {
+        match self.phase {
+            Phase::Decode { anchor } => Some(anchor),
+            _ => None,
+        }
+    }
+
+    /// Emits `tok`: the reason when the generation ends with it.
+    pub(super) fn emit(&mut self, tok: u32, on_event: &mut dyn FnMut(Event)) -> Option<Reason> {
+        self.st.generated += 1;
+        self.sampler.note(tok);
+        on_event(Event::Token(tok));
+        if self.eos.contains(&tok) {
+            Some(Reason::Eos)
+        } else if self.sampler.looped() {
+            Some(Reason::Loop)
+        } else if self.st.generated >= self.max_new {
+            Some(Reason::Length)
+        } else {
+            None
+        }
+    }
+
+    /// After a decode cycle: emits `next`, the token after the accepted ones (when the cycle has not ended it).
+    pub(super) fn go_on(&mut self, ended: Option<Reason>, next: u32, on_event: &mut dyn FnMut(Event)) -> Step {
+        let r = ended.or_else(|| self.emit(next, on_event));
+        self.phase = match r {
+            Some(r) => Phase::Done(r),
+            None => Phase::Decode { anchor: next },
+        };
+        r.map_or(Step::More, Step::Done)
+    }
+}
+
 impl Engine {
-    /// Runs `ids` through the model in passes; a checkpoint `(at, name)` of `stops` is saved once `ids[..at]` is in (the
-    /// passes end there). None: cancelled (what was read stays consumed).
-    fn prefill(
+    /// Prepares a generation on the selected sequence: `ids` after the cache (after returning to the snapshot when
+    /// `from_snap`), up to `max_new` tokens. `drafts`: draft tokens per cycle (0: no draft; [`ADAPTIVE`]: chosen per
+    /// cycle); `eos` (empty: the model's), `stops` (checkpoints `(at, name)` saved once `ids[..at]` is in), `pictures`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
         &mut self,
+        from_snap: bool,
         ids: &[u32],
+        max_new: usize,
+        drafts: usize,
+        eos: &[u32],
         stops: &[(usize, String)],
         pictures: &[Inject],
-        cancel: &AtomicBool,
-        on_event: &mut dyn FnMut(Event),
-    ) -> Result<Option<Vec<f32>>> {
+        sampler: Sampler,
+    ) -> Result<Task> {
+        if ids.is_empty() {
+            return Err(Error("generate needs at least one token".into()));
+        }
+        if from_snap {
+            let (len, m) = self.marks.take_snap().ok_or_else(|| Error("the snapshot was overwritten".into()))?;
+            let r = self.restore(len, &m);
+            self.marks.set_snap(len, m);
+            r?;
+        }
+        // (the pass writes the rows from here on: no mark above it is kept)
+        self.marks.forget_after(self.kv.len);
+        if self.kv.len + ids.len() + max_new > self.capacity() {
+            return Err(Error(format!(
+                "{} tokens do not fit the cache of {}",
+                self.kv.len + ids.len() + max_new,
+                self.capacity()
+            )));
+        }
         let mut cuts: Vec<usize> = stops.iter().map(|s| s.0).filter(|&a| a > 0 && a < ids.len()).collect();
         cuts.sort_unstable();
         cuts.dedup();
         cuts.push(ids.len());
-        let mut done = 0;
-        for end in cuts {
-            for n in self.model.passes(end - done) {
-                let chunk = &ids[done..done + n];
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                let pos0 = self.kv.len;
-                // the pictures' rows inside this pass, with its own token numbers
-                let here: Vec<Inject> = pictures
-                    .iter()
-                    .filter_map(|p| {
-                        let (a, b) = (p.at.max(done), (p.at + p.count).min(done + n));
-                        (a < b).then(|| Inject {
-                            rows: p.rows.clone(),
-                            at: a - done,
-                            src: p.src + a - p.at,
-                            count: b - a,
-                        })
-                    })
-                    .collect();
-                self.model.set_images(here);
-                self.model.forward(&mut self.kv, chunk, Want::Rows(1), None)?;
-                if let Some(d) = &mut self.draft {
-                    let feats = self.model.features().expect("capture is on with a draft").clone();
-                    d.push_context(&mut self.model, &feats, chunk.len(), pos0)?;
-                }
-                done += chunk.len();
-                on_event(Event::Progress(done, ids.len()));
+        let passes = self.model.passes(cuts[0]);
+        Ok(Task {
+            sampler,
+            st: Stats { prompt: ids.len(), ..Default::default() },
+            max_new,
+            drafts,
+            eos: if eos.is_empty() { self.model.cfg.eos.clone() } else { eos.to_vec() },
+            ids: ids.to_vec(),
+            stops: stops.to_vec(),
+            pictures: pictures.to_vec(),
+            phase: Phase::Prefill { done: 0, passes, cuts },
+            length: DraftLength::default(),
+            t0: Instant::now(),
+            t1: None,
+        })
+    }
+
+    /// Runs the next unit of `t`, which belongs to the selected sequence.
+    pub fn unit(&mut self, t: &mut Task, on_event: &mut dyn FnMut(Event)) -> Result<Step> {
+        match t.phase {
+            Phase::Prefill { .. } => self.prefill_unit(t, on_event),
+            Phase::Decode { anchor } => self.decode_unit(t, anchor, on_event),
+            Phase::Done(r) => Ok(Step::Done(r)),
+        }
+    }
+
+    /// Ends `t` (cancelled when it had not ended): its counters, with the cache's length.
+    pub fn finish(&self, t: &mut Task) -> (Reason, Stats) {
+        let reason = match t.phase {
+            Phase::Done(r) => r,
+            _ => Reason::Cancelled,
+        };
+        t.st.decode_s = t.t1.map_or(0.0, |t1| t1.elapsed().as_secs_f64());
+        t.st.context = self.kv.len;
+        (reason, std::mem::take(&mut t.st))
+    }
+
+    /// One pass of the prompt; at a checkpoint's end the checkpoint is saved, at the prompt's end the first token is
+    /// picked and emitted.
+    fn prefill_unit(&mut self, t: &mut Task, on_event: &mut dyn FnMut(Event)) -> Result<Step> {
+        let Phase::Prefill { done, passes, cuts } = &mut t.phase else { unreachable!() };
+        let n = passes.first().copied().unwrap_or(cuts[0] - *done);
+        if !self.reserve(self.kv.len + n)? {
+            return Ok(Step::Blocked(self.kv.len + n));
+        }
+        if !passes.is_empty() {
+            passes.remove(0);
+        }
+        let (at, ids) = (*done, &t.ids);
+        let chunk = &ids[at..at + n];
+        let pos0 = self.kv.len;
+        // the pictures' rows inside this pass, with its own token numbers
+        let here: Vec<Inject> = t
+            .pictures
+            .iter()
+            .filter_map(|p| {
+                let (a, b) = (p.at.max(at), (p.at + p.count).min(at + n));
+                (a < b).then(|| Inject { rows: p.rows.clone(), at: a - at, src: p.src + a - p.at, count: b - a })
+            })
+            .collect();
+        self.model.set_images(here);
+        self.model.forward(&mut self.kv, chunk, Want::Rows(1), None)?;
+        if let Some(d) = &mut self.draft {
+            let feats = self.model.features().expect("capture is on with a draft").clone();
+            d.push_context(&mut self.model, &feats, chunk.len(), pos0)?;
+        }
+        *done += n;
+        let done = *done;
+        on_event(Event::Progress(done, ids.len()));
+        if done < cuts[0] {
+            return Ok(Step::More);
+        }
+        if done < ids.len() {
+            for (_, name) in t.stops.iter().filter(|s| s.0 == done) {
+                let old = self.marks.remove(name).map(|s| s.1);
+                let m = self.mark(old)?;
+                on_event(Event::Checkpoint(name.clone(), crate::muse::engine::mark_bytes(&m)));
+                self.marks.insert(name, self.kv.len, m);
             }
-            if end < ids.len() {
-                for (_, name) in stops.iter().filter(|s| s.0 == end) {
-                    let old = self.marks.remove(name).map(|s| s.1);
-                    let m = self.mark(old)?;
-                    on_event(Event::Checkpoint(name.clone(), mark_bytes(&m)));
-                    self.marks.insert(name, self.kv.len, m);
+            cuts.remove(0);
+            *passes = self.model.passes(cuts[0] - done);
+            return Ok(Step::More);
+        }
+        let first = self.row_logits(0);
+        t.st.prefill_s = t.t0.elapsed().as_secs_f64();
+        let old = self.marks.take_snap().map(|s| s.1);
+        let m = self.mark(old)?;
+        self.marks.set_snap(self.kv.len, m);
+        t.t1 = Some(Instant::now());
+        let anchor = t.sampler.pick(&first);
+        if t.max_new == 0 {
+            t.phase = Phase::Done(Reason::Length);
+            return Ok(Step::Done(Reason::Length));
+        }
+        Ok(t.go_on(None, anchor, on_event))
+    }
+
+    /// One decode cycle from `anchor`: a decode step, or the draft's block (a tree or a line) and its verify pass.
+    fn decode_unit(&mut self, t: &mut Task, anchor: u32, on_event: &mut dyn FnMut(Event)) -> Result<Step> {
+        let pos = self.kv.len;
+        let need = (pos + CYCLE_ROWS).min(self.capacity()).max(pos + 1);
+        if !self.reserve(need)? {
+            return Ok(Step::Blocked(need));
+        }
+        let drafts = t.drafts;
+        let k = if drafts == ADAPTIVE { t.length.next() } else { drafts.min(BLOCK - 1) };
+        // (the block's rows must fit the cache: near its end a reply goes on in plain steps and ends as Length)
+        let k = room_for_drafts(k, self.kv.capacity, pos);
+        if k == 0 || self.draft.is_none() {
+            self.model.forward(&mut self.kv, &[anchor], Want::Rows(1), None)?;
+            if let Some(d) = &mut self.draft {
+                let feats = self.model.features().expect("capture").clone();
+                d.push_context(&mut self.model, &feats, 1, pos)?;
+            }
+            let next = t.sampler.pick(&self.row_logits(0));
+            return Ok(t.go_on(None, next, on_event));
+        }
+        let t0 = Instant::now();
+        let tree = self.model.trees() && drafts == ADAPTIVE;
+        let k = if tree { BLOCK - 1 } else { k };
+        let d = self.draft.as_mut().expect("checked");
+        let prop = d.propose(&mut self.model, anchor, pos, k)?;
+        let mut block = vec![anchor];
+        if tree {
+            let tr = self.grow(anchor, BLOCK.min(self.kv.capacity - pos), &t.sampler)?;
+            t.st.draft_s += t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            let (path, next) = self.verify_tree(&tr, pos, &mut t.sampler)?;
+            t.st.verify_s += t0.elapsed().as_secs_f64();
+            block.extend(path[1..].iter().map(|&r| tr.ids[r]));
+            self.model.keep_path(&mut self.kv, pos, &path);
+            let a = path.len() - 1;
+            t.st.cycles += 1;
+            t.st.accepted += a;
+            let ended = self.emit_accepted(t, &block, a, pos, 0, on_event)?;
+            return Ok(t.go_on(ended, next, on_event));
+        }
+        t.st.draft_s += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        block.extend_from_slice(&prop.tokens[..k]);
+        self.model.forward(&mut self.kv, &block, Want::Rows(block.len()), None)?;
+        let (a, next) = self.accept_line(t, &block, 0);
+        t.st.verify_s += t0.elapsed().as_secs_f64();
+        t.st.cycles += 1;
+        t.st.accepted += a;
+        t.length.note(a);
+        if a < k {
+            t.st.rejected += 1;
+            t.st.runner_up += usize::from(prop.alts[a] == next);
+        }
+        self.kv.len = pos + a + 1;
+        let ended = self.emit_accepted(t, &block, a, pos, 0, on_event)?;
+        Ok(t.go_on(ended, next, on_event))
+    }
+
+    /// The verify of a line of drafts `block` (the anchor and `block.len() - 1` drafts) whose rows' logits are rows
+    /// `row0..` of the last pass: the drafts accepted and the token after them (greedy, or speculative sampling).
+    pub(super) fn accept_line(&self, t: &mut Task, block: &[u32], row0: usize) -> (usize, u32) {
+        let k = block.len() - 1;
+        let mut a = 0;
+        if t.sampler.greedy() {
+            loop {
+                let tok = t.sampler.pick_after(&self.row_logits(row0 + a), &block[1..=a]);
+                if a < k && block[a + 1] == tok {
+                    a += 1;
+                } else {
+                    return (a, tok);
                 }
             }
         }
-        Ok(Some(self.row_logits(0)))
+        loop {
+            let dist = t.sampler.dist_after(&self.row_logits(row0 + a), &block[1..=a]);
+            if a == k {
+                return (a, t.sampler.draw(&dist));
+            }
+            match t.sampler.verify(&dist, block[a + 1]) {
+                Ok(()) => a += 1,
+                Err(tok) => return (a, tok),
+            }
+        }
     }
 
-    /// The end of a cycle: the draft's context takes the `a + 1` rows kept from `pos`, and the accepted drafts `block[1..=a]` are
-    /// emitted. The reason when the generation ends here.
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
+    /// The end of a cycle: the draft's context takes the `a + 1` rows kept from `pos` (their features are rows `row0..`
+    /// of the last pass), and the accepted drafts `block[1..=a]` are emitted. The reason when the generation ends here.
+    pub(super) fn emit_accepted(
         &mut self,
+        t: &mut Task,
         block: &[u32],
         a: usize,
         pos: usize,
-        max_new: usize,
-        eos: &[u32],
-        sampler: &mut Sampler,
-        st: &mut Stats,
+        row0: usize,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Option<Reason>> {
         let t0 = Instant::now();
         let feats = self.model.features().expect("capture").clone();
+        let from = crate::device::gpu::Arg { buf: &feats, offset: row0 * self.model.feature_row_bytes() };
         let d = self.draft.as_mut().expect("checked");
-        d.push_context(&mut self.model, &feats, a + 1, pos)?;
-        st.context_s += t0.elapsed().as_secs_f64();
+        d.push_context_from(&mut self.model, from, a + 1, pos)?;
+        t.st.context_s += t0.elapsed().as_secs_f64();
         for (j, &tok) in block[1..=a].iter().enumerate() {
-            st.generated += 1;
-            sampler.note(tok);
-            on_event(Event::Token(tok));
-            let stop = eos.contains(&tok);
             // (a loop is looked for token by token on the accepted path, as plain decoding does: what follows is cut)
-            let looped = !stop && sampler.looped();
-            if stop || looped || st.generated >= max_new {
+            if let Some(r) = t.emit(tok, on_event) {
                 // rows kept: the anchor and the drafts before this one; `tok` is the unconsumed last token
                 self.kv.len = pos + j + 1;
-                return Ok(Some(if stop {
-                    Reason::Eos
-                } else if looped {
-                    Reason::Loop
-                } else {
-                    Reason::Length
-                }));
+                return Ok(Some(r));
             }
         }
         Ok(None)
     }
 
     /// Appends `ids` to the cache (after returning to the snapshot when `from_snap`), prefills them and generates up to
-    /// `max_new` tokens, each passed to `on_event`. `drafts`: draft tokens per cycle (0: no draft; [`ADAPTIVE`]: chosen per cycle). After the call the
-    /// cache holds the prompt and every generated token but the last.
+    /// `max_new` tokens, each passed to `on_event`, on the selected sequence: [`Engine::start`] and its units to the
+    /// end. `cancel` is looked at before every unit. After the call the cache holds the prompt and every generated
+    /// token but the last.
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -125,146 +361,23 @@ impl Engine {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<(Reason, Stats)> {
-        if ids.is_empty() {
-            return Err(Error("generate needs at least one token".into()));
-        }
-        if from_snap {
-            let (len, m) = self.marks.take_snap().ok_or_else(|| Error("the snapshot was overwritten".into()))?;
-            let r = self.restore(len, &m);
-            self.marks.set_snap(len, m);
-            r?;
-        }
-        // (the pass writes the rows from here on: no mark above it is kept)
-        self.marks.forget_after(self.kv.len);
-        if self.kv.len + ids.len() + max_new > self.kv.capacity {
-            return Err(Error(format!(
-                "{} tokens do not fit the cache of {}",
-                self.kv.len + ids.len() + max_new,
-                self.kv.capacity
-            )));
-        }
-        let mut st = Stats { prompt: ids.len(), ..Default::default() };
-        let t = Instant::now();
-        let Some(first) = self.prefill(ids, stops, pictures, cancel, on_event)? else {
-            // (the caller goes on from the rows that were read)
-            st.context = self.kv.len;
-            return Ok((Reason::Cancelled, st));
-        };
-        st.prefill_s = t.elapsed().as_secs_f64();
-        let old = self.marks.take_snap().map(|s| s.1);
-        let m = self.mark(old)?;
-        self.marks.set_snap(self.kv.len, m);
-        let t = Instant::now();
-        let eos: Vec<u32> = if eos.is_empty() { self.model.cfg.eos.clone() } else { eos.to_vec() };
-        let mut anchor = sampler.pick(&first);
-        let mut reason = Reason::Length;
-        let mut length = DraftLength::default();
-        'outer: while st.generated < max_new {
-            st.generated += 1;
-            sampler.note(anchor);
-            on_event(Event::Token(anchor));
-            if eos.contains(&anchor) {
-                reason = Reason::Eos;
-                break;
-            }
-            if sampler.looped() {
-                reason = Reason::Loop;
-                break;
-            }
-            if st.generated >= max_new {
-                break;
-            }
+        let s = std::mem::replace(sampler, Sampler::new(Default::default()));
+        let mut t = self.start(from_snap, ids, max_new, drafts, eos, stops, pictures, s)?;
+        let r = loop {
             if cancel.load(Ordering::Relaxed) {
-                reason = Reason::Cancelled;
-                break;
+                break Ok(());
             }
-            let pos = self.kv.len;
-            let k = if drafts == ADAPTIVE { length.next() } else { drafts.min(BLOCK - 1) };
-            // (the block's rows must fit the cache: near its end a reply goes on in plain steps and ends as Length)
-            let k = room_for_drafts(k, self.kv.capacity, pos);
-            if k == 0 || self.draft.is_none() {
-                self.model.forward(&mut self.kv, &[anchor], Want::Rows(1), None)?;
-                if let Some(d) = &mut self.draft {
-                    let feats = self.model.features().expect("capture").clone();
-                    d.push_context(&mut self.model, &feats, 1, pos)?;
+            match self.unit(&mut t, on_event) {
+                Ok(Step::More) => {}
+                Ok(Step::Done(_)) => break Ok(()),
+                Ok(Step::Blocked(need)) => {
+                    break Err(Error(format!("context full: the KV pool has no room for {need} tokens")))
                 }
-                anchor = sampler.pick(&self.row_logits(0));
-                continue;
+                Err(e) => break Err(e),
             }
-            let t0 = Instant::now();
-            let tree = self.model.trees() && drafts == ADAPTIVE;
-            let k = if tree { BLOCK - 1 } else { k };
-            let d = self.draft.as_mut().expect("checked");
-            let prop = d.propose(&mut self.model, anchor, pos, k)?;
-            let mut block = vec![anchor];
-            if tree {
-                let t = self.grow(anchor, BLOCK.min(self.kv.capacity - pos), sampler)?;
-                st.draft_s += t0.elapsed().as_secs_f64();
-                let t0 = Instant::now();
-                let (path, next) = self.verify_tree(&t, pos, sampler)?;
-                st.verify_s += t0.elapsed().as_secs_f64();
-                block.extend(path[1..].iter().map(|&r| t.ids[r]));
-                self.model.keep_path(&mut self.kv, pos, &path);
-                let a = path.len() - 1;
-                st.cycles += 1;
-                st.accepted += a;
-                if let Some(r) = self.emit(&block, a, pos, max_new, &eos, sampler, &mut st, on_event)? {
-                    reason = r;
-                    break 'outer;
-                }
-                anchor = next;
-                continue;
-            }
-            st.draft_s += t0.elapsed().as_secs_f64();
-            let t0 = Instant::now();
-            block.extend_from_slice(&prop.tokens[..k]);
-            self.model.forward(&mut self.kv, &block, Want::Rows(block.len()), None)?;
-            // accepted drafts, and the token after them
-            let mut a = 0;
-            let next;
-            if sampler.greedy() {
-                loop {
-                    let tok = sampler.pick_after(&self.row_logits(a), &block[1..=a]);
-                    if a < k && block[a + 1] == tok {
-                        a += 1;
-                    } else {
-                        next = tok;
-                        break;
-                    }
-                }
-            } else {
-                loop {
-                    let dist = sampler.dist_after(&self.row_logits(a), &block[1..=a]);
-                    if a == k {
-                        next = sampler.draw(&dist);
-                        break;
-                    }
-                    match sampler.verify(&dist, block[a + 1]) {
-                        Ok(()) => a += 1,
-                        Err(t) => {
-                            next = t;
-                            break;
-                        }
-                    }
-                }
-            }
-            st.verify_s += t0.elapsed().as_secs_f64();
-            st.cycles += 1;
-            st.accepted += a;
-            length.note(a);
-            if a < k {
-                st.rejected += 1;
-                st.runner_up += usize::from(prop.alts[a] == next);
-            }
-            self.kv.len = pos + a + 1;
-            if let Some(r) = self.emit(&block, a, pos, max_new, &eos, sampler, &mut st, on_event)? {
-                reason = r;
-                break 'outer;
-            }
-            anchor = next;
-        }
-        st.decode_s = t.elapsed().as_secs_f64();
-        st.context = self.kv.len;
-        Ok((reason, st))
+        };
+        let out = self.finish(&mut t);
+        *sampler = std::mem::replace(&mut t.sampler, Sampler::new(Default::default()));
+        r.map(|_| out)
     }
 }

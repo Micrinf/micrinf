@@ -61,7 +61,7 @@ impl Worker for QwenWorker {
                 let _ = events.send(Ev::Done(r));
                 warm.active();
             }
-            Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, reply } => {
+            Cmd::Start { from, ids, max_new, sampling, mask, checkpoints, images, reply, .. } => {
                 warm.active();
                 let r = guard(|| start_task(e, m, sq, rng, from, ids, max_new, sampling, mask, checkpoints, images));
                 let _ = reply.send(r);

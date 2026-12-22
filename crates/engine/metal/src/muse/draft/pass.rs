@@ -6,6 +6,11 @@ impl Draft {
     /// Appends the context rows of `rows` committed target positions (`pos0..`): their captured features are the
     /// first `rows` rows of `feats` (`model.features()`).
     pub fn push_context(&mut self, model: &mut Model, feats: &Buffer, rows: usize, pos0: usize) -> Result<()> {
+        self.push_context_from(model, feats.into(), rows, pos0)
+    }
+
+    /// [`Draft::push_context`] with the features from `feats` on (a row of a merged pass: [`Model::feature_row`]).
+    pub fn push_context_from(&mut self, model: &mut Model, feats: Arg, rows: usize, pos0: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
@@ -28,7 +33,7 @@ impl Draft {
         model
             .gpu
             .run_concurrent(|enc| {
-                self.fc.apply(enc, pipes, params, feats.into(), (&s.cx).into(), rows, false)?;
+                self.fc.apply(enc, pipes, params, feats, (&s.cx).into(), rows, false)?;
                 enc.barrier();
                 enc.dispatch(
                     &pipes.rms_norm,

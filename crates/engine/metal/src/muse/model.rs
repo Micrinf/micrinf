@@ -13,6 +13,7 @@ use crate::muse::weights::{Format, Linear, Weights};
 
 mod ane_pass;
 mod measure;
+mod merged;
 pub use ane_pass::AnePass;
 
 struct Layer {
@@ -90,6 +91,8 @@ pub struct Model {
     only: std::cell::Cell<Option<&'static str>>,
     /// Forces the route of a pass (Some(true): the Neural Engine, Some(false): the GPU) while the first start measures them
     route: std::cell::Cell<Option<bool>>,
+    /// the attention scratch of the second and later sequences of a merged pass (made at the first such pass)
+    merged_parts: Vec<Buffer>,
     // Declared last so Metal no-copy buffers drop and unpin before munmap.
     weights: Weights,
 }
@@ -133,6 +136,29 @@ struct HeadParams {
     eps: usize,
     cap: usize,
     count: usize,
+}
+
+/// The scales and offsets of a layer's quantized KV rows; for bf16 rows any buffers (never read).
+fn scales(lk: &crate::muse::kv::LayerKv) -> [Arg<'_>; 4] {
+    match &lk.scales {
+        Some(b) => [(&b[0]).into(), (&b[1]).into(), (&b[2]).into(), (&b[3]).into()],
+        None => [(&lk.k).into(), (&lk.k).into(), (&lk.v).into(), (&lk.v).into()],
+    }
+}
+
+/// Row `row` of a scratch buffer whose rows are `width` bytes.
+fn at(b: &Buffer, row: usize, width: usize) -> Arg<'_> {
+    Arg { buf: b, offset: row * width }
+}
+
+/// The rows of one sequence in a layer's pass: rows `row .. row + rows` of the scratch, written to `kv`, attending with the
+/// parameters of `lp` (its `attn` and `span`) and the attention scratch `part`.
+struct SeqRows<'a> {
+    kv: &'a Kv,
+    lp: &'a LayerParams,
+    row: usize,
+    rows: usize,
+    part: &'a Buffer,
 }
 
 /// What a pass computes at its end.
@@ -239,6 +265,7 @@ impl Model {
             gpu_seconds: 0.0,
             only: std::cell::Cell::new(None),
             route: std::cell::Cell::new(None),
+            merged_parts: Vec::new(),
             params,
             layers,
             s,
@@ -549,14 +576,16 @@ impl Model {
     }
 
     fn encode_layer(&self, enc: &Encoder, kv: &Kv, i: usize, t: usize, lp: &LayerParams) -> Result<()> {
+        self.encode_layer_of(enc, i, t, lp, &[SeqRows { kv, lp, row: 0, rows: t, part: &self.s.part }])
+    }
+
+    /// Layer `i` over `t` rows that belong to the sequences of `seqs` (one, or several in a merged pass): the products,
+    /// norms and the activation take all rows at once (`lp`), the cache writes and the attention each sequence's own rows
+    /// against its own cache.
+    fn encode_layer_of(&self, enc: &Encoder, i: usize, t: usize, lp: &LayerParams, seqs: &[SeqRows]) -> Result<()> {
         let (cfg, pipes, s, l, params) = (&self.cfg, &self.pipes, &self.s, &self.layers[i], &self.params);
         let (h, ff) = (cfg.hidden, cfg.inter);
-        let lk = &kv.layers[i];
-        // scales and offsets of quantized KV rows; for bf16 rows any buffers (never read)
-        let sc: [Arg; 4] = match &lk.scales {
-            Some(b) => [(&b[0]).into(), (&b[1]).into(), (&b[2]).into(), (&b[3]).into()],
-            None => [(&lk.k).into(), (&lk.k).into(), (&lk.v).into(), (&lk.v).into()],
-        };
+        let (qd, kd) = (cfg.heads * cfg.head_dim * 2, cfg.kv_heads * cfg.head_dim * 2);
         let (xn, hh): (Arg, Arg) = ((&s.xn).into(), (&s.h).into());
         // the trellis format: the input is rotated once for the products that read it (`w`: the first of them)
         let quant = |x: &Buffer, k: usize, w: &Linear| -> Result<()> {
@@ -609,40 +638,54 @@ impl Model {
         lin("qkvg", &l.gate, &s.xn, &s.g)?;
         bar();
         if self.on("prep") {
-            e(enc.dispatch(
-                &pipes.qk_prepare,
-                &[
-                    (&s.q).into(),
-                    (&s.k).into(),
-                    (&s.v).into(),
-                    (&lk.k).into(),
-                    (&lk.v).into(),
-                    params.at(lp.attn),
-                    sc[0],
-                    sc[1],
-                    sc[2],
-                    sc[3],
-                    params.at(lp.span.tree),
-                ],
-                [t * 128, cfg.heads + cfg.kv_heads, 1],
-                [128, 1, 1],
-            ))?;
+            for sr in seqs {
+                let (lk, sp) = (&sr.kv.layers[i], sr.lp);
+                let sc = scales(lk);
+                e(enc.dispatch(
+                    &pipes.qk_prepare,
+                    &[
+                        at(&s.q, sr.row, qd),
+                        at(&s.k, sr.row, kd),
+                        at(&s.v, sr.row, kd),
+                        (&lk.k).into(),
+                        (&lk.v).into(),
+                        params.at(sp.attn),
+                        sc[0],
+                        sc[1],
+                        sc[2],
+                        sc[3],
+                        params.at(sp.span.tree),
+                    ],
+                    [sr.rows * 128, cfg.heads + cfg.kv_heads, 1],
+                    [128, 1, 1],
+                ))?;
+            }
         }
         bar();
         if self.on(if cfg.sliding[i] { "attn_sliding" } else { "attn_global" }) {
-            crate::muse::attention::causal(
-                enc,
-                pipes,
-                params,
-                ((&s.q).into(), (&lk.k).into(), (&lk.v).into(), (&s.g).into(), (&s.ao).into(), &s.part),
-                sc,
-                if lk.scales.is_some() { self.kv_mode() } else { KvMode::Bf16 },
-                lp.attn,
-                t,
-                cfg.heads,
-                cfg.kv_heads,
-                lp.span,
-            )?;
+            for sr in seqs {
+                let (lk, sp) = (&sr.kv.layers[i], sr.lp);
+                crate::muse::attention::causal(
+                    enc,
+                    pipes,
+                    params,
+                    (
+                        at(&s.q, sr.row, qd),
+                        (&lk.k).into(),
+                        (&lk.v).into(),
+                        at(&s.g, sr.row, qd),
+                        at(&s.ao, sr.row, qd),
+                        sr.part,
+                    ),
+                    scales(lk),
+                    if lk.scales.is_some() { self.kv_mode() } else { KvMode::Bf16 },
+                    sp.attn,
+                    sr.rows,
+                    cfg.heads,
+                    cfg.kv_heads,
+                    sp.span,
+                )?;
+            }
         }
         bar();
         quant(&s.ao, cfg.heads * cfg.head_dim, &l.o)?;

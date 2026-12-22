@@ -17,11 +17,11 @@ use micrinf_engine_metal::muse::Model;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn lock() -> MutexGuard<'static, ()> {
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn model_dir() -> Option<PathBuf> {
+pub(crate) fn model_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("MICRINF_TEST_MUSE_MODEL").map(PathBuf::from);
     if dir.is_none() {
         println!("skipped: MICRINF_TEST_MUSE_MODEL is not set");
@@ -30,7 +30,7 @@ fn model_dir() -> Option<PathBuf> {
 }
 
 /// `n` token ids that look like text to the model's embedding table, the same on every run.
-fn prompt(n: usize) -> Vec<u32> {
+pub(crate) fn prompt(n: usize) -> Vec<u32> {
     let mut seed = 20240901u64;
     (0..n)
         .map(|_| {

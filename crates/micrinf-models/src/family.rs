@@ -129,7 +129,8 @@ impl Family {
                 speculation_choice: false,
                 mtp: false,
                 lang_modes: false,
-                max_sequences: 1,
+                // (the engine's sequences share one pool of cache rows; each holding rows adds its sliding rings, 163 MB)
+                max_sequences: 4,
                 complete: Some(muse_complete),
                 tokenizer_dir: "",
                 dense_bytes: |dir| Some(muse_bytes(dir)),

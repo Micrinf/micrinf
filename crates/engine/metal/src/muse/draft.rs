@@ -174,6 +174,16 @@ pub struct Draft {
     weights: Weights,
 }
 
+/// The draft's context of a conversation that is not the one it continues now (several sequences): the context rings
+/// of its layers, the positions they hold, and its last proposal ([`Draft::swap_context`]).
+pub struct Context {
+    rings: Vec<(Buffer, Buffer)>,
+    ctx_len: usize,
+    ctx_start: usize,
+    anchor: u32,
+    lattice: Lattice,
+}
+
 /// The stages [`Draft::profile`] times one by one.
 pub const STAGES: [&str; 13] =
     ["embed", "norm", "coef", "conv", "qkv", "prep", "attn", "o", "gate_up", "silu", "down", "final_norm", "head"];
@@ -302,6 +312,28 @@ impl Draft {
     pub fn reset(&mut self) {
         self.ctx_len = 0;
         self.ctx_start = 0;
+    }
+
+    /// An empty context for another conversation: rings of the same size, no positions.
+    pub fn new_context(&self, model: &Model) -> Result<Context> {
+        let bytes = self.cfg.kv_heads * self.slots * self.cfg.head_dim * 2;
+        let rings = (0..self.layers.len())
+            .map(|_| Ok((model.gpu.buffer(bytes)?, model.gpu.buffer(bytes)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Context { rings, ctx_len: 0, ctx_start: 0, anchor: 0, lattice: Lattice::default() })
+    }
+
+    /// Exchanges the draft's context with `c` (the handles of the rings, no copies): the draft then continues `c`'s
+    /// conversation, and `c` holds the one it had.
+    pub fn swap_context(&mut self, c: &mut Context) {
+        for (l, (k, v)) in self.layers.iter_mut().zip(&mut c.rings) {
+            std::mem::swap(&mut l.kcache, k);
+            std::mem::swap(&mut l.vcache, v);
+        }
+        std::mem::swap(&mut self.ctx_len, &mut c.ctx_len);
+        std::mem::swap(&mut self.ctx_start, &mut c.ctx_start);
+        std::mem::swap(&mut self.anchor, &mut c.anchor);
+        std::mem::swap(&mut self.lattice, &mut c.lattice);
     }
 
     pub(super) fn restore(&mut self, pos: usize) {

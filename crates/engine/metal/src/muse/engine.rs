@@ -1,7 +1,9 @@
 //! Generation on top of `Model`: prefill, decode, and decode with the DFlash2 draft: the target runs the anchor and up to 15
 //! drafts in one pass, a tree that branches where the draft is unsure (built by the Qwen4 engine's builder) or, with a fixed
 //! number of drafts, one line; it keeps the path it agrees with, plus its own next token (greedy, or speculative sampling
-//! against the sampling distribution). The state of a conversation is the KV cache and its length.
+//! against the sampling distribution). The state of a conversation is the KV cache and its length. A generation runs as a
+//! task of work units ([`crate::muse::task`]); several conversations are sequences ([`crate::muse::seqs`]), whose decode
+//! steps can share one pass ([`crate::muse::merged`]).
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
@@ -13,6 +15,7 @@ use crate::muse::kv::{Kv, Rings, Saved};
 use crate::muse::marks::Marks;
 use crate::muse::model::Model;
 use crate::muse::sample::Sampler;
+use crate::muse::seqs::{fresh_marks, Seqs};
 
 /// `drafts` of [`Engine::generate`]: the draft count of each cycle follows the acceptance of the last two cycles.
 pub const ADAPTIVE: usize = usize::MAX;
@@ -81,6 +84,17 @@ pub enum Event {
     Checkpoint(String, u64),
 }
 
+/// Where the rows below a checkpoint are taken from ([`Engine::load_checkpoint_over`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Rows<'a> {
+    /// the selected sequence's cache holds them
+    Live,
+    /// slot `name` (its first rows are the checkpoint's)
+    Slot(&'a str),
+    /// sequence `q`'s cache (its first rows are the checkpoint's)
+    Seq(usize),
+}
+
 /// A point of the conversation that can be returned to: its length (in [`Marks`]) and the sliding layers' rings, None at
 /// length 0 (nothing to put back). The global layers' rows are not copied: they stay in the cache, and the mark is kept
 /// only while no row below its length is rewritten ([`Marks::forget_after`], called before every pass). What can be
@@ -96,31 +110,38 @@ pub struct Engine {
     pub kv: Kv,
     pub draft: Option<Draft>,
     /// the snapshot (the state right after the previous generation's prompt prefill: `generate(from_snap = true)`
-    /// returns to it) and the checkpoints saved during a prefill, by name
+    /// returns to it) and the checkpoints saved during a prefill, by name (of the selected sequence)
     pub(super) marks: Marks<Mark>,
     /// named copies of a state: the rows in use, no more
     slots: HashMap<String, Saved>,
     /// how often a draft candidate turns out right, by its depth and the draft's confidence (learned as it goes)
-    accept: AcceptModel,
+    pub(super) accept: AcceptModel,
+    /// the other sequences, and the pool of rows they share
+    pub(super) seqs: Seqs,
 }
 
 impl Engine {
-    pub fn new(mut model: Model, draft: Option<Draft>, capacity: usize) -> Result<Engine> {
+    /// One sequence whose cache holds `capacity` rows.
+    pub fn new(model: Model, draft: Option<Draft>, capacity: usize) -> Result<Engine> {
+        Self::with_seqs(model, draft, capacity, 1)
+    }
+
+    /// `seqs` sequences (1 to [`crate::muse::seqs::MAX_SEQS`]) sharing a pool of `capacity` rows: one has them all
+    /// from the start; with several, each cache grows as its conversation needs ([`Engine::reserve`]).
+    pub fn with_seqs(mut model: Model, draft: Option<Draft>, capacity: usize, seqs: usize) -> Result<Engine> {
         if let Some(d) = &draft {
             model.enable_capture(&d.cfg.target_layers)?;
         }
-        let kv = model.new_kv(capacity)?;
+        let budget = capacity.max(1).next_multiple_of(crate::muse::kv::CHUNK);
+        let kv = model.new_kv(if seqs > 1 { crate::muse::kv::CHUNK } else { capacity })?;
         Ok(Engine {
             model,
             kv,
             draft,
-            marks: {
-                let mut m = Marks::default();
-                m.set_snap(0, None);
-                m
-            },
+            marks: fresh_marks(),
             slots: HashMap::new(),
             accept: AcceptModel::default(),
+            seqs: Seqs::new(seqs, budget),
         })
     }
 
@@ -150,6 +171,9 @@ impl Engine {
     }
 
     pub(super) fn restore(&mut self, len: usize, m: &Mark) -> Result<()> {
+        if !self.reserve(len)? {
+            return Err(Error(format!("KV pool full: no room for the {len} rows of the conversation")));
+        }
         if let Some(r) = m {
             self.kv.restore_rings(&self.model.gpu, &self.model.cfg, r)?;
         }
@@ -168,11 +192,6 @@ impl Engine {
         Ok(bytes)
     }
 
-    /// Bytes checkpoint `name` holds.
-    pub fn checkpoint_bytes(&self, name: &str) -> Option<u64> {
-        self.marks.get(name).map(|m| mark_bytes(&m.1))
-    }
-
     /// Host bytes of slot `name`.
     pub fn slot_bytes(&self, name: &str) -> Option<u64> {
         self.slots.get(name).map(|s| s.bytes() as u64)
@@ -181,7 +200,11 @@ impl Engine {
     /// Replaces the live state with slot `name` (the draft's context is rebuilt lazily: it only lowers acceptance).
     /// Every checkpoint of the old state is gone.
     pub fn load(&mut self, name: &str) -> Result<()> {
-        let s = self.slots.get(name).ok_or_else(|| Error(format!("no slot {name}")))?;
+        let len = self.slots.get(name).ok_or_else(|| Error(format!("no slot {name}")))?.len;
+        if !self.reserve(len)? {
+            return Err(Error(format!("KV pool full: no room for the {len} rows of slot {name}")));
+        }
+        let s = &self.slots[name];
         self.kv.restore_all(&self.model.gpu, &self.model.cfg, s)?;
         self.marks.clear();
         let m = self.mark(None)?;
@@ -196,23 +219,46 @@ impl Engine {
     /// over the rows of that slot, which holds the checkpoint's tokens: its first rows). A checkpoint whose rows were
     /// rewritten is not there ([`Marks::forget_after`]): the call fails. The checkpoint stays.
     pub fn load_checkpoint(&mut self, name: &str, slot: Option<&str>) -> Result<()> {
-        let (len, m) = self.marks.remove(name).ok_or_else(|| Error(format!("no such checkpoint {name}")))?;
+        self.load_checkpoint_over(name, slot.map_or(Rows::Live, Rows::Slot))
+    }
+
+    /// [`Engine::load_checkpoint`] from any sequence's checkpoints, over the rows of `rows`.
+    pub fn load_checkpoint_over(&mut self, name: &str, rows: Rows) -> Result<()> {
+        let owner = self.owner_of(name).ok_or_else(|| Error(format!("no such checkpoint {name}")))?;
+        let (len, m) = self.marks_of(owner).remove(name).expect("the owner holds it");
         let r = (|| {
-            if let Some(s) = slot {
-                let s = self.slots.get(s).ok_or_else(|| Error(format!("no slot {s}")))?;
-                if s.len < len {
-                    return Err(Error(format!("the slot holds {} rows, checkpoint {name} {len}", s.len)));
+            match rows {
+                Rows::Slot(s) => {
+                    let held = self.slots.get(s).ok_or_else(|| Error(format!("no slot {s}")))?.len;
+                    if held < len {
+                        return Err(Error(format!("the slot holds {held} rows, checkpoint {name} {len}")));
+                    }
+                    if !self.reserve(held)? {
+                        return Err(Error(format!("KV pool full: no room for the {held} rows of slot {s}")));
+                    }
+                    // (the slot's rows below the checkpoint are the checkpoint's; the cache is the slot's from now on)
+                    self.kv.restore_all(&self.model.gpu, &self.model.cfg, &self.slots[s])?;
+                    self.marks.clear();
+                    if let Some(d) = &mut self.draft {
+                        d.reset();
+                    }
                 }
-                // (the slot's rows below the checkpoint are the checkpoint's; the cache is the slot's from now on)
-                self.kv.restore_all(&self.model.gpu, &self.model.cfg, s)?;
-                self.marks.clear();
-                if let Some(d) = &mut self.draft {
-                    d.reset();
+                Rows::Seq(q) if q != self.selected() => {
+                    if !self.reserve(len)? {
+                        return Err(Error(format!("KV pool full: no room for the {len} rows of checkpoint {name}")));
+                    }
+                    // (sequence q's rows below the checkpoint are the checkpoint's; this cache's own marks are not true now)
+                    self.copy_rows_of(q, len)?;
+                    self.marks.clear();
+                    if let Some(d) = &mut self.draft {
+                        d.reset();
+                    }
                 }
+                Rows::Live | Rows::Seq(_) => {}
             }
             self.restore(len, &m)
         })();
-        self.marks.insert(name, len, m);
+        self.marks_of(owner).insert(name, len, m);
         r
     }
 
@@ -221,6 +267,11 @@ impl Engine {
     /// are returned; so is the snapshot, silently); below the live length it fails and nothing changes.
     pub fn resize(&mut self, capacity: usize) -> Result<(usize, Vec<String>)> {
         let capacity = capacity.next_multiple_of(crate::muse::kv::CHUNK);
+        if self.seqs() > 1 {
+            let mut dropped = self.resize_pool(capacity)?;
+            self.drop_slots_above(capacity, &mut dropped);
+            return Ok((capacity, dropped));
+        }
         if capacity == self.kv.capacity {
             return Ok((capacity, vec![]));
         }
@@ -231,16 +282,23 @@ impl Engine {
         // (the rows of a checkpoint or the snapshot above the live length are carried over too)
         let rows = self.marks.longest_within(capacity);
         self.kv.resize(gpu, cfg, mode, capacity, rows)?;
+        self.seqs.budget = capacity;
         let mut dropped = self.marks.shrink(capacity);
+        self.drop_slots_above(capacity, &mut dropped);
+        Ok((capacity, dropped))
+    }
+
+    /// Drops the slots that hold more rows than `capacity`, adding their names to `dropped` (then sorted).
+    fn drop_slots_above(&mut self, capacity: usize, dropped: &mut Vec<String>) {
         let gone: Vec<String> = self.slots.iter().filter(|(_, s)| s.len > capacity).map(|(n, _)| n.clone()).collect();
         for n in gone {
             self.slots.remove(&n);
             dropped.push(n);
         }
         dropped.sort();
-        Ok((capacity, dropped))
     }
 
+    /// Tokens in the selected sequence's cache.
     pub fn len(&self) -> usize {
         self.kv.len
     }
@@ -249,13 +307,14 @@ impl Engine {
         self.kv.len == 0
     }
 
+    /// Rows of the pool: the most a conversation may hold.
     pub fn capacity(&self) -> usize {
-        self.kv.capacity
+        self.seqs.budget
     }
 
     pub fn drop_slot(&mut self, name: &str) {
         self.slots.remove(name);
-        self.marks.remove(name);
+        self.forget_mark(name);
     }
 
     pub(super) fn row_logits(&self, i: usize) -> Vec<f32> {
