@@ -234,7 +234,8 @@ fn batched_draft_passes_have_the_bits_of_their_own() {
     }
 }
 
-/// Two sequences in a pool of 3 x 2048 rows: the second is made at its first use (cold before); a checkpoint copied from
+/// Two sequences in a pool of 3 x 2048 rows: a refused generation keeps the caller's sampler; the second sequence is made
+/// at its first use (cold before); a checkpoint copied from
 /// the first one's rows (`Rows::Seq`) continues as the first one continues it; and a prompt the pool has no room for
 /// beside the first one's conversation is blocked until that conversation is released (its sequence then reports no
 /// rows).
@@ -256,6 +257,11 @@ fn sequences_share_a_pool_and_are_made_at_first_use() {
         .unwrap();
         out
     };
+    // a generation refused before it starts leaves the caller its sampler (here: no room for it in the pool)
+    let mut s = Sampler::new(SampleOpts { temperature: 0.7, ..SampleOpts::default() });
+    let cancel = AtomicBool::new(false);
+    assert!(engine.generate(false, &p, 4000, 0, &[], &[], &[], &mut s, &cancel, &mut |_| {}).is_err());
+    assert_eq!(s.opts.temperature, 0.7, "the caller's sampler");
     // sequence 0: a long conversation with a checkpoint after 1,000 tokens
     gen(&mut engine, &p[..2500], &[(1000, "cp".to_string())]);
     // sequence 1, made now: the checkpoint over sequence 0's rows, then 200 more tokens

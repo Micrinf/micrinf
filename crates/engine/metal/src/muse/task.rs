@@ -111,6 +111,12 @@ impl Engine {
         pictures: &[Inject],
         sampler: Sampler,
     ) -> Result<Task> {
+        self.begin(from_snap, ids, max_new)?;
+        Ok(self.task(ids, max_new, drafts, eos, stops, pictures, sampler))
+    }
+
+    /// What can fail of [`Engine::start`]: the prompt, the return to the snapshot, the room for the generation.
+    fn begin(&mut self, from_snap: bool, ids: &[u32], max_new: usize) -> Result<()> {
         if ids.is_empty() {
             return Err(Error("generate needs at least one token".into()));
         }
@@ -129,12 +135,27 @@ impl Engine {
                 self.capacity()
             )));
         }
+        Ok(())
+    }
+
+    /// The task of a generation [`Engine::begin`] accepted.
+    #[allow(clippy::too_many_arguments)]
+    fn task(
+        &self,
+        ids: &[u32],
+        max_new: usize,
+        drafts: usize,
+        eos: &[u32],
+        stops: &[(usize, String)],
+        pictures: &[Inject],
+        sampler: Sampler,
+    ) -> Task {
         let mut cuts: Vec<usize> = stops.iter().map(|s| s.0).filter(|&a| a > 0 && a < ids.len()).collect();
         cuts.sort_unstable();
         cuts.dedup();
         cuts.push(ids.len());
         let passes = self.model.passes(cuts[0]);
-        Ok(Task {
+        Task {
             sampler,
             st: Stats { prompt: ids.len(), ..Default::default() },
             max_new,
@@ -147,7 +168,7 @@ impl Engine {
             length: DraftLength::default(),
             t0: Instant::now(),
             t1: None,
-        })
+        }
     }
 
     /// Runs the next unit of `t`, which belongs to the selected sequence.
@@ -373,8 +394,10 @@ impl Engine {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<(Reason, Stats)> {
+        // (the sampler goes into the task only once the generation is accepted: the caller keeps it on an error)
+        self.begin(from_snap, ids, max_new)?;
         let s = std::mem::replace(sampler, Sampler::new(Default::default()));
-        let mut t = self.start(from_snap, ids, max_new, drafts, eos, stops, pictures, s)?;
+        let mut t = self.task(ids, max_new, drafts, eos, stops, pictures, s);
         let r = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Ok(());

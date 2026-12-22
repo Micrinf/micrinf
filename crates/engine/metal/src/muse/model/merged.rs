@@ -34,7 +34,8 @@ impl Model {
         let h = self.cfg.hidden;
         let embed = (self.params.u32s(&[t as u32, 0, h as u32, 0])?, self.params.f32s(&[self.cfg.rms_eps])?);
         self.inject_now.clear();
-        // per layer: the parameters of all rows (their dimensions; the attention's are not used), then each sequence's
+        // per layer: the parameters of all rows (their dimensions; the attention's, made with the first cache's position,
+        // are never read: no check of room in them), then each sequence's
         let layers = self.cfg.layers;
         let (mut all, mut own) = (Vec::with_capacity(layers), Vec::with_capacity(layers * n));
         for i in 0..layers {

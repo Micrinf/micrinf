@@ -92,9 +92,10 @@ fn trim(model: &Model, kv: &mut Kv, marks: &Marks<Mark>, limit: usize) -> Result
     Ok(())
 }
 
-/// Whether caches that keep `kept` rows each (rounded as their caches are, to [`CHUNK`]) fit a pool of `cap` rows.
-fn pool_holds(kept: &[usize], cap: usize) -> bool {
-    kept.iter().map(|k| k.next_multiple_of(CHUNK)).sum::<usize>() <= cap
+/// The rows the caches hold together once cut for a pool of `cap` rows: each `(len, kept)` cache to its
+/// [`trimmed_capacity`], as [`trim`] cuts it (at least a chunk, and the rows of one more cycle).
+fn pool_rows(caches: &[(usize, usize)], cap: usize) -> usize {
+    caches.iter().map(|&(len, kept)| trimmed_capacity(len, kept, cap)).sum()
 }
 
 impl Engine {
@@ -205,12 +206,12 @@ impl Engine {
         if let Some(most) = lens.max().filter(|&l| l > cap) {
             return Err(Error(format!("{most} tokens are live: the capacity cannot go below that")));
         }
-        // (the rows every sequence keeps, rounded as their caches are, must fit the new pool together)
+        // (every cache as the cut below makes it must fit the new pool together)
         let caches = std::iter::once((&self.kv, &self.marks))
-            .chain(self.seqs.parked.iter().filter_map(|p| p.kv.as_ref().map(|k| (k, &p.marks))));
-        let held: Vec<usize> = caches.map(|(k, m)| kept_rows(k, m, cap)).collect();
-        if !pool_holds(&held, cap) {
-            let held: usize = held.iter().map(|k| k.next_multiple_of(CHUNK)).sum();
+            .chain(self.seqs.parked.iter().filter_map(|p| p.kv.as_ref().map(|k| (k, &p.marks))))
+            .filter(|(k, _)| k.allocated());
+        let held = pool_rows(&caches.map(|(k, m)| (k.len, kept_rows(k, m, cap))).collect::<Vec<_>>(), cap);
+        if held > cap {
             return Err(Error(format!("the sequences hold {held} rows together: the capacity cannot go below that")));
         }
         let mut dropped = self.marks.shrink(cap);
@@ -420,11 +421,19 @@ mod tests {
         assert_eq!(grown_capacity(pool + 1, 0, pool, 0), None, "more than the pool");
     }
 
-    /// A smaller pool must hold what every sequence keeps, each rounded to whole chunks.
+    /// A smaller pool must hold every cache as the cut makes it (at least a chunk, and one more cycle).
     #[test]
     fn a_smaller_pool_must_hold_every_sequence() {
-        assert!(pool_holds(&[CHUNK, 1, 0], 3 * CHUNK));
-        assert!(!pool_holds(&[CHUNK + 1, 1], 2 * CHUNK));
-        assert!(pool_holds(&[], CHUNK));
+        let pool = 4 * CHUNK;
+        assert_eq!(pool_rows(&[], pool), 0);
+        // an empty cache keeps a chunk, as the cut makes it
+        assert_eq!(pool_rows(&[(0, 0), (0, 0)], pool), 2 * CHUNK);
+        // a full chunk needs the next one for its next cycle
+        assert_eq!(pool_rows(&[(CHUNK, CHUNK)], pool), 2 * CHUNK);
+        assert_eq!(pool_rows(&[(CHUNK - CYCLE_ROWS, CHUNK - CYCLE_ROWS), (1, 1)], pool), 2 * CHUNK);
+        // what the check counts is what the cut makes
+        for (len, kept) in [(0, 0), (1, 5000), (3000, 3000), (CHUNK, CHUNK)] {
+            assert_eq!(pool_rows(&[(len, kept)], pool), trimmed_capacity(len, kept, pool));
+        }
     }
 }

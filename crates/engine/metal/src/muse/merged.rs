@@ -24,6 +24,16 @@ fn merged_drafts() -> bool {
     *ON.get_or_init(|| std::env::var("MICRINF_MUSE_MERGED_DRAFTS").map_or(true, |v| v != "0"))
 }
 
+/// Whether a sequence of a merged pass got its room: an error making it (no memory for a cold sequence's buffers) leaves
+/// that sequence out of the pass as one without room, so that the others go on; its own next unit meets the error again
+/// and ends its generation with it.
+fn room(reserved: Result<bool>, q: usize) -> bool {
+    reserved.unwrap_or_else(|e| {
+        eprintln!("sequence {q}: no room for a merged pass ({}): it waits", e.0);
+        false
+    })
+}
+
 /// Most drafts of one sequence in a merged pass of `n` sequences: the pass has [`MAX_ROWS`] rows in all.
 pub fn drafts_per_seq(n: usize) -> usize {
     (MAX_ROWS / n.max(1)).clamp(1, BLOCK) - 1
@@ -65,7 +75,7 @@ impl Engine {
                 0
             };
             let need = (pos + 1 + want).min(self.capacity()).max(pos + 1);
-            if !self.reserve(need)? {
+            if !room(self.reserve(need), *q) {
                 out[g] = Step::Blocked(need);
                 continue;
             }
@@ -168,6 +178,13 @@ mod tests {
     use super::*;
 
     /// A merged pass of up to four sequences fits the 16 rows of a pass, every sequence with its anchor.
+    #[test]
+    fn a_sequence_whose_room_fails_is_left_out() {
+        assert!(room(Ok(true), 0));
+        assert!(!room(Ok(false), 1));
+        assert!(!room(Err(Error("no memory".into())), 2), "an error leaves it out, it does not end the pass");
+    }
+
     #[test]
     fn the_lines_of_a_merged_pass_fit_its_rows() {
         assert_eq!(drafts_per_seq(1), BLOCK - 1);
