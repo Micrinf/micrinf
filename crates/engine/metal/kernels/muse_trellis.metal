@@ -76,12 +76,10 @@ inline void load_segment(device const uint* W, uint row, uint g, uint segs, thre
     for (uint i = 0; i < NW; i++) w[i] = p[i * 32];
 }
 
-// x' = blockwise H512 (signs * x) of `width` columns of a row (at most 6656) as codes, and their step: everything between stays in
-// threadgroup memory. 256 threads.
-inline float rotate_piece(
-    device const bfloat* x, device const char* signs, device char4* out, uint width, threadgroup float* v, threadgroup float* red,
-    uint t, uint sg, uint lane) {
-    for (uint i = t; i < width; i += 256) v[i] = float(x[i]) * float(signs[i]);
+// x' = blockwise H512 of the `width` values in v (at most 6656; thread t wrote the columns t, t + 256, ...) as codes, and their
+// step. 256 threads.
+inline float rotate_loaded(
+    device char4* out, uint width, threadgroup float* v, threadgroup float* red, uint t, uint sg, uint lane) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint len = 1; len < 512; len <<= 1) {
         for (uint b = t; b < width / 2; b += 256) {
@@ -103,6 +101,15 @@ inline float rotate_piece(
     for (uint i = t; i < width / 4; i += 256)
         out[i] = char4(clamp(rint(float4(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]) * inv), -127.0f, 127.0f));
     return st;
+}
+
+// x' = blockwise H512 (signs * x) of `width` columns of a row (at most 6656) as codes, and their step: everything between stays in
+// threadgroup memory. 256 threads.
+inline float rotate_piece(
+    device const bfloat* x, device const char* signs, device char4* out, uint width, threadgroup float* v, threadgroup float* red,
+    uint t, uint sg, uint lane) {
+    for (uint i = t; i < width; i += 256) v[i] = float(x[i]) * float(signs[i]);
+    return rotate_loaded(out, width, v, red, t, sg, lane);
 }
 
 // ---- the input of the products: codes [m][k], steps [piece][m]. Grid (256 * pieces, m), threadgroup 256.

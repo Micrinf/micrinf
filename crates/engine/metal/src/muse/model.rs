@@ -499,28 +499,14 @@ impl Model {
 
     /// The parameter slots of layer `i`'s kernels.
     fn layer_params(&mut self, kv: &Kv, i: usize, t: usize, pos0: usize) -> Result<LayerParams> {
-        let kv_mode = self.kv_mode();
+        let attn = self.attn_dims(kv, i, t, pos0);
         let (cfg, params) = (&self.cfg, &mut self.params);
         let h = cfg.hidden;
         let lk = &kv.layers[i];
         let dh = params.u32s(&[t as u32, 0, h as u32, 0])?;
         let eps = params.f32s(&[cfg.rms_eps])?;
         let peps = params.f32s(&[cfg.post_eps])?;
-        let window = if cfg.sliding[i] { cfg.window as u32 } else { 0 };
-        let attn = {
-            let mut b = Vec::new();
-            for x in [t as u32, pos0 as u32, window, lk.slots as u32, cfg.heads as u32, cfg.kv_heads as u32] {
-                b.extend(x.to_le_bytes());
-            }
-            for x in [(cfg.head_dim as f32).powf(-0.5), cfg.rms_eps, cfg.qk_scale, cfg.rope_theta[i]] {
-                b.extend(x.to_le_bytes());
-            }
-            // the cache says how its rows are stored (a layer's rows are quantized when it has scales)
-            let tree = if self.tree.is_some() { 16 } else { 0 };
-            let flags = tree | if lk.scales.is_some() { kv_mode.flags() } else { 0 };
-            b.extend(flags.to_le_bytes());
-            params.put(&b)?
-        };
+        let attn = params.put(&attn)?;
         let cap = {
             let col = self.capture.as_ref().and_then(|(ids, _)| ids.iter().position(|&x| x == i)).unwrap_or(0);
             let stride = self.capture.as_ref().map(|(ids, _)| ids.len() * h).unwrap_or(0);
@@ -542,6 +528,24 @@ impl Model {
         };
         let span = crate::muse::attention::Span { pos0, window, slots: lk.slots, tree, branches };
         Ok(LayerParams { span, dh, eps, peps, attn, cap, act })
+    }
+
+    /// The `AttnDims` (muse_ops.metal) of `t` rows of layer `i` from position `pos0` on.
+    fn attn_dims(&self, kv: &Kv, i: usize, t: usize, pos0: usize) -> Vec<u8> {
+        let (cfg, lk) = (&self.cfg, &kv.layers[i]);
+        let window = if cfg.sliding[i] { cfg.window as u32 } else { 0 };
+        let mut b = Vec::new();
+        for x in [t as u32, pos0 as u32, window, lk.slots as u32, cfg.heads as u32, cfg.kv_heads as u32] {
+            b.extend(x.to_le_bytes());
+        }
+        for x in [(cfg.head_dim as f32).powf(-0.5), cfg.rms_eps, cfg.qk_scale, cfg.rope_theta[i]] {
+            b.extend(x.to_le_bytes());
+        }
+        // the cache says how its rows are stored (a layer's rows are quantized when it has scales)
+        let tree = if self.tree.is_some() { 16 } else { 0 };
+        let flags = tree | if lk.scales.is_some() { self.kv_mode().flags() } else { 0 };
+        b.extend(flags.to_le_bytes());
+        b
     }
 
     fn encode_layer(&self, enc: &Encoder, kv: &Kv, i: usize, t: usize, lp: &LayerParams) -> Result<()> {
