@@ -151,7 +151,7 @@ impl Linear {
         let tile = tile_rows(m);
         match &params.sums {
             // a matrix of few rows and several pieces: the pieces side by side
-            Some(sums) if m <= tile && pieces > 1 && self.n <= PIECE => {
+            Some(sums) if self.uses_pieces(params, m) => {
                 let args = [codes.into(), words.arg(), sums.into(), dims];
                 enc.dispatch(t.piece(*nbits, tile)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
                 enc.barrier();
@@ -169,6 +169,66 @@ impl Linear {
             }
         }
     }
+
+    /// Whether [`Linear::apply_rotated`] over `m` rows sums the pieces side by side in the one buffer of `params` (two such
+    /// products must not run at the same time).
+    fn uses_pieces(&self, params: &Params, m: usize) -> bool {
+        params.sums.is_some() && m <= tile_rows(m) && self.k.div_ceil(PIECE) > 1 && self.n <= PIECE
+    }
+
+    /// Whether `self` rotates its input as `other` does (both trellis codes of the same width with the same signs): a
+    /// rotation made for one serves the other ([`apply_each`]).
+    pub fn same_rotation(&self, other: &Linear) -> bool {
+        let (Format::Trellis { signs: a, .. }, Format::Trellis { signs: b, .. }) = (&self.fmt, &other.fmt) else {
+            return false;
+        };
+        fn bytes(s: &crate::muse::weights::Slice) -> &[u8] {
+            // SAFETY: the signs are weights written once at load; no pass writes them while the view lives
+            unsafe { &s.buf.as_slice::<u8>()[s.off..s.off + s.len] }
+        }
+        self.k == other.k && a.len == b.len && bytes(a) == bytes(b)
+    }
+}
+
+/// Products that read the same `x` (`m` rows): each `(w, out, joined)` writes `x W^T` to `out` (bf16), bit for bit what
+/// [`Linear::apply`] gives. A trellis matrix that is `joined` (it rotates as the one before it does, see
+/// [`Linear::same_rotation`]) takes that rotation instead of making its own, and runs beside that product (except when
+/// both sum pieces in the shared buffer). Ends with a barrier, as `apply` does.
+pub fn apply_each(
+    enc: &Encoder,
+    pipes: &Pipes,
+    params: &Params,
+    x: Arg,
+    m: usize,
+    mats: &[(&Linear, Arg, bool)],
+) -> Result<()> {
+    for (i, &(w, out, joined)) in mats.iter().enumerate() {
+        let Format::Trellis { .. } = &w.fmt else {
+            w.apply(enc, pipes, params, x, out, m, false)?;
+            continue;
+        };
+        let before = i.checked_sub(1).map(|j| mats[j].0);
+        match before {
+            Some(b) if joined && matches!(b.fmt, Format::Trellis { .. }) => {
+                debug_assert!(b.same_rotation(w), "a joined product rotates as the one before it");
+                if b.uses_pieces(params, m) && w.uses_pieces(params, m) {
+                    enc.barrier();
+                }
+            }
+            _ => {
+                if before.is_some() {
+                    // (the products before read the rotation this one overwrites)
+                    enc.barrier();
+                }
+                w.rotate(enc, pipes, params, x, m)?;
+                enc.barrier();
+            }
+        }
+        w.apply_rotated(enc, pipes, params, out, m, false)?;
+    }
+    // the next product's rotation overwrites the buffer these read
+    enc.barrier();
+    Ok(())
 }
 
 #[cfg(test)]

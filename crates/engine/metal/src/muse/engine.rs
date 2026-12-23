@@ -58,7 +58,8 @@ pub struct Stats {
     /// with a branch at that row would have taken)
     pub rejected: usize,
     pub runner_up: usize,
-    /// seconds in the draft pass, the verify pass (with its sampling), and the draft context update
+    /// seconds in the draft pass (with the context update of the cycle before when they share a command buffer), the
+    /// verify pass (with its sampling), and the draft context update (alone)
     pub draft_s: f64,
     pub verify_s: f64,
     pub context_s: f64,

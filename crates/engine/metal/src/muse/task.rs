@@ -19,6 +19,12 @@ use crate::muse::sample::Sampler;
 /// Rows a decode cycle may write from the position on: the anchor and up to `BLOCK - 1` drafts.
 pub const CYCLE_ROWS: usize = BLOCK;
 
+/// A cycle's block proposed in the pass of the cycle before's context rows (`MICRINF_MUSE_DRAFT_AHEAD=0`: apart).
+fn draft_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MICRINF_MUSE_DRAFT_AHEAD").map_or(true, |v| v != "0"))
+}
+
 pub struct Task {
     pub sampler: Sampler,
     pub st: Stats,
@@ -251,6 +257,20 @@ impl Engine {
         Ok(t.go_on(None, anchor, on_event))
     }
 
+    /// The drafts of a decode cycle of `t` from position `pos`: 0 for a plain step; a tree's block has all of them.
+    fn cycle_drafts(&self, t: &Task, pos: usize) -> usize {
+        let k = if t.drafts == ADAPTIVE { t.length.next() } else { t.drafts.min(BLOCK - 1) };
+        // (the block's rows must fit the cache: near its end a reply goes on in plain steps and ends as Length)
+        let k = room_for_drafts(k, self.kv.capacity, pos);
+        if k == 0 || self.draft.is_none() {
+            0
+        } else if self.model.trees() && t.drafts == ADAPTIVE {
+            BLOCK - 1
+        } else {
+            k
+        }
+    }
+
     /// One decode cycle from `anchor`: a decode step, or the draft's block (a tree or a line) and its verify pass.
     fn decode_unit(&mut self, t: &mut Task, anchor: u32, on_event: &mut dyn FnMut(Event)) -> Result<Step> {
         let pos = self.kv.len;
@@ -259,10 +279,8 @@ impl Engine {
             return Ok(Step::Blocked(need));
         }
         let drafts = t.drafts;
-        let k = if drafts == ADAPTIVE { t.length.next() } else { drafts.min(BLOCK - 1) };
-        // (the block's rows must fit the cache: near its end a reply goes on in plain steps and ends as Length)
-        let k = room_for_drafts(k, self.kv.capacity, pos);
-        if k == 0 || self.draft.is_none() {
+        let k = self.cycle_drafts(t, pos);
+        if k == 0 {
             self.model.forward(&mut self.kv, &[anchor], Want::Rows(1), None)?;
             if let Some(d) = &mut self.draft {
                 let feats = self.model.features().expect("capture").clone();
@@ -273,7 +291,6 @@ impl Engine {
         }
         let t0 = Instant::now();
         let tree = self.model.trees() && drafts == ADAPTIVE;
-        let k = if tree { BLOCK - 1 } else { k };
         let d = self.draft.as_mut().expect("checked");
         let prop = d.propose(&mut self.model, anchor, pos, k)?;
         let mut block = vec![anchor];
@@ -288,8 +305,7 @@ impl Engine {
             let a = path.len() - 1;
             t.st.cycles += 1;
             t.st.accepted += a;
-            let ended = self.emit_accepted(t, &block, a, pos, on_event)?;
-            return Ok(t.go_on(ended, next, on_event));
+            return self.end_cycle(t, &block, a, pos, next, on_event);
         }
         t.st.draft_s += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
@@ -305,8 +321,7 @@ impl Engine {
             t.st.runner_up += usize::from(prop.alts[a] == next);
         }
         self.kv.len = pos + a + 1;
-        let ended = self.emit_accepted(t, &block, a, pos, on_event)?;
-        Ok(t.go_on(ended, next, on_event))
+        self.end_cycle(t, &block, a, pos, next, on_event)
     }
 
     /// The verify of a line of drafts `block` (the anchor and `block.len() - 1` drafts) whose rows' logits are rows
@@ -336,23 +351,47 @@ impl Engine {
         }
     }
 
-    /// The end of a cycle: the draft's context takes the `a + 1` rows kept from `pos` (their features are the first
-    /// rows of the last pass), and the accepted drafts `block[1..=a]` are emitted. The reason when the generation ends
-    /// here.
-    fn emit_accepted(
+    /// The end of a draft cycle: the accepted drafts `block[1..=a]` and the token after them, `next`, are emitted, and
+    /// the draft's context takes the `a + 1` rows kept from `pos` (their features are the first rows of the last pass).
+    /// When the generation goes on and its next cycle drafts, that cycle's block pass shares the command buffer of these
+    /// context rows ([`crate::muse::draft::Draft::push_and_propose`]): the same proposal, one wait less
+    /// (`MICRINF_MUSE_DRAFT_AHEAD=0`: apart, to compare).
+    fn end_cycle(
         &mut self,
         t: &mut Task,
         block: &[u32],
         a: usize,
         pos: usize,
+        next: u32,
         on_event: &mut dyn FnMut(Event),
-    ) -> Result<Option<Reason>> {
+    ) -> Result<Step> {
+        let ended = self.emit_drafts(t, block, a, pos, on_event);
+        let step = t.go_on(ended, next, on_event);
         let t0 = Instant::now();
         let feats = self.model.features().expect("capture").clone();
+        let ahead = match step {
+            Step::More => self.drafts_ahead(t, pos + a + 1),
+            _ => 0,
+        };
         let d = self.draft.as_mut().expect("checked");
-        d.push_context(&mut self.model, &feats, a + 1, pos)?;
-        t.st.context_s += t0.elapsed().as_secs_f64();
-        Ok(self.emit_drafts(t, block, a, pos, on_event))
+        if ahead > 0 {
+            d.push_and_propose(&mut self.model, &feats, a + 1, pos, next, ahead)?;
+            t.st.draft_s += t0.elapsed().as_secs_f64();
+        } else {
+            d.push_context(&mut self.model, &feats, a + 1, pos)?;
+            t.st.context_s += t0.elapsed().as_secs_f64();
+        }
+        Ok(step)
+    }
+
+    /// The drafts of the next cycle of `t` (from `pos`) when its block can be proposed now, in the pass of this cycle's
+    /// context rows: the cycle drafts, and its room is there already (the cycle's reserve then changes nothing, so it
+    /// drafts as many as now). 0: not ahead.
+    fn drafts_ahead(&self, t: &Task, pos: usize) -> usize {
+        if !draft_ahead() || pos + CYCLE_ROWS > self.kv.capacity {
+            return 0;
+        }
+        self.cycle_drafts(t, pos)
     }
 
     /// Emits the accepted drafts `block[1..=a]` of a cycle from `pos` (the draft's context already has their rows):

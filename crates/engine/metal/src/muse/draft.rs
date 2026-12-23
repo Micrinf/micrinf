@@ -21,6 +21,7 @@ use crate::muse::linear::Params;
 use crate::muse::model::{Model, TARGET_TAPS};
 use crate::muse::weights::{Linear, Weights};
 
+pub mod candidates;
 mod pass;
 pub use pass::{Block, ContextRows};
 
@@ -100,6 +101,10 @@ struct DLayer {
     post_norm: Buffer,
     q_norm: Buffer,
     k_norm: Buffer,
+    /// k rotates its input as q does, v as k, up as gate ([`Linear::same_rotation`]): one rotation serves both
+    k_joined: bool,
+    v_joined: bool,
+    up_joined: bool,
 }
 
 struct Scratch {
@@ -125,6 +130,8 @@ struct Scratch {
     // outputs
     logits: Buffer,
     sel: Buffer,
+    /// the chunks' candidates of the drafted rows ([`candidates`])
+    top: Buffer,
 }
 
 /// What a proposal gives: the drafted tokens (the selector's walk) and, per drafted row, the candidates.
@@ -162,8 +169,6 @@ pub struct Draft {
     ctx: Context,
     /// GPU seconds of the passes so far (command buffers' timestamps), for the benchmarks
     pub gpu_s: f64,
-    /// GPU seconds of the last head pass (the target's lm_head over the drafted rows)
-    pub head_s: f64,
     /// Profiling: when set, `propose` encodes only the kernels of this stage ([`STAGES`]).
     only: std::cell::Cell<Option<&'static str>>,
     // Declared last so Metal no-copy buffers drop and unpin before munmap.
@@ -183,6 +188,16 @@ pub struct Context {
     start: usize,
     anchor: u32,
     lattice: Lattice,
+    /// the proposal of the next block, made in the pass of the last context rows ([`Draft::push_and_propose`])
+    ahead: Option<Ahead>,
+}
+
+/// A proposal made ahead: for the block of `anchor` at `pos` with `drafts` drafts.
+struct Ahead {
+    anchor: u32,
+    pos: usize,
+    drafts: usize,
+    prop: Proposal,
 }
 
 impl Context {
@@ -191,10 +206,17 @@ impl Context {
         self.rings.is_empty()
     }
 
-    /// The positions from `pos` on are gone (a rewind, or a block written from there).
+    /// The positions from `pos` on are gone (a rewind, or a block written from there); so is a proposal made ahead.
     fn restore(&mut self, pos: usize) {
         self.start = retained_start(self.start, self.len, pos);
         self.len = pos;
+        self.ahead = None;
+    }
+
+    /// The proposal made ahead, when it is the one of this block (it is forgotten either way).
+    fn take_ahead(&mut self, anchor: u32, pos: usize, drafts: usize) -> Option<Proposal> {
+        let a = self.ahead.take()?;
+        ((a.anchor, a.pos, a.drafts) == (anchor, pos, drafts) && self.len == pos).then_some(a.prop)
     }
 }
 
@@ -210,6 +232,17 @@ fn f32s(model: &Model, w: &Weights, name: &str) -> Result<Buffer> {
 fn check_taps(n: usize) -> Result<()> {
     if n == 0 || n > TARGET_TAPS {
         return Err(Error(format!("the draft model reads {n} target layers: this engine takes 1 to {TARGET_TAPS}")));
+    }
+    Ok(())
+}
+
+/// Refuses a draft model whose selector reads more candidates per row than the GPU keeps ([`candidates::TOP`]).
+fn check_top_k(k: usize) -> Result<()> {
+    if k == 0 || k > candidates::TOP {
+        return Err(Error(format!(
+            "the draft model's selector reads {k} candidates: this engine keeps 1 to {}",
+            candidates::TOP
+        )));
     }
     Ok(())
 }
@@ -264,10 +297,17 @@ impl Draft {
                 post_norm: f32s(model, &w, &format!("{p}post_attention_layernorm.weight"))?,
                 q_norm: f32s(model, &w, &format!("{p}self_attn.q_norm.weight"))?,
                 k_norm: f32s(model, &w, &format!("{p}self_attn.k_norm.weight"))?,
+                k_joined: false,
+                v_joined: false,
+                up_joined: false,
             });
+            let l = layers.last_mut().expect("just pushed");
+            (l.k_joined, l.v_joined, l.up_joined) =
+                (l.k.same_rotation(&l.q), l.v.same_rotation(&l.k), l.up.same_rotation(&l.gate));
         }
         let nf = cfg.target_layers.len();
         check_taps(nf)?;
+        check_top_k(cfg.top_k)?;
         let s = Scratch {
             x: b(BLOCK * h)?,
             xn: b(BLOCK * h)?,
@@ -289,6 +329,7 @@ impl Draft {
             cv: b(CHUNK * kd)?,
             logits: model.gpu.buffer(BLOCK * model.cfg.vocab * 4)?,
             sel: b(BLOCK * cfg.rank)?,
+            top: model.gpu.buffer(candidates::bytes(BLOCK))?,
         };
         let selector = if dir.join("selector.safetensors").is_file() {
             let f = dir.join("selector.safetensors");
@@ -315,7 +356,6 @@ impl Draft {
             slots,
             ctx,
             gpu_s: 0.0,
-            head_s: 0.0,
             only: std::cell::Cell::new(None),
             weights: w,
             cfg,
@@ -325,6 +365,7 @@ impl Draft {
     pub fn reset(&mut self) {
         self.ctx.len = 0;
         self.ctx.start = 0;
+        self.ctx.ahead = None;
     }
 
     /// Makes the attention scratch of block passes over up to `n` conversations now (not at the first such pass).
@@ -391,9 +432,9 @@ fn bf16(b: &[u8], i: usize) -> f32 {
 }
 
 impl Draft {
-    /// GPU seconds of one block pass of `rows - 1` drafts at position `pos` per stage ([`STAGES`], the head pass last), the whole pass
-    /// (blocks, head), and the wall seconds of the whole `propose` (the CPU walk of the selector included). Outputs of the staged
-    /// passes are garbage.
+    /// GPU seconds of one block pass of `rows - 1` drafts at position `pos` per stage ([`STAGES`]; the head stage is the head,
+    /// the selector's projection and the candidates), the whole pass, and the wall seconds of the whole `propose` (the
+    /// candidates' merge and the selector's walk on the CPU included). Outputs of the staged passes are garbage.
     pub fn profile(
         &mut self,
         model: &mut Model,
@@ -401,9 +442,10 @@ impl Draft {
         pos: usize,
         drafts: usize,
     ) -> Result<(Vec<(&'static str, f64)>, f64, f64)> {
+        // (a proposal made ahead would be taken without a pass)
+        self.ctx.ahead = None;
         let (g0, t0) = (self.gpu_s, std::time::Instant::now());
         self.propose(model, anchor, pos, drafts)?;
-        let head = self.head_s;
         let (wall, whole) = (t0.elapsed().as_secs_f64(), self.gpu_s - g0);
         let mut out = Vec::new();
         for st in STAGES {
@@ -412,7 +454,7 @@ impl Draft {
             let r = self.propose(model, anchor, pos, drafts);
             self.only.set(None);
             r?;
-            out.push((st, if st == "head" { head } else { self.gpu_s - g }));
+            out.push((st, self.gpu_s - g));
         }
         Ok((out, whole, wall))
     }
@@ -468,6 +510,36 @@ mod tests {
         rows.insert(10, vec![]);
         bound_cache(&mut rows, 10);
         assert!(rows.is_empty(), "past it, it starts again");
+    }
+
+    /// A proposal made ahead is taken by the block it was made for only, once; anything that changes the context forgets it.
+    #[test]
+    fn a_proposal_made_ahead_serves_only_its_block() {
+        let ahead =
+            || Some(Ahead { anchor: 5, pos: 10, drafts: 2, prop: Proposal { tokens: vec![1, 2], alts: vec![3, 4] } });
+        let mut c = Context { len: 10, ..Default::default() };
+        c.ahead = ahead();
+        assert!(c.take_ahead(5, 10, 3).is_none(), "another number of drafts");
+        assert!(c.ahead.is_none(), "forgotten either way");
+        for (anchor, pos) in [(6, 10), (5, 11)] {
+            c.ahead = ahead();
+            assert!(c.take_ahead(anchor, pos, 2).is_none(), "another anchor or position");
+        }
+        c.ahead = ahead();
+        assert_eq!(c.take_ahead(5, 10, 2).map(|p| p.tokens), Some(vec![1, 2]));
+        assert!(c.take_ahead(5, 10, 2).is_none(), "taken once");
+        c.ahead = ahead();
+        c.restore(10);
+        assert!(c.ahead.is_none(), "a rewind, or rows written");
+        c.ahead = ahead();
+        c.len = 9;
+        assert!(c.take_ahead(5, 10, 2).is_none(), "the context does not reach the block");
+    }
+
+    #[test]
+    fn a_selector_reading_more_candidates_than_kept_is_refused() {
+        assert!(check_top_k(16).is_ok() && check_top_k(1).is_ok());
+        assert!(check_top_k(0).is_err() && check_top_k(17).is_err());
     }
 
     #[test]
