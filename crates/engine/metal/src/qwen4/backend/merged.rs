@@ -2,8 +2,8 @@
 //! tree cycles: one verify pass over the draft trees of one or several generations.
 
 use super::*;
+use crate::draft::lookup::Lookup;
 use crate::draft::tree::{chain_fills, share, Sampled, Shape, CHAIN_DEPTH, DEPTH, KIDS};
-use crate::qwen4::dflash2::propose::Lookup;
 use crate::qwen4::dflash2::{Ask, FeatRows, Lattice};
 
 /// The MTP cache set up for sequence `q` (its rows and row count), `f` run, the row count stored back.
@@ -387,7 +387,7 @@ pub(super) fn tree_pass(e: &mut Engine, d: &mut Dfl, parts: &mut [(usize, &mut T
         }
         // prompt lookup: the prompt, then every token generated, from the first (`cur` of the first decode unit; the
         // later ones are pushed as they are emitted)
-        if let (true, Some(min)) = (t.lookup.is_none(), crate::qwen4::dflash2::propose::min_match()) {
+        if let (true, Some(min)) = (t.lookup.is_none(), crate::draft::lookup::min_match()) {
             let mut l = Lookup::new(&t.ids, min);
             l.push(cur);
             t.lookup = Some(l);

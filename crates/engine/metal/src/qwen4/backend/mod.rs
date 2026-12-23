@@ -289,7 +289,7 @@ struct Task {
     /// DFlash2 trees: the acceptance model and the positions of the next proposal
     tree_acc: crate::draft::tree::AcceptModel,
     /// DFlash2 trees: the context for prompt-lookup chains (None until the first tree cycle, or off)
-    lookup: Option<crate::qwen4::dflash2::propose::Lookup>,
+    lookup: Option<crate::draft::lookup::Lookup>,
     tree_depth: usize,
     tree_stats: crate::draft::tree::TreeStats,
     /// profile: run calls, units, seconds in `select`, seconds in units
