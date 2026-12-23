@@ -326,13 +326,18 @@ impl Model {
     /// After a pass over a tree from position `pos0`: the rows `path` (ascending, the first is row 0) stay, in consecutive slots, the others
     /// are forgotten; the captured features likewise.
     pub fn keep_path(&self, kv: &mut Kv, pos0: usize, path: &[usize]) {
+        self.keep_path_at(kv, pos0, path, 0);
+    }
+
+    /// [`Model::keep_path`] for a tree whose rows are the pass's from row `row0` on (its features likewise).
+    pub fn keep_path_at(&self, kv: &mut Kv, pos0: usize, path: &[usize], row0: usize) {
         kv.keep_path(pos0, path, self.cfg.kv_heads);
         if let Some((ids, f)) = &self.capture {
             // SAFETY: the pass has completed (`forward` waits); no other view of the buffer
             let b = unsafe { f.as_mut_slice::<u8>() };
             let w = ids.len() * self.cfg.hidden * 2;
             for (d, &r) in path.iter().enumerate().filter(|(d, r)| d != *r) {
-                b.copy_within(r * w..(r + 1) * w, d * w);
+                b.copy_within((row0 + r) * w..(row0 + r + 1) * w, (row0 + d) * w);
             }
         }
         kv.len = pos0 + path.len();

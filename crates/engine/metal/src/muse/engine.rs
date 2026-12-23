@@ -347,17 +347,23 @@ impl Engine {
             rows.push([(pos + t.depth[i]) as u32, above | 1 << i]);
         }
         self.model.forward_tree(&mut self.kv, &t.ids, &rows)?;
+        Ok(self.walk_tree(t, 0, sampler))
+    }
+
+    /// Walks the tree `t` whose rows' logits are rows `row0..` of the last pass: the rows the target agrees with and its
+    /// token after the last of them.
+    pub(super) fn walk_tree(&mut self, t: &TreeDraft, row0: usize, sampler: &mut Sampler) -> (Vec<usize>, u32) {
         if sampler.greedy() {
             let (mut path, mut toks) = (vec![0usize], vec![u32::MAX; t.ids.len()]);
             loop {
                 let row = path[path.len() - 1];
-                let tok = sampler.pick_after(&self.row_logits(row), &t.branch(row));
+                let tok = sampler.pick_after(&self.row_logits(row0 + row), &t.branch(row));
                 toks[row] = tok;
                 match t.children(row).find(|&c| t.ids[c] == tok) {
                     Some(c) => path.push(c),
                     None => {
                         t.observe(&mut self.accept, &path, &toks);
-                        return Ok((path, tok));
+                        return (path, tok);
                     }
                 }
             }
@@ -365,12 +371,15 @@ impl Engine {
         // (the walk takes one number per child tried and one for the last token)
         let mut u: Vec<f64> = (0..2 * BLOCK).map(|_| sampler.next_f32() as f64).collect();
         let (path, out, dists) = t.walk_sampled(
-            |r| sampler.dist_after(&self.row_logits(r), &t.branch(r)).into_iter().map(|(t, p)| (t, p as f64)).collect(),
+            |r| {
+                let logits = self.row_logits(row0 + r);
+                sampler.dist_after(&logits, &t.branch(r)).into_iter().map(|(t, p)| (t, p as f64)).collect()
+            },
             || u.pop().unwrap_or(0.5),
             |_| false,
         );
         t.observe_sampled(&mut self.accept, &path, &dists);
-        Ok((path, out[out.len() - 1]))
+        (path, out[out.len() - 1])
     }
 }
 
