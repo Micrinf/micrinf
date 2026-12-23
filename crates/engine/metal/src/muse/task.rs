@@ -11,6 +11,9 @@ use std::time::Instant;
 
 use micrinf_engine_common::{Error, Result};
 
+use crate::draft::lookup::{min_match, Lookup};
+use crate::draft::tree::CHAIN_DEPTH;
+
 use crate::muse::draft::BLOCK;
 use crate::muse::engine::{room_for_drafts, DraftLength, Engine, Event, Reason, Stats, ADAPTIVE};
 use crate::muse::model::{Inject, Want};
@@ -37,6 +40,9 @@ pub struct Task {
     pictures: Vec<Inject>,
     pub(super) phase: Phase,
     pub(super) length: DraftLength,
+    /// the prompt lookup of a generation with trees (`MICRINF_TREE_LOOKUP`: 0 off, n >= 3 the tokens that must match):
+    /// the prompt and every token emitted; a tree also holds what followed an earlier occurrence of their end
+    pub(super) lookup: Option<Lookup>,
     t0: Instant,
     t1: Option<Instant>,
 }
@@ -78,6 +84,9 @@ impl Task {
     pub(super) fn emit(&mut self, tok: u32, on_event: &mut dyn FnMut(Event)) -> Option<Reason> {
         self.st.generated += 1;
         self.sampler.note(tok);
+        if let Some(l) = &mut self.lookup {
+            l.push(tok);
+        }
         on_event(Event::Token(tok));
         if self.eos.contains(&tok) {
             Some(Reason::Eos)
@@ -161,6 +170,7 @@ impl Engine {
         cuts.dedup();
         cuts.push(ids.len());
         let passes = self.model.passes(cuts[0]);
+        let trees = self.draft.is_some() && self.model.trees() && drafts == ADAPTIVE;
         Task {
             sampler,
             st: Stats { prompt: ids.len(), ..Default::default() },
@@ -172,6 +182,7 @@ impl Engine {
             pictures: pictures.to_vec(),
             phase: Phase::Prefill { done: 0, passes, cuts },
             length: DraftLength::default(),
+            lookup: min_match().filter(|_| trees).map(|m| Lookup::new(ids, m)),
             t0: Instant::now(),
             t1: None,
         }
@@ -295,7 +306,9 @@ impl Engine {
         let prop = d.propose(&mut self.model, anchor, pos, k)?;
         let mut block = vec![anchor];
         if tree {
-            let tr = self.grow(anchor, BLOCK.min(self.kv.capacity - pos), &t.sampler)?;
+            let chain = t.lookup.as_ref().map_or(Vec::new(), |l| l.chain(CHAIN_DEPTH));
+            t.st.chained += usize::from(!chain.is_empty());
+            let tr = self.grow(anchor, BLOCK.min(self.kv.capacity - pos), &t.sampler, &chain)?;
             t.st.draft_s += t0.elapsed().as_secs_f64();
             let t0 = Instant::now();
             let (path, next) = self.verify_tree(&tr, pos, &mut t.sampler)?;

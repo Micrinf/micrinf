@@ -104,6 +104,33 @@ fn tree_answers_are_the_answers_without_the_draft() {
     assert_eq!(fixed, plain, "a line of 7 drafts");
 }
 
+/// A prompt that repeats itself (a passage twice, then its start again) offers the trees a prompt lookup chain: the answers
+/// are still the answers without the draft, and the chain was offered.
+#[test]
+fn trees_with_a_lookup_chain_give_the_answers_without_the_draft() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let model = Model::load(&dir).unwrap();
+    let draft = Draft::load(&dir.join("dflash2"), &model).unwrap();
+    let mut engine = Engine::new(model, Some(draft), 2048).unwrap();
+    // (twice, then its start: a model goes on copying what it saw repeated)
+    let passage = prompt(240);
+    let ids = [&passage[..], &passage[..], &passage[..40]].concat();
+    let plain = greedy(&mut engine, &ids, 48, 0);
+    engine.reset();
+    let (mut trees, mut sampler) = (Vec::new(), Sampler::new(SampleOpts::default()));
+    let (_, st) = engine
+        .generate(false, &ids, 48, ADAPTIVE, &[], &[], &[], &mut sampler, &AtomicBool::new(false), &mut |e| {
+            if let Event::Token(t) = e {
+                trees.push(t)
+            }
+        })
+        .unwrap();
+    assert_eq!(trees, plain, "trees with the lookup chain");
+    if micrinf_engine_metal::draft::lookup::min_match().is_some() {
+        assert!(st.chained > 0, "a repeated passage offers a chain ({} passes)", st.cycles);
+    }
+}
+
 /// A pass over a tree against a pass over each of its paths alone, for a few cycles that follow the greedy answer: the
 /// logits of the rows on the first path are the same bits, the rows of the other branches have the same best token;
 /// the cache a path leaves behind holds the same bytes as the cache of the same tokens run as one line.

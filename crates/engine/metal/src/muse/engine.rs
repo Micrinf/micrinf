@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use crate::draft::tree::{build_with_shape, AcceptModel, Sampled, Shape, TreeCost, TreeDraft};
 use micrinf_engine_common::{Error, Result};
 
-use crate::muse::draft::{Draft, BLOCK};
+use crate::muse::draft::{Draft, Lattice, BLOCK};
 use crate::muse::kv::{Kv, Rings, Saved};
 use crate::muse::marks::Marks;
 use crate::muse::model::Model;
@@ -58,6 +58,8 @@ pub struct Stats {
     /// with a branch at that row would have taken)
     pub rejected: usize,
     pub runner_up: usize,
+    /// tree passes whose tree was offered a prompt lookup chain
+    pub chained: usize,
     /// seconds in the draft pass (with the context update of the cycle before when they share a command buffer), the
     /// verify pass (with its sampling), and the draft context update (alone)
     pub draft_s: f64,
@@ -323,19 +325,13 @@ impl Engine {
         self.model.logits_vec(i)
     }
 
-    /// The tree of drafts of the last proposal, at most `rows` rows. A pass costs about the same for 2 and for 16 rows, so it is always full.
-    pub(super) fn grow(&self, anchor: u32, rows: usize, sampler: &Sampler) -> Result<TreeDraft> {
+    /// The tree of drafts of the last proposal and the prompt lookup's `chain`, at most `rows` rows. A pass costs about the
+    /// same for 2 and for 16 rows, so it is always full.
+    pub(super) fn grow(&self, anchor: u32, rows: usize, sampler: &Sampler, chain: &[u32]) -> Result<TreeDraft> {
         let d = self.draft.as_ref().ok_or_else(|| Error("no draft model".into()))?;
         let lat = d.lattice();
-        let o = &sampler.opts;
-        let sampled =
-            (!sampler.greedy()).then_some(Sampled { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p });
-        let scores = |prev: u32, i: usize| match lat.cands.get(i) {
-            Some(c) => Ok(Some((c.iter().map(|x| x.1).collect(), d.scores(lat, i, prev)?))),
-            None => Ok(None),
-        };
-        let cost = TreeCost::fixed(vec![1.0; BLOCK], 0.2);
-        build_with_shape(scores, anchor, &self.accept, rows, &cost, &[], &Shape { kids: 4, sampled })
+        let scores = |prev: u32, i: usize| tree_scores(d, lat, prev, i);
+        build_with_shape(scores, anchor, &self.accept, rows, &tree_cost(), chain, &tree_shape(sampler))
     }
 
     /// Runs the tree `t` from position `pos` and walks it: the rows the target agrees with and its token after the last of them.
@@ -376,6 +372,27 @@ impl Engine {
         t.observe_sampled(&mut self.accept, &path, &dists);
         Ok((path, out[out.len() - 1]))
     }
+}
+
+/// The candidates of drafted row `i` of `lat` and their selector scores after the token `prev` (None past the last row).
+#[allow(clippy::type_complexity)]
+fn tree_scores(d: &Draft, lat: &Lattice, prev: u32, i: usize) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+    match lat.cands.get(i) {
+        Some(c) => Ok(Some((c.iter().map(|x| x.1).collect(), d.scores(lat, i, prev)?))),
+        None => Ok(None),
+    }
+}
+
+/// The cost of a tree's rows: flat, a pass of 2 and of 16 rows costs about the same.
+pub(super) fn tree_cost() -> TreeCost {
+    TreeCost::fixed(vec![1.0; BLOCK], 0.2)
+}
+
+/// Candidate children per node, and the request's sampling for a sampled tree.
+fn tree_shape(sampler: &Sampler) -> Shape {
+    let o = &sampler.opts;
+    let sampled = (!sampler.greedy()).then_some(Sampled { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p });
+    Shape { kids: 4, sampled }
 }
 
 #[cfg(test)]
