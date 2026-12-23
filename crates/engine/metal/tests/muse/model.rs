@@ -40,7 +40,7 @@ pub(crate) fn prompt(n: usize) -> Vec<u32> {
         .collect()
 }
 
-fn argmax(l: &[f32]) -> u32 {
+pub(crate) fn argmax(l: &[f32]) -> u32 {
     (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap() as u32
 }
 
@@ -265,7 +265,7 @@ fn a_block_proposed_with_the_context_rows_is_the_block_proposed_after_them() {
 }
 
 /// The names of the cache rows (`k3/1`: the K of layer 3 at the second new position) of `len` positions from `pos` that differ.
-fn cache_rows_that_differ(a: &Kv, b: &Kv, pos: usize, len: usize) -> Vec<String> {
+pub(crate) fn cache_rows_that_differ(a: &Kv, b: &Kv, pos: usize, len: usize) -> Vec<String> {
     let mut bad = vec![];
     for (i, (a, b)) in a.layers.iter().zip(&b.layers).enumerate() {
         let rows = 2 * a.slots;

@@ -206,6 +206,11 @@ impl Context {
         self.rings.is_empty()
     }
 
+    /// The candidates of its last proposal.
+    pub fn lattice(&self) -> &Lattice {
+        &self.lattice
+    }
+
     /// The positions from `pos` on are gone (a rewind, or a block written from there); so is a proposal made ahead.
     fn restore(&mut self, pos: usize) {
         self.start = retained_start(self.start, self.len, pos);

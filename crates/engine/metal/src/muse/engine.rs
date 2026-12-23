@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use crate::draft::tree::{build_with_shape, AcceptModel, Sampled, Shape, TreeCost, TreeDraft};
+use crate::draft::tree::{build_with_shape, grow, AcceptModel, Grown, Sampled, Shape, TreeCost, TreeDraft};
 use micrinf_engine_common::{Error, Result};
 
 use crate::muse::draft::{Draft, Lattice, BLOCK};
@@ -332,6 +332,21 @@ impl Engine {
         let lat = d.lattice();
         let scores = |prev: u32, i: usize| tree_scores(d, lat, prev, i);
         build_with_shape(scores, anchor, &self.accept, rows, &tree_cost(), chain, &tree_shape(sampler))
+    }
+
+    /// The nodes a tree over the candidates `lat` and the prompt lookup's `chain` may have, at most `rows`, best first
+    /// (the rows of a pass several trees share are taken from these: [`crate::draft::tree::share`]).
+    pub(super) fn grow_nodes(
+        &self,
+        lat: &Lattice,
+        anchor: u32,
+        rows: usize,
+        sampler: &Sampler,
+        chain: &[u32],
+    ) -> Result<Grown> {
+        let d = self.draft.as_ref().ok_or_else(|| Error("no draft model".into()))?;
+        let scores = |prev: u32, i: usize| tree_scores(d, lat, prev, i);
+        grow(scores, anchor, &self.accept, rows.min(BLOCK), chain, &tree_shape(sampler))
     }
 
     /// Runs the tree `t` from position `pos` and walks it: the rows the target agrees with and its token after the last of them.
