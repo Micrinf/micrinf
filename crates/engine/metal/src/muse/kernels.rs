@@ -41,6 +41,9 @@ pub enum Product {
     Rows16,
     Rows32,
     Rows32Many,
+    /// 64 tokens a tile: each decoded segment serves two tiles of 32 tokens
+    Rows64,
+    Rows64Many,
 }
 
 /// The products of the trellis format (2.5-bit edition): one pipeline per segment size (bits) present in the model.
@@ -84,6 +87,8 @@ impl TrellisPipes {
                     (Product::Rows16, "product"),
                     (Product::Rows32, "product32"),
                     (Product::Rows32Many, "product32_many"),
+                    (Product::Rows64, "product64"),
+                    (Product::Rows64Many, "product64_many"),
                 ] {
                     product.insert(
                         (nb, f32_out, tile),

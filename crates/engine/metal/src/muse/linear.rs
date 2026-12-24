@@ -41,6 +41,18 @@ fn tile_rows(m: usize) -> usize {
     }
 }
 
+/// Tokens of a tile of the products of `m` rows: from 64 rows on, a decoded segment serves 64 tokens (measured on the M5:
+/// 10 to 27 % faster than 32 from 64 to 512 rows); `MICRINF_MUSE_NO_REUSE64=1`: 32, to compare.
+fn reuse_rows(m: usize) -> usize {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var_os("MICRINF_MUSE_NO_REUSE64").is_some());
+    if m >= 64 && !off {
+        64
+    } else {
+        tile_rows(m)
+    }
+}
+
 impl Params {
     pub fn new(gpu: &Gpu) -> Result<Params> {
         // 8192 slots: a pass of 2048 rows split in halves far into the context takes about 3,300 (its slices' dims among them)
@@ -56,7 +68,9 @@ impl Params {
     /// Room for the rotated inputs of `rows` rows of `k` values (the trellis format).
     pub fn enable_rotation(&mut self, gpu: &Gpu, rows: usize, k: usize) -> Result<()> {
         let tile = tile_rows(rows);
-        let rows = rows.next_multiple_of(tile); // NAX reads a complete tile, even for the last few rows
+        // NAX reads a complete tile, even for the last few rows (of 64 from 33 rows on: a call of fewer rows than the
+        // buffer's may take tiles of 64)
+        let rows = rows.next_multiple_of(if rows > 32 { 64 } else { tile_rows(rows) });
         self.rot = Some((gpu.buffer(rows * k)?, gpu.buffer(rows * k.div_ceil(PIECE) * 4)?));
         // (room for one product of many pieces, or for split pieces of the products of a group: SUMS_ROOM bytes at least)
         self.sums = Some(gpu.buffer((k.div_ceil(PIECE) * tile * PIECE * 4).max(SUMS_ROOM))?);
@@ -220,12 +234,15 @@ impl Linear {
                 joins.push((join, [sums, steps.into(), scale, *out, d], w.n));
                 continue;
             }
-            let product = match (tile, pieces) {
+            let tokens = reuse_rows(m);
+            let product = match (tokens, pieces) {
                 (16, _) => Product::Rows16,
-                (_, 1) => Product::Rows32,
-                _ => Product::Rows32Many,
+                (32, 1) => Product::Rows32,
+                (32, _) => Product::Rows32Many,
+                (_, 1) => Product::Rows64,
+                _ => Product::Rows64Many,
             };
-            enc.dispatch(t.product(key, f32_out, product)?, &args, [w.n, m.div_ceil(tile), 1], [64, 1, 1])?;
+            enc.dispatch(t.product(key, f32_out, product)?, &args, [w.n, m.div_ceil(tokens), 1], [64, 1, 1])?;
         }
         if !joins.is_empty() {
             enc.barrier();
