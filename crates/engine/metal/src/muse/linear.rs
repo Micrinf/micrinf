@@ -98,7 +98,7 @@ impl Linear {
         f32_out: bool,
     ) -> Result<()> {
         match &self.fmt {
-            Format::Trellis { .. } | Format::Bcq { .. } => {
+            Format::Trellis { .. } | Format::Bcq { .. } | Format::Tcq { .. } => {
                 // alone: rotate the input, then the product, one after the other (the layers rotate once for the matrices that
                 // share an input and call `rotate` / `apply_rotated` themselves)
                 self.rotate(enc, pipes, params, x, m)?;
@@ -125,6 +125,7 @@ impl Linear {
                 Ok((words.arg(), scale.arg(), signs.arg(), *nbits))
             }
             Format::Bcq { words, scale, signs, kind } => Ok((words.arg(), scale.arg(), signs.arg(), *kind as usize)),
+            Format::Tcq { words, scale, signs, kind } => Ok((words.arg(), scale.arg(), signs.arg(), *kind as usize)),
             _ => Err(Error("expected quantized product weights".into())),
         }
     }

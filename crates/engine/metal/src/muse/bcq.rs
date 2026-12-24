@@ -1,6 +1,7 @@
 //! The BCQ codes of Muse v3-C (see [`BcqKind`]): the CPU reference of the decode, one weight at a time, and the matrices
 //! of an overlay shard read back for the CPU.
 use std::path::Path;
+use std::sync::OnceLock;
 
 use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_common::{Error, Result};
@@ -30,6 +31,11 @@ pub fn layout(kind: BcqKind) -> (usize, usize) {
 
 /// Weight `i` of a segment `w`, one bit at a time.
 pub fn weight(kind: BcqKind, w: &[u32], i: usize) -> i8 {
+    levels(kind)[index(kind, w, i)] as i8
+}
+
+/// The level index z of weight `i` of a segment `w`: every bit of z is an XOR of bits of `w`.
+pub fn index(kind: BcqKind, w: &[u32], i: usize) -> usize {
     let (b, c) = (i / 8, i % 8);
     let (k, second) = (b / 2, b % 2 == 1);
     // one bit per weight: weight m of output word group at bit 8 (m % 4) + (m / 4) % 8 of word m / 32
@@ -64,7 +70,77 @@ pub fn weight(kind: BcqKind, w: &[u32], i: usize) -> i8 {
         _ => two(free) | (p1(&free[8..], i) << 2),
     };
     let z = if kind == BcqKind::H8F3X1 { c0 | (fv << 1) } else { c0 | (c1 << 1) | (fv << 2) };
-    levels(kind)[z as usize] as i8
+    z as usize
+}
+
+/// Bits of a segment's level indices, 4 per weight (z < 16): bit 4 i + q is bit q of z of weight i.
+type Zbits = [u64; 8];
+
+/// For each bit of a segment's words, the bits of the level indices whose XOR it is (from the decoder: `index` is linear
+/// over GF(2), so the words follow from the level indices by a left inverse of its matrix, found once per format).
+fn inverse(kind: BcqKind) -> &'static [Zbits] {
+    static ALL: [OnceLock<Vec<Zbits>>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let slot = BcqKind::ALL.iter().position(|&k| k == kind).expect("a BCQ format");
+    ALL[slot].get_or_init(|| {
+        let nb = 32 * kind as usize;
+        // rows: one per bit of z; columns: the bits of the words (as u64 words), then which rows were added (Zbits)
+        let mut rows: Vec<(Vec<u64>, Zbits)> = (0..512)
+            .map(|c| {
+                let mut z = [0u64; 8];
+                z[c / 64] |= 1 << (c % 64);
+                (vec![0u64; nb.div_ceil(64)], z)
+            })
+            .collect();
+        let mut w = vec![0u32; kind as usize];
+        for b in 0..nb {
+            w.fill(0);
+            w[b / 32] = 1 << (b % 32);
+            for i in 0..128 {
+                let z = index(kind, &w, i);
+                for q in 0..4 {
+                    if (z >> q) & 1 == 1 {
+                        rows[4 * i + q].0[b / 64] |= 1 << (b % 64);
+                    }
+                }
+            }
+        }
+        // Gauss-Jordan over the word bits: the pivot row of bit b ends with only b among the word bits
+        let mut out = vec![[0u64; 8]; nb];
+        let mut next = 0;
+        for b in 0..nb {
+            let has = |r: &(Vec<u64>, Zbits)| (r.0[b / 64] >> (b % 64)) & 1 == 1;
+            let Some(p) = (next..rows.len()).find(|&r| has(&rows[r])) else { continue };
+            rows.swap(next, p);
+            let pivot = rows[next].clone();
+            for (r, row) in rows.iter_mut().enumerate() {
+                if r != next && has(row) {
+                    row.0.iter_mut().zip(&pivot.0).for_each(|(a, b)| *a ^= b);
+                    row.1.iter_mut().zip(&pivot.1).for_each(|(a, b)| *a ^= b);
+                }
+            }
+            next += 1;
+        }
+        for row in &rows[..next] {
+            let b = (0..nb).find(|&b| (row.0[b / 64] >> (b % 64)) & 1 == 1).expect("a pivot");
+            out[b] = row.1;
+        }
+        out
+    })
+}
+
+/// The words `out` (`kind as usize`) of a segment whose 128 level indices are `z`; false when `z` is no codeword of the
+/// format (the words decode back to other indices).
+pub fn pack(kind: BcqKind, z: &[u8], out: &mut [u32]) -> bool {
+    let mut bits: Zbits = [0; 8];
+    for (i, &v) in z.iter().enumerate() {
+        bits[i / 16] |= u64::from(v & 15) << (4 * (i % 16));
+    }
+    out.fill(0);
+    for (b, set) in inverse(kind).iter().enumerate() {
+        let parity = set.iter().zip(&bits).fold(0, |p, (a, b)| p ^ (a & b).count_ones()) & 1;
+        out[b / 32] |= parity << (b % 32);
+    }
+    z.iter().enumerate().all(|(i, &v)| index(kind, out, i) == usize::from(v))
 }
 
 /// A BCQ matrix of an overlay shard: `words` u32 in the LANE order `[rows / 32][segment][rows % 32][word]`, `scale` f32

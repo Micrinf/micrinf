@@ -27,20 +27,29 @@ kernel void scalar_product(
     out[(ulong)id.y * d.n + id.x] = O(acc * scale[id.x] * UNIT);
 }
 
-#define SCALAR(NB) \
-    template [[host_name("muse_bcq_rows_" #NB "_bf16")]] kernel void scalar_product<NB, bfloat>( \
+#define SCALAR(NAME, NB) \
+    template [[host_name("muse_bcq_rows_" #NAME "_bf16")]] kernel void scalar_product<NB, bfloat>( \
         device const char4*, device const float*, device const uint*, device const float*, device bfloat*, constant TDims&, uint2); \
-    template [[host_name("muse_bcq_rows_" #NB "_f32")]] kernel void scalar_product<NB, float>( \
+    template [[host_name("muse_bcq_rows_" #NAME "_f32")]] kernel void scalar_product<NB, float>( \
         device const char4*, device const float*, device const uint*, device const float*, device float*, constant TDims&, uint2);
-SCALAR(7)
-SCALAR(9)
-SCALAR(11)
-SCALAR(14)
-SCALAR(192)
-SCALAR(256)
-SCALAR(320)
-SCALAR(384)
-SCALAR(448)
-SCALAR(512)
-SCALAR(640)
-SCALAR(1024)
+SCALAR(7, 7)
+SCALAR(9, 9)
+SCALAR(11, 11)
+SCALAR(14, 14)
+SCALAR(192, 192)
+SCALAR(256, 256)
+SCALAR(320, 320)
+SCALAR(384, 384)
+SCALAR(448, 448)
+SCALAR(512, 512)
+SCALAR(640, 640)
+SCALAR(1024, 1024)
+SCALAR(t4_1_5, 38)
+SCALAR(t4_1_75, 39)
+SCALAR(t4_2, 40)
+SCALAR(t4_2_25, 41)
+SCALAR(t4_2_5, 42)
+SCALAR(t4_2_75, 43)
+SCALAR(n3f_3, 44)
+SCALAR(n3f2_3_5, 46)
+SCALAR(n3f2_4, 48)

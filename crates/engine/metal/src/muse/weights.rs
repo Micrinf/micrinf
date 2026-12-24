@@ -10,6 +10,8 @@ use crate::device::gpu::{Arg, Buffer, Gpu};
 use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_common::{Error, Result};
 
+mod pack;
+
 const PAGE: usize = 16384;
 
 /// A read-only mapping of a shard.
@@ -93,12 +95,90 @@ impl BcqKind {
     }
 }
 
+/// The TCQ formats (Muse v5, kernels/muse_trellis.metal: T4 and TF), named as in a pack's files `<matrix>.<format>.safetensors`.
+/// The value is 32 + the word count of a segment of 128 weights and the key of the format's pipelines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcqKind {
+    /// `t4_1.5` .. `t4_2.75`: a trellis of 4-weight states only, 1.5 .. 2.75 bits per weight (6 .. 11 words)
+    T4At150 = 38,
+    T4At175 = 39,
+    T4At200 = 40,
+    T4At225 = 41,
+    T4At250 = 42,
+    T4At275 = 43,
+    /// `n3f_3`, 3.0 bits per weight: a 2.0-bit trellis and one free bit per weight
+    N3f = 44,
+    /// `n3f2_3.5`, 3.5 bits per weight: a 1.5-bit trellis and two free bits per weight
+    N3f2At350 = 46,
+    /// `n3f2_4`, 4.0 bits per weight: a 2.0-bit trellis and two free bits per weight
+    N3f2At400 = 48,
+}
+
+impl TcqKind {
+    pub const ALL: [Self; 9] = [
+        Self::T4At150,
+        Self::T4At175,
+        Self::T4At200,
+        Self::T4At225,
+        Self::T4At250,
+        Self::T4At275,
+        Self::N3f,
+        Self::N3f2At350,
+        Self::N3f2At400,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::T4At150 => "t4_1.5",
+            Self::T4At175 => "t4_1.75",
+            Self::T4At200 => "t4_2",
+            Self::T4At225 => "t4_2.25",
+            Self::T4At250 => "t4_2.5",
+            Self::T4At275 => "t4_2.75",
+            Self::N3f => "n3f_3",
+            Self::N3f2At350 => "n3f2_3.5",
+            Self::N3f2At400 => "n3f2_4",
+        }
+    }
+
+    /// The name in kernel names (`.` is `_`).
+    pub fn label(self) -> String {
+        self.name().replace('.', "_")
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    pub fn from_key(key: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|&kind| kind as usize == key)
+    }
+
+    /// The words of a segment.
+    pub fn words(self) -> usize {
+        self as usize - 32
+    }
+
+    /// (trellis words, free bits per weight, the distance d of a free level)
+    pub fn layout(self) -> (usize, usize, i32) {
+        match self {
+            Self::N3f => (8, 1, 4),
+            Self::N3f2At350 => (6, 2, 4),
+            Self::N3f2At400 => (8, 2, 2),
+            _ => (self.words(), 0, 0),
+        }
+    }
+}
+
 /// How the weights of one matrix are stored. Every matrix has its own: the layer code never looks at it, it calls
 /// [`crate::muse::linear::Linear::apply`], which dispatches here.
 #[derive(Clone)]
 pub enum Format {
     /// GPU-native LANE words [n/32, k/128, 32, kind as usize], with the same rotation as trellis.
     Bcq { words: Slice, scale: Slice, signs: Slice, kind: BcqKind },
+    /// TCQ codes in the LANE order of BCQ, `[n/32, k/128, 32, kind.words()]`: the code of a weight times scale / 32 is its
+    /// rotated-domain value, with the same rotation as trellis
+    Tcq { words: Slice, scale: Slice, signs: Slice, kind: TcqKind },
     /// plain bf16 `[n, k]` (small tensors: the draft's convolution kernels and selector projection)
     Bf16 { w: Slice },
     /// trellis codes (src/codes.rs): `words` u32 `[n / 32][k / 128][nbits / 32][32]` (`[n][k / 128][nbits / 32]` when `rows1`),
@@ -118,9 +198,9 @@ impl Linear {
     pub fn bytes(&self) -> usize {
         match &self.fmt {
             Format::Bf16 { w } => w.len,
-            Format::Trellis { words, scale, signs, .. } | Format::Bcq { words, scale, signs, .. } => {
-                words.len + scale.len + signs.len
-            }
+            Format::Trellis { words, scale, signs, .. }
+            | Format::Bcq { words, scale, signs, .. }
+            | Format::Tcq { words, scale, signs, .. } => words.len + scale.len + signs.len,
         }
     }
 }
@@ -134,6 +214,8 @@ pub struct Weights {
     maps: Vec<Map>,
     /// the shards for `pread` (the copies at load read the file in large blocks: through the mapping every 16 KB page is a fault)
     fds: Vec<std::fs::File>,
+    /// the matrices a pack folder replaces, and the index of their file (see `pack.rs`)
+    packs: HashMap<String, usize>,
 }
 
 impl Weights {
@@ -165,14 +247,33 @@ impl Weights {
                 names.push(path);
             }
         }
-        if overlay.is_some() && names.len() == base {
-            return Err(Error("MICRINF_BCQ_OVERLAY_DIR has no bcq_L*.safetensors shards".into()));
-        }
         names[base..].sort();
+        let shards = names.len();
+        // a pack folder: one file per matrix it replaces, named by the matrix
+        let pack_files = match overlay {
+            Some(o) => pack::files(o)?,
+            None => Vec::new(),
+        };
+        names.extend(pack_files.iter().map(|(path, _, _)| path.clone()));
+        if overlay.is_some() && names.len() == base {
+            return Err(Error(
+                "MICRINF_BCQ_OVERLAY_DIR has no bcq_L*.safetensors shards and no pack folders L<ll>/".into(),
+            ));
+        }
         let (mut files, mut maps, mut tensors, mut fds) = (vec![], vec![], HashMap::new(), vec![]);
+        let mut packs = HashMap::new();
         for (i, p) in names.iter().enumerate() {
             let st = SafeTensors::open(p)?;
             let m = Map::open(p)?;
+            if i >= shards {
+                let matrix = &pack_files[i - shards].1;
+                if packs.insert(matrix.clone(), i).is_some() {
+                    return Err(Error(format!("{matrix}: two files of the pack folder replace it")));
+                }
+                for (n, t) in &st.tensors {
+                    tensors.insert(format!("{matrix}.pack_{n}"), (i, t.begin, t.end, t.dtype.clone(), t.shape.clone()));
+                }
+            }
             for (n, t) in &st.tensors {
                 // Overlay metadata belongs to its matrix only and must never shadow base signs or scales.
                 if i >= base && !n.contains(".weight_bcq_") {
@@ -192,7 +293,19 @@ impl Weights {
             maps.push(m);
             fds.push(std::fs::File::open(p).map_err(|e| Error(format!("{}: {e}", p.display())))?);
         }
-        Ok(Weights { packed_bytes: Default::default(), copies: Default::default(), tensors, files, maps, fds })
+        Ok(Weights { packed_bytes: Default::default(), copies: Default::default(), tensors, files, maps, fds, packs })
+    }
+
+    /// The matrices a pack folder replaces (see `pack.rs`), sorted.
+    pub fn pack_matrices(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.packs.keys().map(|s| s.as_str()).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The metadata of the pack file of matrix `name`.
+    pub fn pack_metadata(&self, name: &str) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.packs.get(name).map(|&i| &self.files[i].metadata)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -294,8 +407,11 @@ impl Weights {
         self.copies.borrow().values().map(|s| s.len).sum::<usize>() + self.packed_bytes.get()
     }
 
-    /// BCQ overrides the base trellis or plain bf16 matrix.
+    /// A pack folder's matrix, then a BCQ overlay tensor, override the base trellis or plain bf16 matrix.
     pub fn linear(&self, gpu: &Gpu, name: &str, n: usize, k: usize) -> Result<Linear> {
+        if let Some(&i) = self.packs.get(name) {
+            return self.pack_linear(gpu, name, i, n, k);
+        }
         let mut bcq = BcqKind::ALL.into_iter().filter_map(|kind| {
             let words = format!("{name}.weight_bcq_{}", kind.name());
             self.tensors.get(&words).map(|t| (kind, words, t.0))

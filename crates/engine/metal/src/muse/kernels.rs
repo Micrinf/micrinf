@@ -1,5 +1,6 @@
 //! The Metal pipelines of the model (the sources in `kernels/` are compiled when the engine starts).
 use crate::device::gpu::{Gpu, Pipeline};
+use crate::muse::weights::{BcqKind, TcqKind};
 use micrinf_engine_common::Result;
 
 pub const LINEAR_SRC: &str = include_str!("../../kernels/muse_linear.metal");
@@ -63,11 +64,16 @@ impl TrellisPipes {
         };
         let lib = gpu.compile(&format!("{TRELLIS_SRC}\n{products}"))?;
         let (mut product, mut piece) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for nb in bits.iter().copied().chain(super::weights::BcqKind::ALL.map(|kind| kind as usize)) {
-            let family = if nb < 32 { "bcq" } else { "trellis" };
+        let keys = bits
+            .iter()
+            .copied()
+            .chain(BcqKind::ALL.map(|kind| kind as usize))
+            .chain(TcqKind::ALL.map(|kind| kind as usize));
+        for nb in keys {
+            let (family, label) = segment_name(nb);
             for (f32_out, t) in [(false, "bf16"), (true, "f32")] {
                 if !nax {
-                    let pipe = gpu.pipeline(&lib, &format!("muse_bcq_rows_{nb}_{t}"))?;
+                    let pipe = gpu.pipeline(&lib, &format!("muse_bcq_rows_{label}_{t}"))?;
                     product.insert((nb, f32_out, Product::Rows16), pipe);
                     continue;
                 }
@@ -78,7 +84,7 @@ impl TrellisPipes {
                 ] {
                     product.insert(
                         (nb, f32_out, tile),
-                        gpu.pipeline(&lib, &format!("muse_{family}_{name}_{nb}_{t}_nax"))?,
+                        gpu.pipeline(&lib, &format!("muse_{family}_{name}_{label}_{t}_nax"))?,
                     );
                 }
             }
@@ -86,7 +92,7 @@ impl TrellisPipes {
                 continue;
             }
             for (rows, name) in [(16, "piece"), (32, "piece32")] {
-                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_{family}_{name}_{nb}_nax"))?);
+                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_{family}_{name}_{label}_nax"))?);
             }
         }
         Ok(TrellisPipes {
@@ -111,6 +117,16 @@ impl TrellisPipes {
 
     pub fn piece(&self, bits: usize, rows: usize) -> Result<&Pipeline> {
         self.piece.get(&(bits, rows)).ok_or_else(|| missing(bits))
+    }
+}
+
+/// The family and the name of the pipelines of segment key `key` in kernel names: trellis keys are bits, BCQ keys the
+/// words of a segment, TCQ keys 32 + words (named by format).
+pub fn segment_name(key: usize) -> (&'static str, String) {
+    match TcqKind::from_key(key) {
+        Some(kind) => ("tcq", kind.label()),
+        None if key < 32 => ("bcq", key.to_string()),
+        None => ("trellis", key.to_string()),
     }
 }
 

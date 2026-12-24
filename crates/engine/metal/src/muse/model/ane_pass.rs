@@ -14,7 +14,7 @@ use crate::muse::ane::{xw, Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDE
 use crate::muse::attention::FEW_ROWS;
 use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
-use crate::muse::weights::{BcqKind, Linear};
+use crate::muse::weights::{BcqKind, Linear, TcqKind};
 
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
@@ -239,9 +239,11 @@ impl Sized {
         );
         let lib = gpu.compile(&src)?;
         let mut decode = std::collections::HashMap::new();
-        // trellis segment bits, then BCQ segment words
-        for key in [192, 256, 320, 384, 448, 512, 640].into_iter().chain(BcqKind::ALL.map(|kind| kind as usize)) {
-            decode.insert(key, gpu.pipeline(&lib, &format!("muse_ane_decode_{key}"))?);
+        // trellis segment bits, then BCQ segment words, then TCQ formats
+        let keys = [192, 256, 320, 384, 448, 512, 640].into_iter().chain(BcqKind::ALL.map(|kind| kind as usize));
+        for key in keys.chain(TcqKind::ALL.map(|kind| kind as usize)) {
+            let name = crate::muse::kernels::segment_name(key).1;
+            decode.insert(key, gpu.pipeline(&lib, &format!("muse_ane_decode_{name}"))?);
         }
         let p = |n: &str| gpu.pipeline(&lib, n);
         let pipes = Pipes {
@@ -683,3 +685,6 @@ mod tests;
 
 #[cfg(test)]
 mod bcq;
+
+#[cfg(test)]
+mod tcq;

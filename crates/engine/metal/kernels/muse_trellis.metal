@@ -74,7 +74,36 @@ template <> struct Bcq<7> { enum : uint { CORE = BCQ_R16, CW = 3, F = 1, K = 2, 
 template <> struct Bcq<9> { enum : uint { CORE = BCQ_BW16, CW = 5, F = 1, K = 20, W0 = 35, W1 = 65, WF = 115 }; }; // bw16_1_x1
 template <> struct Bcq<11> { enum : uint { CORE = BCQ_R16, CW = 3, F = 2, K = 26, W0 = 24, W1 = 60, WF = 40 }; };  // r16_2_x1
 template <> struct Bcq<14> { enum : uint { CORE = BCQ_H8, CW = 2, F = 3, K = 4, W0 = 65, W1 = 0, WF = 26 }; };     // h8_3_x1
-template <uint NB> constexpr uint word_count() { return NB < 32 ? NB : NB / 32; }
+
+// TCQ segments (Muse v5: T4 and TF, keys 32 + NW). An 18-bit window of the segment's cyclic bit stream at bit
+// p = (t + 4) NB / 128 - NB / 128 (NB the bits of the trellis words) gives the four codes of weights t .. t + 3 at once
+// (V = 4): h0 = s M0 + A0, h1 = s M1 + A1, byte lanes of their masked fields summed (Irwin-Hall), biased by 128.
+//   T4  (NW 6 .. 11, 1.5 .. 2.75 bits per weight): the 7-bit fields of h0 and rotl(h1, 16), + 1 (-127 .. 127)
+//   N3F (NW 12, 3.0): 8 trellis words (2.0) and one free plane F1 after them: the nibbles h0, h0 >> 4, rotl(h1, 16), -22,
+//                     then +-4 by the free bit of the weight (output word o = t / 4: bit 8j + o % 8 of word 8 + o / 8)
+//   N3F2 (NW 14 and 16, 3.5 and 4.0): 6 or 8 trellis words and one F2 plane (two bits r at 8j + 2 (o % 4) of word
+//                     NWT + o / 4): the same nibble sum - 22 + (2 r - 3) d with d = 4 or 2
+template <uint K> constexpr bool is_bcq() { return K < 32; }
+template <uint K> constexpr bool is_tcq() { return K >= 32 && K < 64; }
+template <uint NB> constexpr uint word_count() { return NB < 32 ? NB : NB < 64 ? NB - 32 : NB / 32; }
+template <uint K> struct Tcq;
+template <> struct Tcq<38> { enum : uint { NWT = 6, F = 0, DSH = 0 }; };   // t4_1.5
+template <> struct Tcq<39> { enum : uint { NWT = 7, F = 0, DSH = 0 }; };   // t4_1.75
+template <> struct Tcq<40> { enum : uint { NWT = 8, F = 0, DSH = 0 }; };   // t4_2
+template <> struct Tcq<41> { enum : uint { NWT = 9, F = 0, DSH = 0 }; };   // t4_2.25
+template <> struct Tcq<42> { enum : uint { NWT = 10, F = 0, DSH = 0 }; };  // t4_2.5
+template <> struct Tcq<43> { enum : uint { NWT = 11, F = 0, DSH = 0 }; };  // t4_2.75
+template <> struct Tcq<44> { enum : uint { NWT = 8, F = 1, DSH = 3 }; };   // n3f_3
+template <> struct Tcq<46> { enum : uint { NWT = 6, F = 2, DSH = 3 }; };   // n3f2_3.5
+template <> struct Tcq<48> { enum : uint { NWT = 8, F = 2, DSH = 2 }; };   // n3f2_4
+
+// The 18 bits of the cyclic stream of `NWT` words from bit p (`p` < 32 NWT).
+template <uint NWT>
+inline uint window18(thread const uint* w, uint p) {
+    const uint wi = p >> 5, sh = p & 31;
+    const uint s = sh == 0 ? w[wi] : (w[wi] >> sh) | (w[wi + 1 < NWT ? wi + 1 : 0] << (32 - sh));
+    return s & 0x3FFFFu;
+}
 
 // Four byte lanes at once. [8,4,4] extends four information bits by XOR with their parity.
 constant constexpr uint ONES = 0x01010101u;
@@ -132,10 +161,37 @@ inline uint bcq_codes(thread const uint* w, uint t) {
     return (B::K * ONES + c0 * B::W0 + c1 * B::W1 + f * B::WF) ^ 0x80808080u;
 }
 
+template <uint K>
+inline uint tcq_codes(thread const uint* w, uint t) {
+    using T = Tcq<K>;
+    constexpr uint NB = T::NWT * 32;
+    const uint s = window18<T::NWT>(w, (t + 4) * NB / 128 - NB / 128);
+    const uint h0 = s * 2654435761u + 0x7F4A7C15u, h1 = rotate(s * 2246822519u + 0x165667B1u, 16u);
+    if constexpr (T::F == 0) {
+        return ((h0 & 0x7F7F7F7Fu) + (h1 & 0x7F7F7F7Fu) + ONES) ^ 0x80808080u;
+    } else {
+        const uint x = (h0 & 0x0F0F0F0Fu) + ((h0 >> 4) & 0x0F0F0F0Fu) + (h1 & 0x0F0F0F0Fu);
+        const uint o = t / 4;
+        // the free bits of the four weights moved to bit DSH of their lanes (2 d = 1 << DSH)
+        uint r;
+        if constexpr (T::F == 1) {
+            const uint sh = o & 7, rw = w[T::NWT + o / 8];
+            r = (sh <= T::DSH ? rw << (T::DSH - sh) : rw >> (sh - T::DSH)) & (ONES << T::DSH);
+        } else {
+            const uint at = 2 * (o & 3), rw = w[T::NWT + o / 4];
+            r = (T::DSH >= at ? rw << (T::DSH - at) : rw >> (at - T::DSH)) & (0x03030303u << T::DSH);
+        }
+        constexpr uint d = 1u << (T::DSH - 1);
+        constexpr uint c = 128u - 22u - ((1u << T::F) - 1u) * d;
+        return (x + r + c * ONES) ^ 0x80808080u;
+    }
+}
+
 // the codes of states t .. t + 3, one per byte
 template <uint NB>
 inline uint codes4(thread const uint* w, uint t) {
-    if constexpr (NB < 32) return bcq_codes<NB>(w, t);
+    if constexpr (is_bcq<NB>()) return bcq_codes<NB>(w, t);
+    else if constexpr (is_tcq<NB>()) return tcq_codes<NB>(w, t);
     else return as_type<uint>(uchar4(ushort4(
         biased(value<NB>(w, t)), biased(value<NB>(w, t + 1)), biased(value<NB>(w, t + 2)), biased(value<NB>(w, t + 3)))));
 }
@@ -144,8 +200,8 @@ inline uint codes4(thread const uint* w, uint t) {
 template <uint NB>
 inline void load_segment(device const uint* W, uint row, uint g, uint segs, thread uint* w) {
     constexpr uint NW = word_count<NB>();
-    if constexpr (NB < 32) {
-        // The shard already stores [row / 32][segment][row % 32][word].
+    if constexpr (NB < 64) {
+        // BCQ and TCQ matrices are stored [row / 32][segment][row % 32][word]: a lane reads its row's words in a run.
         device const uint* src = W + (((ulong)(row / 32) * segs + g) * 32 + row % 32) * NW;
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < NW; i++) w[i] = src[i];

@@ -5,10 +5,10 @@
 // Rotate only inside an integer sum. Keep steps and floating-point joins in piece order.
 // Use 4 quarter-phases (step = 13 for 52-segment 6656-wide pieces, 8 for 32-segment 4096-wide pieces):
 // breaks DRAM channel camping while keeping 4x L1/L2 activation cache sharing (step 5 was 15-50% slower in orig layout).
-// Every BCQ format (NB < 32, rows of words) and trellis segments of 384 bits and more rotate; smaller trellis ones do not.
+// Every BCQ and TCQ format (NB < 64, rows of words) and trellis segments of 384 bits and more rotate; smaller trellis ones do not.
 template <uint NB>
 inline uint segment_index(uint index, uint end, uint rg) {
-    if constexpr (NB >= 32 && NB < 384) return index;
+    if constexpr (NB >= 192 && NB < 384) return index;
     const uint start = index / PIECE * PIECE;
     const uint segs = min(PIECE, end - start);
     const uint step = (segs % 4 == 0) ? (segs / 4) : 13;
@@ -232,29 +232,39 @@ template [[host_name("muse_trellis_join_bf16_nax")]] kernel void trellis_join<bf
 template [[host_name("muse_trellis_join_f32_nax")]] kernel void trellis_join<float>(
     device const int*, device const float*, device const float*, device float*, constant TDims&, uint2);
 
-#define PRODUCT_T(FAMILY, NB, O, T)                                                                                          \
-    template [[host_name("muse_" #FAMILY "_product_" #NB "_" #T "_nax")]] kernel void trellis_product<NB, O>(                        \
+#define PRODUCT_T(FAMILY, NAME, NB, O, T)                                                                                          \
+    template [[host_name("muse_" #FAMILY "_product_" #NAME "_" #T "_nax")]] kernel void trellis_product<NB, O>(                        \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_" #FAMILY "_product32_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, true>( \
+    template [[host_name("muse_" #FAMILY "_product32_" #NAME "_" #T "_nax")]] kernel void trellis_product32<NB, O, true>( \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_" #FAMILY "_product32_many_" #NB "_" #T "_nax")]] kernel void trellis_product32<NB, O, false>( \
+    template [[host_name("muse_" #FAMILY "_product32_many_" #NAME "_" #T "_nax")]] kernel void trellis_product32<NB, O, false>( \
         device const char*, device const float*, device const uint*, device const float*, device O*, constant TDims&, uint2, uint, uint);
-#define PRODUCTS(FAMILY, NB)                                                                                                  \
-    PRODUCT_T(FAMILY, NB, bfloat, bf16)                                                                                      \
-    PRODUCT_T(FAMILY, NB, float, f32)                                                                                        \
-    template [[host_name("muse_" #FAMILY "_piece_" #NB "_nax")]] kernel void trellis_piece<NB>(                                      \
+#define PRODUCTS(FAMILY, NAME, NB)                                                                                                  \
+    PRODUCT_T(FAMILY, NAME, NB, bfloat, bf16)                                                                                      \
+    PRODUCT_T(FAMILY, NAME, NB, float, f32)                                                                                        \
+    template [[host_name("muse_" #FAMILY "_piece_" #NAME "_nax")]] kernel void trellis_piece<NB>(                                      \
         device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint); \
-    template [[host_name("muse_" #FAMILY "_piece32_" #NB "_nax")]] kernel void trellis_piece32<NB>(                                      \
+    template [[host_name("muse_" #FAMILY "_piece32_" #NAME "_nax")]] kernel void trellis_piece32<NB>(                                      \
         device const char*, device const uint*, device int*, constant TDims&, uint2, uint, uint);
-PRODUCTS(trellis, 192)
-PRODUCTS(trellis, 256)
-PRODUCTS(trellis, 320)
-PRODUCTS(trellis, 384)
-PRODUCTS(trellis, 448)
-PRODUCTS(trellis, 512)
-PRODUCTS(trellis, 640)
-PRODUCTS(trellis, 1024)
-PRODUCTS(bcq, 7)
-PRODUCTS(bcq, 9)
-PRODUCTS(bcq, 11)
-PRODUCTS(bcq, 14)
+PRODUCTS(trellis, 192, 192)
+PRODUCTS(trellis, 256, 256)
+PRODUCTS(trellis, 320, 320)
+PRODUCTS(trellis, 384, 384)
+PRODUCTS(trellis, 448, 448)
+PRODUCTS(trellis, 512, 512)
+PRODUCTS(trellis, 640, 640)
+PRODUCTS(trellis, 1024, 1024)
+PRODUCTS(bcq, 7, 7)
+PRODUCTS(bcq, 9, 9)
+PRODUCTS(bcq, 11, 11)
+PRODUCTS(bcq, 14, 14)
+// TCQ segments by format name (key 32 + NW, muse_trellis.metal)
+PRODUCTS(tcq, t4_1_5, 38)
+PRODUCTS(tcq, t4_1_75, 39)
+PRODUCTS(tcq, t4_2, 40)
+PRODUCTS(tcq, t4_2_25, 41)
+PRODUCTS(tcq, t4_2_5, 42)
+PRODUCTS(tcq, t4_2_75, 43)
+PRODUCTS(tcq, n3f_3, 44)
+PRODUCTS(tcq, n3f2_3_5, 46)
+PRODUCTS(tcq, n3f2_4, 48)

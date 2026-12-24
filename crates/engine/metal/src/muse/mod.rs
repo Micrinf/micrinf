@@ -20,6 +20,7 @@ pub mod model;
 pub mod sample;
 pub mod seqs;
 pub mod task;
+pub mod tcq;
 pub mod vision;
 pub mod weights;
 pub mod worker;
