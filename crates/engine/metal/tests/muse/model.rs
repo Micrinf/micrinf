@@ -357,8 +357,54 @@ fn a_failed_pass_in_halves_does_not_hang_or_disturb_the_next_one() {
     assert!(again == want, "the pass after the failed ones differs from the one before");
 }
 
+/// Rows `rows` of matrix `name` of a pack folder in the model's domain, from the pack's file: the CPU decoders' codes
+/// (`muse::tcq` of the words, or the levels of the level indices) times the kernels' scale / 32, unrotated.
+fn pack_rows(
+    weights: &micrinf_engine_metal::muse::weights::Weights,
+    lin: &micrinf_engine_metal::muse::weights::Linear,
+    name: &str,
+    rows: &[usize],
+) -> Vec<Vec<f64>> {
+    use micrinf_engine_metal::muse::codes::{rotation_block, unrotate};
+    use micrinf_engine_metal::muse::weights::{BcqKind, Format, TcqKind};
+    let (scale, signs) = match &lin.fmt {
+        Format::Tcq { scale, signs, .. } | Format::Bcq { scale, signs, .. } => {
+            (scale.buf.to_vec::<f32>(), signs.buf.to_vec::<i8>())
+        }
+        _ => panic!("{name}: a pack folder's matrix loaded as another format"),
+    };
+    let (fmt, k) = (&weights.pack_metadata(name).unwrap()["fmt"], lin.k);
+    rows.iter()
+        .map(|&r| {
+            let codes: Vec<i32> = match TcqKind::from_name(fmt) {
+                Some(kind) => {
+                    let (bytes, nw) = (weights.bytes(&format!("{name}.pack_words")).unwrap(), kind.words());
+                    (0..k)
+                        .map(|c| {
+                            let at = (r * (k / 128) + c / 128) * nw * 4;
+                            let w: Vec<u32> = bytes[at..at + nw * 4]
+                                .chunks_exact(4)
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .collect();
+                            i32::from(micrinf_engine_metal::muse::tcq::weight(kind, &w, c % 128))
+                        })
+                        .collect()
+                }
+                None => {
+                    let levels = micrinf_engine_metal::muse::bcq::levels(BcqKind::from_name(fmt).unwrap());
+                    let z = weights.bytes(&format!("{name}.pack_z")).unwrap();
+                    (0..k).map(|c| levels[usize::from(z[r * k + c])]).collect()
+                }
+            };
+            let q: Vec<f32> = codes.iter().map(|&c| c as f32 * scale[r] / 32.0).collect();
+            unrotate(&q, rotation_block(k), &signs[..k])
+        })
+        .collect()
+}
+
 /// The trellis products and the embedding lookup of the first layer against the CPU decoder of `codes.rs`; a matrix that
-/// a BCQ overlay (`MICRINF_BCQ_OVERLAY_DIR`) replaces, against the CPU decoder of `bcq.rs` and the overlay's words.
+/// a BCQ overlay (`MICRINF_BCQ_OVERLAY_DIR`) replaces, against the CPU decoder of `bcq.rs` and the overlay's words, and
+/// one of a pack folder against the pack's file (`pack_rows`).
 #[test]
 fn the_trellis_products_match_the_cpu_decoder() {
     use micrinf_engine_metal::device::gpu::Gpu;
@@ -389,6 +435,10 @@ fn the_trellis_products_match_the_cpu_decoder() {
         let lin = weights.linear(&gpu, name, t.rows, t.cols).unwrap();
         let rows: Vec<usize> = (0..48).map(|i| (i * 7919 + i * i * 13) % t.rows).collect();
         let dense: Vec<Vec<f64>> = match &lin.fmt {
+            _ if weights.pack_metadata(name).is_some() => {
+                println!("{name}: {} (pack folder)", weights.pack_metadata(name).unwrap()["fmt"]);
+                pack_rows(&weights, &lin, name, &rows)
+            }
             Format::Bcq { kind, .. } => {
                 let overlay = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map_or_else(|| dir.clone(), PathBuf::from);
                 let b = micrinf_engine_metal::muse::bcq::read(&overlay.join("bcq_L00.safetensors"), name)
