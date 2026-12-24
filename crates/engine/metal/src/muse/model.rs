@@ -590,6 +590,8 @@ impl Model {
         let t_rows = t;
         // the trellis format: the input is rotated once for the products that read it (`w`: the first of them)
         let quant = |x: &Buffer, k: usize, w: &Linear| -> Result<()> {
+            // a new group of products, also when the rotation is left out (a profile of one stage)
+            params.begin_group();
             if !self.on("quant") {
                 return Ok(());
             }
@@ -639,6 +641,7 @@ impl Model {
         let joined = h == crate::muse::linear::PIECE && std::env::var_os("MICRINF_MUSE_NO_FUSE").is_none();
         // `x` normalized with `w` (after `h += norm(add.0) * add.1` when `add` is given), rotated for `lin`
         let norm_rotate = |add: Option<(&Buffer, &Buffer)>, w: &Buffer, lin: &Linear| -> Result<()> {
+            params.begin_group();
             if !self.on("quant") {
                 return Ok(());
             }
