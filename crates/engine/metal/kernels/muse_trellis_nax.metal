@@ -6,10 +6,11 @@
 // Use 4 quarter-phases (step = 13 for 52-segment 6656-wide pieces, 8 for 32-segment 4096-wide pieces):
 // breaks DRAM channel camping while keeping 4x L1/L2 activation cache sharing (step 5 was 15-50% slower in orig layout).
 // Every BCQ and TCQ format (NB < 64, rows of words) and trellis segments of 384 bits and more rotate; smaller trellis ones do not.
+// `first`, `end`: the range of segments the simdgroup walks (a whole piece, or a part of one when a piece is split).
 template <uint NB>
-inline uint segment_index(uint index, uint end, uint rg) {
+inline uint segment_index(uint index, uint first, uint end, uint rg) {
     if constexpr (NB >= 192 && NB < 384) return index;
-    const uint start = index / PIECE * PIECE;
+    const uint start = max(first, index / PIECE * PIECE);
     const uint segs = min(PIECE, end - start);
     const uint step = (segs % 4 == 0) ? (segs / 4) : 13;
     const uint g0 = (rg * step) % segs;
@@ -54,7 +55,7 @@ inline void multiply(
         c[i] = 0;
     }
     for (uint index = first; index < end; index++) {
-        const uint g = segment_index<NB>(index, end, n0 / 32);
+        const uint g = segment_index<NB>(index, first, end, n0 / 32);
         unpack_segment<NB>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 16>(int(g * 128), 0);
@@ -100,8 +101,10 @@ kernel void trellis_product(
     }
 }
 
-// up to 16 tokens and a W of several pieces: the pieces side by side (a W of few rows gives the GPU too few threadgroups otherwise), their whole
-// sums to `sums` [piece][16][n], joined by trellis_join to the bits of trellis_product. Grid (n, pieces), threadgroup 64.
+// up to 16 tokens and a W of several pieces, or of few rows: the pieces side by side, each split into `d.pad` (S, at least 1)
+// ranges of segments (a W of few rows gives the GPU too few threadgroups otherwise). The whole sums of the ranges go to `sums`
+// [piece * S + range][16][n]; trellis_join adds the S whole sums of a piece and gives the bits of trellis_product.
+// Grid (n, pieces * S), threadgroup 64.
 template <uint NB>
 kernel void trellis_piece(
     device const char* xq [[buffer(0)]],
@@ -112,11 +115,20 @@ kernel void trellis_piece(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint4 buf[2 * 32 * 8];
-    const uint n0 = (tg.x * 2 + sg) * 32, first = tg.y * PIECE;
+    const uint parts = max(d.pad, 1u), p = tg.y / parts, part = tg.y % parts;
+    const uint piece_first = p * PIECE, piece_end = min(piece_first + PIECE, d.k / 128);
+    const uint chunk = (piece_end - piece_first + parts - 1) / parts;
+    const uint first = min(piece_first + part * chunk, piece_end), end = min(first + chunk, piece_end);
+    const uint n0 = (tg.x * 2 + sg) * 32;
+    device int* out = sums + (ulong)tg.y * 16 * d.n;
+    if (first == end) {
+        for (uint i = lane; i < 16 * 32; i += 32) out[(ulong)(i / 32) * d.n + n0 + i % 32] = 0;
+        return;
+    }
     ushort mi[16], ni[16];
-    multiply<NB>(xq, W, buf + sg * 256, d, n0, 0, first, min(first + PIECE, d.k / 128), lane, mi, ni, [&](uint p, thread const int* sum) {
+    multiply<NB>(xq, W, buf + sg * 256, d, n0, 0, first, end, lane, mi, ni, [&](uint, thread const int* sum) {
         _Pragma("clang loop unroll(full)")
-        for (uint i = 0; i < 16; i++) sums[((ulong)p * 16 + mi[i]) * d.n + n0 + ni[i]] = sum[i];
+        for (uint i = 0; i < 16; i++) out[(ulong)mi[i] * d.n + n0 + ni[i]] = sum[i];
     });
 }
 
@@ -140,7 +152,7 @@ inline void multiply32(
     for (uint16_t i = 0; i < 32; i++) c[i] = 0;
 
     for (uint index = first; index < end; index++) {
-        const uint g = segment_index<NB>(index, end, n0 / 32);
+        const uint g = segment_index<NB>(index, first, end, n0 / 32);
         unpack_segment<NB>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 32>(int(g * 128), 0);
@@ -221,10 +233,14 @@ kernel void trellis_join(
     device O* out [[buffer(3)]],
     constant TDims& d [[buffer(4)]],
     uint2 id [[thread_position_in_grid]]) {
-    const uint stride = d.m <= 16 ? 16 : 32;
+    const uint stride = d.m <= 16 ? 16 : 32, parts = max(d.pad, 1u);
     float acc = 0.0f;
-    for (uint p = 0; p * PIECE * 128 < d.k; p++)
-        acc = fma(float(sums[((ulong)p * stride + id.y) * d.n + id.x]), steps[p * d.m + id.y], acc);
+    for (uint p = 0; p * PIECE * 128 < d.k; p++) {
+        // the whole sums of the piece's ranges (integers: their order does not matter)
+        int sum = 0;
+        for (uint r = 0; r < parts; r++) sum += sums[((ulong)(p * parts + r) * stride + id.y) * d.n + id.x];
+        acc = fma(float(sum), steps[p * d.m + id.y], acc);
+    }
     out[(ulong)id.y * d.n + id.x] = O(acc * scale[id.x] * UNIT);
 }
 template [[host_name("muse_trellis_join_bf16_nax")]] kernel void trellis_join<bfloat>(

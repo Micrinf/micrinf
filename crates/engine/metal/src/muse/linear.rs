@@ -12,12 +12,23 @@ pub struct Params {
     at: std::cell::Cell<usize>,
     /// the rotated inputs of the trellis products: INT8 codes `[rows][k]` and their steps `[piece][rows]` (`Params::enable_rotation`)
     rot: Option<(Buffer, Buffer)>,
-    /// the sums of the pieces of a matrix before they are joined, `[piece][16 or 32][n]`
+    /// the sums of the pieces of a matrix before they are joined, `[piece][16 or 32][n]` (`[piece * parts + part][16][n]` when
+    /// a piece is split), for every product of a group (the products that read one rotated input) one after the other
     sums: Option<Buffer>,
+    /// the bytes of `sums` the products since the last rotation took
+    sums_at: std::cell::Cell<usize>,
 }
 
 /// Bytes of one parameter slot.
 const SLOT: usize = 256;
+
+/// Bytes of the piece sums of the products of a group (q, k, v and the attention gate with their pieces split take about 2.2 MB).
+const SUMS_ROOM: usize = 8 << 20;
+
+/// Simdgroups (32 weight rows each, per range of segments) a product of up to 16 rows should keep busy: below that, its pieces
+/// are split into ranges of at least `MIN_RANGE` segments.
+const BUSY_SIMDGROUPS: usize = 1024;
+const MIN_RANGE: usize = 13;
 
 /// Columns of a rotated input that share a step (the width of the Neural Engine's pieces, and what fits threadgroup memory).
 pub const PIECE: usize = crate::muse::ane::HIDDEN;
@@ -33,7 +44,13 @@ fn tile_rows(m: usize) -> usize {
 impl Params {
     pub fn new(gpu: &Gpu) -> Result<Params> {
         // 8192 slots: a pass of 2048 rows split in halves far into the context takes about 3,300 (its slices' dims among them)
-        Ok(Params { buf: gpu.buffer(1 << 21)?, at: std::cell::Cell::new(0), rot: None, sums: None })
+        Ok(Params {
+            buf: gpu.buffer(1 << 21)?,
+            at: std::cell::Cell::new(0),
+            rot: None,
+            sums: None,
+            sums_at: Default::default(),
+        })
     }
 
     /// Room for the rotated inputs of `rows` rows of `k` values (the trellis format).
@@ -41,7 +58,8 @@ impl Params {
         let tile = tile_rows(rows);
         let rows = rows.next_multiple_of(tile); // NAX reads a complete tile, even for the last few rows
         self.rot = Some((gpu.buffer(rows * k)?, gpu.buffer(rows * k.div_ceil(PIECE) * 4)?));
-        self.sums = Some(gpu.buffer(k.div_ceil(PIECE) * tile * PIECE * 4)?);
+        // (room for one product of many pieces, or for split pieces of the products of a group: SUMS_ROOM bytes at least)
+        self.sums = Some(gpu.buffer((k.div_ceil(PIECE) * tile * PIECE * 4).max(SUMS_ROOM))?);
         Ok(())
     }
 
@@ -139,6 +157,8 @@ impl Linear {
         let dims = params.u32s(&[m as u32, self.n as u32, self.k as u32, 0])?;
         let (codes, steps) = params.rotation()?;
         let args = [x, signs, codes.into(), steps.into(), params.at(dims)];
+        // a new group: the products that read this rotation take the piece sums from the start
+        params.sums_at.set(0);
         enc.dispatch(&t.rotate, &args, [self.k.div_ceil(PIECE) * 256, m, 1], [256, 1, 1])
     }
 
@@ -152,34 +172,88 @@ impl Linear {
         m: usize,
         f32_out: bool,
     ) -> Result<()> {
+        Linear::apply_rotated_group(enc, pipes, params, &[(self, out)], m, f32_out)
+    }
+
+    /// The products of `group` (matrices that read the input of the last [`Linear::rotate`], each with its output), encoded so
+    /// that they run side by side: every product (or the pieces of a product that is joined), then one barrier, then the joins.
+    /// The results are those of [`Linear::apply_rotated`] of each, bit for bit.
+    pub fn apply_rotated_group(
+        enc: &Encoder,
+        pipes: &Pipes,
+        params: &Params,
+        group: &[(&Linear, Arg)],
+        m: usize,
+        f32_out: bool,
+    ) -> Result<()> {
         let t = pipes.trellis.as_ref().ok_or_else(|| Error("missing product pipelines".into()))?;
-        let (words, scale, _, key) = self.quantized()?;
-        let dims = params.at(params.u32s(&[m as u32, self.n as u32, self.k as u32, 0])?);
         let (codes, steps) = params.rotation()?;
-        let args = [codes.into(), steps.into(), words, scale, out, dims];
-        let Some(join) = &t.join else {
-            return enc.dispatch(t.product(key, f32_out, Product::Rows16)?, &args, [self.n, m, 1], [64, 1, 1]);
-        };
-        let pieces = self.k.div_ceil(PIECE);
-        let tile = tile_rows(m);
-        match &params.sums {
-            // a matrix of few rows and several pieces: the pieces side by side
-            Some(sums) if m <= tile && pieces > 1 && self.n <= PIECE => {
-                let args = [codes.into(), words, sums.into(), dims];
-                enc.dispatch(t.piece(key, tile)?, &args, [self.n, pieces, 1], [64, 1, 1])?;
-                enc.barrier();
+        let mut joins = vec![];
+        for (w, out) in group {
+            let (words, scale, _, key) = w.quantized()?;
+            let dims = |pad: usize| -> Result<Arg> {
+                Ok(params.at(params.u32s(&[m as u32, w.n as u32, w.k as u32, pad as u32])?))
+            };
+            let args = [codes.into(), steps.into(), words, scale, *out, dims(0)?];
+            let Some(join) = &t.join else {
+                enc.dispatch(t.product(key, f32_out, Product::Rows16)?, &args, [w.n, m, 1], [64, 1, 1])?;
+                continue;
+            };
+            let pieces = w.k.div_ceil(PIECE);
+            let tile = tile_rows(m);
+            if let Some((sums, at, parts)) = w.split(params, m, pieces) {
+                let sums = Arg { buf: sums, offset: at };
+                let d = dims(parts)?;
+                enc.dispatch(
+                    t.piece(key, tile)?,
+                    &[codes.into(), words, sums, d],
+                    [w.n, pieces * parts, 1],
+                    [64, 1, 1],
+                )?;
                 let join = &join[usize::from(f32_out)];
-                enc.dispatch(join, &[sums.into(), steps.into(), scale, out, dims], [self.n, m, 1], [64, 4, 1])
+                joins.push((join, [sums, steps.into(), scale, *out, d], w.n));
+                continue;
             }
-            _ => {
-                let product = match (tile, pieces) {
-                    (16, _) => Product::Rows16,
-                    (_, 1) => Product::Rows32,
-                    _ => Product::Rows32Many,
-                };
-                enc.dispatch(t.product(key, f32_out, product)?, &args, [self.n, m.div_ceil(tile), 1], [64, 1, 1])
+            let product = match (tile, pieces) {
+                (16, _) => Product::Rows16,
+                (_, 1) => Product::Rows32,
+                _ => Product::Rows32Many,
+            };
+            enc.dispatch(t.product(key, f32_out, product)?, &args, [w.n, m.div_ceil(tile), 1], [64, 1, 1])?;
+        }
+        if !joins.is_empty() {
+            enc.barrier();
+            for (join, args, n) in joins {
+                enc.dispatch(join, &args, [n, m, 1], [64, 4, 1])?;
             }
         }
+        Ok(())
+    }
+
+    /// Whether this product's pieces go side by side (then joined), and how: the piece sums' buffer, their offset in it and
+    /// the ranges each piece is split into. A matrix of few rows and several pieces is joined (one range a piece, as before);
+    /// up to 16 rows, a product that keeps fewer than `BUSY_SIMDGROUPS` simdgroups busy has its pieces split. `None`: one
+    /// product kernel (no room left, more than a tile of rows, or enough simdgroups).
+    fn split<'p>(&self, params: &'p Params, m: usize, pieces: usize) -> Option<(&'p Buffer, usize, usize)> {
+        let sums = params.sums.as_ref()?;
+        let tile = tile_rows(m);
+        let simdgroups = self.n / 32 * pieces;
+        let segs = self.k.min(PIECE) / 128;
+        let parts = if tile == 16 && std::env::var_os("MICRINF_MUSE_NO_SPLIT").is_none() {
+            BUSY_SIMDGROUPS.div_ceil(simdgroups).clamp(1, (segs / MIN_RANGE).max(1))
+        } else {
+            1
+        };
+        if parts == 1 && !(m <= tile && pieces > 1 && self.n <= PIECE) {
+            return None;
+        }
+        let bytes = pieces * parts * tile * self.n * 4;
+        let at = params.sums_at.get();
+        if at + bytes > sums.len() {
+            return None;
+        }
+        params.sums_at.set(at + bytes);
+        Some((sums, at, parts))
     }
 }
 

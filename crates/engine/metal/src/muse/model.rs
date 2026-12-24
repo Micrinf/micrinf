@@ -602,6 +602,14 @@ impl Model {
             let _ = x;
             w.apply_rotated(enc, pipes, params, out.into(), t, false)
         };
+        // products that read one rotated input, side by side (their joins after one barrier)
+        let group = |st: &str, ws: &[(&Linear, &Buffer)]| -> Result<()> {
+            if !self.on(st) {
+                return Ok(());
+            }
+            let ws: Vec<(&Linear, Arg)> = ws.iter().map(|(w, out)| (*w, Arg::from(*out))).collect();
+            Linear::apply_rotated_group(enc, pipes, params, &ws, t, false)
+        };
         let e = |r: Result<()>| r;
         let norm = |w: &Buffer, x: Arg, out: Arg| {
             if !self.on("norm") {
@@ -632,10 +640,7 @@ impl Model {
         bar();
         quant(&s.xn, h, &l.q)?;
         bar();
-        lin("qkvg", &l.q, &s.xn, &s.q)?;
-        lin("qkvg", &l.k, &s.xn, &s.k)?;
-        lin("qkvg", &l.v, &s.xn, &s.v)?;
-        lin("qkvg", &l.gate, &s.xn, &s.g)?;
+        group("qkvg", &[(&l.q, &s.q), (&l.k, &s.k), (&l.v, &s.v), (&l.gate, &s.g)])?;
         bar();
         if self.on("prep") {
             for sr in seqs {
@@ -698,8 +703,7 @@ impl Model {
         bar();
         quant(&s.xn, h, &l.ffn_gate)?;
         bar();
-        lin("gate_up", &l.ffn_gate, &s.xn, &s.ff_g)?;
-        lin("gate_up", &l.ffn_up, &s.xn, &s.ff_u)?;
+        group("gate_up", &[(&l.ffn_gate, &s.ff_g), (&l.ffn_up, &s.ff_u)])?;
         bar();
         if self.on("silu") {
             e(enc.dispatch(
