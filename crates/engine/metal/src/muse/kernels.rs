@@ -164,6 +164,8 @@ pub struct Pipes {
     pub inject_rows: Pipeline,
     pub grouped_conv: Pipeline,
     pub draft_qk: Pipeline,
+    /// the 16 best logits of every chunk of a drafted row (the draft's candidates, see `muse::draft::candidates`)
+    pub draft_top: Pipeline,
 }
 
 impl Pipes {
@@ -222,6 +224,7 @@ impl Pipes {
             inject_rows: gpu.pipeline(&ops, "muse_inject_rows")?,
             grouped_conv: gpu.pipeline(&ops, "muse_grouped_conv")?,
             draft_qk: gpu.pipeline(&ops, "muse_draft_qk")?,
+            draft_top: gpu.pipeline(&ops, "muse_draft_top_candidates")?,
         })
     }
 }

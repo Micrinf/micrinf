@@ -261,6 +261,67 @@ impl Linear {
         params.sums_at.set(at + bytes);
         Some((sums, at, parts))
     }
+
+    /// Whether `self` rotates its input as `other` does (both coded matrices of the same width with the same signs): a
+    /// rotation made for one serves the other ([`apply_each`]).
+    pub fn same_rotation(&self, other: &Linear) -> bool {
+        let signs = |w: &Linear| match &w.fmt {
+            Format::Trellis { signs, rows1: false, .. } | Format::Bcq { signs, .. } | Format::Tcq { signs, .. } => {
+                Some(signs.clone())
+            }
+            _ => None,
+        };
+        let (Some(a), Some(b)) = (signs(self), signs(other)) else {
+            return false;
+        };
+        fn bytes(s: &crate::muse::weights::Slice) -> &[u8] {
+            // SAFETY: the signs are weights written once at load; no pass writes them while the view lives
+            unsafe { &s.buf.as_slice::<u8>()[s.off..s.off + s.len] }
+        }
+        self.k == other.k && a.len == b.len && bytes(&a) == bytes(&b)
+    }
+}
+
+/// Products that read the same `x` (`m` rows): each `(w, out, joined)` writes `x W^T` to `out` (bf16), bit for bit what
+/// [`Linear::apply`] gives. A coded matrix that is `joined` (it rotates as the one before it does, see
+/// [`Linear::same_rotation`]) takes that rotation instead of making its own: a run of such products is one group of
+/// [`Linear::apply_rotated_group`] after one rotation. Ends with a barrier, as `apply` does.
+pub fn apply_each(
+    enc: &Encoder,
+    pipes: &Pipes,
+    params: &Params,
+    x: Arg,
+    m: usize,
+    mats: &[(&Linear, Arg, bool)],
+) -> Result<()> {
+    let coded = |w: &Linear| w.quantized().is_ok();
+    let mut i = 0;
+    while i < mats.len() {
+        let (w, out, _) = mats[i];
+        if !coded(w) {
+            w.apply(enc, pipes, params, x, out, m, false)?;
+            i += 1;
+            continue;
+        }
+        // the products after `w` that take its rotation
+        let mut j = i + 1;
+        while j < mats.len() && mats[j].2 && coded(mats[j].0) {
+            debug_assert!(mats[j - 1].0.same_rotation(mats[j].0), "a joined product rotates as the one before it");
+            j += 1;
+        }
+        if i > 0 {
+            // (the products before read the rotation this one overwrites)
+            enc.barrier();
+        }
+        w.rotate(enc, pipes, params, x, m)?;
+        enc.barrier();
+        let group: Vec<(&Linear, Arg)> = mats[i..j].iter().map(|&(w, out, _)| (w, out)).collect();
+        Linear::apply_rotated_group(enc, pipes, params, &group, m, false)?;
+        i = j;
+    }
+    // the next product's rotation overwrites the buffer these read
+    enc.barrier();
+    Ok(())
 }
 
 #[cfg(test)]

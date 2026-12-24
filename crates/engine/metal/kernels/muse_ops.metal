@@ -459,3 +459,91 @@ kernel void muse_draft_qk(
         kcache[((ulong)kvh * a.slots + pos % a.slots) * HD + t] = bfloat(y);
     }
 }
+
+// ---- the draft's candidates ---------------------------------------------------------------------------------
+
+// The candidates of a drafted row are its 16 best logits in the order (value descending, then id ascending). The row is
+// cut into chunks: threadgroup (c, r) keeps the 16 best of columns c * chunk .. (c + 1) * chunk of row r and writes them,
+// best first, as (value bits, id) to out[(r * chunks + c) * 16 ..]; the host takes the 16 best of a row's chunks (the
+// order is total, so they are the row's own 16 best). NaN is never a candidate; a chunk of fewer than 16 numbers pads
+// with (-inf, 0xffffffff). Grid (chunks * 128, rows), threadgroups of 128.
+constant constexpr uint TOP = 16;
+constant constexpr uint TOP_THREADS = 128;
+
+struct TopDims {
+    uint vocab;   // columns of a row
+    uint chunk;   // columns of a chunk
+    uint chunks;  // chunks of a row
+    uint pad;
+};
+
+inline bool top_before(float a, uint ia, float b, uint ib) {
+    return a > b || (a == b && ia < ib);
+}
+
+kernel void muse_draft_top_candidates(
+    device const float* logits [[buffer(0)]],
+    device uint2* out [[buffer(1)]],
+    constant TopDims& d [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float tv[TOP_THREADS * TOP];
+    threadgroup uint ti[TOP_THREADS * TOP];
+    float v[TOP];
+    uint id[TOP];
+#pragma unroll
+    for (uint j = 0; j < TOP; j++) {
+        v[j] = -INFINITY;
+        id[j] = 0xffffffffu;
+    }
+    // each thread: the 16 best of its columns (every 128th of the chunk), sorted
+    device const float* row = logits + (ulong)tg.y * d.vocab;
+    const uint lo = tg.x * d.chunk, hi = min(lo + d.chunk, d.vocab);
+    for (uint c = lo + t; c < hi; c += TOP_THREADS) {
+        const float x = row[c];
+        if (!top_before(x, c, v[TOP - 1], id[TOP - 1])) continue;
+        v[TOP - 1] = x;
+        id[TOP - 1] = c;
+#pragma unroll
+        for (uint j = TOP - 1; j > 0; j--) {
+            const bool up = top_before(v[j], id[j], v[j - 1], id[j - 1]);
+            const float a = v[j], b = v[j - 1];
+            const uint ia = id[j], ib = id[j - 1];
+            v[j - 1] = up ? a : b;
+            v[j] = up ? b : a;
+            id[j - 1] = up ? ia : ib;
+            id[j] = up ? ib : ia;
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < TOP; j++) {
+        tv[t * TOP + j] = v[j];
+        ti[t * TOP + j] = id[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // pairs of sorted lists merged into their 16 best, halving the lists each round (a column is in one list only)
+    for (uint lists = TOP_THREADS / 2; lists > 0; lists /= 2) {
+        if (t < lists) {
+            uint a = t * TOP, b = (t + lists) * TOP;
+#pragma unroll
+            for (uint j = 0; j < TOP; j++) {
+                // (j picks so far: a and b are inside their lists)
+                const bool fa = top_before(tv[a], ti[a], tv[b], ti[b]);
+                v[j] = fa ? tv[a] : tv[b];
+                id[j] = fa ? ti[a] : ti[b];
+                a += fa ? 1 : 0;
+                b += fa ? 0 : 1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < lists) {
+#pragma unroll
+            for (uint j = 0; j < TOP; j++) {
+                tv[t * TOP + j] = v[j];
+                ti[t * TOP + j] = id[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t < TOP) out[((ulong)tg.y * d.chunks + tg.x) * TOP + t] = uint2(as_type<uint>(tv[t]), ti[t]);
+}

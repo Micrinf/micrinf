@@ -14,6 +14,7 @@
 #include "trellis.cuh"
 #include "dense.cuh"
 #include "dense_tr.cuh"
+#include "dense_tr_mma.cuh"
 #include "hyper.cuh"
 #include "deltanet.cuh"
 #include "attention.cuh"

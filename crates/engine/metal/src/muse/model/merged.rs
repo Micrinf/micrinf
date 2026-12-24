@@ -3,7 +3,8 @@
 //! about what one costs alone. The products, norms, activation and head take all rows at once; the cache writes and the
 //! attention run per sequence, on its rows against its own cache. A row gets the bits it gets in a pass of its own
 //! sequence: the products give a row the same result for any number of rows up to a tile ([`Linear::apply_rotated`]) and
-//! the attention of a row does not depend on the rows beside it ([`crate::muse::attention::RUNS`]).
+//! the attention of a row does not depend on the rows beside it ([`crate::muse::attention::RUNS`]). A sequence's rows may be
+//! a tree of drafts ([`Model::forward_merged_trees`]): its attention then sees what its own tree pass sees.
 use super::*;
 
 impl Model {
@@ -12,10 +13,29 @@ impl Model {
     /// features of every row, the sequences' rows one after the other: row `r` of sequence `j` is row
     /// `ids[..j]` (their lengths summed) `+ r`.
     pub fn forward_merged(&mut self, kvs: &mut [&mut Kv], ids: &[&[u32]]) -> Result<()> {
+        self.forward_merged_trees(kvs, ids, &vec![None; ids.len()])
+    }
+
+    /// [`Model::forward_merged`] where the rows of sequence j may be a tree of drafts, `trees[j]` (as in
+    /// [`Model::forward_tree`]: per row its position and the rows of its own tree it sees, bit i for its row i). Its cache and
+    /// features hold its rows in the order given: [`Model::keep_path_at`] afterwards, from its first row in the pass.
+    pub fn forward_merged_trees(
+        &mut self,
+        kvs: &mut [&mut Kv],
+        ids: &[&[u32]],
+        trees: &[Option<&[[u32; 2]]>],
+    ) -> Result<()> {
         let t: usize = ids.iter().map(|x| x.len()).sum();
         let n = ids.len();
         if kvs.len() != n || n == 0 || t > MAX_ROWS || ids.iter().any(|x| x.is_empty()) || self.tree.is_some() {
             return Err(Error(format!("a merged pass of {t} rows in {n} sequences ({} caches)", kvs.len())));
+        }
+        let tree_ok = |(x, r): (&&[u32], &Option<&[[u32; 2]]>)| r.is_none_or(|r| r.len() == x.len());
+        if trees.len() != n
+            || !ids.iter().zip(trees).all(tree_ok)
+            || (trees.iter().any(Option::is_some) && !self.trees())
+        {
+            return Err(Error(format!("the trees of a merged pass of {n} sequences")));
         }
         for (kv, x) in kvs.iter().zip(ids) {
             if kv.len + x.len() > kv.capacity {
@@ -38,12 +58,21 @@ impl Model {
         // are never read: no check of room in them), then each sequence's
         let layers = self.cfg.layers;
         let (mut all, mut own) = (Vec::with_capacity(layers), Vec::with_capacity(layers * n));
-        for i in 0..layers {
-            all.push(self.layer_params(kvs[0], i, t, kvs[0].len)?);
-            for (kv, x) in kvs.iter().zip(ids) {
-                own.push(self.layer_params(kv, i, x.len(), kv.len)?);
+        // (a sequence's own slots are made with its tree as the pass's tree; the slots of all rows with none)
+        let made = (|| {
+            for i in 0..layers {
+                all.push(self.layer_params(kvs[0], i, t, kvs[0].len)?);
+                for ((kv, x), tree) in kvs.iter().zip(ids).zip(trees) {
+                    self.tree = tree.map(<[[u32; 2]]>::to_vec);
+                    let p = self.layer_params(kv, i, x.len(), kv.len);
+                    self.tree = None;
+                    own.push(p?);
+                }
             }
-        }
+            Ok::<(), Error>(())
+        })();
+        self.tree = None;
+        made?;
         let head = self.head_params(t, t)?;
         let starts: Vec<usize> = ids.iter().scan(0, |at, x| Some(std::mem::replace(at, *at + x.len()))).collect();
         let per = layers.div_ceil(LAUNCHES);

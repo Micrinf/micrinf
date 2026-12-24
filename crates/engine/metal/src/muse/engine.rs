@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use crate::draft::tree::{build_with_shape, AcceptModel, Sampled, Shape, TreeCost, TreeDraft};
+use crate::draft::tree::{build_with_shape, grow, AcceptModel, Grown, Sampled, Shape, TreeCost, TreeDraft};
 use micrinf_engine_common::{Error, Result};
 
-use crate::muse::draft::{Draft, BLOCK};
+use crate::muse::draft::{Draft, Lattice, BLOCK};
 use crate::muse::kv::{Kv, Rings, Saved};
 use crate::muse::marks::Marks;
 use crate::muse::model::Model;
@@ -58,7 +58,10 @@ pub struct Stats {
     /// with a branch at that row would have taken)
     pub rejected: usize,
     pub runner_up: usize,
-    /// seconds in the draft pass, the verify pass (with its sampling), and the draft context update
+    /// tree passes whose tree was offered a prompt lookup chain
+    pub chained: usize,
+    /// seconds in the draft pass (with the context update of the cycle before when they share a command buffer), the
+    /// verify pass (with its sampling), and the draft context update (alone)
     pub draft_s: f64,
     pub verify_s: f64,
     pub context_s: f64,
@@ -322,19 +325,28 @@ impl Engine {
         self.model.logits_vec(i)
     }
 
-    /// The tree of drafts of the last proposal, at most `rows` rows. A pass costs about the same for 2 and for 16 rows, so it is always full.
-    pub(super) fn grow(&self, anchor: u32, rows: usize, sampler: &Sampler) -> Result<TreeDraft> {
+    /// The tree of drafts of the last proposal and the prompt lookup's `chain`, at most `rows` rows. A pass costs about the
+    /// same for 2 and for 16 rows, so it is always full.
+    pub(super) fn grow(&self, anchor: u32, rows: usize, sampler: &Sampler, chain: &[u32]) -> Result<TreeDraft> {
         let d = self.draft.as_ref().ok_or_else(|| Error("no draft model".into()))?;
         let lat = d.lattice();
-        let o = &sampler.opts;
-        let sampled =
-            (!sampler.greedy()).then_some(Sampled { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p });
-        let scores = |prev: u32, i: usize| match lat.cands.get(i) {
-            Some(c) => Ok(Some((c.iter().map(|x| x.1).collect(), d.scores(lat, i, prev)?))),
-            None => Ok(None),
-        };
-        let cost = TreeCost::fixed(vec![1.0; BLOCK], 0.2);
-        build_with_shape(scores, anchor, &self.accept, rows, &cost, &[], &Shape { kids: 4, sampled })
+        let scores = |prev: u32, i: usize| tree_scores(d, lat, prev, i);
+        build_with_shape(scores, anchor, &self.accept, rows, &tree_cost(), chain, &tree_shape(sampler))
+    }
+
+    /// The nodes a tree over the candidates `lat` and the prompt lookup's `chain` may have, at most `rows`, best first
+    /// (the rows of a pass several trees share are taken from these: [`crate::draft::tree::share`]).
+    pub(super) fn grow_nodes(
+        &self,
+        lat: &Lattice,
+        anchor: u32,
+        rows: usize,
+        sampler: &Sampler,
+        chain: &[u32],
+    ) -> Result<Grown> {
+        let d = self.draft.as_ref().ok_or_else(|| Error("no draft model".into()))?;
+        let scores = |prev: u32, i: usize| tree_scores(d, lat, prev, i);
+        grow(scores, anchor, &self.accept, rows.min(BLOCK), chain, &tree_shape(sampler))
     }
 
     /// Runs the tree `t` from position `pos` and walks it: the rows the target agrees with and its token after the last of them.
@@ -350,17 +362,23 @@ impl Engine {
             rows.push([(pos + t.depth[i]) as u32, above | 1 << i]);
         }
         self.model.forward_tree(&mut self.kv, &t.ids, &rows)?;
+        Ok(self.walk_tree(t, 0, sampler))
+    }
+
+    /// Walks the tree `t` whose rows' logits are rows `row0..` of the last pass: the rows the target agrees with and its
+    /// token after the last of them.
+    pub(super) fn walk_tree(&mut self, t: &TreeDraft, row0: usize, sampler: &mut Sampler) -> (Vec<usize>, u32) {
         if sampler.greedy() {
             let (mut path, mut toks) = (vec![0usize], vec![u32::MAX; t.ids.len()]);
             loop {
                 let row = path[path.len() - 1];
-                let tok = sampler.pick_after(&self.row_logits(row), &t.branch(row));
+                let tok = sampler.pick_after(&self.row_logits(row0 + row), &t.branch(row));
                 toks[row] = tok;
                 match t.children(row).find(|&c| t.ids[c] == tok) {
                     Some(c) => path.push(c),
                     None => {
                         t.observe(&mut self.accept, &path, &toks);
-                        return Ok((path, tok));
+                        return (path, tok);
                     }
                 }
             }
@@ -368,13 +386,37 @@ impl Engine {
         // (the walk takes one number per child tried and one for the last token)
         let mut u: Vec<f64> = (0..2 * BLOCK).map(|_| sampler.next_f32() as f64).collect();
         let (path, out, dists) = t.walk_sampled(
-            |r| sampler.dist_after(&self.row_logits(r), &t.branch(r)).into_iter().map(|(t, p)| (t, p as f64)).collect(),
+            |r| {
+                let logits = self.row_logits(row0 + r);
+                sampler.dist_after(&logits, &t.branch(r)).into_iter().map(|(t, p)| (t, p as f64)).collect()
+            },
             || u.pop().unwrap_or(0.5),
             |_| false,
         );
         t.observe_sampled(&mut self.accept, &path, &dists);
-        Ok((path, out[out.len() - 1]))
+        (path, out[out.len() - 1])
     }
+}
+
+/// The candidates of drafted row `i` of `lat` and their selector scores after the token `prev` (None past the last row).
+#[allow(clippy::type_complexity)]
+fn tree_scores(d: &Draft, lat: &Lattice, prev: u32, i: usize) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+    match lat.cands.get(i) {
+        Some(c) => Ok(Some((c.iter().map(|x| x.1).collect(), d.scores(lat, i, prev)?))),
+        None => Ok(None),
+    }
+}
+
+/// The cost of a tree's rows: flat, a pass of 2 and of 16 rows costs about the same.
+pub(super) fn tree_cost() -> TreeCost {
+    TreeCost::fixed(vec![1.0; BLOCK], 0.2)
+}
+
+/// Candidate children per node, and the request's sampling for a sampled tree.
+fn tree_shape(sampler: &Sampler) -> Shape {
+    let o = &sampler.opts;
+    let sampled = (!sampler.greedy()).then_some(Sampled { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p });
+    Shape { kids: 4, sampled }
 }
 
 #[cfg(test)]

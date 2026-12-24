@@ -143,9 +143,9 @@ pub(crate) const C8_F16: usize = 2;
 /// ... and with the codes run directly: map shape [rows, cols, C8_DIRECT] (the words), plus "#s" / "#g" / "#t" entries
 pub(crate) const C8_DIRECT: usize = 3;
 
-/// Halves of one stream's scratch for the rotated rows of a multi-row qmvt pass: 8 rows of K <= HC (the hyper-connection
-/// down projection; K / 2 + K / 32 pairs per row).
-pub(crate) const TR_XR_STREAM: usize = 8 * 2 * (HC / 2 + HC / 32);
+/// Halves of one stream's scratch for the rotated rows of a multi-row qmvt pass or a qmv_mma chunk: 64 rows of K <= HC
+/// (the hyper-connection down projection; K / 2 + K / 32 pairs per row).
+pub(crate) const TR_XR_STREAM: usize = 64 * 2 * (HC / 2 + HC / 32);
 
 /// Device bytes of a dense arena entry (dense_groups): the file range, or FP16 rows x cols of a coded tensor.
 pub(crate) fn dense_bytes(st: &SafeTensors, t: &crate::weights::c8::Table, name: &str) -> Result<usize> {

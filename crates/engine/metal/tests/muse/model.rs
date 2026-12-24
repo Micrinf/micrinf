@@ -40,7 +40,7 @@ pub(crate) fn prompt(n: usize) -> Vec<u32> {
         .collect()
 }
 
-fn argmax(l: &[f32]) -> u32 {
+pub(crate) fn argmax(l: &[f32]) -> u32 {
     (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap() as u32
 }
 
@@ -102,6 +102,33 @@ fn tree_answers_are_the_answers_without_the_draft() {
     assert_eq!(plain.len(), 64);
     assert_eq!(trees, plain, "adaptive trees");
     assert_eq!(fixed, plain, "a line of 7 drafts");
+}
+
+/// A prompt that repeats itself (a passage twice, then its start again) offers the trees a prompt lookup chain: the answers
+/// are still the answers without the draft, and the chain was offered.
+#[test]
+fn trees_with_a_lookup_chain_give_the_answers_without_the_draft() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let model = Model::load(&dir).unwrap();
+    let draft = Draft::load(&dir.join("dflash2"), &model).unwrap();
+    let mut engine = Engine::new(model, Some(draft), 2048).unwrap();
+    // (twice, then its start: a model goes on copying what it saw repeated)
+    let passage = prompt(240);
+    let ids = [&passage[..], &passage[..], &passage[..40]].concat();
+    let plain = greedy(&mut engine, &ids, 48, 0);
+    engine.reset();
+    let (mut trees, mut sampler) = (Vec::new(), Sampler::new(SampleOpts::default()));
+    let (_, st) = engine
+        .generate(false, &ids, 48, ADAPTIVE, &[], &[], &[], &mut sampler, &AtomicBool::new(false), &mut |e| {
+            if let Event::Token(t) = e {
+                trees.push(t)
+            }
+        })
+        .unwrap();
+    assert_eq!(trees, plain, "trees with the lookup chain");
+    if micrinf_engine_metal::draft::lookup::min_match().is_some() {
+        assert!(st.chained > 0, "a repeated passage offers a chain ({} passes)", st.cycles);
+    }
 }
 
 /// A pass over a tree against a pass over each of its paths alone, for a few cycles that follow the greedy answer: the
@@ -180,8 +207,65 @@ fn a_tree_pass_is_the_pass_of_each_path() {
     }
 }
 
+/// The block a cycle proposes in the pass of the cycle before's context rows (`push_and_propose`, then `propose` takes it)
+/// against the context rows and the block in passes of their own: the same drafts and the same candidates (bit for bit),
+/// cycle after cycle, with 1 to 16 rows kept; a context rewound in between proposes anew.
+#[test]
+fn a_block_proposed_with_the_context_rows_is_the_block_proposed_after_them() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    let mut draft = Draft::load(&dir.join("dflash2"), &model).unwrap();
+    model.enable_capture(&draft.cfg.target_layers).unwrap();
+    let ids = prompt(300);
+    let mut kv = model.new_kv(ids.len() + 1024).unwrap();
+    model.forward(&mut kv, &ids, Want::Rows(1), None).unwrap();
+    let f = model.features().unwrap().clone();
+    let mut other = draft.new_context(&model).unwrap();
+    for _ in 0..2 {
+        draft.push_context(&mut model, &f, ids.len(), 0).unwrap();
+        draft.swap_context(&mut other);
+    }
+    let bits =
+        |d: &Draft| -> Vec<(u32, u32)> { d.lattice().cands.iter().flatten().map(|&(v, t)| (v.to_bits(), t)).collect() };
+    let (mut pos, mut anchor) = (ids.len(), argmax(&model.logits_vec(0)));
+    let mut p = draft.propose(&mut model, anchor, pos, 15).unwrap();
+    draft.swap_context(&mut other);
+    assert_eq!(draft.propose(&mut model, anchor, pos, 15).unwrap().tokens, p.tokens);
+    draft.swap_context(&mut other);
+    for (cycle, keep) in [1usize, 16, 3, 7].into_iter().enumerate() {
+        let block: Vec<u32> = [vec![anchor], p.tokens.clone()].concat();
+        kv.len = pos;
+        model.forward(&mut kv, &block, Want::Rows(block.len()), None).unwrap();
+        let f = model.features().unwrap().clone();
+        let next = argmax(&model.logits_vec(keep - 1));
+        // `draft`'s own context: rows and block apart; `other`: in one pass
+        draft.push_context(&mut model, &f, keep, pos).unwrap();
+        let want = draft.propose(&mut model, next, pos + keep, 15).unwrap();
+        let want_bits = bits(&draft);
+        draft.swap_context(&mut other);
+        draft.push_and_propose(&mut model, &f, keep, pos, next, 15).unwrap();
+        let got = draft.propose(&mut model, next, pos + keep, 15).unwrap();
+        assert_eq!((&got.tokens, &got.alts), (&want.tokens, &want.alts), "cycle {cycle}: the drafts");
+        assert!(bits(&draft) == want_bits, "cycle {cycle}: the candidates");
+        draft.swap_context(&mut other);
+        (pos, anchor, p) = (pos + keep, next, want);
+    }
+    // a proposal made ahead and then rewound over is not taken
+    draft.swap_context(&mut other);
+    let block: Vec<u32> = [vec![anchor], p.tokens.clone()].concat();
+    kv.len = pos;
+    model.forward(&mut kv, &block, Want::Rows(block.len()), None).unwrap();
+    let f = model.features().unwrap().clone();
+    draft.push_and_propose(&mut model, &f, 2, pos, block[2], 15).unwrap();
+    draft.push_context(&mut model, &f, 1, pos).unwrap();
+    let anew = draft.propose(&mut model, block[1], pos + 1, 15).unwrap();
+    draft.swap_context(&mut other);
+    draft.push_context(&mut model, &f, 1, pos).unwrap();
+    assert_eq!(draft.propose(&mut model, block[1], pos + 1, 15).unwrap().tokens, anew.tokens, "after a rewind");
+}
+
 /// The names of the cache rows (`k3/1`: the K of layer 3 at the second new position) of `len` positions from `pos` that differ.
-fn cache_rows_that_differ(a: &Kv, b: &Kv, pos: usize, len: usize) -> Vec<String> {
+pub(crate) fn cache_rows_that_differ(a: &Kv, b: &Kv, pos: usize, len: usize) -> Vec<String> {
     let mut bad = vec![];
     for (i, (a, b)) in a.layers.iter().zip(&b.layers).enumerate() {
         let rows = 2 * a.slots;

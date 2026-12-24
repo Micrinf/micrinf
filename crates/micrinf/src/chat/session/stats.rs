@@ -53,7 +53,7 @@ impl TurnStats {
 /// contains it (`has_first`) has one token fewer in its decode time. None while there is nothing to measure.
 pub fn phase_tps(tokens: usize, secs: f64, has_first: bool) -> Option<f64> {
     let n = if has_first { tokens.saturating_sub(1) } else { tokens };
-    (n > 0 && secs >= 0.05).then(|| n as f64 / secs)
+    (n > 0 && secs >= 0.05).then_some(n as f64 / secs)
 }
 
 /// `9.3s`, `2m05s`

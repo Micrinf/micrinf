@@ -378,7 +378,13 @@ impl Engine {
         Ok((last, done))
     }
 
+    /// y [rows][n] = x [rows][k] W^T: a trellis-coded W with few rows on the matrix units straight from its codes
+    /// (qmv_mma, tr_mma_rows), else its FP16 weights (w16) and a cuBLAS GEMM.
     pub(crate) fn g(&self, pf: &Pf, x: u64, l: &QLin, y: u64, rows: usize) -> Result<()> {
+        if l.tn != 0 && crate::ops::dense::tr_mma_rows(l, rows) {
+            let p = QmvP { x, y, xrs: l.k as i32, yrs: l.n as i32, ..Default::default() };
+            return self.qmv_mma("plain", l, p, rows);
+        }
         let w = self.w16(pf, l)?;
         self.timed(gemm_name(l.n, l.k), &|| pf.blas.gemm(x, w, y, rows, l.n, l.k, l.n, false))
     }
@@ -787,7 +793,7 @@ impl Engine {
             gu: b.gu.ptr,
             y: b.ydn.ptr,
         };
-        let smem = |kmt: usize| (2 * (kmt + 128) * 72 * 2).max(kmt * 128 * 4) as u32;
+        let smem = |kmt: usize| pf_grouped_smem(kmt) as u32;
         let (gu_k, dn_k) = match tile {
             128 => ("pf_grouped_gu_128", "pf_grouped_dn_128"),
             64 => ("pf_grouped_gu_64", "pf_grouped_dn_64"),
@@ -1133,6 +1139,13 @@ impl PfAlloc {
             }
         }
     }
+}
+
+/// Dynamic shared memory of pf_grouped_{gu,dn}_<kmt> (kernels/experts_prefill.cuh): the X and weight tiles (one
+/// buffer at 16 pairs, two above), at least the [kmt][128] float accumulators of the epilogue.
+pub(crate) fn pf_grouped_smem(kmt: usize) -> usize {
+    let buffers = if kmt == 16 { 1 } else { 2 };
+    (buffers * (kmt + 128) * 72 * 2).max(kmt * 128 * 4)
 }
 
 /// Dynamic shared memory of the tensor-core prefill attention with `r` rows per block at KV capacity `cap`: the tiles
