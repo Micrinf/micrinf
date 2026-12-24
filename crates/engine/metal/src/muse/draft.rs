@@ -235,7 +235,9 @@ fn retained_start(start: usize, end: usize, pos: usize) -> usize {
 impl Draft {
     pub fn load(dir: &Path, model: &Model) -> Result<Draft> {
         let cfg = DraftConfig::load(dir)?;
-        let w = Weights::open(dir)?;
+        // the draft model's own overlay (a pack folder with D<l>/ and top/), never the target's
+        let overlay = std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR").map(std::path::PathBuf::from);
+        let w = Weights::open_with_overlay(dir, overlay.as_deref())?;
         let (h, qd, kd) = (cfg.hidden, cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
         let groups = h / cfg.conv_group;
         let slots = 4096;

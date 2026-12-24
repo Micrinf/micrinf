@@ -225,7 +225,8 @@ impl Weights {
         Self::open_with_overlay(dir, overlay.as_deref())
     }
 
-    pub(super) fn open_with_overlay(dir: &Path, overlay: Option<&Path>) -> Result<Weights> {
+    /// The shards of `dir` with the overlay folder `overlay` (BCQ shards `bcq_L*.safetensors`, or a pack folder).
+    pub fn open_with_overlay(dir: &Path, overlay: Option<&Path>) -> Result<Weights> {
         let is_overlay = |p: &Path| {
             p.file_name()
                 .and_then(|s| s.to_str())

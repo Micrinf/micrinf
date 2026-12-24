@@ -79,7 +79,24 @@ fn pack_matrices_decode_to_the_encoders_codes() {
         return;
     };
     let gpu = Gpu::new().unwrap();
-    let weights = Weights::open(&dir).unwrap();
+    check_pack(&gpu, &Weights::open_with_overlay(&dir, Some(&pack)).unwrap(), &pack);
+}
+
+/// The same for the draft model's pack folder (`MICRINF_DRAFT_OVERLAY_DIR`, `D<l>/` and `top/`) over `dflash2/`.
+#[test]
+fn draft_pack_matrices_decode_to_the_encoders_codes() {
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let pack = std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR").map(PathBuf::from).filter(|p| p.join("D0").is_dir());
+    let Some(pack) = pack else {
+        println!("skipped: MICRINF_DRAFT_OVERLAY_DIR names no draft pack folder (D0/ ...)");
+        return;
+    };
+    let gpu = Gpu::new().unwrap();
+    check_pack(&gpu, &Weights::open_with_overlay(&dir.join("dflash2"), Some(&pack)).unwrap(), &pack);
+}
+
+/// Every matrix of the pack folder `pack` that `weights` loads, decoded on the GPU, against the pack's files.
+fn check_pack(gpu: &Gpu, weights: &Weights, pack: &std::path::Path) {
     let names = weights.pack_matrices();
     assert!(!names.is_empty(), "{}: no matrices", pack.display());
     let lib = gpu.compile(&format!("#define ROWS 2048\n#define ANE_XW 0\n{TRELLIS_SRC}\n{ANE_SRC}")).unwrap();
@@ -98,7 +115,7 @@ fn pack_matrices_decode_to_the_encoders_codes() {
                 (sh[0], sh[1])
             }
         };
-        let linear = weights.linear(&gpu, name, n, k).unwrap();
+        let linear = weights.linear(gpu, name, n, k).unwrap();
         let (words, key) = match &linear.fmt {
             Format::Tcq { words, kind, .. } => (words, *kind as usize),
             Format::Bcq { words, kind, .. } => (words, *kind as usize),

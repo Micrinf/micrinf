@@ -1,5 +1,5 @@
-//! A pack folder of Muse v5 as the overlay (`MICRINF_BCQ_OVERLAY_DIR`): `L<ll>/<matrix>.<format>.safetensors`, one file
-//! per matrix it replaces.
+//! A pack folder of Muse v5 as the overlay (`MICRINF_BCQ_OVERLAY_DIR`, and `MICRINF_DRAFT_OVERLAY_DIR` for the draft model):
+//! `L<ll>/<matrix>.<format>.safetensors` (`D<l>/` and `top/` for the draft model), one file per matrix it replaces.
 //! - TCQ files ([`TcqKind`]) hold `words` u32 `[rows][segments][words]` (row-major), `rscale` f32 `[rows]` and the metadata
 //!   `step`: a weight's code times `step * rscale` is its value after the normalized blockwise H512 of the input rotation.
 //! - BCQ files (the `*_x1` exceptions, [`BcqKind`]) hold the level indices `z` u8 `[rows][cols]`, `rscale`, and the metadata
@@ -13,42 +13,73 @@ use std::path::PathBuf;
 use super::*;
 use crate::muse::{bcq, tcq};
 
-/// The model's name of matrix `matrix` of layer `layer` in a pack's file names.
-fn matrix_name(layer: usize, matrix: &str) -> Option<String> {
-    let part = match matrix {
-        "q_proj" => "self_attn.q_proj",
-        "k_proj" => "self_attn.k_proj",
-        "v_proj" => "self_attn.v_proj",
-        "agate" => "self_attn.gate_proj",
-        "o_proj" => "self_attn.o_proj",
-        "gate_proj" => "mlp.gate_proj",
-        "up_proj" => "mlp.up_proj",
-        "down_proj" => "mlp.down_proj",
-        _ => return None,
-    };
-    Some(format!("model.language_model.layers.{layer}.{part}"))
+/// Which matrices a folder of a pack names: `L<ll>` a layer of the model, `D<l>` a layer of the draft model, `top` the
+/// draft model's matrices outside its layers.
+#[derive(Clone, Copy)]
+enum Part {
+    Layer(usize),
+    DraftLayer(usize),
+    DraftTop,
 }
 
-/// The files of the pack folder `dir`, sorted: (path, the matrix's name, format). Empty when `dir` has no `L<ll>` folders.
+impl Part {
+    fn of(folder: &str) -> Option<Part> {
+        if folder == "top" {
+            return Some(Part::DraftTop);
+        }
+        let number = |p: char| folder.strip_prefix(p).and_then(|s| s.parse().ok());
+        number('L').map(Part::Layer).or_else(|| number('D').map(Part::DraftLayer))
+    }
+
+    /// The model's name of matrix `matrix` of this part in a pack's file names.
+    fn matrix_name(self, matrix: &str) -> Option<String> {
+        let layer_part = |m: &str| match m {
+            "q_proj" => Some("self_attn.q_proj"),
+            "k_proj" => Some("self_attn.k_proj"),
+            "v_proj" => Some("self_attn.v_proj"),
+            "agate" => Some("self_attn.gate_proj"),
+            "o_proj" => Some("self_attn.o_proj"),
+            "gate_proj" => Some("mlp.gate_proj"),
+            "up_proj" => Some("mlp.up_proj"),
+            "down_proj" => Some("mlp.down_proj"),
+            _ => None,
+        };
+        match self {
+            Part::Layer(l) => Some(format!("model.language_model.layers.{l}.{}", layer_part(matrix)?)),
+            Part::DraftLayer(l) => match matrix {
+                "attention_conv.kernel_projection" | "mlp_conv.kernel_projection" => {
+                    Some(format!("layers.{l}.{matrix}"))
+                }
+                m => Some(format!("layers.{l}.{}", layer_part(m)?)),
+            },
+            Part::DraftTop => (matrix == "fc").then(|| matrix.to_string()),
+        }
+    }
+}
+
+/// The files of the pack folder `dir`, sorted: (path, the matrix's name, format). Empty when `dir` has no `L<ll>`, `D<l>`
+/// or `top` folders. The format is the end of the file name (`<matrix>.<format>.safetensors`; both may hold dots).
 pub(super) fn files(dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let sub = entry?.path();
-        let layer =
-            sub.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix('L')).and_then(|s| s.parse().ok());
-        let Some(layer) = layer.filter(|_| sub.is_dir()) else { continue };
+        let part = sub.file_name().and_then(|s| s.to_str()).and_then(Part::of);
+        let Some(part) = part.filter(|_| sub.is_dir()) else { continue };
         for file in std::fs::read_dir(&sub)? {
             let path = file?.path();
             let Some(stem) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".safetensors"))
             else {
                 continue;
             };
-            let bad = || Error(format!("{}: not <matrix>.<format>.safetensors of a known matrix", path.display()));
-            let (matrix, fmt) = stem.split_once('.').ok_or_else(bad)?;
-            if TcqKind::from_name(fmt).is_none() && BcqKind::from_name(fmt).is_none() {
-                return Err(Error(format!("{}: unknown format {fmt}", path.display())));
-            }
-            out.push((path.clone(), matrix_name(layer, matrix).ok_or_else(bad)?, fmt.to_string()));
+            let formats = TcqKind::ALL.map(TcqKind::name).into_iter().chain(BcqKind::ALL.map(BcqKind::name));
+            let Some((matrix, fmt)) =
+                formats.filter_map(|f| Some((stem.strip_suffix(f)?.strip_suffix('.')?, f))).next()
+            else {
+                return Err(Error(format!("{}: unknown format", path.display())));
+            };
+            let name =
+                part.matrix_name(matrix).ok_or_else(|| Error(format!("{}: not a known matrix", path.display())))?;
+            out.push((path.clone(), name, fmt.to_string()));
         }
     }
     out.sort();
@@ -163,5 +194,40 @@ impl Weights {
         let buf = gpu.buffer_from(v)?;
         self.packed_bytes.set(self.packed_bytes.get() + v.len() * 4);
         Ok(Slice { buf, off: 0, len: v.len() * 4 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File names give the model's (and the draft model's) matrix names and the format, dots in both included.
+    #[test]
+    fn pack_file_names_give_matrices_and_formats() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let names = [
+            "L03/agate.t4_2.25.safetensors",
+            "L03/o_proj.r16_2_x1.safetensors",
+            "D1/attention_conv.kernel_projection.n3f2_4.safetensors",
+            "D1/down_proj.t4_2.5.safetensors",
+            "top/fc.n3f_3.safetensors",
+            "top/DONE",
+        ];
+        for f in names {
+            std::fs::create_dir_all(dir.path().join(f).parent().unwrap())?;
+            std::fs::write(dir.path().join(f), b"")?;
+        }
+        let got: Vec<(String, String)> = files(dir.path())?.into_iter().map(|(_, n, f)| (n, f)).collect();
+        let want = [
+            ("layers.1.attention_conv.kernel_projection", "n3f2_4"),
+            ("layers.1.mlp.down_proj", "t4_2.5"),
+            ("model.language_model.layers.3.self_attn.gate_proj", "t4_2.25"),
+            ("model.language_model.layers.3.self_attn.o_proj", "r16_2_x1"),
+            ("fc", "n3f_3"),
+        ];
+        assert_eq!(got, want.map(|(n, f)| (n.to_string(), f.to_string())));
+        std::fs::write(dir.path().join("top/fc.t4_9.safetensors"), b"")?;
+        assert!(files(dir.path()).is_err(), "an unknown format must be refused");
+        Ok(())
     }
 }
