@@ -52,10 +52,10 @@ fn swar(kind: BcqKind, w: &[u32], t: usize) -> u32 {
     (kk * ONES + c0 * w0 + c1 * w1 + free * wf) ^ 0x8080_8080
 }
 
-struct Lcg(u32);
+pub(super) struct Lcg(pub(super) u32);
 
 impl Lcg {
-    fn next(&mut self) -> u32 {
+    pub(super) fn next(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
         self.0
     }
@@ -188,47 +188,66 @@ fn bcq_products_and_int8_match_cpu_bit_for_bit() -> Result<()> {
                 .collect();
             let scales: Vec<_> = (1..=n).map(|r| r as f32 / 731.).collect();
             let linear = overlay_linear(&gpu, kind, index % 2 == 1, k, &packed, &scales)?;
-            let dst = gpu.buffer(n * k)?;
-            let dims = gpu.buffer_from(&[0u32, 0, segs as u32, segs as u32, n as u32])?;
-            gpu.run(|enc| linear.decode_int8(enc, &decode, (&dst).into(), (&dims).into(), n, segs))?;
-            let decoded = dst.to_vec::<i8>();
-            assert!(!decoded.contains(&-128), "{kind:?} k={k}: -128 in the INT8 rows");
-            for (i, &code) in cpu.iter().enumerate() {
-                assert_eq!(decoded[i], code, "{kind:?} k={k} weight {i}");
+            gpu_matches_cpu(&gpu, &pipes, &decode, &linear, &cpu, &scales, &mut rng, &format!("{kind:?} k={k}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The GPU's INT8 rows of `linear` (`scales.len()` rows) are `cpu` (its codes, row-major), and its products of 1 to 33
+/// rows, bf16 and f32, are the CPU's integer pieces with the same FMAs: bit for bit, and never a byte of -128.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gpu_matches_cpu(
+    gpu: &Gpu,
+    pipes: &crate::muse::kernels::Pipes,
+    decode: &std::collections::HashMap<usize, Pipeline>,
+    linear: &Linear,
+    cpu: &[i8],
+    scales: &[f32],
+    rng: &mut Lcg,
+    what: &str,
+) -> Result<()> {
+    let (n, k) = (scales.len(), linear.k);
+    let segs = k / 128;
+    let dst = gpu.buffer(n * k)?;
+    let dims = gpu.buffer_from(&[0u32, 0, segs as u32, segs as u32, n as u32])?;
+    gpu.run(|enc| linear.decode_int8(enc, decode, (&dst).into(), (&dims).into(), n, segs))?;
+    let decoded = dst.to_vec::<i8>();
+    assert!(!decoded.contains(&-128), "{what}: -128 in the INT8 rows");
+    for (i, &code) in cpu.iter().enumerate() {
+        assert_eq!(decoded[i], code, "{what} weight {i}");
+    }
+    for m in [1, 16, 32, 33] {
+        let mut params = Params::new(gpu)?;
+        params.enable_rotation(gpu, m, k)?;
+        let (codes, steps) = params.rotation()?;
+        let x: Vec<_> = (0..m * k).map(|_| ((rng.next() % 255) as i32 - 127) as i8).collect();
+        let st: Vec<_> = (1..=m * k.div_ceil(PIECE)).map(|i| i as f32 / 239.).collect();
+        // SAFETY: fresh rotation buffers, sized for padded rows, before submission.
+        unsafe {
+            codes.as_mut_slice::<i8>()[..x.len()].copy_from_slice(&x);
+            steps.as_mut_slice::<f32>()[..st.len()].copy_from_slice(&st);
+        }
+        let bf = gpu.buffer(m * n * 2)?;
+        let fp = gpu.buffer(m * n * 4)?;
+        gpu.run(|enc| {
+            linear.apply_rotated(enc, pipes, &params, (&bf).into(), m, false)?;
+            enc.barrier();
+            linear.apply_rotated(enc, pipes, &params, (&fp).into(), m, true)
+        })?;
+        let bf = bf.to_vec::<u16>();
+        let fp = fp.to_vec::<u32>();
+        for i in 0..m * n {
+            let (row, r) = (i / n, i % n);
+            let mut acc = 0.;
+            for (p, chunk) in cpu[r * k..][..k].chunks(PIECE).enumerate() {
+                let input = &x[row * k + p * PIECE..];
+                let sum: i32 = chunk.iter().zip(input).map(|(&w, &a)| i32::from(w) * i32::from(a)).sum();
+                acc = (sum as f32).mul_add(st[p * m + row], acc);
             }
-            for m in [1, 16, 32, 33] {
-                let mut params = Params::new(&gpu)?;
-                params.enable_rotation(&gpu, m, k)?;
-                let (codes, steps) = params.rotation()?;
-                let x: Vec<_> = (0..m * k).map(|_| ((rng.next() % 255) as i32 - 127) as i8).collect();
-                let st: Vec<_> = (1..=m * k.div_ceil(PIECE)).map(|i| i as f32 / 239.).collect();
-                // SAFETY: fresh rotation buffers, sized for padded rows, before submission.
-                unsafe {
-                    codes.as_mut_slice::<i8>()[..x.len()].copy_from_slice(&x);
-                    steps.as_mut_slice::<f32>()[..st.len()].copy_from_slice(&st);
-                }
-                let bf = gpu.buffer(m * n * 2)?;
-                let fp = gpu.buffer(m * n * 4)?;
-                gpu.run(|enc| {
-                    linear.apply_rotated(enc, &pipes, &params, (&bf).into(), m, false)?;
-                    enc.barrier();
-                    linear.apply_rotated(enc, &pipes, &params, (&fp).into(), m, true)
-                })?;
-                let bf = bf.to_vec::<u16>();
-                let fp = fp.to_vec::<u32>();
-                for i in 0..m * n {
-                    let (row, r) = (i / n, i % n);
-                    let mut acc = 0.;
-                    for (p, chunk) in cpu[r * k..][..k].chunks(PIECE).enumerate() {
-                        let input = &x[row * k + p * PIECE..];
-                        let sum: i32 = chunk.iter().zip(input).map(|(&w, &a)| i32::from(w) * i32::from(a)).sum();
-                        acc = (sum as f32).mul_add(st[p * m + row], acc);
-                    }
-                    let want = acc * scales[r] / 32.;
-                    assert_eq!(fp[i], want.to_bits(), "{kind:?} k={k} m={m} output {i}");
-                    assert_eq!(bf[i], (round_bf16(want).to_bits() >> 16) as u16, "{kind:?} k={k} m={m} output {i}");
-                }
-            }
+            let want = acc * scales[r] / 32.;
+            assert_eq!(fp[i], want.to_bits(), "{what} m={m} output {i}");
+            assert_eq!(bf[i], (round_bf16(want).to_bits() >> 16) as u16, "{what} m={m} output {i}");
         }
     }
     Ok(())
