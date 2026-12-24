@@ -83,8 +83,9 @@ const G_FC2: usize = 4;
 const G_ADAPTER1: usize = 5;
 const G_ADAPTER2: usize = 6;
 const G_OUT: usize = 7;
-/// The decode kernel's variants: bits per segment and columns of a rotation block.
-const DECODES: [(usize, usize); 4] = [(512, 512), (512, 256), (1024, 512), (1024, 256)];
+/// The decode kernel's variants: the key of the segment format (3INST bits per segment, or 48 for N3F2 4.0) and columns of a
+/// rotation block.
+const DECODES: [(usize, usize); 6] = [(512, 512), (512, 256), (1024, 512), (1024, 256), (48, 512), (48, 256)];
 /// The largest matrix decoded for a product (rows x columns): the projection.
 const MAX_DECODED: usize = OUT_H * ADAPTER;
 
@@ -417,7 +418,7 @@ impl Tower {
             Mat::Code(c) => {
                 let dec = self.dec.as_ref().expect("coded weights come with the decode buffer");
                 let cols = GEMMS[which].0;
-                let which_decode = DECODES.iter().position(|&d| d == (c.nbits, c.blk)).expect("checked at load");
+                let which_decode = DECODES.iter().position(|&d| d == (c.key, c.blk)).expect("checked at load");
                 let seg = SEGS.iter().position(|&s| s == cols / 128).expect("a coded matrix's width");
                 let prm = Arg { buf: &self.segs, offset: seg * 256 };
                 enc.dispatch(
@@ -515,3 +516,6 @@ impl Tower {
         enc.dispatch(&self.p.rms_norm, &[a(&r.proj), a(&r.prm_m), a(&r.out)], [128, r.m.next_multiple_of(TILE), 1], t)
     }
 }
+
+#[cfg(test)]
+mod tests;

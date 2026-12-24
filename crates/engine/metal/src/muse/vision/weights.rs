@@ -26,8 +26,9 @@ pub(crate) struct Code {
     pub scale: Buffer,
     /// i8 `[cols]`
     pub signs: Buffer,
-    /// bits of a segment of 128 weights: 512 (4 bits per weight) or 1024
-    pub nbits: usize,
+    /// the decode's key: bits of a 3INST segment of 128 weights, 512 (4 bits per weight) or 1024; or 48 for an N3F2 4.0
+    /// segment (16 words: 8 trellis words and a 2-bit free plane, the TCQ key 32 + words of muse_trellis.metal)
+    pub key: usize,
     /// columns of a rotation block
     pub blk: usize,
 }
@@ -95,21 +96,27 @@ impl Reader {
             return Ok(Mat::F16(self.tensor(&format!("{base}.w"), &[rows, cols])?));
         }
         let w = self.st.info(&format!("{base}.words"))?;
-        let nbits = *w.shape.get(2).ok_or_else(|| Error(format!("{base}: shape {:?}", w.shape)))? * 32;
+        let nw = *w.shape.get(2).ok_or_else(|| Error(format!("{base}: shape {:?}", w.shape)))?;
+        // (a matrix of another format than 3INST says so: N3F2 4.0 has as many words as 3INST at 4 bits)
+        let key = match self.st.metadata.get(&format!("{base}.format")).map(String::as_str) {
+            None => nw * 32,
+            Some("n3f2_4") if nw == 16 => 48,
+            Some(f) => return Err(Error(format!("{base}: format {f} with {nw} words per segment"))),
+        };
         let blk: usize = self
             .st
             .metadata
             .get(&format!("{base}.blk"))
             .and_then(|b| b.parse().ok())
             .ok_or_else(|| Error(format!("{base}: no block size in the metadata")))?;
-        if !matches!(nbits, 512 | 1024) || !matches!(blk, 256 | 512) || !cols.is_multiple_of(blk) {
-            return Err(Error(format!("{base}: {nbits} bits per segment, blocks of {blk}, {cols} columns")));
+        if !matches!(key, 48 | 512 | 1024) || !matches!(blk, 256 | 512) || !cols.is_multiple_of(blk) {
+            return Err(Error(format!("{base}: {nw} words per segment, blocks of {blk}, {cols} columns")));
         }
         Ok(Mat::Code(Code {
-            words: self.read(&format!("{base}.words"), "U32", &[rows, cols / 128, nbits / 32])?,
+            words: self.read(&format!("{base}.words"), "U32", &[rows, cols / 128, nw])?,
             scale: self.read(&format!("{base}.scale"), "F32", &[rows])?,
             signs: self.read(&format!("{base}.signs"), "I8", &[cols])?,
-            nbits,
+            key,
             blk,
         }))
     }
@@ -131,7 +138,8 @@ pub(crate) fn load(gpu: &Gpu, dir: &Path, precision: Precision) -> Result<Weight
             Error(format!("{}: {e} (`muse_convert vision` makes it from the released codes)", super::convert::FILE))
         })?;
         let (fmt, scaled) = (st.metadata.get("format"), st.metadata.get("last_block_products_divided_by"));
-        if fmt.map(String::as_str) != Some(super::convert::FORMAT) || scaled.map(String::as_str) != Some("16") {
+        let known = [super::convert::FORMAT, super::convert::FORMAT_TCQ];
+        if !fmt.is_some_and(|f| known.contains(&f.as_str())) || scaled.map(String::as_str) != Some("16") {
             return Err(Error(format!(
                 "{}: not a `{}` file as the engine expects",
                 super::convert::FILE,
