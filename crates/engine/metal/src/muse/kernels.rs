@@ -52,6 +52,9 @@ pub struct TrellisPipes {
     /// `(bits, tokens per tile)`: one piece of 6656 columns, for matrices of several
     piece: std::collections::HashMap<(usize, usize), Pipeline>,
     pub join: Option<[Pipeline; 2]>,
+    /// the RMS norm of a row joined with its rotation (`muse_ane_norm_rotate`), and with the residual add before it
+    /// (`muse_ane_norm_add_rotate`): the bits of the kernels apart, for inputs of one piece
+    pub norm_rotate: [Pipeline; 2],
 }
 
 impl TrellisPipes {
@@ -95,7 +98,12 @@ impl TrellisPipes {
                 piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_{family}_{name}_{label}_nax"))?);
             }
         }
+        let joined = gpu.compile(&format!("#define ROWS 2048\n#define ANE_XW 0\n{TRELLIS_SRC}\n{ANE_SRC}"))?;
         Ok(TrellisPipes {
+            norm_rotate: [
+                gpu.pipeline(&joined, "muse_ane_norm_rotate")?,
+                gpu.pipeline(&joined, "muse_ane_norm_add_rotate")?,
+            ],
             rotate: gpu.pipeline(&lib, "muse_trellis_rotate")?,
             embed: gpu.pipeline(&lib, "muse_trellis_embed")?,
             product,

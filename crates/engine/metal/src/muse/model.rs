@@ -587,6 +587,7 @@ impl Model {
         let (h, ff) = (cfg.hidden, cfg.inter);
         let (qd, kd) = (cfg.heads * cfg.head_dim * 2, cfg.kv_heads * cfg.head_dim * 2);
         let (xn, hh): (Arg, Arg) = ((&s.xn).into(), (&s.h).into());
+        let t_rows = t;
         // the trellis format: the input is rotated once for the products that read it (`w`: the first of them)
         let quant = |x: &Buffer, k: usize, w: &Linear| -> Result<()> {
             if !self.on("quant") {
@@ -633,12 +634,54 @@ impl Model {
                 [256, 1, 1],
             ))
         };
+        // the RMS norm joined with the rotation for an input of one piece (the bits of norm, then quant), unless switched off
+        let t_pipes = pipes.trellis.as_ref();
+        let joined = h == crate::muse::linear::PIECE && std::env::var_os("MICRINF_MUSE_NO_FUSE").is_none();
+        // `x` normalized with `w` (after `h += norm(add.0) * add.1` when `add` is given), rotated for `lin`
+        let norm_rotate = |add: Option<(&Buffer, &Buffer)>, w: &Buffer, lin: &Linear| -> Result<()> {
+            if !self.on("quant") {
+                return Ok(());
+            }
+            let t = t_pipes.ok_or_else(|| Error("missing rotation pipeline".into()))?;
+            let (_, _, signs, _) = lin.quantized()?;
+            let (codes, steps) = params.rotation()?;
+            params.begin_group();
+            match add {
+                None => e(enc.dispatch(
+                    &t.norm_rotate[0],
+                    &[hh, w.into(), signs, steps.into(), codes.into(), params.at(lp.dh), params.at(lp.eps)],
+                    [256, t_rows, 1],
+                    [256, 1, 1],
+                )),
+                Some((a, wa)) => e(enc.dispatch(
+                    &t.norm_rotate[1],
+                    &[
+                        a.into(),
+                        wa.into(),
+                        hh,
+                        w.into(),
+                        signs,
+                        steps.into(),
+                        codes.into(),
+                        params.at(lp.dh),
+                        params.at(lp.peps),
+                        params.at(lp.eps),
+                    ],
+                    [256, t_rows, 1],
+                    [256, 1, 1],
+                )),
+            }
+        };
         // the command buffers are encoded concurrent: a barrier before every kernel that reads what the one before it wrote;
         // independent products (q, k, v, gate; ffn gate, up) have none between them
         let bar = || enc.barrier();
-        norm(&l.input_norm, hh, xn)?;
-        bar();
-        quant(&s.xn, h, &l.q)?;
+        if joined {
+            norm_rotate(None, &l.input_norm, &l.q)?;
+        } else {
+            norm(&l.input_norm, hh, xn)?;
+            bar();
+            quant(&s.xn, h, &l.q)?;
+        }
         bar();
         group("qkvg", &[(&l.q, &s.q), (&l.k, &s.k), (&l.v, &s.v), (&l.gate, &s.g)])?;
         bar();
@@ -697,11 +740,15 @@ impl Model {
         bar();
         lin("o", &l.o, &s.ao, &s.proj)?;
         bar();
-        norm_add(&l.post_attn_norm, &s.proj)?;
-        bar();
-        norm(&l.pre_ffn_norm, hh, xn)?;
-        bar();
-        quant(&s.xn, h, &l.ffn_gate)?;
+        if joined {
+            norm_rotate(Some((&s.proj, &l.post_attn_norm)), &l.pre_ffn_norm, &l.ffn_gate)?;
+        } else {
+            norm_add(&l.post_attn_norm, &s.proj)?;
+            bar();
+            norm(&l.pre_ffn_norm, hh, xn)?;
+            bar();
+            quant(&s.xn, h, &l.ffn_gate)?;
+        }
         bar();
         group("gate_up", &[(&l.ffn_gate, &s.ff_g), (&l.ffn_up, &s.ff_u)])?;
         bar();

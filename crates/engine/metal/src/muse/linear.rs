@@ -83,6 +83,12 @@ impl Params {
         Ok(at)
     }
 
+    /// A new group of products (see [`Linear::apply_rotated_group`]): for a rotation written by another kernel than
+    /// [`Linear::rotate`].
+    pub fn begin_group(&self) {
+        self.sums_at.set(0);
+    }
+
     /// The buffers of the rotated inputs: codes and steps.
     pub fn rotation(&self) -> Result<&(Buffer, Buffer)> {
         self.rot.as_ref().ok_or_else(|| Error("no rotation buffer (Params::enable_rotation)".into()))
