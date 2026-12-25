@@ -296,16 +296,18 @@ fn log_softmax(l: &[f32]) -> Vec<f64> {
 }
 
 /// The prompt pass with its products on the Neural Engine against the pass on the GPU alone: the distributions of the last 16
-/// rows of a prompt of 400 tokens are the same to within the rounding of INT8 products.
+/// rows of a prompt the plan reads on the Neural Engine (at least 400 tokens) are the same to within the rounding of INT8
+/// products.
 #[test]
 fn the_neural_engine_pass_follows_the_gpu_pass() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
     let mut model = Model::load(&dir).unwrap();
-    if model.passes(400).len() != 1 && std::env::var("MICRINF_MUSE_ANE").as_deref() == Ok("0") {
+    let Some(first) = model.first_ane_length() else {
         println!("skipped: the Neural Engine is off");
         return;
-    }
-    let ids = prompt(400);
+    };
+    // (at least 400 tokens, and long enough for the plan to read it on the Neural Engine)
+    let ids = prompt(first.max(400));
     let run = |model: &mut Model| -> Vec<Vec<f64>> {
         let mut kv = model.new_kv(ids.len() + 16).unwrap();
         model.forward(&mut kv, &ids, Want::Rows(16), None).unwrap();
@@ -332,11 +334,11 @@ const KL_ANE_VS_GPU: f64 = 0.005;
 fn a_failed_neural_engine_pass_does_not_disturb_the_next_one() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
     let mut model = Model::load(&dir).unwrap();
-    if model.passes(400).len() != 1 {
+    let Some(first) = model.first_ane_length() else {
         println!("skipped: the Neural Engine is off");
         return;
-    }
-    let ids = prompt(400);
+    };
+    let ids = prompt(first.max(400));
     let run = |model: &mut Model| -> Result<Vec<Vec<f64>>, String> {
         let mut kv = model.new_kv(ids.len() + 16).unwrap();
         model.forward(&mut kv, &ids, Want::Rows(16), None).map_err(|e| e.0)?;

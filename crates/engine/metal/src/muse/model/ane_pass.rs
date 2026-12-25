@@ -152,7 +152,11 @@ impl Starts {
 /// of its tokens adds, and of 16 tokens on the GPU. A Mac measures its own at the first start ([`Model::tune_ane`]); this is what
 /// a Mac that was not measured (pressed, or a table that was nonsense) plans with, the GPU's seconds scaled by the chip's name.
 pub(super) fn builtin_costs(chip: &str) -> Costs {
-    Costs::builtin(&ROWS, &[0.85, 1.35, 2.2, 3.9], 0.0006, 0.094, chip)
+    // GPU: 16 tokens 47 ms, from the M5 (fanless, v5-balanced) with the products of the 16-, 32- and 64-token loops as of
+    // the 64-bit window and half-swap decode: prompt passes of 256 / 320 / 384 / 448 / 512 tokens took 0.72 / 0.93 / 1.14 /
+    // 1.39 / 1.68 s on the GPU and 0.89 / 1.08 / 1.56 / 1.58 / 1.61 s on the Neural Engine (the crossover near 490 tokens);
+    // with GPU_MARGIN the first prompt read on the Neural Engine is then 481 tokens, in one pass (it was 129 with 94 ms)
+    Costs::builtin(&ROWS, &[0.85, 1.35, 2.2, 3.9], 0.0006, 0.047, chip)
 }
 
 struct Pipes {
@@ -493,6 +497,12 @@ impl Model {
             return a.costs.cut(n, CHUNK);
         }
         (0..n).step_by(CHUNK).map(|i| CHUNK.min(n - i)).collect()
+    }
+
+    /// The shortest prompt of which the plan reads a pass on the Neural Engine (as [`Self::passes`] cuts it; None: every
+    /// prompt on the GPU).
+    pub fn first_ane_length(&self) -> Option<usize> {
+        (MAX_ROWS + 1..=CHUNK).find(|&n| self.passes(n).iter().any(|&t| self.ane_fits(t)))
     }
 
     /// Whether the pass over `t` tokens goes to the Neural Engine: not a decode or verify pass (at most [`MAX_ROWS`] rows: always the
