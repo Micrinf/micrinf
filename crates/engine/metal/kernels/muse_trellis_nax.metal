@@ -19,11 +19,16 @@ inline uint segment_index(uint index, uint first, uint end, uint rg) {
     return start + g;
 }
 
-template <uint NB>
+// The tile row of a lane in uint4: 8 (128 bytes, the 32 and 64-token loops) or TILE16 (the 16-token loop). Measured on the
+// M5 with v5-balanced: rows of 144 bytes make the 16-token products 4 to 11 % faster at 1 to 16 rows (o unchanged), the same
+// rows in the 64-token loop 12 % slower (down). The values in the tile are the same; only the address of a row changes.
+constant constexpr uint TILE16 = 9;
+
+template <uint NB, uint ROW = 8>
 inline void unpack_segment(device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint g, uint lane) {
     uint v[word_count<NB>()];
     load_segment<NB>(W, n0 + lane, g, d.k / 128, v);
-    threadgroup uint4* o = Ws + lane * 8;
+    threadgroup uint4* o = Ws + lane * ROW;
     _Pragma("clang loop unroll(full)")
     for (uint t = 0; t < 128; t += 16)
         o[t / 16] = uint4(codes4<NB>(v, t), codes4<NB>(v, t + 4), codes4<NB>(v, t + 8), codes4<NB>(v, t + 12));
@@ -40,7 +45,7 @@ inline void multiply(
     using E = dextents<int32_t, 2>;
     using S = metal::array<int32_t, 2>;
     tensor<device int8_t, E, tensor_inline> x((device int8_t*)xq + (ulong)m0 * d.k, E(int(d.k), 16), S{1, int(d.k)});
-    tensor<threadgroup int8_t, E, tensor_inline> w((threadgroup int8_t*)Ws, E(128, 32), S{1, 128});
+    tensor<threadgroup int8_t, E, tensor_inline> w((threadgroup int8_t*)Ws, E(128, 32), S{1, int(TILE16 * 16)});
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
@@ -56,7 +61,7 @@ inline void multiply(
     }
     for (uint index = first; index < end; index++) {
         const uint g = segment_index<NB>(index, first, end, n0 / 32);
-        unpack_segment<NB>(W, Ws, d, n0, g, lane);
+        unpack_segment<NB, TILE16>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 16>(int(g * 128), 0);
         op.run(a, b, c);
@@ -85,11 +90,11 @@ kernel void trellis_product(
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint4 buf[2 * 32 * 8];
+    threadgroup uint4 buf[2 * 32 * TILE16];
     const uint n0 = (tg.x * 2 + sg) * 32, m0 = tg.y * 16;
     float acc[16] = {};
     ushort mi[16], ni[16];
-    multiply<NB>(xq, W, buf + sg * 256, d, n0, m0, 0, d.k / 128, lane, mi, ni, [&](uint p, thread const int* sum) {
+    multiply<NB>(xq, W, buf + sg * 32 * TILE16, d, n0, m0, 0, d.k / 128, lane, mi, ni, [&](uint p, thread const int* sum) {
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < 16; i++)
             if (m0 + mi[i] < d.m) acc[i] = fma(float(sum[i]), steps[p * d.m + m0 + mi[i]], acc[i]);
@@ -114,7 +119,7 @@ kernel void trellis_piece(
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint4 buf[2 * 32 * 8];
+    threadgroup uint4 buf[2 * 32 * TILE16];
     const uint parts = max(d.pad, 1u), p = tg.y / parts, part = tg.y % parts;
     const uint piece_first = p * PIECE, piece_end = min(piece_first + PIECE, d.k / 128);
     const uint chunk = (piece_end - piece_first + parts - 1) / parts;
@@ -126,7 +131,7 @@ kernel void trellis_piece(
         return;
     }
     ushort mi[16], ni[16];
-    multiply<NB>(xq, W, buf + sg * 256, d, n0, 0, first, end, lane, mi, ni, [&](uint, thread const int* sum) {
+    multiply<NB>(xq, W, buf + sg * 32 * TILE16, d, n0, 0, first, end, lane, mi, ni, [&](uint, thread const int* sum) {
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < 16; i++) out[(ulong)mi[i] * d.n + n0 + ni[i]] = sum[i];
     });

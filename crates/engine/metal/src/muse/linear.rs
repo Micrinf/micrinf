@@ -209,6 +209,8 @@ impl Linear {
         let t = pipes.trellis.as_ref().ok_or_else(|| Error("missing product pipelines".into()))?;
         let (codes, steps) = params.rotation()?;
         let mut joins = vec![];
+        // (the products of the group run side by side: their simdgroups together decide whether one is split)
+        let busy: usize = group.iter().map(|(w, _)| w.n / 32 * w.k.div_ceil(PIECE)).sum();
         for (w, out) in group {
             let (words, scale, _, key) = w.quantized()?;
             let dims = |pad: usize| -> Result<Arg> {
@@ -221,7 +223,7 @@ impl Linear {
             };
             let pieces = w.k.div_ceil(PIECE);
             let tile = tile_rows(m);
-            if let Some((sums, at, parts)) = w.split(params, m, pieces) {
+            if let Some((sums, at, parts)) = w.split(params, m, pieces, busy) {
                 let sums = Arg { buf: sums, offset: at };
                 let d = dims(parts)?;
                 enc.dispatch(
@@ -255,12 +257,20 @@ impl Linear {
 
     /// Whether this product's pieces go side by side (then joined), and how: the piece sums' buffer, their offset in it and
     /// the ranges each piece is split into. A matrix of few rows and several pieces is joined (one range a piece, as before);
-    /// up to 16 rows, a product that keeps fewer than `BUSY_SIMDGROUPS` simdgroups busy has its pieces split. `None`: one
-    /// product kernel (no room left, more than a tile of rows, or enough simdgroups).
-    fn split<'p>(&self, params: &'p Params, m: usize, pieces: usize) -> Option<(&'p Buffer, usize, usize)> {
+    /// up to 16 rows, a product whose group (`busy`: the simdgroups of the products that run beside it, its own included)
+    /// keeps fewer than `BUSY_SIMDGROUPS` simdgroups busy has its pieces split (gate and up together do not: measured on the
+    /// M5, their split cost 1.6 ms a verify pass). `None`: one product kernel (no room left, more than a tile of rows, or
+    /// enough simdgroups).
+    fn split<'p>(
+        &self,
+        params: &'p Params,
+        m: usize,
+        pieces: usize,
+        busy: usize,
+    ) -> Option<(&'p Buffer, usize, usize)> {
         let sums = params.sums.as_ref()?;
         let tile = tile_rows(m);
-        let simdgroups = self.n / 32 * pieces;
+        let simdgroups = (self.n / 32 * pieces).max(busy);
         let segs = self.k.min(PIECE) / 128;
         let parts = if tile == 16 && std::env::var_os("MICRINF_MUSE_NO_SPLIT").is_none() {
             BUSY_SIMDGROUPS.div_ceil(simdgroups).clamp(1, (segs / MIN_RANGE).max(1))
