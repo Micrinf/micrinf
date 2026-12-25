@@ -78,10 +78,10 @@ pub static DENSE_TRELLIS_MATMUL_PREFILL_NAX: PfSpec = PfSpec {
     name: "dense_trellis_matmul_prefill_nax",
     inputs: &[("x", F16), ("w", U32), ("sc", F32), ("prm", I32)],
     outputs: &[("y", F16)],
-    tparams: &["C", "N", "YS", "XS", "BM", "BN", "NSG"],
+    tparams: &["C", "N", "YS", "XS", "BM", "BN", "NSG", "CK"],
     body: kernels::dense_trellis_matmul_prefill_nax,
     constant: &[],
-    launch: "grid ((N / BN) * 32 NSG, ceil(rows / BM), 1) tg (32 NSG, 1, 1), BM 64 BN 64 NSG 4",
+    launch: "grid ((N / BN) * 32 NSG, ceil(rows / BM), 1) tg (32 NSG, 1, 1), BM 64 BN 64 NSG 4; CK the tensor's codec (8: C8)",
 };
 
 pub static DENSE_MATMUL_STAGED_PREFILL_NAX: PfSpec = PfSpec {

@@ -477,7 +477,7 @@ fn c8_dequant_rows() {
 }
 
 /// dense_trellis_rotate_prefill bit-exact with trellis::rotate (in dense_trellis_matmul_prefill_nax's column order); dense_trellis_matmul_prefill_nax (tile configurations `NAX_VARIANTS`) within half an fp16 ulp (+ 1e-4 |y|max) of an f64 reference on x', also with one
-/// x' for both tensors of a pair (shared signs).
+/// x' for both tensors of a pair (shared signs), in every codec of the dense tensors (3 .. 8 bits, pairs of two rates).
 /// The tile configurations BM-BN-NSG of dense_trellis_matmul_prefill_nax that are tested.
 const NAX_VARIANTS: &str = "64-64-4,128-64-8,64-64-2";
 
@@ -491,18 +491,48 @@ fn c8_prefill_nax() {
     let variants: Vec<Vec<usize>> =
         NAX_VARIANTS.split(',').map(|v| v.split('-').map(|x| x.parse().unwrap()).collect()).collect();
     let mut r = Rng(23);
-    // (K, first tensor's rows, second tensor's rows (0: one tensor), chunk rows, pair with shared signs)
-    for (k, n0, n1, s, shared) in [
-        (2048, 512, 512, 100, false),
-        (2048, 512, 256, 100, true),
-        (2048, 256, 0, 64, false),
-        (8192, 256, 0, 37, false),
-        (4096, 2048, 0, 130, false),
-        (512, 2048, 0, 70, false),
-        (2048, 1024, 0, 300, false),
+    // the codec of CK `bits` (the prefill library's DenseCodec)
+    let codec = |bits: usize| match bits {
+        8 => (Tag::C8, Tag::C8.codec()),
+        4 => (Tag::S1, Tag::S1.codec()),
+        7 => (Tag::C8, Codec::tail(8, Codebook::Inst3(Inst3Consts::C8))),
+        b => (Tag::C5, c5_codec(b)),
+    };
+    // (K, first tensor's rows, second tensor's rows (0: one tensor), chunk rows, pair with shared signs, bits of the
+    // first and the second tensor)
+    for (k, n0, n1, s, shared, b0, b1) in [
+        (2048, 512, 512, 100, false, 8, 8),
+        (2048, 512, 256, 100, true, 8, 8),
+        (2048, 256, 0, 64, false, 8, 8),
+        (8192, 256, 0, 37, false, 8, 8),
+        (4096, 2048, 0, 130, false, 8, 8),
+        (512, 2048, 0, 70, false, 8, 8),
+        (2048, 1024, 0, 300, false, 8, 8),
+        (2048, 512, 0, 100, false, 3, 3),
+        (4096, 2048, 0, 130, false, 4, 4),
+        (2048, 256, 0, 64, false, 5, 5),
+        (8192, 256, 0, 37, false, 6, 6),
+        (2048, 1024, 0, 300, false, 7, 7),
+        (512, 2048, 0, 70, false, 3, 3),
+        (2048, 512, 512, 100, false, 4, 5),
+        (2048, 512, 256, 100, true, 5, 3),
+        (2048, 512, 512, 130, false, 4, 6),
     ] {
-        let a = Tensor::new(&mut r, n0, k, Tag::C8);
-        let mut t = if n1 > 0 { concat(&a, &Tensor::new(&mut r, n1, k, Tag::C8)) } else { a };
+        let (ta, ca) = codec(b0);
+        let a = Tensor::with_codec(&mut r, n0, k, ta, ca);
+        let c = (n1 > 0).then(|| {
+            let (tc, cc) = codec(b1);
+            Tensor::with_codec(&mut r, n1, k, tc, cc)
+        });
+        // values of every row from its own tensor
+        let mut vals: Vec<Vec<u16>> = (0..n0).map(|row| a.t.row_values(&a.words, row)).collect();
+        if let Some(c) = &c {
+            vals.extend((0..n1).map(|row| c.t.row_values(&c.words, row)));
+        }
+        let mut t = match &c {
+            Some(c) => concat(&a, c),
+            None => a,
+        };
         if shared {
             let (x0, x1) = t.signs.split_at_mut(k);
             x1.copy_from_slice(x0);
@@ -513,7 +543,6 @@ fn c8_prefill_nax() {
         let x = gpu.buffer_from(&xh).unwrap();
         let prm = gpu.buffer_from(&[s as i32]).unwrap();
         let parts: Vec<usize> = [n0, n1].into_iter().filter(|&p| p > 0).collect();
-        let vals: Vec<Vec<u16>> = (0..n).map(|row| t.t.row_values(&t.words, row)).collect();
         let xr = gpu.buffer(s * nt * k * 2).unwrap();
         let prot = pf_build(&gpu, &[DENSE_TRELLIS_ROTATE_PREFILL.instance(&[k as i64, nt as i64])]).unwrap();
         gpu.run(|enc| {
@@ -558,25 +587,30 @@ fn c8_prefill_nax() {
             if !k.is_multiple_of(512) || parts.iter().any(|p| !p.is_multiple_of(bn)) {
                 continue;
             }
-            let targs = |rows: usize| [k, rows, n, nt * k, bm, bn, nsg].map(|v| v as i64);
-            let mut insts = vec![DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&targs(n0))];
-            if n1 > 0 && n1 != n0 {
-                insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&targs(n1)));
+            let targs = |rows: usize, bits: usize| [k, rows, n, nt * k, bm, bn, nsg, bits].map(|v| v as i64);
+            let mut insts = vec![DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&targs(n0, b0))];
+            let second = n1 > 0 && (n1, b1) != (n0, b0);
+            if second {
+                insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&targs(n1, b1)));
             }
             let ps = pf_build(&gpu, &insts).unwrap();
-            let pn = |p: usize| if p == n0 { &ps[0] } else { &ps[1] };
             let y = gpu.buffer(s * n * 2).unwrap();
             gpu.run(|enc| {
                 let mut r0 = 0;
                 for (j, &p) in parts.iter().enumerate() {
                     let args = [
                         Arg { buf: &xr, offset: (j % nt) * k * 2 },
-                        Arg { buf: &bb.w, offset: r0 * k },
+                        Arg { buf: &bb.w, offset: r0 * k * b0 / 8 },
                         Arg { buf: &bb.sc, offset: r0 * 4 },
                         Arg::from(&prm),
                         Arg { buf: &y, offset: r0 * 2 },
                     ];
-                    enc.dispatch(pn(p), &args, [(p / bn) * 32 * nsg, s.div_ceil(bm), 1], [32 * nsg, 1, 1])?;
+                    enc.dispatch(
+                        &ps[j * second as usize],
+                        &args,
+                        [(p / bn) * 32 * nsg, s.div_ceil(bm), 1],
+                        [32 * nsg, 1, 1],
+                    )?;
                     r0 += p;
                 }
                 Ok(())
@@ -590,11 +624,11 @@ fn c8_prefill_nax() {
                 worst = worst.max((got - w).abs() - w.abs() * 2f64.powi(-11));
             }
             eprintln!(
-                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k}, {s} rows: max |err| beyond half an fp16 ulp {worst:.2e} (|y| <= {ymax:.3})"
+                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k} ({b0} + {b1} bits), {s} rows: max |err| beyond half an fp16 ulp {worst:.2e} (|y| <= {ymax:.3})"
             );
             assert!(
                 worst <= ymax * 1e-4,
-                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k}: error {worst} vs |y| {ymax}"
+                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k} ({b0} + {b1} bits): error {worst} vs |y| {ymax}"
             );
         }
     }

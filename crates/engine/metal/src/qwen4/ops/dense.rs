@@ -477,13 +477,13 @@ pub(crate) mod prefill {
             enc.barrier();
             // rotations of the chunk's rows: 1 for one tensor or a pair with shared signs, else 2
             let nt = if n0 < w.n && !w.one_x { 2 } else { 1 };
-            let native = w.bits == 8
-                && c8_nax_fits(w.k, w.n, n0)
+            // (every codec: dense_trellis_matmul_prefill_nax decodes the tensor's own codec into its tile)
+            let native = c8_nax_fits(w.k, w.n, n0)
                 && s * nt * w.k * 2 <= scratch.len()
                 && match self.c8_route {
                     C8Route::Deq => false,
                     C8Route::Nax => true,
-                    C8Route::Auto => s * nt < w.n && !(self.is_large(s) && s >= DEQ_ROWS),
+                    C8Route::Auto => s * nt < w.n && s * nt <= NATIVE_ROWS,
                 };
             if native {
                 // x' of the rows (once, or per tensor of a pair) into the scratch, then one NAX GEMM per tensor
@@ -492,10 +492,12 @@ pub(crate) mod prefill {
                 enc.dispatch(p, &[x, w.w[2], prm_m, xr], [nt * 256, s, 1], [256, 1, 1])?;
                 enc.barrier();
                 let mut r0 = 0;
+                let (cks, bits0) = ck_parts(w.bits);
                 for (t, part) in [n0, w.n - n0].into_iter().filter(|&p| p > 0).enumerate() {
-                    let p = self.pipe(&DENSE_TRELLIS_MATMUL_PREFILL_NAX, &c8_nax_targs(w.k, part, w.n, nt * w.k));
-                    // rows4 words of rows r0.. (r0 % 4 == 0): r0 K bytes on; scales r0 4 bytes on
-                    let wa = Arg { buf: w.w[0].buf, offset: w.w[0].offset + r0 * w.k };
+                    let p =
+                        self.pipe(&DENSE_TRELLIS_MATMUL_PREFILL_NAX, &c8_nax_targs(w.k, part, w.n, nt * w.k, cks[t]));
+                    // rows4 words of rows r0.. (r0 % 4 == 0): r0 K bits0 / 8 bytes on; scales r0 4 bytes on
+                    let wa = Arg { buf: w.w[0].buf, offset: w.w[0].offset + r0 * w.k * bits0 / 8 };
                     let sa = Arg { buf: w.w[1].buf, offset: w.w[1].offset + r0 * 4 };
                     let xa = Arg { buf: scratch, offset: (t % nt) * w.k * 2 };
                     let ya = Arg { buf: y.buf, offset: y.offset + r0 * 2 };
