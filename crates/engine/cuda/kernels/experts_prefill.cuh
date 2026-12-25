@@ -213,135 +213,94 @@ KERNEL void __launch_bounds__(256) pf_exp_act(PfActP p)
 
 // Grouped routed-expert GEMM (from the Micrinf authors' own offload-MoE kernels): one block = one expert's tile of up
 // to kM pairs x 128 output rows; weight tiles of every record format dequantized into shared memory (trellis decoded),
-// WMMA FP16 with f32 accumulation, double-buffered K steps of 64. Gate/up: X = the pair's token row (rotated for
-// trellis records), out gu f32 [pairs][1024]. Down: X = act [pairs][512], out y fp16 [pairs][2048] = W act * w.
+// WMMA FP16 with f32 accumulation, K steps of 64 columns in the coalesced order of gt_col (kM = 16: one tile buffer and
+// the words prefetched into registers, pf_grouped_small; kM >= 32: double-buffered tiles, pf_grouped). Gate/up: X = the
+// pair's token row (rotated for trellis records), out gu f32 [pairs][1024]. Down: X = act [pairs][512], out y fp16
+// [pairs][2048] = W act * w.
 constexpr int GT_K = 64;
 constexpr int GT_LD = GT_K + 8;
 constexpr int GT_THREADS = 128;
 
-// fmt2 tail-biting rows of N bits per segment: thread t decodes the 32 states offset .. offset + 31 of row t / 2
-// (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset (offset / 32) N / 4 of the segment
-// (a multiple of 16 for N a multiple of 64, of 8 for N = 160), so the in-word shift S is 0 or 16 (0, 8, 16 or 24 for
-// N = 160; a template argument: the bit positions stay compile-time constants); the words wrap modulo N / 32.
-// Codebook mul1, or 3INST when INST.
-template <int N, int S, bool INST>
-__device__ __forceinline__ void gt_load_trellis_tb(const uint8_t* values, int row0, int k0, int cols, half* tile)
+// K order of the grouped GEMMs: a step of GT_K = 64 columns takes kSps = min(8, segments) segments and kSpt = 64 / kSps
+// states of each (gate_up: 8 segments x 8 states; down: 4 x 16). The record words are [rows / 4][words][4][segments]
+// (trellisWord), so the kSps lanes of a row read kSps consecutive words: one 32-byte sector (16 bytes for down, all of
+// the row's segments) per word instead of 4 bytes of it. Local column i of step j is segment (j / (128 / kSpt)) kSps +
+// i / kSpt, state (j % (128 / kSpt)) kSpt + i % kSpt; X and the FP16 records take the same columns, so the sums cover
+// every column once (in another order than the natural one: the FP32 sums differ in rounding only).
+__device__ __forceinline__ int gt_col(int step, int i, int segments)
 {
+    const int sps = segments < 8 ? segments : 8, spt = GT_K / sps, per = tr::kTRELLIS_SEGMENT / spt;
+    return ((step / per) * sps + i / spt) * tr::kTRELLIS_SEGMENT + (step % per) * spt + i % spt;
+}
+
+// 64 rows x the step's 64 columns of a trellis part, GT_THREADS threads: task = (row, segment of the step), the
+// segment fastest (consecutive lanes, consecutive words). As calls (register budget of the grouped GEMMs), one per
+// (N, SPT, codebook).
+template <int N, int SPT, bool INST>
+__device__ __noinline__ void gt_load_trellis_call(const uint8_t* values, int row0, int step, int segments, half* tile)
+{
+    constexpr int kSps = GT_K / SPT, kPer = tr::kTRELLIS_SEGMENT / SPT;
     const int t = threadIdx.x % GT_THREADS;
-    constexpr int kWords = N / 32;
-    constexpr int kTileWords = (S + tr::tbPos<N>(31)) / 32 + 2;
-    const int n = t / 2, segments = cols / 128, offset = k0 % 128 + (t % 2) * 32;
-    const long long row = row0 + n;
-    const int first = (offset / 32) * (N / 4) / 32;
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(int(row), 0, k0 / 128, kWords, segments);
-    uint32_t word[kTileWords];
 #pragma unroll
-    for (int i = 0; i < kTileWords; ++i)
+    for (int k = 0; k < 64 * kSps / GT_THREADS; ++k)
     {
-        int wi = first + i;
-        wi = wi >= kWords ? wi - kWords : wi;
-        word[i] = __ldg(w + wi * 4 * segments);
+        const int task = t + GT_THREADS * k, q = task % kSps, n = task / kSps;
+        const int seg = (step / kPer) * kSps + q;
+        tr::TbStates<N, SPT> st;
+        st.fetch(reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(row0 + n, 0, seg, N / 32, segments), segments,
+            (step % kPer) * SPT);
+        st.template decode<INST>((step % kPer) * SPT, tile + n * GT_LD + q * SPT);
     }
-    half2 out[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-    {
-        const int b0 = S + tr::tbPos<N>(2 * j), b1 = S + tr::tbPos<N>(2 * j + 1);
-        uint32_t s0 = __funnelshift_r(word[b0 / 32], word[b0 / 32 + 1], b0 % 32) & 0xffffu;
-        uint32_t s1 = __funnelshift_r(word[b1 / 32], word[b1 / 32 + 1], b1 % 32) & 0xffffu;
-        out[j] = tr::cbPair<INST, N>(s0, s1);
-    }
-    uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + (t % 2) * 32);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
 }
-// as calls (register budget of the grouped GEMMs, as the 3- / 2-bit loaders), one per (N, S, codebook)
-template <int N, int S, bool INST>
-__device__ __noinline__ void gt_load_trellis_tb_call(const uint8_t* values, int row0, int k0, int cols, half* tile)
+template <int N, bool INST>
+__device__ __forceinline__ void gt_load_trellis_n(const uint8_t* values, int row0, int step, int segments, half* tile)
 {
-    gt_load_trellis_tb<N, S, INST>(values, row0, k0, cols, tile);
-}
-template <int N, bool INST = false>
-__device__ __forceinline__ void gt_load_trellis_tb_any(const uint8_t* values, int row0, int k0, int cols, half* tile)
-{
-    const int offset = k0 % 128 + (threadIdx.x % GT_THREADS % 2) * 32;
-    const int sh = ((offset / 32) * (N / 4)) % 32; // in-word shift of the first window: N / 4 bits per 32 states
-    if constexpr ((N / 4) % 16 == 0)               // 0 or 16
-    {
-        if (sh == 0)
-            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
-        else
-            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
-    }
-    else // N = 160: N / 4 = 40, the shift is 0, 8, 16 or 24
-    {
-        if (sh == 0)
-            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
-        else if (sh == 8)
-            gt_load_trellis_tb_call<N, 8, INST>(values, row0, k0, cols, tile);
-        else if (sh == 16)
-            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
-        else
-            gt_load_trellis_tb_call<N, 24, INST>(values, row0, k0, cols, tile);
-    }
+    if (segments >= 8)
+        gt_load_trellis_call<N, 8, INST>(values, row0, step, segments, tile);
+    else
+        gt_load_trellis_call<N, 16, INST>(values, row0, step, segments, tile); // down: 4 segments
 }
 // fmt2 part of rate code c: 3INST (inst: codes <= the store's c_inst3_max) or mul1
-__device__ __forceinline__ void gt_load_trellis_tb_c(int c, bool inst, const uint8_t* values, int row0, int k0, int cols,
-    half* tile)
+template <bool INST>
+__device__ __forceinline__ void gt_load_trellis_c(int c, const uint8_t* values, int row0, int step, int segments, half* tile)
 {
-    if (inst)
-    {
-        switch (c)
-        {
-        case 0: gt_load_trellis_tb_any<192, true>(values, row0, k0, cols, tile); break;
-        case 1: gt_load_trellis_tb_any<256, true>(values, row0, k0, cols, tile); break;
-        case 2: gt_load_trellis_tb_any<320, true>(values, row0, k0, cols, tile); break;
-        case 3: gt_load_trellis_tb_any<384, true>(values, row0, k0, cols, tile); break;
-        case 4: gt_load_trellis_tb_any<448, true>(values, row0, k0, cols, tile); break;
-        case 5: gt_load_trellis_tb_any<512, true>(values, row0, k0, cols, tile); break;
-        case 6: gt_load_trellis_tb_any<640, true>(values, row0, k0, cols, tile); break;
-        case 7: gt_load_trellis_tb_any<768, true>(values, row0, k0, cols, tile); break;
-        case 8: gt_load_trellis_tb_any<896, true>(values, row0, k0, cols, tile); break;
-        case 9: gt_load_trellis_tb_any<1024, true>(values, row0, k0, cols, tile); break;
-        case 10: gt_load_trellis_tb_any<128, true>(values, row0, k0, cols, tile); break;
-        default: gt_load_trellis_tb_any<160, true>(values, row0, k0, cols, tile); break;
-        }
-        return;
-    }
     switch (c)
     {
-    case 0: gt_load_trellis_tb_any<192>(values, row0, k0, cols, tile); break;
-    case 1: gt_load_trellis_tb_any<256>(values, row0, k0, cols, tile); break;
-    case 2: gt_load_trellis_tb_any<320>(values, row0, k0, cols, tile); break;
-    case 3: gt_load_trellis_tb_any<384>(values, row0, k0, cols, tile); break;
-    case 4: gt_load_trellis_tb_any<448>(values, row0, k0, cols, tile); break;
-    case 5: gt_load_trellis_tb_any<512>(values, row0, k0, cols, tile); break;
-    case 6: gt_load_trellis_tb_any<640>(values, row0, k0, cols, tile); break;
-    case 7: gt_load_trellis_tb_any<768>(values, row0, k0, cols, tile); break;
-    case 8: gt_load_trellis_tb_any<896>(values, row0, k0, cols, tile); break;
-    case 9: gt_load_trellis_tb_any<1024>(values, row0, k0, cols, tile); break;
-    case 10: gt_load_trellis_tb_any<128>(values, row0, k0, cols, tile); break;
-    default: gt_load_trellis_tb_any<160>(values, row0, k0, cols, tile); break;
+    case 0: gt_load_trellis_n<192, INST>(values, row0, step, segments, tile); break;
+    case 1: gt_load_trellis_n<256, INST>(values, row0, step, segments, tile); break;
+    case 2: gt_load_trellis_n<320, INST>(values, row0, step, segments, tile); break;
+    case 3: gt_load_trellis_n<384, INST>(values, row0, step, segments, tile); break;
+    case 4: gt_load_trellis_n<448, INST>(values, row0, step, segments, tile); break;
+    case 5: gt_load_trellis_n<512, INST>(values, row0, step, segments, tile); break;
+    case 6: gt_load_trellis_n<640, INST>(values, row0, step, segments, tile); break;
+    case 7: gt_load_trellis_n<768, INST>(values, row0, step, segments, tile); break;
+    case 8: gt_load_trellis_n<896, INST>(values, row0, step, segments, tile); break;
+    case 9: gt_load_trellis_n<1024, INST>(values, row0, step, segments, tile); break;
+    case 10: gt_load_trellis_n<128, INST>(values, row0, step, segments, tile); break;
+    default: gt_load_trellis_n<160, INST>(values, row0, step, segments, tile); break;
     }
 }
 
-// Weight tile (128 rows x GT_K) of a grouped GEMM step into shared memory; trellis rows unscaled (the row scale is
-// applied to the GEMM output).
-__device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values, const uint8_t* scales, int row0, int k0,
-    int cols, half* tile)
+// Weight tile (64 rows x the GT_K columns of step `step`, GT_THREADS threads) of a grouped GEMM into shared memory;
+// trellis rows unscaled (the row scale is applied to the GEMM output).
+__device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values, int row0, int step, int cols, half* tile)
 {
-    const int t = threadIdx.x % GT_THREADS;
+    const int t = threadIdx.x % GT_THREADS, segments = cols / tr::kTRELLIS_SEGMENT;
     if (tr::isTB(format))
-        gt_load_trellis_tb_c(tr::tbCode(format), tr::isInstPart(format), values, row0, k0, cols, tile);
+    {
+        if (tr::isInstPart(format))
+            gt_load_trellis_c<true>(tr::tbCode(format), values, row0, step, segments, tile);
+        else
+            gt_load_trellis_c<false>(tr::tbCode(format), values, row0, step, segments, tile);
+    }
     else
     {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
             int idx = t + GT_THREADS * i, n = idx / 8, part = idx % 8;
-            *reinterpret_cast<uint4*>(tile + n * GT_LD + part * 8) = __ldg(
-                reinterpret_cast<const uint4*>(values + ((long long)(row0 + n) * cols + k0 + part * 8) * (long long)sizeof(half)));
+            *reinterpret_cast<uint4*>(tile + n * GT_LD + part * 8) = __ldg(reinterpret_cast<const uint4*>(
+                values + ((long long)(row0 + n) * cols + gt_col(step, part * 8, segments)) * (long long)sizeof(half)));
         }
     }
 }
@@ -359,6 +318,196 @@ struct PfGroupedP
     float* gu;          // gate/up output [pairs][1024]
     half* y;            // down output [pairs][2048]
 };
+// One block's work of a grouped GEMM: the tile (blockIdx.x) of up to kM pairs of one expert, rows blockIdx.y * 128 ..
+// (false: no work: past the last tile, or the expert not in this round of the offload prefill).
+struct PfTile
+{
+    int format, row0;
+    const uint8_t* values;  // the part's words (trellis) or FP16 rows
+    const float* rowScale;  // the part's row scales from row0 (trellis)
+    const half* xs;         // the X rows (gate/up: rotated token rows for trellis records)
+    bool trel;
+};
+template <bool kDown, int kM, int kThreads>
+__device__ __forceinline__ bool pf_tile(const PfGroupedP& p, int* routed, PfTile& t)
+{
+    const int work = blockIdx.x;
+    if (work >= p.tiles[256])
+        return false;
+    int lo = 0, hi = 255;
+    while (lo < hi)
+    {
+        int mid = (lo + hi + 1) / 2;
+        if (p.tiles[mid] <= work)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    const int expert = lo;
+    if (p.rec[expert] == 0)
+        return false; // expert not in this round (offload prefill rounds)
+    const int first = p.offsets[expert] + (work - p.tiles[expert]) * kM;
+    const int count = min(kM, p.offsets[expert + 1] - first);
+    for (int i = threadIdx.x; i < kM; i += kThreads)
+        routed[i] = i < count ? p.sorted[first + i] : -1;
+    t.format = p.fmt[expert];
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(p.rec[expert]);
+    const RecLayout L = rec_layout(t.format);
+    t.row0 = blockIdx.y * 128;
+    t.values = base + (kDown ? L.dnv : L.guv);
+    t.rowScale = reinterpret_cast<const float*>(base + (kDown ? L.dns : L.gus)) + t.row0;
+    t.trel = tr::isTrellis(t.format);
+    t.xs = kDown ? p.x : (t.trel ? p.xr : p.x);
+    return true;
+}
+
+// Epilogue of a grouped GEMM block: the accumulators (tileOut [kM][128]) scaled into gu (gate/up) or y (down, times
+// the routing weight).
+template <bool kDown, int kM>
+__device__ __forceinline__ void pf_store(const PfGroupedP& p, const int* routed, const float* tileOut, const PfTile& t)
+{
+    constexpr int kRows = 128;
+    const int cols = kDown ? 512 : 2048;
+    const float outScale = t.trel ? sqrtf(float(cols)) : 1.0f;
+    for (int i = threadIdx.x; i < kM * kRows; i += 256)
+    {
+        int m = i / kRows, n = i % kRows, rr = routed[m];
+        if (rr < 0)
+            continue;
+        const float sc = t.trel ? outScale * t.rowScale[n] : 1.0f;
+        if (kDown)
+            p.y[(size_t)rr * 2048 + t.row0 + n] = __float2half(__half2float(__float2half(tileOut[i] * sc)) * p.w[rr]);
+        else
+            p.gu[(size_t)rr * 1024 + t.row0 + n] = tileOut[i] * sc;
+    }
+}
+
+// Small tiles (kM = 16: fewer than 16 pairs per expert on average, prompts of up to ~500 rows): decoding dominates, so
+// the block keeps one tile buffer (20.7 KB: 4 blocks per SM) and prefetches the next step's words into registers before
+// the current step's MMA. A step is the coalesced K order of gt_col; per thread 4 (gate/up) or 2 (down) tasks of
+// (row, segment). The arithmetic per output is that of the double-buffered path (same columns, same MMA order).
+template <bool kDown, class Fetch, class Fill>
+__device__ __forceinline__ void pf_small_loop(const PfGroupedP& p, const int* routed, const PfTile& t, half* tileX, half* tileW,
+    float* tileOut, Fetch fetch, Fill fill)
+{
+    using namespace nvcuda;
+    constexpr int kM = 16, cols = kDown ? 512 : 2048, segments = cols / 128, steps = cols / GT_K;
+    const int warp = threadIdx.x / 32;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+    fetch(0);
+    for (int step = 0; step < steps; ++step)
+    {
+        __syncthreads();
+        fill(step);
+        for (int v = threadIdx.x; v < kM * 8; v += 256)
+        {
+            int m = v / 8, part = v % 8, rr = routed[m];
+            uint4 value = make_uint4(0, 0, 0, 0);
+            if (rr >= 0)
+            {
+                long long rowi = kDown ? rr : rr / 8;
+                value = *reinterpret_cast<const uint4*>(t.xs + rowi * cols + gt_col(step, part * 8, segments));
+            }
+            *reinterpret_cast<uint4*>(&tileX[m * GT_LD + part * 8]) = value;
+        }
+        if (step + 1 < steps)
+            fetch(step + 1);
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < GT_K; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+            wmma::load_matrix_sync(a, &tileX[kk], GT_LD);
+            wmma::load_matrix_sync(b, &tileW[(warp * 16) * GT_LD + kk], GT_LD);
+            wmma::mma_sync(acc, a, b, acc);
+        }
+    }
+    __syncthreads();
+    wmma::store_matrix_sync(&tileOut[warp * 16], acc, 128, wmma::mem_row_major);
+    __syncthreads();
+    pf_store<kDown, kM>(p, routed, tileOut, t);
+}
+template <bool kDown, int N, bool INST>
+__device__ __forceinline__ void pf_small_tb(const PfGroupedP& p, const int* routed, const PfTile& t, half* tileX, half* tileW, float* tileOut)
+{
+    constexpr int segments = kDown ? 4 : 16, SPT = segments >= 8 ? 8 : 16, kSps = GT_K / SPT, kPer = tr::kTRELLIS_SEGMENT / SPT;
+    constexpr int kTasks = 128 * kSps / 256;
+    tr::TbStates<N, SPT> st[kTasks];
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(t.values);
+    auto fetch = [&](int step) {
+#pragma unroll
+        for (int k = 0; k < kTasks; ++k)
+        {
+            const int task = threadIdx.x + 256 * k, q = task % kSps, n = task / kSps;
+            st[k].fetch(words + tr::trellisWord(t.row0 + n, 0, (step / kPer) * kSps + q, N / 32, segments), segments, (step % kPer) * SPT);
+        }
+    };
+    auto fill = [&](int step) {
+#pragma unroll
+        for (int k = 0; k < kTasks; ++k)
+        {
+            const int task = threadIdx.x + 256 * k, q = task % kSps, n = task / kSps;
+            st[k].template decode<INST>((step % kPer) * SPT, tileW + n * GT_LD + q * SPT);
+        }
+    };
+    pf_small_loop<kDown>(p, routed, t, tileX, tileW, tileOut, fetch, fill);
+}
+template <bool kDown, bool INST>
+__device__ __forceinline__ void pf_small_c(int c, const PfGroupedP& p, const int* routed, const PfTile& t, half* tx, half* tw, float* to)
+{
+    switch (c)
+    {
+    case 0: pf_small_tb<kDown, 192, INST>(p, routed, t, tx, tw, to); break;
+    case 1: pf_small_tb<kDown, 256, INST>(p, routed, t, tx, tw, to); break;
+    case 2: pf_small_tb<kDown, 320, INST>(p, routed, t, tx, tw, to); break;
+    case 3: pf_small_tb<kDown, 384, INST>(p, routed, t, tx, tw, to); break;
+    case 4: pf_small_tb<kDown, 448, INST>(p, routed, t, tx, tw, to); break;
+    case 5: pf_small_tb<kDown, 512, INST>(p, routed, t, tx, tw, to); break;
+    case 6: pf_small_tb<kDown, 640, INST>(p, routed, t, tx, tw, to); break;
+    case 7: pf_small_tb<kDown, 768, INST>(p, routed, t, tx, tw, to); break;
+    case 8: pf_small_tb<kDown, 896, INST>(p, routed, t, tx, tw, to); break;
+    case 9: pf_small_tb<kDown, 1024, INST>(p, routed, t, tx, tw, to); break;
+    case 10: pf_small_tb<kDown, 128, INST>(p, routed, t, tx, tw, to); break;
+    default: pf_small_tb<kDown, 160, INST>(p, routed, t, tx, tw, to); break;
+    }
+}
+template <bool kDown>
+__device__ __forceinline__ void pf_grouped_small(const PfGroupedP& p)
+{
+    extern __shared__ __align__(32) uint8_t tileMemory[];
+    half* tileX = reinterpret_cast<half*>(tileMemory);
+    half* tileW = tileX + 16 * GT_LD;
+    float* tileOut = reinterpret_cast<float*>(tileMemory);
+    __shared__ int routed[16];
+    PfTile t;
+    if (!pf_tile<kDown, 16, 256>(p, routed, t))
+        return;
+    __syncthreads();
+    if (t.trel)
+    {
+        const int pf = tr::partFormat(t.format, kDown);
+        if (tr::isInstPart(pf))
+            pf_small_c<kDown, true>(tr::tbCode(pf), p, routed, t, tileX, tileW, tileOut);
+        else
+            pf_small_c<kDown, false>(tr::tbCode(pf), p, routed, t, tileX, tileW, tileOut);
+        return;
+    }
+    // FP16 records: the rows straight from global memory
+    constexpr int cols = kDown ? 512 : 2048, segments = cols / 128;
+    auto none = [](int) {};
+    auto fill = [&](int step) {
+        for (int i = threadIdx.x; i < 128 * 8; i += 256)
+        {
+            const int n = i / 8, part = i % 8;
+            *reinterpret_cast<uint4*>(tileW + n * GT_LD + part * 8) = __ldg(reinterpret_cast<const uint4*>(
+                t.values + ((long long)(t.row0 + n) * cols + gt_col(step, part * 8, segments)) * (long long)sizeof(half)));
+        }
+    };
+    pf_small_loop<kDown>(p, routed, t, tileX, tileW, tileOut, none, fill);
+}
+
 template <bool kDown, int kM>
 __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
 {
@@ -371,48 +520,28 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
     half* tileBase = reinterpret_cast<half*>(tileMemory);
     float* tileOut = reinterpret_cast<float*>(tileMemory);
     __shared__ int routed[kM];
-    const int work = blockIdx.x;
-    if (work >= p.tiles[256])
+    PfTile t;
+    if (!pf_tile<kDown, kM, kThreads>(p, routed, t))
         return;
-    int lo = 0, hi = 255;
-    while (lo < hi)
-    {
-        int mid = (lo + hi + 1) / 2;
-        if (p.tiles[mid] <= work)
-            lo = mid;
-        else
-            hi = mid - 1;
-    }
-    const int expert = lo;
-    if (p.rec[expert] == 0)
-        return; // expert not in this round (offload prefill rounds)
-    const int first = p.offsets[expert] + (work - p.tiles[expert]) * kM;
-    const int count = min(kM, p.offsets[expert + 1] - first);
-    for (int i = threadIdx.x; i < kM; i += kThreads)
-        routed[i] = i < count ? p.sorted[first + i] : -1;
-    const int format = p.fmt[expert];
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(p.rec[expert]);
-    const RecLayout L = rec_layout(format);
-    const uint8_t* values = base + (kDown ? L.dnv : L.guv);
-    const uint8_t* scales = base + (kDown ? L.dns : L.gus);
-    const int cols = kDown ? 512 : 2048;
-    const bool trel = tr::isTrellis(format);
-    const half* xs = kDown ? p.x : (trel ? p.xr : p.x);
-    const int row0 = blockIdx.y * kRows;
+    const int format = t.format, cols = kDown ? 512 : 2048, row0 = t.row0;
+    const uint8_t* values = t.values;
+    const bool trel = t.trel;
+    const half* xs = t.xs;
     const int warp = threadIdx.x / 32;
     const int half64 = threadIdx.x / GT_THREADS;
     __syncthreads();
-    constexpr int kFragM = kM == 16 ? 1 : kM / 32;
-    constexpr int kFragN = kM == 16 ? 1 : 2;
-    const int warpM = kM == 16 ? 0 : (warp / (kWarps / 2)) * (kM / 2);
-    const int warpN = kM == 16 ? warp * 16 : (warp % (kWarps / 2)) * 32;
+    static_assert(kM >= 32, "kM = 16: pf_grouped_small");
+    constexpr int kFragM = kM / 32, kFragN = 2;
+    const int warpM = (warp / (kWarps / 2)) * (kM / 2);
+    const int warpN = (warp % (kWarps / 2)) * 32;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[kFragM][kFragN];
 #pragma unroll
     for (int i = 0; i < kFragM; ++i)
 #pragma unroll
         for (int j = 0; j < kFragN; ++j)
             wmma::fill_fragment(acc[i][j], 0.0f);
-    auto loadTiles = [&](int k0, int buffer) {
+    const int segments = cols / tr::kTRELLIS_SEGMENT;
+    auto loadTiles = [&](int step, int buffer) {
         half* tileX = tileBase + buffer * kTileHalves;
         for (int v = threadIdx.x; v < kM * 8; v += kThreads)
         {
@@ -421,17 +550,16 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
             if (rr >= 0)
             {
                 long long rowi = kDown ? rr : rr / 8;
-                value = *reinterpret_cast<const uint4*>(xs + rowi * cols + k0 + part * 8);
+                value = *reinterpret_cast<const uint4*>(xs + rowi * cols + gt_col(step, part * 8, segments));
             }
             *reinterpret_cast<uint4*>(&tileX[m * GT_LD + part * 8]) = value;
         }
-        gt_load_weight(tr::partFormat(format, kDown), values, scales, row0 + 64 * half64, k0, cols, tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD);
+        gt_load_weight(tr::partFormat(format, kDown), values, row0 + 64 * half64, step, cols, tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD);
     };
     loadTiles(0, 0);
     __syncthreads();
-    for (int k0 = 0, buffer = 0; k0 < cols; k0 += GT_K, buffer ^= 1)
+    for (int step = 0, buffer = 0; step < cols / GT_K; ++step, buffer ^= 1)
     {
-
         const half* tileX = tileBase + buffer * kTileHalves;
         const half* tileW = tileX + kM * GT_LD;
 #pragma unroll
@@ -451,8 +579,8 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
                 for (int j = 0; j < kFragN; ++j)
                     wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
         }
-        if (k0 + GT_K < cols)
-            loadTiles(k0 + GT_K, buffer ^ 1);
+        if (step + 1 < cols / GT_K)
+            loadTiles(step + 1, buffer ^ 1);
         __syncthreads();
     }
 #pragma unroll
@@ -461,25 +589,21 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
         for (int j = 0; j < kFragN; ++j)
             wmma::store_matrix_sync(&tileOut[(warpM + 16 * i) * kRows + warpN + 16 * j], acc[i][j], kRows, wmma::mem_row_major);
     __syncthreads();
-    const float outScale = trel ? sqrtf(float(cols)) : 1.0f;
-    const float* rowScale = reinterpret_cast<const float*>(scales) + row0;
-    for (int i = threadIdx.x; i < kM * kRows; i += kThreads)
-    {
-        int m = i / kRows, n = i % kRows, rr = routed[m];
-        if (rr < 0)
-            continue;
-        const float sc = trel ? outScale * rowScale[n] : 1.0f;
-        if (kDown)
-            p.y[(size_t)rr * 2048 + row0 + n] = __float2half(__half2float(__float2half(tileOut[i] * sc)) * p.w[rr]);
-        else
-            p.gu[(size_t)rr * 1024 + row0 + n] = tileOut[i] * sc;
-    }
+    pf_store<kDown, kM>(p, routed, tileOut, t);
+}
+template <bool kDown, int kM>
+__device__ __forceinline__ void pf_grouped_any(const PfGroupedP& p)
+{
+    if constexpr (kM == 16)
+        pf_grouped_small<kDown>(p);
+    else
+        pf_grouped<kDown, kM>(p);
 }
 #define PF_GROUPED(name, DOWN, M)                                                                                      \
     KERNEL void __launch_bounds__(256, M >= 128 ? 2 : 4) name(PfGroupedP p)                                            \
     {                                                                                                                  \
         PDL_START();                                                                                                   \
-        pf_grouped<DOWN, M>(p);                                                                                        \
+        pf_grouped_any<DOWN, M>(p);                                                                                    \
     }
 PF_GROUPED(pf_grouped_gu_16, false, 16)
 PF_GROUPED(pf_grouped_gu_32, false, 32)
