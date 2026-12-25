@@ -378,7 +378,13 @@ impl Engine {
         Ok((last, done))
     }
 
+    /// y [rows][n] = x [rows][k] W^T: a trellis-coded W with few rows on the matrix units straight from its codes
+    /// (qmv_mma, tr_mma_rows), else its FP16 weights (w16) and a cuBLAS GEMM.
     pub(crate) fn g(&self, pf: &Pf, x: u64, l: &QLin, y: u64, rows: usize) -> Result<()> {
+        if l.tn != 0 && crate::ops::dense::tr_mma_rows(l, rows) {
+            let p = QmvP { x, y, xrs: l.k as i32, yrs: l.n as i32, ..Default::default() };
+            return self.qmv_mma("plain", l, p, rows);
+        }
         let w = self.w16(pf, l)?;
         self.timed(gemm_name(l.n, l.k), &|| pf.blas.gemm(x, w, y, rows, l.n, l.k, l.n, false))
     }
