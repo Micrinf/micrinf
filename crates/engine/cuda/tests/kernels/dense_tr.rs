@@ -201,3 +201,85 @@ fn lm_head_stages_match_reference() {
         eprintln!("lm2t n{n}: ok");
     }
 }
+
+/// qmvt_mma (the batched passes' matrix-unit form, dense_tr_mma.cuh) on random rows4 codes: against qmvt (the same
+/// rotated rows; FP16 outputs within 2e-3 of max |y|), and every row of an R-row launch equal to the 64-row launch's
+/// (the arithmetic per row does not depend on R). No reference files: random words are valid codes. Tolerance: two
+/// FP16 ulps of the largest output (the two kernels sum in different orders, each output rounded to FP16 once).
+#[test]
+fn mma_matches_qmvt() {
+    let Some(c) = cuda() else { return };
+    let mut r = crate::common::Rng(41);
+    for (n, k, nb) in [(512usize, 2048usize, 640usize), (2048, 512, 768), (2048, 4096, 1024), (256, 256, 384)] {
+        let words: Vec<u32> = (0..n * k / 128 * nb / 32).map(|_| r.u() as u32).collect();
+        let sc: Vec<f32> = (0..n).map(|_| 0.02 * (0.5 + r.f()) / (k as f32).sqrt()).collect();
+        let sg: Vec<i8> = (0..k).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
+        let xh: Vec<u16> = (0..64 * k).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect();
+        let (w, s, g, x) = (
+            DevBuf::from_slice(&words).unwrap(),
+            DevBuf::from_slice(&sc).unwrap(),
+            DevBuf::from_slice(&sg).unwrap(),
+            DevBuf::from_slice(&xh).unwrap(),
+        );
+        let qs = k / 2 + k / 32;
+        let xr = DevBuf::zeroed(64 * qs * 4).unwrap();
+        let y = DevBuf::zeroed(64 * n * 2).unwrap();
+        let base = QmvP {
+            w: w.ptr,
+            s: s.ptr,
+            b: g.ptr,
+            x: x.ptr,
+            y: y.ptr,
+            k: k as i32,
+            n: n as i32,
+            eps: 1e-6,
+            xrs: k as i32,
+            yrs: n as i32,
+            tn: nb as i32,
+            xr: xr.ptr,
+            ..Default::default()
+        };
+        run(&c, "tr_prerot_pairs", [64, 1, 1], (4 * (k + 256)) as u32, &base);
+        let go = |name: &'static str| {
+            launch(c.func(name).unwrap(), [(n / 32) as u32, 1, 1], [128, 1, 1], 0, &c.stream, &base).unwrap();
+            c.stream.sync().unwrap();
+            let v: Vec<u16> = y.to_vec().unwrap();
+            v
+        };
+        let all = go("qmvt_mma_r64");
+        for (rows, name) in [
+            (1, "qmvt_mma_r1"),
+            (2, "qmvt_mma_r2"),
+            (3, "qmvt_mma_r3"),
+            (4, "qmvt_mma_r4"),
+            (8, "qmvt_mma_r8"),
+            (16, "qmvt_mma_r16"),
+            (32, "qmvt_mma_r32"),
+        ] {
+            y.zero().unwrap();
+            let got = go(name);
+            assert_eq!(&got[..rows * n], &all[..rows * n], "n{n} k{k} nb{nb}: {name} differs from the 64-row launch");
+        }
+        // qmvt: 8 rows at a time (lanes per group as qmv_tr picks for this shape are not needed for the sums' values)
+        let mut worst = 0f32;
+        for o in [0usize, 8, 56] {
+            let mut p = base;
+            p.xr = xr.ptr + (o * qs * 4) as u64;
+            p.y = y.ptr + (o * n * 2) as u64;
+            p.tlg = 32.min((k / 16).max(8)) as i32;
+            y.zero().unwrap();
+            let smem = (4 * 8 * qs) as u32;
+            run(&c, "qmvt_r8", [(n / 4).div_ceil(256 / p.tlg as usize) as u32, 1, 1], smem, &p);
+            let v: Vec<u16> = y.to_vec().unwrap();
+            for q in 0..8 {
+                let want: Vec<f32> = (0..n).map(|i| f16_to_f32(v[(o + q) * n + i])).collect();
+                let got: Vec<f32> = (0..n).map(|i| f16_to_f32(all[(o + q) * n + i])).collect();
+                let m = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
+                let e = want.iter().zip(&got).fold(0f32, |e, (a, b)| e.max((a - b).abs())) / m;
+                worst = worst.max(e);
+            }
+        }
+        eprintln!("qmvt_mma n{n} k{k} nb{nb}: max rel err against qmvt {worst:.2e}, rows equal across R");
+        assert!(worst < 2e-3, "n{n} k{k} nb{nb}: qmvt_mma against qmvt {worst}");
+    }
+}
