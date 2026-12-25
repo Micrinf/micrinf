@@ -24,14 +24,14 @@ inline uint segment_index(uint index, uint first, uint end, uint rg) {
 // rows in the 64-token loop 12 % slower (down). The values in the tile are the same; only the address of a row changes.
 constant constexpr uint TILE16 = 9;
 
-template <uint NB, uint ROW = 8>
+template <uint NB, uint ROW = 8, bool SW = true>
 inline void unpack_segment(device const uint* W, threadgroup uint4* Ws, constant TDims& d, uint n0, uint g, uint lane) {
     uint v[word_count<NB>()];
     load_segment<NB>(W, n0 + lane, g, d.k / 128, v);
     threadgroup uint4* o = Ws + lane * ROW;
     _Pragma("clang loop unroll(full)")
     for (uint t = 0; t < 128; t += 16)
-        o[t / 16] = uint4(codes4<NB>(v, t), codes4<NB>(v, t + 4), codes4<NB>(v, t + 8), codes4<NB>(v, t + 12));
+        o[t / 16] = uint4(codes4<NB, SW>(v, t), codes4<NB, SW>(v, t + 4), codes4<NB, SW>(v, t + 8), codes4<NB, SW>(v, t + 12));
 }
 
 // ---- the product, 16 tokens per threadgroup on the matrix units: a simdgroup takes 32 rows of W, a lane unpacks the 128 codes of its
@@ -164,7 +164,7 @@ inline void multiply32(
 
     for (uint index = first; index < end; index++) {
         const uint g = segment_index<NB>(index, first, end, n0 / 32);
-        unpack_segment<NB>(W, Ws, d, n0, g, lane);
+        unpack_segment<NB, 8, !(TWO && !SINGLE_PIECE)>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 32>(int(g * 128), 0);
         op.run(a, b, c);

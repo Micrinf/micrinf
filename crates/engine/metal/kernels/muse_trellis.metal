@@ -101,8 +101,8 @@ template <> struct Tcq<48> { enum : uint { NWT = 8, F = 2, DSH = 2 }; };   // n3
 template <uint NWT>
 inline uint window18(thread const uint* w, uint p) {
     const uint wi = p >> 5, sh = p & 31;
-    const uint s = sh == 0 ? w[wi] : (w[wi] >> sh) | (w[wi + 1 < NWT ? wi + 1 : 0] << (32 - sh));
-    return s & 0x3FFFFu;
+    const ulong v = as_type<ulong>(uint2(w[wi], w[wi + 1 < NWT ? wi + 1 : 0]));
+    return uint(v >> sh) & 0x3FFFFu;
 }
 
 // Four byte lanes at once. [8,4,4] extends four information bits by XOR with their parity.
@@ -161,14 +161,16 @@ inline uint bcq_codes(thread const uint* w, uint t) {
     return (B::K * ONES + c0 * B::W0 + c1 * B::W1 + f * B::WF) ^ 0x80808080u;
 }
 
-template <uint K>
+template <uint K, bool SW = true>
 inline uint tcq_codes(thread const uint* w, uint t) {
     using T = Tcq<K>;
     constexpr uint NB = T::NWT * 32;
     const uint s = window18<T::NWT>(w, (t + 4) * NB / 128 - NB / 128);
-    const uint h0 = s * 2654435761u + 0x7F4A7C15u, h1 = rotate(s * 2246822519u + 0x165667B1u, 16u);
+    const uint h0 = s * 2654435761u + 0x7F4A7C15u, h1 = as_type<uint>(as_type<ushort2>(s * 2246822519u + 0x165667B1u).yx);
     if constexpr (T::F == 0) {
-        return ((h0 & 0x7F7F7F7Fu) + (h1 & 0x7F7F7F7Fu) + ONES) ^ 0x80808080u;
+        if constexpr (!SW) return ((h0 & 0x7F7F7F7Fu) + (rotate(s * 2246822519u + 0x165667B1u, 16u) & 0x7F7F7F7Fu) + ONES) ^ 0x80808080u;
+        const uint hn = as_type<uint>(as_type<ushort2>(s * 2048144777u + 0xE9A9984Eu).yx);
+        return ((h0 | 0x80808080u) - (hn & 0x7F7F7F7Fu)) ^ 0x80808080u;
     } else {
         const uint x = (h0 & 0x0F0F0F0Fu) + ((h0 >> 4) & 0x0F0F0F0Fu) + (h1 & 0x0F0F0F0Fu);
         const uint o = t / 4;
@@ -188,10 +190,10 @@ inline uint tcq_codes(thread const uint* w, uint t) {
 }
 
 // the codes of states t .. t + 3, one per byte
-template <uint NB>
+template <uint NB, bool SW = true>
 inline uint codes4(thread const uint* w, uint t) {
     if constexpr (is_bcq<NB>()) return bcq_codes<NB>(w, t);
-    else if constexpr (is_tcq<NB>()) return tcq_codes<NB>(w, t);
+    else if constexpr (is_tcq<NB>()) return tcq_codes<NB, SW>(w, t);
     else return as_type<uint>(uchar4(ushort4(
         biased(value<NB>(w, t)), biased(value<NB>(w, t + 1)), biased(value<NB>(w, t + 2)), biased(value<NB>(w, t + 3)))));
 }
