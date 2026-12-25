@@ -214,7 +214,8 @@ KERNEL void __launch_bounds__(256) pf_exp_act(PfActP p)
 // Grouped routed-expert GEMM (from the Micrinf authors' own offload-MoE kernels): one block = one expert's tile of up
 // to kM pairs x 128 output rows; weight tiles of every record format dequantized into shared memory (trellis decoded),
 // WMMA FP16 with f32 accumulation, K steps of 64 columns in the coalesced order of gt_col (kM = 16: one tile buffer and
-// the words prefetched into registers, pf_grouped_small; kM >= 32: double-buffered tiles, pf_grouped). Gate/up: X = the
+// the words prefetched into registers, pf_grouped_small; kM = 32 gate/up: double-buffered tiles, pf_grouped). Down at
+// 32 pairs and more and every tile of 64 pairs and more keep the natural order (gt_load_weight_natural). Gate/up: X = the
 // pair's token row (rotated for trellis records), out gu f32 [pairs][1024]. Down: X = act [pairs][512], out y fp16
 // [pairs][2048] = W act * w.
 constexpr int GT_K = 64;
@@ -301,6 +302,133 @@ __device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values
             int idx = t + GT_THREADS * i, n = idx / 8, part = idx % 8;
             *reinterpret_cast<uint4*>(tile + n * GT_LD + part * 8) = __ldg(reinterpret_cast<const uint4*>(
                 values + ((long long)(row0 + n) * cols + gt_col(step, part * 8, segments)) * (long long)sizeof(half)));
+        }
+    }
+}
+
+// Natural K order (down at 32 pairs and more, every part at 64 pairs and more: main's loader; there the words of a
+// block stay in L1 / L2, so the scattered word loads cost no extra memory traffic). fmt2 tail-biting rows of N
+// bits per segment: thread t decodes the 32 states offset .. offset + 31 of row t / 2
+// (offset = k0 % 128 + (t % 2) 32). Their windows start at bit offset (offset / 32) N / 4 of the segment
+// (a multiple of 16 for N a multiple of 64, of 8 for N = 160), so the in-word shift S is 0 or 16 (0, 8, 16 or 24 for
+// N = 160; a template argument: the bit positions stay compile-time constants); the words wrap modulo N / 32.
+// Codebook mul1, or 3INST when INST.
+template <int N, int S, bool INST>
+__device__ __forceinline__ void gt_load_trellis_tb(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    const int t = threadIdx.x % GT_THREADS;
+    constexpr int kWords = N / 32;
+    constexpr int kTileWords = (S + tr::tbPos<N>(31)) / 32 + 2;
+    const int n = t / 2, segments = cols / 128, offset = k0 % 128 + (t % 2) * 32;
+    const long long row = row0 + n;
+    const int first = (offset / 32) * (N / 4) / 32;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(values) + tr::trellisWord(int(row), 0, k0 / 128, kWords, segments);
+    uint32_t word[kTileWords];
+#pragma unroll
+    for (int i = 0; i < kTileWords; ++i)
+    {
+        int wi = first + i;
+        wi = wi >= kWords ? wi - kWords : wi;
+        word[i] = __ldg(w + wi * 4 * segments);
+    }
+    half2 out[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+    {
+        const int b0 = S + tr::tbPos<N>(2 * j), b1 = S + tr::tbPos<N>(2 * j + 1);
+        uint32_t s0 = __funnelshift_r(word[b0 / 32], word[b0 / 32 + 1], b0 % 32) & 0xffffu;
+        uint32_t s1 = __funnelshift_r(word[b1 / 32], word[b1 / 32 + 1], b1 % 32) & 0xffffu;
+        out[j] = tr::cbPair<INST, N>(s0, s1);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(tile + n * GT_LD + (t % 2) * 32);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        dst[j] = *reinterpret_cast<const uint4*>(&out[4 * j]);
+}
+// as calls (register budget of the grouped GEMMs, as the 3- / 2-bit loaders), one per (N, S, codebook)
+template <int N, int S, bool INST>
+__device__ __noinline__ void gt_load_trellis_tb_call(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    gt_load_trellis_tb<N, S, INST>(values, row0, k0, cols, tile);
+}
+template <int N, bool INST = false>
+__device__ __forceinline__ void gt_load_trellis_tb_any(const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    const int offset = k0 % 128 + (threadIdx.x % GT_THREADS % 2) * 32;
+    const int sh = ((offset / 32) * (N / 4)) % 32; // in-word shift of the first window: N / 4 bits per 32 states
+    if constexpr ((N / 4) % 16 == 0)               // 0 or 16
+    {
+        if (sh == 0)
+            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
+        else
+            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
+    }
+    else // N = 160: N / 4 = 40, the shift is 0, 8, 16 or 24
+    {
+        if (sh == 0)
+            gt_load_trellis_tb_call<N, 0, INST>(values, row0, k0, cols, tile);
+        else if (sh == 8)
+            gt_load_trellis_tb_call<N, 8, INST>(values, row0, k0, cols, tile);
+        else if (sh == 16)
+            gt_load_trellis_tb_call<N, 16, INST>(values, row0, k0, cols, tile);
+        else
+            gt_load_trellis_tb_call<N, 24, INST>(values, row0, k0, cols, tile);
+    }
+}
+// fmt2 part of rate code c: 3INST (inst: codes <= the store's c_inst3_max) or mul1
+__device__ __forceinline__ void gt_load_trellis_tb_c(int c, bool inst, const uint8_t* values, int row0, int k0, int cols,
+    half* tile)
+{
+    if (inst)
+    {
+        switch (c)
+        {
+        case 0: gt_load_trellis_tb_any<192, true>(values, row0, k0, cols, tile); break;
+        case 1: gt_load_trellis_tb_any<256, true>(values, row0, k0, cols, tile); break;
+        case 2: gt_load_trellis_tb_any<320, true>(values, row0, k0, cols, tile); break;
+        case 3: gt_load_trellis_tb_any<384, true>(values, row0, k0, cols, tile); break;
+        case 4: gt_load_trellis_tb_any<448, true>(values, row0, k0, cols, tile); break;
+        case 5: gt_load_trellis_tb_any<512, true>(values, row0, k0, cols, tile); break;
+        case 6: gt_load_trellis_tb_any<640, true>(values, row0, k0, cols, tile); break;
+        case 7: gt_load_trellis_tb_any<768, true>(values, row0, k0, cols, tile); break;
+        case 8: gt_load_trellis_tb_any<896, true>(values, row0, k0, cols, tile); break;
+        case 9: gt_load_trellis_tb_any<1024, true>(values, row0, k0, cols, tile); break;
+        case 10: gt_load_trellis_tb_any<128, true>(values, row0, k0, cols, tile); break;
+        default: gt_load_trellis_tb_any<160, true>(values, row0, k0, cols, tile); break;
+        }
+        return;
+    }
+    switch (c)
+    {
+    case 0: gt_load_trellis_tb_any<192>(values, row0, k0, cols, tile); break;
+    case 1: gt_load_trellis_tb_any<256>(values, row0, k0, cols, tile); break;
+    case 2: gt_load_trellis_tb_any<320>(values, row0, k0, cols, tile); break;
+    case 3: gt_load_trellis_tb_any<384>(values, row0, k0, cols, tile); break;
+    case 4: gt_load_trellis_tb_any<448>(values, row0, k0, cols, tile); break;
+    case 5: gt_load_trellis_tb_any<512>(values, row0, k0, cols, tile); break;
+    case 6: gt_load_trellis_tb_any<640>(values, row0, k0, cols, tile); break;
+    case 7: gt_load_trellis_tb_any<768>(values, row0, k0, cols, tile); break;
+    case 8: gt_load_trellis_tb_any<896>(values, row0, k0, cols, tile); break;
+    case 9: gt_load_trellis_tb_any<1024>(values, row0, k0, cols, tile); break;
+    case 10: gt_load_trellis_tb_any<128>(values, row0, k0, cols, tile); break;
+    default: gt_load_trellis_tb_any<160>(values, row0, k0, cols, tile); break;
+    }
+}
+
+// Weight tile (128 rows x the GT_K columns from k0, natural order) of a grouped GEMM step; trellis rows unscaled.
+__device__ __forceinline__ void gt_load_weight_natural(int format, const uint8_t* values, int row0, int k0, int cols, half* tile)
+{
+    const int t = threadIdx.x % GT_THREADS;
+    if (tr::isTB(format))
+        gt_load_trellis_tb_c(tr::tbCode(format), tr::isInstPart(format), values, row0, k0, cols, tile);
+    else
+    {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            int idx = t + GT_THREADS * i, n = idx / 8, part = idx % 8;
+            *reinterpret_cast<uint4*>(tile + n * GT_LD + part * 8) = __ldg(
+                reinterpret_cast<const uint4*>(values + ((long long)(row0 + n) * cols + k0 + part * 8) * (long long)sizeof(half)));
         }
     }
 }
@@ -531,6 +659,11 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
     const int half64 = threadIdx.x / GT_THREADS;
     __syncthreads();
     static_assert(kM >= 32, "kM = 16: pf_grouped_small");
+    // main's natural K order and loader for down and for tiles of 64 pairs and more: there the weights are decoded
+    // once for many pairs and the words of a block stay in L1 / L2, so the coalesced order only adds instructions
+    // (RTX 3080: down at T 2048 0.86-0.89x at 384 / 512 bits per segment; gate/up at 128 pairs per expert 0.85-0.96x).
+    // Gate/up at 32 pairs keeps the coalesced order (1.9x at T 512).
+    constexpr bool kNatural = kDown || kM >= 64;
     constexpr int kFragM = kM / 32, kFragN = 2;
     const int warpM = (warp / (kWarps / 2)) * (kM / 2);
     const int warpN = (warp % (kWarps / 2)) * 32;
@@ -550,11 +683,15 @@ __device__ __forceinline__ void pf_grouped(const PfGroupedP& p)
             if (rr >= 0)
             {
                 long long rowi = kDown ? rr : rr / 8;
-                value = *reinterpret_cast<const uint4*>(xs + rowi * cols + gt_col(step, part * 8, segments));
+                value = *reinterpret_cast<const uint4*>(xs + rowi * cols + (kNatural ? step * GT_K + part * 8 : gt_col(step, part * 8, segments)));
             }
             *reinterpret_cast<uint4*>(&tileX[m * GT_LD + part * 8]) = value;
         }
-        gt_load_weight(tr::partFormat(format, kDown), values, row0 + 64 * half64, step, cols, tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD);
+        half* tw = tileBase + buffer * kTileHalves + kM * GT_LD + 64 * half64 * GT_LD;
+        if constexpr (kNatural)
+            gt_load_weight_natural(tr::partFormat(format, kDown), values, row0 + 64 * half64, step * GT_K, cols, tw);
+        else
+            gt_load_weight(tr::partFormat(format, kDown), values, row0 + 64 * half64, step, cols, tw);
     };
     loadTiles(0, 0);
     __syncthreads();
