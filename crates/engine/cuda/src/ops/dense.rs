@@ -67,6 +67,9 @@ impl Engine {
                 _ => 8,
             })
         {
+            if l.tn != 0 && tr_mma_rows(l, n) {
+                return self.qmv_mma(mode, l, p, n);
+            }
             return self.qmv_gemm(mode, l, p, n);
         }
         if n <= RM {
@@ -86,6 +89,54 @@ impl Engine {
                 q.hx = off(p.hx, HC * 2);
             }
             self.qmv_n(mode, l, q, c)?;
+        }
+        Ok(())
+    }
+
+    /// A trellis-coded projection of a batched pass or a prefill chunk with few rows (tr_mma_rows) on the matrix
+    /// units: chunks of 64, 32, 16, 8, 4, 3, 2, 1 rows, each the rotated rows (tr_prerot_pairs) and qmvt_mma_r<rows>
+    /// (dense_tr_mma.cuh). Instead of decoding the whole tensor to FP16 for the GEMM, the weights are decoded once per
+    /// chunk. Modes: those of the batched GEMM (plain, swiglu, inject, pre); others are an error.
+    pub(crate) fn qmv_mma(&self, mode: &str, l: &QLin, p: QmvP, n: usize) -> Result<()> {
+        if !matches!(mode, "plain" | "swiglu" | "inject" | "pre") {
+            return Err(Error(format!("qmv_mma: no {mode} projection")));
+        }
+        let mut o = 0;
+        while o < n {
+            let c = [64, 32, 16, 8, 4, 3, 2, 1].into_iter().find(|&c| c <= n - o).unwrap();
+            let off = |ptr: u64, bytes: usize| if ptr == 0 { 0 } else { ptr + (o * bytes) as u64 };
+            let mut q = p;
+            q.x = off(p.x, p.xrs as usize * 2);
+            q.y = off(p.y, p.yrs as usize * 2);
+            q.inj = off(p.inj, 4 * 2);
+            q.y2 = off(p.y2, 4 * 2);
+            q.bi = off(p.bi, 16 * 4);
+            q.xf = off(p.xf, l.k / 16 * 4);
+            // e rows of ADDE (FP16, ers elements apart; 0: one e for all rows), as epilogue_chunk offsets them inside a
+            // launch. The allowed modes do not read hx; offsetting it keeps every per-row input of a chunk consistent.
+            q.hx = off(p.hx, p.ers as usize * 2);
+            q.w = l.w;
+            q.s = l.s;
+            q.b = l.b;
+            q.k = l.k as i32;
+            q.n = l.n as i32;
+            q.eps = self.cfg.eps;
+            q.tn = l.tn as i32;
+            q.tmode = tr_mode(mode)?;
+            q.xr = self.tr_xr.ptr + (self.cur.get() * TR_XR_STREAM * 2) as u64;
+            self.k("tr_prerot_pairs", [c as u32, 1, 1], [256, 1, 1], (4 * (l.k + 256)) as u32, &q)?;
+            let name = match c {
+                1 => "qmvt_mma_r1",
+                2 => "qmvt_mma_r2",
+                3 => "qmvt_mma_r3",
+                4 => "qmvt_mma_r4",
+                8 => "qmvt_mma_r8",
+                16 => "qmvt_mma_r16",
+                32 => "qmvt_mma_r32",
+                _ => "qmvt_mma_r64",
+            };
+            self.k(name, [(l.n / 32) as u32, 1, 1], [128, 1, 1], 0, &q)?;
+            o += c;
         }
         Ok(())
     }
@@ -131,16 +182,7 @@ impl Engine {
         p.n = l.n as i32;
         p.eps = self.cfg.eps;
         p.tn = l.tn as i32;
-        p.tmode = match mode {
-            "plain" => 0,
-            "inject" => 1,
-            "swiglu" => 2,
-            "hup" => 4,
-            "dout" => 5,
-            "adde" => 8,
-            "pre" => 9,
-            _ => return Err(Error(format!("qmv mode {mode}"))),
-        };
+        p.tmode = tr_mode(mode)?;
         // lanes per 4-row group: whole warps share a group the more the fewer rows there are (as the INT8 kernels'
         // split), but never more lanes than the group has tasks (K / 16: row, segment, half)
         let tasks = l.k / 16;
@@ -389,6 +431,39 @@ pub(crate) fn gemm_part(bit: u32) -> bool {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("MICRINF_BATCH_GEMM_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(31)) & bit
         != 0
+}
+
+/// The qmvt MODE of a projection mode (dense.cuh M_*).
+fn tr_mode(mode: &str) -> Result<i32> {
+    Ok(match mode {
+        "plain" => 0,
+        "inject" => 1,
+        "swiglu" => 2,
+        "hup" => 4,
+        "dout" => 5,
+        "adde" => 8,
+        "pre" => 9,
+        _ => return Err(Error(format!("qmv mode {mode}"))),
+    })
+}
+
+/// Whether a batched pass or prefill chunk of `n` rows runs a trellis-coded projection on the matrix units (qmv_mma)
+/// instead of its FP16 decode and a cuBLAS GEMM: rows4 codes of 32-row multiples and K = 256 .. 8192, and few rows,
+/// where decoding the whole tensor costs more than decoding it once per chunk (RTX 3080, measured: up to 128 rows of
+/// the projections of 4M weights and more, 32 of the smaller ones). MICRINF_TR_MMA_ROWS=<n> replaces the row limit of
+/// both size classes with n (0: never; values above 128 are allowed). The segment bits are checked again (the kernels
+/// are instantiated for 384 .. 1024 only); a tensor with tn != 0 runs from its codes only when c8::direct_ok held at
+/// load (mul1 codebook, those segment sizes).
+pub(crate) fn tr_mma_rows(l: &QLin, n: usize) -> bool {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("MICRINF_TR_MMA_ROWS").ok().and_then(|v| v.parse().ok()));
+    let limit = cap.unwrap_or(if l.n * l.k >= 1 << 22 { 128 } else { 32 });
+    !l.r1
+        && matches!(l.tn, 384 | 512 | 640 | 768 | 896 | 1024)
+        && l.n.is_multiple_of(32)
+        && l.k.is_power_of_two()
+        && (256..=8192).contains(&l.k)
+        && n <= limit
 }
 
 pub(crate) fn tr_smem(k: usize, r: usize) -> usize {

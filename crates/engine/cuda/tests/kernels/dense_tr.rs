@@ -201,3 +201,177 @@ fn lm_head_stages_match_reference() {
         eprintln!("lm2t n{n}: ok");
     }
 }
+
+/// qmvt_mma (the batched passes' matrix-unit form, dense_tr_mma.cuh) on random rows4 codes: against qmvt (the same
+/// rotated rows; FP16 outputs within 2e-3 of max |y|), and every row of an R-row launch equal to the 64-row launch's
+/// (the arithmetic per row does not depend on R). No reference files: random words are valid codes. Tolerance: two
+/// FP16 ulps of the largest output (the two kernels sum in different orders, each output rounded to FP16 once).
+#[test]
+fn mma_matches_qmvt() {
+    let Some(c) = cuda() else { return };
+    let mut r = crate::common::Rng(41);
+    // (256, 8192, 512): the largest K (the 64-row rotated scratch at K = HC); (1024, 1024, 896): K = 1024, 896 bits
+    for (n, k, nb) in [
+        (512usize, 2048usize, 640usize),
+        (2048, 512, 768),
+        (2048, 4096, 1024),
+        (256, 256, 384),
+        (256, 8192, 512),
+        (1024, 1024, 896),
+    ] {
+        let words: Vec<u32> = (0..n * k / 128 * nb / 32).map(|_| r.u() as u32).collect();
+        let sc: Vec<f32> = (0..n).map(|_| 0.02 * (0.5 + r.f()) / (k as f32).sqrt()).collect();
+        let sg: Vec<i8> = (0..k).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
+        let xh: Vec<u16> = (0..64 * k).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect();
+        let (w, s, g, x) = (
+            DevBuf::from_slice(&words).unwrap(),
+            DevBuf::from_slice(&sc).unwrap(),
+            DevBuf::from_slice(&sg).unwrap(),
+            DevBuf::from_slice(&xh).unwrap(),
+        );
+        let qs = k / 2 + k / 32;
+        let xr = DevBuf::zeroed(64 * qs * 4).unwrap();
+        let y = DevBuf::zeroed(64 * n * 2).unwrap();
+        let base = QmvP {
+            w: w.ptr,
+            s: s.ptr,
+            b: g.ptr,
+            x: x.ptr,
+            y: y.ptr,
+            k: k as i32,
+            n: n as i32,
+            eps: 1e-6,
+            xrs: k as i32,
+            yrs: n as i32,
+            tn: nb as i32,
+            xr: xr.ptr,
+            ..Default::default()
+        };
+        run(&c, "tr_prerot_pairs", [64, 1, 1], (4 * (k + 256)) as u32, &base);
+        let go = |name: &'static str| {
+            launch(c.func(name).unwrap(), [(n / 32) as u32, 1, 1], [128, 1, 1], 0, &c.stream, &base).unwrap();
+            c.stream.sync().unwrap();
+            let v: Vec<u16> = y.to_vec().unwrap();
+            v
+        };
+        let all = go("qmvt_mma_r64");
+        for (rows, name) in [
+            (1, "qmvt_mma_r1"),
+            (2, "qmvt_mma_r2"),
+            (3, "qmvt_mma_r3"),
+            (4, "qmvt_mma_r4"),
+            (8, "qmvt_mma_r8"),
+            (16, "qmvt_mma_r16"),
+            (32, "qmvt_mma_r32"),
+        ] {
+            y.zero().unwrap();
+            let got = go(name);
+            assert_eq!(&got[..rows * n], &all[..rows * n], "n{n} k{k} nb{nb}: {name} differs from the 64-row launch");
+        }
+        // qmvt: 8 rows at a time, 4 where 8 rotated rows do not fit the shared memory (K = 8192), as qmv_tr chunks
+        // (lanes per group as qmv_tr picks for this shape are not needed for the sums' values)
+        let rr = if 4 * 8 * qs <= 80 * 1024 { 8 } else { 4 };
+        let mut worst = 0f32;
+        for o in [0usize, rr, 64 - rr] {
+            let mut p = base;
+            p.xr = xr.ptr + (o * qs * 4) as u64;
+            p.y = y.ptr + (o * n * 2) as u64;
+            p.tlg = 32.min((k / 16).max(8)) as i32;
+            y.zero().unwrap();
+            let smem = (4 * rr * qs) as u32;
+            let name = if rr == 8 { "qmvt_r8" } else { "qmvt_r4" };
+            run(&c, name, [(n / 4).div_ceil(256 / p.tlg as usize) as u32, 1, 1], smem, &p);
+            let v: Vec<u16> = y.to_vec().unwrap();
+            for q in 0..rr {
+                let want: Vec<f32> = (0..n).map(|i| f16_to_f32(v[(o + q) * n + i])).collect();
+                let got: Vec<f32> = (0..n).map(|i| f16_to_f32(all[(o + q) * n + i])).collect();
+                let m = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
+                let e = want.iter().zip(&got).fold(0f32, |e, (a, b)| e.max((a - b).abs())) / m;
+                worst = worst.max(e);
+            }
+        }
+        eprintln!("qmvt_mma n{n} k{k} nb{nb}: max rel err against qmvt {worst:.2e}, rows equal across R");
+        assert!(worst < 2e-3, "n{n} k{k} nb{nb}: qmvt_mma against qmvt {worst}");
+    }
+}
+
+/// qmvt_mma in the inject and pre modes over 100 rows in the chunks of Engine::qmv_mma (64 + 32 + 4; x, the bus y, inj
+/// and hx offset per chunk, ers non-zero) against qmvt in 4-row chunks: the bus updates y[r][s N + i] +=
+/// fp16(fp16(W x)_i inj[r][s]) agree within 4e-3 of the largest update, and every row of every chunk is updated.
+#[test]
+fn mma_inject_chunks_match_qmvt() {
+    let Some(c) = cuda() else { return };
+    let mut r = crate::common::Rng(43);
+    let (n, k, nb, rows) = (512usize, 2048usize, 640usize, 100usize);
+    let words: Vec<u32> = (0..n * k / 128 * nb / 32).map(|_| r.u() as u32).collect();
+    let sc: Vec<f32> = (0..n).map(|_| 0.02 * (0.5 + r.f()) / (k as f32).sqrt()).collect();
+    let sg: Vec<i8> = (0..k).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
+    let xh: Vec<u16> = (0..rows * k).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect();
+    let injh: Vec<u16> = (0..rows * 4).map(|_| f32_to_f16(0.25 + r.f())).collect();
+    let bus0: Vec<u16> = (0..rows * 4 * n).map(|_| f32_to_f16(r.f() * 2.0 - 1.0)).collect();
+    let (w, s, g, x, inj) = (
+        DevBuf::from_slice(&words).unwrap(),
+        DevBuf::from_slice(&sc).unwrap(),
+        DevBuf::from_slice(&sg).unwrap(),
+        DevBuf::from_slice(&xh).unwrap(),
+        DevBuf::from_slice(&injh).unwrap(),
+    );
+    let qs = k / 2 + k / 32;
+    let xr = DevBuf::zeroed(64 * qs * 4).unwrap();
+    // hx: not read by inject / pre; present with a non-zero row stride, as an engine pass may hand it over
+    let ers = k;
+    let hx = DevBuf::zeroed(rows * ers * 2).unwrap();
+    let tlg = 32.min((k / 16).max(8)) as i32;
+    for (mode, name) in [(1i32, "inject"), (9, "pre")] {
+        let chunk = |o: usize, bus: &DevBuf| QmvP {
+            w: w.ptr,
+            s: s.ptr,
+            b: g.ptr,
+            x: x.ptr + (o * k * 2) as u64,
+            y: bus.ptr + (o * 4 * n * 2) as u64,
+            inj: inj.ptr + (o * 4 * 2) as u64,
+            hx: hx.ptr + (o * ers * 2) as u64,
+            k: k as i32,
+            n: n as i32,
+            eps: 1e-6,
+            xrs: k as i32,
+            yrs: (4 * n) as i32,
+            ers: ers as i32,
+            tn: nb as i32,
+            tmode: mode,
+            tlg,
+            xr: xr.ptr,
+            ..Default::default()
+        };
+        let mma = DevBuf::from_slice(&bus0).unwrap();
+        let mut o = 0;
+        for (cr, kname) in [(64usize, "qmvt_mma_r64"), (32, "qmvt_mma_r32"), (4, "qmvt_mma_r4")] {
+            let p = chunk(o, &mma);
+            run(&c, "tr_prerot_pairs", [cr as u32, 1, 1], (4 * (k + 256)) as u32, &p);
+            launch(c.func(kname).unwrap(), [(n / 32) as u32, 1, 1], [128, 1, 1], 0, &c.stream, &p).unwrap();
+            c.stream.sync().unwrap();
+            o += cr;
+        }
+        assert_eq!(o, rows);
+        let refb = DevBuf::from_slice(&bus0).unwrap();
+        for o in (0..rows).step_by(4) {
+            let p = chunk(o, &refb);
+            run(&c, "tr_prerot_pairs", [4, 1, 1], (4 * (k + 256)) as u32, &p);
+            run(&c, "qmvt_r4", [(n / 4).div_ceil(256 / tlg as usize) as u32, 1, 1], (4 * 4 * qs) as u32, &p);
+        }
+        let (got, want): (Vec<u16>, Vec<u16>) = (mma.to_vec().unwrap(), refb.to_vec().unwrap());
+        let mut worst = 0f32;
+        for q in 0..rows {
+            let du = |v: &[u16], i: usize| f16_to_f32(v[q * 4 * n + i]) - f16_to_f32(bus0[q * 4 * n + i]);
+            let m = (0..4 * n).fold(0f32, |m, i| m.max(du(&want, i).abs())).max(1e-12);
+            let e = (0..4 * n).fold(0f32, |e, i| e.max((du(&got, i) - du(&want, i)).abs())) / m;
+            let moved = (0..4 * n).filter(|&i| du(&got, i) != 0.0).count();
+            assert!(moved > 2 * n, "{name}: row {q} not updated by its chunk ({moved} of {} values changed)", 4 * n);
+            worst = worst.max(e);
+        }
+        let hv: Vec<u16> = hx.to_vec().unwrap();
+        assert!(hv.iter().all(|&v| v == 0), "{name}: hx written");
+        eprintln!("qmvt_mma {name} n{n} k{k} nb{nb}, {rows} rows in chunks 64 + 32 + 4: max rel err of the update {worst:.2e}");
+        assert!(worst < 4e-3, "{name}: qmvt_mma chunks against qmvt {worst}");
+    }
+}

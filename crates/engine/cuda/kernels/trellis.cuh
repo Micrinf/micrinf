@@ -163,6 +163,51 @@ __device__ __forceinline__ half2 cbPair(uint32_t s0, uint32_t s1)
     return kINST ? instPair<tbCodeOf(N)>(s0, s1) : mul1Pair(s0, s1);
 }
 
+//! SPT states t0 .. t0 + SPT - 1 (t0 a multiple of 8) of one fmt2 tail-biting segment of N bits. State t0 + i is the
+//! window at bit t0 N / 128 + tbPos(i) (N is a multiple of 16, so t0 N / 128 is whole): fetch loads the words from that
+//! bit's word (w: the segment's word 0), decode shifts them to the bit, so the window positions are compile-time
+//! constants. The words wrap modulo N / 32 (at most once: the first word is below N / 32 and fewer than N / 32 follow).
+//! Codebook mul1, or 3INST.
+template <int N, int SPT>
+struct TbStates
+{
+    static constexpr int kWords = N / 32;
+    static constexpr int kNorm = tbPos<N>(SPT - 1) / 32 + 2;
+    static_assert(kNorm <= kWords && SPT % 8 == 0, "at most one wrap, whole uint4 stores");
+    uint32_t raw[kNorm + 1];
+    __device__ __forceinline__ void fetch(const uint32_t* w, int segments, int t0)
+    {
+        const int first = (t0 / 8 * (N / 16)) >> 5;
+#pragma unroll
+        for (int i = 0; i <= kNorm; ++i)
+        {
+            int wi = first + i;
+            wi = wi >= kWords ? wi - kWords : wi;
+            raw[i] = __ldg(w + wi * 4 * segments);
+        }
+    }
+    template <bool INST>
+    __device__ __forceinline__ void decode(int t0, half* dst) const
+    {
+        const int sh = (t0 / 8 * (N / 16)) & 31;
+        uint32_t word[kNorm];
+#pragma unroll
+        for (int i = 0; i < kNorm; ++i)
+            word[i] = __funnelshift_r(raw[i], raw[i + 1], sh);
+        half2 out[SPT / 2];
+#pragma unroll
+        for (int j = 0; j < SPT / 2; ++j)
+        {
+            const int b0 = tbPos<N>(2 * j), b1 = tbPos<N>(2 * j + 1);
+            const uint32_t s0 = __funnelshift_r(word[b0 / 32], word[b0 / 32 + 1], b0 % 32) & 0xffffu;
+            const uint32_t s1 = __funnelshift_r(word[b1 / 32], word[b1 / 32 + 1], b1 % 32) & 0xffffu;
+            out[j] = cbPair<INST, N>(s0, s1);
+        }
+#pragma unroll
+        for (int j = 0; j < SPT / 8; ++j)
+            reinterpret_cast<uint4*>(dst)[j] = reinterpret_cast<const uint4*>(out)[j];
+    }
+};
 //! Shared-memory pair index of activation elements (2p, 2p + 1) for trellis rows: 64 pairs per segment plus one pad.
 __device__ __forceinline__ int32_t trellisPairPad(int32_t p)
 {
