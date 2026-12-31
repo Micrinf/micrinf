@@ -581,7 +581,7 @@ pub fn info_text(v: &Value) -> String {
             }
         ));
     }
-    let g = |x: &Value| x.as_u64().map(&gb).unwrap_or_else(|| "–".into());
+    let g = |x: &Value| x.as_u64().map(gb).unwrap_or_else(|| "–".into());
     if let Some(m) = h.get("memory") {
         let mut s = format!("RAM {} · {} available", g(&m["total_bytes"]), g(&m["available_bytes"]));
         if m["cgroup_limit_bytes"].is_u64() {
