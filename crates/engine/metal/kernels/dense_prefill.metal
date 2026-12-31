@@ -87,8 +87,8 @@
     o[i] = xh[2 * ((p / 64) * 65 + p % 64) + (c & 1)];
   }
 // ===== dense_trellis_matmul_prefill_nax
-  // Prefill GEMM of one trellis dense tensor (codec DenseCodec<CK>, rows4) of N rows over the chunk's rows: y[t][n0 + r] =
-  // scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from dense_trellis_rotate_prefill (row t at x + t XS, columns
+  // Prefill GEMM of one trellis dense tensor (codec DenseCodec<CK>, rows4) of N rows over the chunk's rows:
+  // y[t][n0 + r] = scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from dense_trellis_rotate_prefill (row t at x + t XS, columns
   // in the K block order below), f32 accumulation in the NAX MMA, the row scale after it (not bit-identical with
   // dense_trellis_decode_prefill + an fp16 GEMM). The structure of MLX's staged qmm (kPfQ8Gemm): the W tile staged in
   // threadgroup memory (double-buffered), NSG simdgroups of SM = BM / NSG tokens each, x' fragments straight from
@@ -105,10 +105,10 @@
   using CC = DenseCodec<CK>;
   constexpr bool IS_C8 = CC::NB == 1024;
   constexpr uint GB_BITS = CC::NB / 128;                         // bits per state (C8: 8)
-  constexpr uint NWS = ((4 * (16 / (C / 128 < 16 ? C / 128 : 16)) - 1) * GB_BITS + 16 + 31) / 32;  // words of a block's states
-  constexpr uint NWQ = IS_C8 ? 16 / (C / 128 < 16 ? C / 128 : 16) + 1 : NWS + 1;                  // words fetched
   static_assert(IS_C8 || CC::NB % 128 == 0, "whole bits per state");
   constexpr uint S = C / 128, NBLK = C / 64, NTH = 32 * NSG, SB = S < 16 ? S : 16, QB = 16 / SB, NQQ = 32 / QB;
+  constexpr uint NWS = ((4 * QB - 1) * GB_BITS + 16 + 31) / 32;  // words of a block's states
+  constexpr uint NWQ = IS_C8 ? QB + 1 : NWS + 1;                 // words fetched
   constexpr uint NGR = BN * SB / 4, UG = (NGR + NTH - 1) / NTH, SL = BN / 16, SM = BM / NSG, TM = SM / 16, LDW = 64 + 8, TS = BN * LDW;
   constexpr uint NW = CC::NW;
   static_assert(!IS_C8 || NW == 32, "the C8 codec (8-bit states)");
@@ -154,7 +154,7 @@
   // C8: words qq QB .. qq QB + QB of block blk (within a segment run the last word carries over); other codecs: the
   // NWQ words from the block's first state on
   uint4 wv[UG][NWQ];
-  uint bsh = 0;                                        // other codecs: bit offset of the block's first state in wv[..][0]
+  uint bsh = 0;  // other codecs: bit offset of the block's first state in wv[..][0]
   auto wfetch = [&](uint blk) {
     const uint sb = blk / NQQ, qq = blk % NQQ;
     if constexpr (IS_C8) {
@@ -205,7 +205,8 @@
           // the words of segment c shifted down to the block's first state
           uint wd[NWS + 1];
           STEEL_PRAGMA_UNROLL
-          for (uint j = 0; j < NWS; ++j) wd[j] = bsh ? (wv[u][j][c] >> bsh) | (wv[u][j + 1][c] << (32 - bsh)) : wv[u][j][c];
+          for (uint j = 0; j < NWS; ++j)
+            wd[j] = bsh ? (wv[u][j][c] >> bsh) | (wv[u][j + 1][c] << (32 - bsh)) : wv[u][j][c];
           wd[NWS] = 0;
           STEEL_PRAGMA_UNROLL
           for (uint j = 0; j < QB; ++j) {

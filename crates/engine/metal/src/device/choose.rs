@@ -258,10 +258,10 @@ pub(crate) mod prefill {
     }
 
     /// The most rows x rotations of a chunk that a trellis projection reads natively
-    /// (dense_trellis_matmul_prefill_nax); from there on it is dequantized first. The native product decodes the weights
-    /// again for each 64-row tile, the dequantizing route once. M5, GPU time of one projection, native / dequantizing, 3- to
-    /// 8-bit codecs: 64 rows 0.25 to 0.45, 256 rows 0.6 to 0.85, 512 rows 0.8 to 1.0 (6-bit 1.0 to 1.2), 1024 rows 1.0
-    /// to 1.3, 2048 rows 1.1 to 1.5; 8192 x 256 (N <= the rows) no faster at any row count.
+    /// (dense_trellis_matmul_prefill_nax); from there on it is dequantized first. The native product decodes the
+    /// weights again for each 64-row tile, the dequantizing route once. M5, GPU time of one projection, native /
+    /// dequantizing, 3- to 8-bit codecs: 64 rows 0.25 to 0.45, 256 rows 0.6 to 0.85, 512 rows 0.8 to 1.0 (6-bit 1.0 to
+    /// 1.2), 1024 rows 1.0 to 1.3, 2048 rows 1.1 to 1.5; 8192 x 256 (N <= the rows) no faster at any row count.
     pub(crate) const NATIVE_ROWS: usize = 512;
 
     pub(crate) const fn mm_fits(k: usize, n: usize) -> bool {

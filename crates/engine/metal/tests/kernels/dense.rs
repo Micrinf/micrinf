@@ -517,6 +517,16 @@ fn c8_prefill_nax() {
         (2048, 512, 512, 100, false, 4, 5),
         (2048, 512, 256, 100, true, 5, 3),
         (2048, 512, 512, 130, false, 4, 6),
+        // K = 512 at every whole-bit codec (7 bits: the trellis_quad_w branch), K = 1024 at 7 bits
+        (512, 2048, 0, 70, false, 4, 4),
+        (512, 2048, 0, 70, false, 5, 5),
+        (512, 2048, 0, 70, false, 6, 6),
+        (512, 2048, 0, 70, false, 7, 7),
+        (1024, 2048, 0, 70, false, 7, 7),
+        // one and two rows, and NATIVE_ROWS (the most rows the native route reads)
+        (2048, 512, 0, 1, false, 8, 8),
+        (2048, 512, 0, 2, false, 6, 6),
+        (2048, 512, 512, 512, false, 7, 5),
     ] {
         let (ta, ca) = codec(b0);
         let a = Tensor::with_codec(&mut r, n0, k, ta, ca);
@@ -623,13 +633,9 @@ fn c8_prefill_nax() {
                 ymax = ymax.max(w.abs());
                 worst = worst.max((got - w).abs() - w.abs() * 2f64.powi(-11));
             }
-            eprintln!(
-                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k} ({b0} + {b1} bits), {s} rows: max |err| beyond half an fp16 ulp {worst:.2e} (|y| <= {ymax:.3})"
-            );
-            assert!(
-                worst <= ymax * 1e-4,
-                "dense_trellis_matmul_prefill_nax {c:?} {n} x {k} ({b0} + {b1} bits): error {worst} vs |y| {ymax}"
-            );
+            let what = format!("dense_trellis_matmul_prefill_nax {c:?} {n} x {k} ({b0} + {b1} bits)");
+            eprintln!("{what}, {s} rows: max |err| beyond half an fp16 ulp {worst:.2e} (|y| <= {ymax:.3})");
+            assert!(worst <= ymax * 1e-4, "{what}: error {worst} vs |y| {ymax}");
         }
     }
 }
