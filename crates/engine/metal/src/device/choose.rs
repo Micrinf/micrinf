@@ -257,8 +257,12 @@ pub(crate) mod prefill {
         *V.get_or_init(|| std::env::var("MICRINF_PF_COLFAST").map(|v| v != "0").unwrap_or(true))
     }
 
-    /// Rows from which every trellis projection is dequantized first (measured at 2,048 only)
-    pub(crate) const DEQ_ROWS: usize = 2048;
+    /// The most rows x rotations of a chunk that a trellis projection reads natively
+    /// (dense_trellis_matmul_prefill_nax); from there on it is dequantized first. The native product decodes the
+    /// weights again for each 64-row tile, the dequantizing route once. M5, GPU time of one projection, native /
+    /// dequantizing, 3- to 8-bit codecs: 64 rows 0.25 to 0.45, 256 rows 0.6 to 0.85, 512 rows 0.8 to 1.0 (6-bit 1.0 to
+    /// 1.2), 1024 rows 1.0 to 1.3, 2048 rows 1.1 to 1.5; 8192 x 256 (N <= the rows) no faster at any row count.
+    pub(crate) const NATIVE_ROWS: usize = 512;
 
     pub(crate) const fn mm_fits(k: usize, n: usize) -> bool {
         k.is_multiple_of(64) && n.is_multiple_of(128)
@@ -267,8 +271,8 @@ pub(crate) mod prefill {
     /// Prefill route of the trellis projections (MICRINF_C8_PREFILL): `deq` every projection as
     /// dense_trellis_decode_prefill + an fp16 GEMM, `nax` every one that fits dense_trellis_matmul_prefill_nax
     /// natively, `auto` (default) natively when it fits, rotating the chunk's rows costs less than dequantizing the
-    /// weights (rows x rotations < N) and the chunk has fewer than DEQ_ROWS rows (from there on
-    /// dense_matmul_prefill_nax's product of the dequantized weights is faster).
+    /// weights (rows x rotations < N) and rows x rotations are at most NATIVE_ROWS (from there on the fp16 product of
+    /// the dequantized weights is faster).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum C8Route {
         Deq,

@@ -472,10 +472,22 @@ pub(crate) const LARGE: usize = 256;
 pub(crate) const Q8_SHAPES: [(usize, usize); 8] =
     [(H, QZ), (NV * DV, H), (H, NH * 2 * HD), (HC, HL), (HL, HC), (H, 2 * SI), (SI, H), (H, H)];
 /// dense_trellis_matmul_prefill_nax template arguments: K, the tensor's rows, the output row stride, the x' row stride,
-/// the tile
-pub(crate) fn c8_nax_targs(k: usize, rows: usize, ys: usize, xs: usize) -> Vec<i64> {
+/// the tile, the tensor's codec (CK of one tensor: [`ck_parts`])
+pub(crate) fn c8_nax_targs(k: usize, rows: usize, ys: usize, xs: usize, ck: usize) -> Vec<i64> {
     let [bm, bn, nsg] = C8_NAX;
-    [k, rows, ys, xs, bm, bn, nsg].map(|v| v as i64).to_vec()
+    [k, rows, ys, xs, bm, bn, nsg, ck].map(|v| v as i64).to_vec()
+}
+/// The CK of each tensor of a projection's CK (a fused pair of two rates: the first's bits, the second's shifted left
+/// by 4) and the first tensor's bits per weight (where the second tensor's words start: N0 K bits / 8 bytes on).
+pub(crate) fn ck_parts(ck: usize) -> ([usize; 2], usize) {
+    let (a, b) = (ck & 15, ck >> 4);
+    // DenseCodec<CK>: 3 Dense3, 1 and 4 S1C (4 bits), 5 .. 7 their own bits, else C8C (8 bits)
+    let bits = match a {
+        1 | 4 => 4,
+        3 | 5 | 6 | 7 => a,
+        _ => 8,
+    };
+    ([a, if b == 0 { a } else { b }], bits)
 }
 /// fp16 projections (K, N) with N > 64 (regular NAX GEMM for M > 64, thin kernel for M <= 64)
 pub(crate) const F16_SHAPES: [(usize, usize); 6] =
@@ -704,7 +716,7 @@ impl Prefill {
                     for nt in 1..=1 + (n0 < n) as usize {
                         insts.push(DENSE_TRELLIS_ROTATE_PREFILL.instance(&[k as i64, nt as i64]));
                         for part in [n0, n - n0].into_iter().filter(|&p| p > 0) {
-                            insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&c8_nax_targs(k, part, n, nt * k)));
+                            insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&c8_nax_targs(k, part, n, nt * k, 8)));
                         }
                     }
                 }
@@ -715,6 +727,19 @@ impl Prefill {
         }
         // the model's own projections (K, N, the first tensor's rows, CK: other rates, pairs of two rates)
         insts.extend(dense.iter().map(|d| DENSE_TRELLIS_DECODE_PREFILL.instance(&d.map(|x| x as i64))));
+        // and their native GEMMs on x' in their own codecs (every tensor of a projection that fits the tile)
+        for &[k, n, n0, ck] in dense {
+            if !c8_nax_fits(k, n, n0) {
+                continue;
+            }
+            let (cks, _) = ck_parts(ck);
+            for nt in 1..=1 + (n0 < n) as usize {
+                insts.push(DENSE_TRELLIS_ROTATE_PREFILL.instance(&[k as i64, nt as i64]));
+                for (part, pck) in [(n0, cks[0]), (n - n0, cks[1])].into_iter().filter(|p| p.0 > 0) {
+                    insts.push(DENSE_TRELLIS_MATMUL_PREFILL_NAX.instance(&c8_nax_targs(k, part, n, nt * k, pck)));
+                }
+            }
+        }
         insts.push(DENSE_MATMUL_DOWN_PREFILL_NAX.instance(&[HC as i64, HL as i64]));
         insts.extend([0, 1].map(|inj| DENSE_MATMUL_MIX_PREFILL_NAX.instance(&[HL as i64, inj])));
         let mut seen = std::collections::HashSet::new();

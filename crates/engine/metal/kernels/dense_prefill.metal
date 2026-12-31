@@ -87,8 +87,8 @@
     o[i] = xh[2 * ((p / 64) * 65 + p % 64) + (c & 1)];
   }
 // ===== dense_trellis_matmul_prefill_nax
-  // Prefill GEMM of one trellis dense tensor (C8 codec, rows4) of N rows over the chunk's rows: y[t][n0 + r] =
-  // scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from dense_trellis_rotate_prefill (row t at x + t XS, columns
+  // Prefill GEMM of one trellis dense tensor (codec DenseCodec<CK>, rows4) of N rows over the chunk's rows:
+  // y[t][n0 + r] = scale[r] sum_k W[r][k] x'[t][k], x' = H (signs * x) from dense_trellis_rotate_prefill (row t at x + t XS, columns
   // in the K block order below), f32 accumulation in the NAX MMA, the row scale after it (not bit-identical with
   // dense_trellis_decode_prefill + an fp16 GEMM). The structure of MLX's staged qmm (kPfQ8Gemm): the W tile staged in
   // threadgroup memory (double-buffered), NSG simdgroups of SM = BM / NSG tokens each, x' fragments straight from
@@ -99,10 +99,19 @@
   // the MMA of the block ahead, decoded and stored after it, like MLX's loader) into Ws [BN][64 + 8]. Output row stride
   // YS (a fused pair's second tensor: y bound at its column offset). Rows of the chunk prm[0]. Grid ((N / BN) * 32 NSG,
   // ceil(rows / BM), 1), threadgroup (32 NSG, 1, 1).
+  // Other codecs (CK 1 and 3 .. 7: whole bits per state, B = NB / 128): the states of a block start at bit
+  // B 4 QB qq of the segment's stream; the words from there on are fetched (cyclic), shifted down by that bit offset
+  // modulo 32, and every quad is read at a compile-time offset (trellis_quad / trellis_quad_w).
+  using CC = DenseCodec<CK>;
+  constexpr bool IS_C8 = CC::NB == 1024;
+  constexpr uint GB_BITS = CC::NB / 128;                         // bits per state (C8: 8)
+  static_assert(IS_C8 || CC::NB % 128 == 0, "whole bits per state");
   constexpr uint S = C / 128, NBLK = C / 64, NTH = 32 * NSG, SB = S < 16 ? S : 16, QB = 16 / SB, NQQ = 32 / QB;
+  constexpr uint NWS = ((4 * QB - 1) * GB_BITS + 16 + 31) / 32;  // words of a block's states
+  constexpr uint NWQ = IS_C8 ? QB + 1 : NWS + 1;                 // words fetched
   constexpr uint NGR = BN * SB / 4, UG = (NGR + NTH - 1) / NTH, SL = BN / 16, SM = BM / NSG, TM = SM / 16, LDW = 64 + 8, TS = BN * LDW;
-  constexpr uint NW = C8C::NW;
-  static_assert(C8C::NB == 1024 && NW == 32, "the C8 codec (8-bit states)");
+  constexpr uint NW = CC::NW;
+  static_assert(!IS_C8 || NW == 32, "the C8 codec (8-bit states)");
   static_assert(S % 4 == 0 && SB * QB == 16 && SL * 16 == BN && SL % 2 == 0 && TM * 16 * NSG == BM &&
                 NGR % 32 == 0 && (NGR % NTH == 0 || NGR < NTH), "tile shape");
   threadgroup half Ws[2 * TS];
@@ -142,41 +151,80 @@
     const uint e = min(tid + NTH * u, NGR - 1), row = n0 + e / (SB / 4);
     wu[u] = (const device uint4*)(w + ((row >> 2) * NW * 4 + (row & 3)) * S + 4 * (e % (SB / 4)));
   }
-  // words qq QB .. qq QB + QB of block blk (within a segment run the last word carries over)
-  uint4 wv[UG][QB + 1];
+  // C8: words qq QB .. qq QB + QB of block blk (within a segment run the last word carries over); other codecs: the
+  // NWQ words from the block's first state on
+  uint4 wv[UG][NWQ];
+  uint bsh = 0;  // other codecs: bit offset of the block's first state in wv[..][0]
   auto wfetch = [&](uint blk) {
     const uint sb = blk / NQQ, qq = blk % NQQ;
-    STEEL_PRAGMA_UNROLL
-    for (uint u = 0; u < UG; ++u) {
-      if (NGR < NTH && tid >= NGR) break;
-      if (qq == 0) {
-        wv[u][0] = wu[u][sb * SB / 4];
-      } else {
-        wv[u][0] = wv[u][QB];
-      }
+    if constexpr (IS_C8) {
       STEEL_PRAGMA_UNROLL
-      for (uint j = 1; j <= QB; ++j) {
-        const uint wi = (qq * QB + j) % NW;
-        wv[u][j] = wu[u][(sb * SB + wi * 4 * S) / 4];
+      for (uint u = 0; u < UG; ++u) {
+        if (NGR < NTH && tid >= NGR) break;
+        if (qq == 0) {
+          wv[u][0] = wu[u][sb * SB / 4];
+        } else {
+          wv[u][0] = wv[u][QB];
+        }
+        STEEL_PRAGMA_UNROLL
+        for (uint j = 1; j <= QB; ++j) {
+          const uint wi = (qq * QB + j) % NW;
+          wv[u][j] = wu[u][(sb * SB + wi * 4 * S) / 4];
+        }
+      }
+    } else {
+      const uint b0 = qq * 4 * QB * GB_BITS, w0 = b0 >> 5;
+      STEEL_PRAGMA_UNROLL
+      for (uint u = 0; u < UG; ++u) {
+        if (NGR < NTH && tid >= NGR) break;
+        STEEL_PRAGMA_UNROLL
+        for (uint j = 0; j < NWQ; ++j) {
+          const uint wi = (w0 + j) % NW;
+          wv[u][j] = wu[u][(sb * SB + wi * 4 * S) / 4];
+        }
       }
     }
   };
+  // the bit offset of the states of block blk in its first fetched word
+  auto boff = [&](uint blk) { return ((blk % NQQ) * 4 * QB * GB_BITS) & 31; };
   auto wstore = [&](uint buf) {
     STEEL_PRAGMA_UNROLL
     for (uint u = 0; u < UG; ++u) {
       const uint e = tid + NTH * u;
       if (NGR < NTH && e >= NGR) break;
       threadgroup half* d = Ws + buf * TS + (e / (SB / 4)) * LDW + (e % (SB / 4)) * 16 * QB;
-      STEEL_PRAGMA_UNROLL
-      for (uint c = 0; c < 4; ++c)
+      if constexpr (IS_C8) {
         STEEL_PRAGMA_UNROLL
-        for (uint j = 0; j < QB; ++j)
-          *((threadgroup half4*)(d + c * 4 * QB + 4 * j)) = trellis_quad<C8C>(wv[u][j][c], wv[u][j + 1][c], 0, 0);
+        for (uint c = 0; c < 4; ++c)
+          STEEL_PRAGMA_UNROLL
+          for (uint j = 0; j < QB; ++j)
+            *((threadgroup half4*)(d + c * 4 * QB + 4 * j)) = trellis_quad<C8C>(wv[u][j][c], wv[u][j + 1][c], 0, 0);
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (uint c = 0; c < 4; ++c) {
+          // the words of segment c shifted down to the block's first state
+          uint wd[NWS + 1];
+          STEEL_PRAGMA_UNROLL
+          for (uint j = 0; j < NWS; ++j)
+            wd[j] = bsh ? (wv[u][j][c] >> bsh) | (wv[u][j + 1][c] << (32 - bsh)) : wv[u][j][c];
+          wd[NWS] = 0;
+          STEEL_PRAGMA_UNROLL
+          for (uint j = 0; j < QB; ++j) {
+            constexpr uint B = GB_BITS;
+            const uint q = 4 * j * B;                    // compile-time after unrolling
+            half4 o;
+            if ((q & 31) + 3 * B + 16 <= 64) o = trellis_quad<CC>(wd[q >> 5], wd[(q >> 5) + 1], q & 31, 0);
+            else o = trellis_quad_w<CC>(wd, q, 0);
+            *((threadgroup half4*)(d + c * 4 * QB + 4 * j)) = o;
+          }
+        }
+      }
     }
   };
   NAXTile<float, TM, SL> Dt;
   Dt.clear();
   wfetch(0);
+  bsh = boff(0);
   wstore(0);
   if (act) {
     xload(0);
@@ -235,7 +283,10 @@
           ac[f][m][0] = an[f][m][0];
           ac[f][m][1] = an[f][m][1];
         }
-    if (more) wstore((blk + 1) & 1);
+    if (more) {
+      bsh = boff(blk + 1);
+      wstore((blk + 1) & 1);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (!act) return;
