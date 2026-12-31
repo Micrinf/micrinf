@@ -112,6 +112,9 @@ impl Engine {
             q.y2 = off(p.y2, 4 * 2);
             q.bi = off(p.bi, 16 * 4);
             q.xf = off(p.xf, l.k / 16 * 4);
+            // e rows of ADDE (FP16, ers elements apart; 0: one e for all rows), as epilogue_chunk offsets them inside a
+            // launch. The allowed modes do not read hx; offsetting it keeps every per-row input of a chunk consistent.
+            q.hx = off(p.hx, p.ers as usize * 2);
             q.w = l.w;
             q.s = l.s;
             q.b = l.b;
@@ -448,12 +451,19 @@ fn tr_mode(mode: &str) -> Result<i32> {
 /// instead of its FP16 decode and a cuBLAS GEMM: rows4 codes of 32-row multiples and K = 256 .. 8192, and few rows,
 /// where decoding the whole tensor costs more than decoding it once per chunk (RTX 3080, measured: up to 128 rows of
 /// the projections of 4M weights and more, 32 of the smaller ones). MICRINF_TR_MMA_ROWS=<n> replaces the row limit of
-/// both size classes with n (0: never; values above 128 are allowed).
+/// both size classes with n (0: never; values above 128 are allowed). The segment bits are checked again (the kernels
+/// are instantiated for 384 .. 1024 only); a tensor with tn != 0 runs from its codes only when c8::direct_ok held at
+/// load (mul1 codebook, those segment sizes).
 pub(crate) fn tr_mma_rows(l: &QLin, n: usize) -> bool {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| std::env::var("MICRINF_TR_MMA_ROWS").ok().and_then(|v| v.parse().ok()));
     let limit = cap.unwrap_or(if l.n * l.k >= 1 << 22 { 128 } else { 32 });
-    !l.r1 && l.n.is_multiple_of(32) && l.k.is_power_of_two() && (256..=8192).contains(&l.k) && n <= limit
+    !l.r1
+        && matches!(l.tn, 384 | 512 | 640 | 768 | 896 | 1024)
+        && l.n.is_multiple_of(32)
+        && l.k.is_power_of_two()
+        && (256..=8192).contains(&l.k)
+        && n <= limit
 }
 
 pub(crate) fn tr_smem(k: usize, r: usize) -> usize {
