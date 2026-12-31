@@ -230,7 +230,9 @@ __device__ __forceinline__ void qmvt_mma(const QmvP& p)
 }
 } // namespace trm
 
-// grid N / 32 blocks of 128 threads; p.xr: R rotated rows (tr_prerot_pairs); p.tn 384 .. 1024; K = 256 .. 8192
+// grid N / 32 blocks of 128 threads; p.xr: R rotated rows (tr_prerot_pairs). Preconditions (the host checks them:
+// ops/dense.rs tr_mma_rows): rows4 codes (not rows1), N % 32 == 0, K a power of two in 256 ..= 8192, p.tn one of 384,
+// 512, 640, 768, 896, 1024 (mul1); p.tmode not HUP.
 #define QMVT_MMA(R)                                                                                                    \
     KERNEL void __launch_bounds__(128) qmvt_mma_r##R(QmvP p)                                                           \
     {                                                                                                                  \

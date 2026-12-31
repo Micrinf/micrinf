@@ -1141,9 +1141,6 @@ impl PfAlloc {
     }
 }
 
-/// Dynamic shared memory of the tensor-core prefill attention with `r` rows per block at KV capacity `cap`: the tiles
-/// (64-key tiles need ~110 KB: 32-key tiles on `small` GPUs (sm_86: 99 KB) and with 4 rows), a QSA group bitmap per
-/// row (cap / 4 bits: grows with the context) and one extra-key list.
 /// Dynamic shared memory of pf_grouped_{gu,dn}_<kmt> (kernels/experts_prefill.cuh): the X and weight tiles (one
 /// buffer at 16 pairs, two above), at least the [kmt][128] float accumulators of the epilogue.
 pub(crate) fn pf_grouped_smem(kmt: usize) -> usize {
@@ -1151,6 +1148,9 @@ pub(crate) fn pf_grouped_smem(kmt: usize) -> usize {
     (buffers * (kmt + 128) * 72 * 2).max(kmt * 128 * 4)
 }
 
+/// Dynamic shared memory of the tensor-core prefill attention with `r` rows per block at KV capacity `cap`: the tiles
+/// (64-key tiles need ~110 KB: 32-key tiles on `small` GPUs (sm_86: 99 KB) and with 4 rows), a QSA group bitmap per
+/// row (cap / 4 bits: grows with the context) and one extra-key list.
 pub(crate) fn pf_attn_smem(cap: usize, r: usize, small: bool) -> usize {
     let tk = if r == 4 || small { 32 } else { 64 };
     let ta =

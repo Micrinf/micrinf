@@ -94,10 +94,13 @@ impl Engine {
     }
 
     /// A trellis-coded projection of a batched pass or a prefill chunk with few rows (tr_mma_rows) on the matrix
-    /// units: chunks of 64, 32,
-    /// 16, 8, 4, 3, 2, 1 rows, each the rotated rows (tr_prerot_pairs) and qmvt_mma_r<rows> (dense_tr_mma.cuh). Instead
-    /// of decoding the whole tensor to FP16 for the GEMM, the weights are decoded once per chunk.
+    /// units: chunks of 64, 32, 16, 8, 4, 3, 2, 1 rows, each the rotated rows (tr_prerot_pairs) and qmvt_mma_r<rows>
+    /// (dense_tr_mma.cuh). Instead of decoding the whole tensor to FP16 for the GEMM, the weights are decoded once per
+    /// chunk. Modes: those of the batched GEMM (plain, swiglu, inject, pre); others are an error.
     pub(crate) fn qmv_mma(&self, mode: &str, l: &QLin, p: QmvP, n: usize) -> Result<()> {
+        if !matches!(mode, "plain" | "swiglu" | "inject" | "pre") {
+            return Err(Error(format!("qmv_mma: no {mode} projection")));
+        }
         let mut o = 0;
         while o < n {
             let c = [64, 32, 16, 8, 4, 3, 2, 1].into_iter().find(|&c| c <= n - o).unwrap();
@@ -444,7 +447,8 @@ fn tr_mode(mode: &str) -> Result<i32> {
 /// Whether a batched pass or prefill chunk of `n` rows runs a trellis-coded projection on the matrix units (qmv_mma)
 /// instead of its FP16 decode and a cuBLAS GEMM: rows4 codes of 32-row multiples and K = 256 .. 8192, and few rows,
 /// where decoding the whole tensor costs more than decoding it once per chunk (RTX 3080, measured: up to 128 rows of
-/// the projections of 4M weights and more, 32 of the smaller ones). MICRINF_TR_MMA_ROWS=<n> caps the rows (0: never).
+/// the projections of 4M weights and more, 32 of the smaller ones). MICRINF_TR_MMA_ROWS=<n> replaces the row limit of
+/// both size classes with n (0: never; values above 128 are allowed).
 pub(crate) fn tr_mma_rows(l: &QLin, n: usize) -> bool {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| std::env::var("MICRINF_TR_MMA_ROWS").ok().and_then(|v| v.parse().ok()));

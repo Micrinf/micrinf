@@ -253,37 +253,30 @@ __device__ __noinline__ void gt_load_trellis_call(const uint8_t* values, int row
         st.template decode<INST>((step % kPer) * SPT, tile + n * GT_LD + q * SPT);
     }
 }
-template <int N, bool INST>
-__device__ __forceinline__ void gt_load_trellis_n(const uint8_t* values, int row0, int step, int segments, half* tile)
-{
-    if (segments >= 8)
-        gt_load_trellis_call<N, 8, INST>(values, row0, step, segments, tile);
-    else
-        gt_load_trellis_call<N, 16, INST>(values, row0, step, segments, tile); // down: 4 segments
-}
 // fmt2 part of rate code c: 3INST (inst: codes <= the store's c_inst3_max) or mul1
 template <bool INST>
 __device__ __forceinline__ void gt_load_trellis_c(int c, const uint8_t* values, int row0, int step, int segments, half* tile)
 {
     switch (c)
     {
-    case 0: gt_load_trellis_n<192, INST>(values, row0, step, segments, tile); break;
-    case 1: gt_load_trellis_n<256, INST>(values, row0, step, segments, tile); break;
-    case 2: gt_load_trellis_n<320, INST>(values, row0, step, segments, tile); break;
-    case 3: gt_load_trellis_n<384, INST>(values, row0, step, segments, tile); break;
-    case 4: gt_load_trellis_n<448, INST>(values, row0, step, segments, tile); break;
-    case 5: gt_load_trellis_n<512, INST>(values, row0, step, segments, tile); break;
-    case 6: gt_load_trellis_n<640, INST>(values, row0, step, segments, tile); break;
-    case 7: gt_load_trellis_n<768, INST>(values, row0, step, segments, tile); break;
-    case 8: gt_load_trellis_n<896, INST>(values, row0, step, segments, tile); break;
-    case 9: gt_load_trellis_n<1024, INST>(values, row0, step, segments, tile); break;
-    case 10: gt_load_trellis_n<128, INST>(values, row0, step, segments, tile); break;
-    default: gt_load_trellis_n<160, INST>(values, row0, step, segments, tile); break;
+    case 0: gt_load_trellis_call<192, 8, INST>(values, row0, step, segments, tile); break;
+    case 1: gt_load_trellis_call<256, 8, INST>(values, row0, step, segments, tile); break;
+    case 2: gt_load_trellis_call<320, 8, INST>(values, row0, step, segments, tile); break;
+    case 3: gt_load_trellis_call<384, 8, INST>(values, row0, step, segments, tile); break;
+    case 4: gt_load_trellis_call<448, 8, INST>(values, row0, step, segments, tile); break;
+    case 5: gt_load_trellis_call<512, 8, INST>(values, row0, step, segments, tile); break;
+    case 6: gt_load_trellis_call<640, 8, INST>(values, row0, step, segments, tile); break;
+    case 7: gt_load_trellis_call<768, 8, INST>(values, row0, step, segments, tile); break;
+    case 8: gt_load_trellis_call<896, 8, INST>(values, row0, step, segments, tile); break;
+    case 9: gt_load_trellis_call<1024, 8, INST>(values, row0, step, segments, tile); break;
+    case 10: gt_load_trellis_call<128, 8, INST>(values, row0, step, segments, tile); break;
+    default: gt_load_trellis_call<160, 8, INST>(values, row0, step, segments, tile); break;
     }
 }
 
 // Weight tile (64 rows x the GT_K columns of step `step`, GT_THREADS threads) of a grouped GEMM into shared memory;
-// trellis rows unscaled (the row scale is applied to the GEMM output).
+// trellis rows unscaled (the row scale is applied to the GEMM output). Only gate/up at 32 pairs takes this path (16
+// segments: 8 segments x 8 states per step); down and the tiles of 64 pairs and more use gt_load_weight_natural.
 __device__ __forceinline__ void gt_load_weight(int format, const uint8_t* values, int row0, int step, int cols, half* tile)
 {
     const int t = threadIdx.x % GT_THREADS, segments = cols / tr::kTRELLIS_SEGMENT;

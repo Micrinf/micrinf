@@ -210,7 +210,15 @@ fn lm_head_stages_match_reference() {
 fn mma_matches_qmvt() {
     let Some(c) = cuda() else { return };
     let mut r = crate::common::Rng(41);
-    for (n, k, nb) in [(512usize, 2048usize, 640usize), (2048, 512, 768), (2048, 4096, 1024), (256, 256, 384)] {
+    // (256, 8192, 512): the largest K (the 64-row rotated scratch at K = HC); (1024, 1024, 896): K = 1024, 896 bits
+    for (n, k, nb) in [
+        (512usize, 2048usize, 640usize),
+        (2048, 512, 768),
+        (2048, 4096, 1024),
+        (256, 256, 384),
+        (256, 8192, 512),
+        (1024, 1024, 896),
+    ] {
         let words: Vec<u32> = (0..n * k / 128 * nb / 32).map(|_| r.u() as u32).collect();
         let sc: Vec<f32> = (0..n).map(|_| 0.02 * (0.5 + r.f()) / (k as f32).sqrt()).collect();
         let sg: Vec<i8> = (0..k).map(|_| if r.u() & 1 == 0 { 1 } else { -1 }).collect();
@@ -260,18 +268,21 @@ fn mma_matches_qmvt() {
             let got = go(name);
             assert_eq!(&got[..rows * n], &all[..rows * n], "n{n} k{k} nb{nb}: {name} differs from the 64-row launch");
         }
-        // qmvt: 8 rows at a time (lanes per group as qmv_tr picks for this shape are not needed for the sums' values)
+        // qmvt: 8 rows at a time, 4 where 8 rotated rows do not fit the shared memory (K = 8192), as qmv_tr chunks
+        // (lanes per group as qmv_tr picks for this shape are not needed for the sums' values)
+        let rr = if 4 * 8 * qs <= 80 * 1024 { 8 } else { 4 };
         let mut worst = 0f32;
-        for o in [0usize, 8, 56] {
+        for o in [0usize, rr, 64 - rr] {
             let mut p = base;
             p.xr = xr.ptr + (o * qs * 4) as u64;
             p.y = y.ptr + (o * n * 2) as u64;
             p.tlg = 32.min((k / 16).max(8)) as i32;
             y.zero().unwrap();
-            let smem = (4 * 8 * qs) as u32;
-            run(&c, "qmvt_r8", [(n / 4).div_ceil(256 / p.tlg as usize) as u32, 1, 1], smem, &p);
+            let smem = (4 * rr * qs) as u32;
+            let name = if rr == 8 { "qmvt_r8" } else { "qmvt_r4" };
+            run(&c, name, [(n / 4).div_ceil(256 / p.tlg as usize) as u32, 1, 1], smem, &p);
             let v: Vec<u16> = y.to_vec().unwrap();
-            for q in 0..8 {
+            for q in 0..rr {
                 let want: Vec<f32> = (0..n).map(|i| f16_to_f32(v[(o + q) * n + i])).collect();
                 let got: Vec<f32> = (0..n).map(|i| f16_to_f32(all[(o + q) * n + i])).collect();
                 let m = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
