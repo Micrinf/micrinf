@@ -76,3 +76,6 @@ __device__ unsigned atomicInc(unsigned*, unsigned);
 struct char4 { signed char x, y, z, w; }; struct uchar4 { unsigned char x, y, z, w; };
 __device__ char4 make_char4(signed char, signed char, signed char, signed char);
 __device__ void sincosf(float, float*, float*);
+struct char2 { signed char x, y; };
+__device__ float __fdiv_rn(float, float); __device__ float __fmul_rn(float, float); __device__ float __fadd_rn(float, float); __device__ float __fsub_rn(float, float);
+__device__ size_t __cvta_generic_to_shared(const void*);

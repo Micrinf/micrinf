@@ -1,7 +1,8 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //! Linux only (on other targets, the macOS build of the workspace, nothing is compiled and the crate is empty):
-//! - the CUDA kernels: kernels/kernels.cu compiled with nvcc into one fatbin embedded by src/kernels.rs, plus
-//!   `kernels_meta.rs` (the architectures and the toolkit version, for the engine's start-up checks);
+//! - the CUDA kernels: kernels/kernels.cu (Qwen4) and kernels/muse/muse.cu (Muse Glimmer) compiled with nvcc, in parallel,
+//!   into two fatbins embedded by src/device/kernels.rs, plus `kernels_meta.rs` (the architectures and the toolkit
+//!   version, for the engine's start-up checks);
 //! - the CPU expert kernels (csrc/: trellis, AVX2 on x86_64) for the Offload strategy.
 //!
 //! Only kernels/, csrc/ and the variables below rerun this script (Rust edits do not rerun nvcc).
@@ -35,10 +36,11 @@ fn skip() -> bool {
     std::env::var("MICRINF_CUDA_SKIP").is_ok_and(|v| v == "1")
 }
 
-/// The CUDA kernels (fatbin + kernels_meta.rs in OUT_DIR); an empty fatbin off Linux or with MICRINF_CUDA_SKIP=1.
+/// The CUDA kernels (the fatbins + kernels_meta.rs in OUT_DIR); empty fatbins off Linux or with MICRINF_CUDA_SKIP=1.
 fn kernels() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let fatbin = out.join("kernels.fatbin");
+    // (translation unit, fatbin): Qwen4's kernels and Muse Glimmer's, each loaded only for its model
+    let units = [("kernels/kernels.cu", out.join("kernels.fatbin")), ("kernels/muse/muse.cu", out.join("muse.fatbin"))];
     let meta = out.join("kernels_meta.rs");
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -60,7 +62,9 @@ fn kernels() {
     };
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "linux" || skip() {
-        std::fs::write(&fatbin, []).unwrap();
+        for (_, fatbin) in &units {
+            std::fs::write(fatbin, []).unwrap();
+        }
         write_meta(&[], (0, 0));
         return;
     }
@@ -81,21 +85,49 @@ fn kernels() {
         .filter(|a| !a.is_empty())
         .map(|a| a.trim_start_matches("sm_").to_string())
         .collect();
-    let mut cmd = Command::new(&nvcc);
-    cmd.args(["-fatbin", "-O3", "-std=c++17", "-lineinfo", "--expt-relaxed-constexpr", "-Xptxas=-v", "--threads", "0"]);
-    for a in &archs {
-        match a.strip_prefix("compute_") {
-            Some(p) => cmd.arg(format!("-gencode=arch=compute_{p},code=compute_{p}")),
-            None => cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}")),
-        };
-    }
-    let src = Path::new("kernels/kernels.cu");
-    cmd.arg("-o").arg(&fatbin).arg(src);
-    let log = out.join("nvcc.log");
-    let o = cmd.output().unwrap_or_else(|e| panic!("running {}: {e}", nvcc.display()));
-    std::fs::write(&log, [&o.stdout[..], &o.stderr[..]].concat()).unwrap();
-    if !o.status.success() {
-        panic!("nvcc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let nvcc_of = |src: &str, fatbin: &Path| {
+        let mut cmd = Command::new(&nvcc);
+        cmd.args([
+            "-fatbin",
+            "-O3",
+            "-std=c++17",
+            "-lineinfo",
+            "--expt-relaxed-constexpr",
+            "-Xptxas=-v",
+            "--threads",
+            "0",
+        ]);
+        for a in &archs {
+            match a.strip_prefix("compute_") {
+                Some(p) => cmd.arg(format!("-gencode=arch=compute_{p},code=compute_{p}")),
+                None => cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}")),
+            };
+        }
+        cmd.arg("-o").arg(fatbin).arg(Path::new(src));
+        cmd
+    };
+    // both units at once (each nvcc also runs its architectures in parallel: --threads 0); the output of each goes to its
+    // log file (ptxas -v writes much: a pipe read only after the other unit would stall it)
+    let running: Vec<_> = units
+        .iter()
+        .map(|(src, fatbin)| {
+            let log = fatbin.with_extension("log");
+            let file = std::fs::File::create(&log).unwrap();
+            let child = nvcc_of(src, fatbin)
+                .stdout(file.try_clone().unwrap())
+                .stderr(file)
+                .spawn()
+                .unwrap_or_else(|e| panic!("running {}: {e}", nvcc.display()));
+            (*src, log, child)
+        })
+        .collect();
+    for (src, log, mut child) in running {
+        let status = child.wait().unwrap_or_else(|e| panic!("running {}: {e}", nvcc.display()));
+        if !status.success() {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let errors: Vec<&str> = text.lines().filter(|l| !l.starts_with("ptxas info")).collect();
+            panic!("nvcc failed on {src} (log: {}):\n{}", log.display(), errors.join("\n"));
+        }
     }
     write_meta(&archs, nvcc_version(&nvcc));
 }
