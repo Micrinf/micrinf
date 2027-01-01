@@ -71,6 +71,8 @@ pub struct Engine {
     ban: u64,
     ban_n: u64,
     logits: Vec<f32>,
+    /// the device allocation every address above points into (freed with the engine)
+    _arena: Arena,
 }
 
 fn eos_of(dir: &Path) -> Vec<u32> {
@@ -137,6 +139,7 @@ impl Engine {
             ban,
             ban_n,
             logits: Vec::new(),
+            _arena: ar,
         })
     }
 
