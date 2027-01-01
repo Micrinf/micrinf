@@ -6,13 +6,14 @@
 //! A filter runs one module, e.g. `--test model merged::`. `offload::` needs a GPU that runs the Offload strategy (run
 //! it with `MICRINF_OFFLOAD_CPU_EXPERTS=0`; the others skip it with `--skip offload::`). The check of the merged
 //! passes with drafts for 4 streams is the program `model_draft_rows` (it needs its own process). Reference files from
-//! outside the model folder are named in `common`.
+//! outside the model folder are named in `common`. Muse Glimmer's checks (`muse::`) take `MICRINF_TEST_MUSE_MODEL`.
 #![cfg(target_os = "linux")]
 #[path = "../common/mod.rs"]
 mod common;
 mod ik_ring;
 mod long_context;
 mod merged;
+mod muse;
 mod offload;
 mod paged;
 mod sequences;

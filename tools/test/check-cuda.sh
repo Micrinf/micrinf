@@ -4,7 +4,7 @@
 #   tools/test/check-cuda.sh [--offload]
 #
 # Builds with nvcc, runs the unit tests and the kernel tests; with MICRINF_TEST_MODEL=<model folder> also the engine
-# tests on the real model (one at a time). --offload adds the Offload test (it needs a GPU that runs the Offload
+# tests on the real model (one at a time), with MICRINF_TEST_MUSE_MODEL=<Muse Glimmer folder> Muse Glimmer's (muse::). --offload adds the Offload test (it needs a GPU that runs the Offload
 # strategy, e.g. an RTX 3080). The reference-vector tests read their files from MICRINF_TEST_DATA when it is set (the
 # folders are named in crates/engine/cuda/tests/common/mod.rs). The last lines are one short block to copy into a
 # message; the exit status is not zero when anything failed.
@@ -71,10 +71,19 @@ cuda_tests() { cargo test --release -p micrinf-engine-cuda "$@"; }
 
 group build build
 # the model variable is taken away: only the model group loads the model
-group unit env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --lib --bins
-group kernels env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --test kernels -- --nocapture --test-threads=1
+group unit env -u MICRINF_TEST_MODEL -u MICRINF_TEST_MUSE_MODEL cargo test --release -p micrinf-engine-cuda --lib --bins
+group kernels env -u MICRINF_TEST_MODEL -u MICRINF_TEST_MUSE_MODEL cargo test --release -p micrinf-engine-cuda --test kernels -- \
+    --nocapture --test-threads=1
+if [ -n "${MICRINF_TEST_MUSE_MODEL:-}" ]; then
+    group muse env -u MICRINF_TEST_MODEL cargo test --release -p micrinf-engine-cuda --test model -- muse:: --nocapture \
+        --test-threads=1
+else
+    names+=(muse)
+    lines+=("not run (MICRINF_TEST_MUSE_MODEL is not set)")
+fi
 if [ -n "${MICRINF_TEST_MODEL:-}" ]; then
-    group model cuda_tests --test model --test model_draft_rows -- --nocapture --test-threads=1 --skip offload::
+    group model env -u MICRINF_TEST_MUSE_MODEL cargo test --release -p micrinf-engine-cuda --test model \
+        --test model_draft_rows -- --nocapture --test-threads=1 --skip offload::
     [ $offload -eq 1 ] && MICRINF_OFFLOAD_CPU_EXPERTS=0 group offload cuda_tests --test model -- offload:: \
         --nocapture --test-threads=1
 else
@@ -88,6 +97,7 @@ echo "commit  $commit"
 echo "GPU     $gpu"
 echo "CUDA    nvcc $cuda"
 [ -n "${MICRINF_TEST_MODEL:-}" ] && echo "model   $(basename "$MICRINF_TEST_MODEL")"
+[ -n "${MICRINF_TEST_MUSE_MODEL:-}" ] && echo "muse    $(basename "$MICRINF_TEST_MUSE_MODEL")"
 for i in "${!names[@]}"; do printf '%-8s%s\n' "${names[$i]}" "${lines[$i]}"; done
 if [ $failed -eq 0 ]; then echo "result  PASSED"; else echo "result  FAILED"; fi
 exit $failed
