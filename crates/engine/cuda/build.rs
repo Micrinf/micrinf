@@ -121,8 +121,14 @@ fn kernels() {
             (*src, log, child)
         })
         .collect();
-    for (src, log, mut child) in running {
-        let status = child.wait().unwrap_or_else(|e| panic!("running {}: {e}", nvcc.display()));
+    // (every unit is waited for before a failure is reported: no nvcc is left running)
+    let done: Vec<_> = running
+        .into_iter()
+        .map(|(src, log, mut child)| {
+            (src, log, child.wait().unwrap_or_else(|e| panic!("running {}: {e}", nvcc.display())))
+        })
+        .collect();
+    for (src, log, status) in done {
         if !status.success() {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             let errors: Vec<&str> = text.lines().filter(|l| !l.starts_with("ptxas info")).collect();

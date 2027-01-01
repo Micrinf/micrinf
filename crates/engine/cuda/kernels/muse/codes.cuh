@@ -93,13 +93,6 @@ __device__ __forceinline__ uint32_t tr_codes(const uint32_t* w, uint32_t t) {
 // in the NWT trellis words) to four bytes
 constexpr uint32_t TM0 = 2654435761u, TM1 = 2246822519u, TA0 = 0x7F4A7C15u, TA1 = 0x165667B1u;
 __device__ __forceinline__ uint32_t rotl16(uint32_t v) { return (v << 16) | (v >> 16); }
-template <int NWT>
-__device__ __forceinline__ uint32_t l18_window(const uint32_t* w, uint32_t st) {
-    constexpr uint32_t NB = NWT * 32;
-    const uint32_t t = 4 * st + 3, p = (t + 1) * NB / 128 - NB / 128, wi = p >> 5, sh = p & 31;
-    const uint32_t s = sh == 0 ? w[wi] : (w[wi] >> sh) | (w[wi + 1 < NWT ? wi + 1 : 0] << (32 - sh));
-    return s & ((1u << 18) - 1);
-}
 // the FM ids as traits: S the id of the pack's own order, KIND 0 T4 / 3 TF, NWT trellis words, NF plane words per 4 states
 // (plane bits at bit DSH of each byte), BADD = 128 - bias (code = byte ^ 0x80)
 __host__ __device__ constexpr int trf_staged(int nb) { return nb == 7012 ? 2012 : nb == 7016 ? 3016 : nb >= 1107 && nb <= 1111 ? nb - 100 : nb; }
@@ -132,19 +125,6 @@ __device__ __forceinline__ uint32_t trf_plane(uint32_t pw, uint32_t j) {
     else if constexpr (NF == 1) { const uint32_t sh = j & 7; return (sh <= DSH ? pw << (DSH - sh) : pw >> (sh - DSH)) & (0x01010101u << DSH); }
     else { const uint32_t at = 2 * (j & 3); return (at <= DSH ? pw << (DSH - at) : pw >> (at - DSH)) & (0x03030303u << DSH); }
 }
-// the pack's own order (word-major per row): the decode of a T4 / TF matrix before the FM permutation (the checks)
-template <int S>
-__device__ __forceinline__ uint32_t trf_codes(const uint32_t* w, uint32_t t) {
-    constexpr int KIND = S < 2000 ? 0 : 3, NWT = S < 2000 ? S % 100 : 8, NF = S < 2000 ? 0 : S == 2012 ? 1 : 2;
-    constexpr int DSH = S == 3016 ? 2 : 3;
-    constexpr uint32_t BADD = S == 3016 ? 100u : 102u;
-    const uint32_t st = t >> 2, s = l18_window<NWT>(w, st);
-    uint32_t pv = 0;
-    if constexpr (NF == 1) pv = trf_plane<1, DSH>(w[NWT + (st >> 3)], st);
-    else if constexpr (NF == 2) pv = trf_plane<2, DSH>(w[NWT + (st >> 2)], st);
-    return trf_state<KIND, BADD>(s, pv);
-}
-
 // codes4 and words per segment of a format (staged formats: the words of a segment are word-major [NW][32 rows])
 template <int NB> struct Fmt {
     static constexpr bool FM = TrF<NB>::FM;

@@ -176,15 +176,6 @@ __device__ __forceinline__ void fm_load_sel(const uint32_t* __restrict__ base, i
 #pragma unroll
     for (int h = 0; h < FmT<NB>::NF; h++) { const uint32_t* p = base + 32 * B + 128 * h + 4 * lane + Q; lw[B + 4 * h + Q] = GLOBAL ? __ldcs(p) : *p; }
 }
-template <int NB, bool GLOBAL>   // fm_load_sel of the row set given at run time
-__device__ __forceinline__ void fm_load_set(const uint32_t* __restrict__ base, int lane, int set, uint32_t (&lw)[FmT<NB>::NW]) {
-    switch (set) {
-        case 0: fm_load_sel<NB, 0, GLOBAL>(base, lane, lw); break;
-        case 1: fm_load_sel<NB, 1, GLOBAL>(base, lane, lw); break;
-        case 2: fm_load_sel<NB, 2, GLOBAL>(base, lane, lw); break;
-        default: fm_load_sel<NB, 3, GLOBAL>(base, lane, lw); break;
-    }
-}
 // the tile kernels' quarter Q: warp Q decodes row set Q (rows gq + 8 Q), each lane 8 states, into tile[row * 32 + (word ^ row)]
 // (decode_quarter's tile and swizzle; conflict-free stores)
 template <int NB, int Q, bool DIR = false>
@@ -219,7 +210,7 @@ __device__ __forceinline__ void fm_mma(const uint32_t (&a8)[4][8], const int8_t*
     }
 }
 
-// 1..4 rows, dp4a: a block per 32-row group, WARPS warps split its segments (WARPS = 1: shuffles only). Lane (gq, tig)
+// 1..4 rows, dp4a: a block per 32-row group, WARPS (>= 4) warps split its segments. Lane (gq, tig)
 // sums its 32 columns of rows gq + 8 rs; the 4 lanes of a row join by shuffles, the warps in shared memory. PF loads the
 // next segment's words before this one is decoded. The float join is dense_rows'.
 template <int NB, int M, int WARPS, bool PF, typename O, bool DIR = false>
@@ -231,12 +222,9 @@ __device__ __forceinline__ void fm_rows(const MuseDenseP& p) {
     const float* __restrict__ steps = p.steps;
     const int n = p.n, k = p.k, ldS = p.ld;
     constexpr int B = FmT<NB>::NW;   // (words per row and segment)
-    __shared__ int red[WARPS > 1 ? 5 * WARPS * M * 32 : 1];  // up to 5 pieces
+    __shared__ int red[5 * WARPS * M * 32];  // up to 5 pieces
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, rg = blockIdx.x, gq = lane >> 2, tig = lane & 3;
     const int segs = k / 128, P = (segs + PIECE - 1) / PIECE;
-    float acc[M];
-#pragma unroll
-    for (int m = 0; m < M; m++) acc[m] = 0.0f;
     uint32_t wn[B];
     if (PF && wp < segs) fm_load<NB>(W + ((size_t)(rg * segs + wp) * B) * 32, lane, wn);
     for (int p = 0; p < P; p++) {
@@ -277,37 +265,25 @@ __device__ __forceinline__ void fm_rows(const MuseDenseP& p) {
                 s[m][rs] += __shfl_xor_sync(0xFFFFFFFFu, s[m][rs], 1);
                 s[m][rs] += __shfl_xor_sync(0xFFFFFFFFu, s[m][rs], 2);
             }
-        if constexpr (WARPS == 1) {   // lane (gq, tig) keeps row gq + 8 tig
-#pragma unroll
-            for (int m = 0; m < M; m++) {
-                const int S = tig == 0 ? s[m][0] : tig == 1 ? s[m][1] : tig == 2 ? s[m][2] : s[m][3];
-                acc[m] = fmaf((float)S, steps[p * ldS + m], acc[m]);
-            }
-        } else if (tig == 0) {
+        if (tig == 0) {
 #pragma unroll
             for (int m = 0; m < M; m++)
 #pragma unroll
                 for (int rs = 0; rs < 4; rs++) red[((p * WARPS + wp) * M + m) * 32 + gq + 8 * rs] = s[m][rs];
         }
     }
-    if constexpr (WARPS == 1) {
-        const int row = rg * 32 + gq + 8 * tig;
+    __syncthreads();
+    if (wp == 0) {
+        const int row = rg * 32 + lane;
 #pragma unroll
-        for (int m = 0; m < M; m++) put(out + (size_t)m * n + row, acc[m] * scale[row] * (1.0f / 32.0f));
-    } else {
-        __syncthreads();
-        if (wp == 0) {
-            const int row = rg * 32 + lane;
-#pragma unroll
-            for (int m = 0; m < M; m++) {
-                float a = 0.0f;
-                for (int p = 0; p < P; p++) {
-                    int S = 0;
-                    for (int w = 0; w < WARPS; w++) S += red[((p * WARPS + w) * M + m) * 32 + lane];
-                    a = fmaf((float)S, steps[p * ldS + m], a);
-                }
-                put(out + (size_t)m * n + row, a * scale[row] * (1.0f / 32.0f));
+        for (int m = 0; m < M; m++) {
+            float a = 0.0f;
+            for (int p = 0; p < P; p++) {
+                int S = 0;
+                for (int w = 0; w < WARPS; w++) S += red[((p * WARPS + w) * M + m) * 32 + lane];
+                a = fmaf((float)S, steps[p * ldS + m], a);
             }
+            put(out + (size_t)m * n + row, a * scale[row] * (1.0f / 32.0f));
         }
     }
 }

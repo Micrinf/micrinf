@@ -177,7 +177,7 @@ __device__ __forceinline__ void attention_tensor(const MuseAttnP& p) {
     const int* __restrict__ dpos = p.dpos;
     const int splits = p.splits, rows = p.rows;
     constexpr int TK = 32, TPB = 16 / G;
-    __shared__ __half vt[4][TK][HDIM + 8];   // per warp: the V tile (row = key)
+    __shared__ __align__(16) __half vt[4][TK][HDIM + 8];   // per warp: the V tile (row = key); also the join's floats
     __shared__ float om[4][16], ol[4][16];  // per warp, the 16 MMA rows
     const int tok = blockIdx.x * TPB, kvh = blockIdx.y, sp = blockIdx.z;
     const size_t kvb = (size_t)kvh * a.slots;

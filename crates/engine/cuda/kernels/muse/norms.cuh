@@ -334,6 +334,7 @@ __device__ __forceinline__ void head_argmax(const MuseHeadP& p) {
     if (threadIdx.x == 0) {
         for (int w = 1; w < (int)(blockDim.x / 32); w++)
             if (bv[w] > best || (bv[w] == best && bi[w] < idx)) { best = bv[w]; idx = bi[w]; }
+        if (idx >= p.vocab) idx = 0;  // (a row of NaNs: no index won; a valid token id all the same)
         p.out[blockIdx.x] = idx;
         if (p.hist) p.hist[*p.step + blockIdx.x] = idx;
     }
