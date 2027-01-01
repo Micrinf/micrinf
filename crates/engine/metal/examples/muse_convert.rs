@@ -6,6 +6,8 @@
 //!   muse_convert embed <folder with embed.part0of4 .. 3of4> <out.safetensors> [sha256 list]
 //!   muse_convert drafter <folder of the drafter's codes> <part: L0 .. L4, fc or selector> <out folder> [sha256 list]
 //!   muse_convert vision <folder of the image part's codes> <out file> [sha256 list]  (one file: codes and small tensors)
+//!   muse_convert vision-pack <converted file> <pack folder: L<i>/<matrix>.n3f2_4.safetensors> <out file>  (the pack's matrices
+//!   replace the converted file's; everything else, the signs included, is copied)
 //!   muse_convert dump  <converted file> <base name> <first row> <rows> <out file>  (f64 weights of the rows, little endian)
 //!
 //! Every input is checked against the list (`<sha256>  ./<path>` lines, paths relative to the folder's parent; for the drafter
@@ -97,6 +99,12 @@ fn main() {
             };
             convert_folder(&dir, &out, &check).unwrap_or_else(|e| fail(e.0));
             println!("image part -> {}", out.display());
+        }
+        Some("vision-pack") => {
+            use micrinf_engine_metal::muse::vision::convert::replace_from_pack;
+            let (codes, pack, out) = (PathBuf::from(&a[2]), PathBuf::from(&a[3]), PathBuf::from(&a[4]));
+            let n = replace_from_pack(&codes, &pack, &out).unwrap_or_else(|e| fail(e.0));
+            println!("{n} matrices of {} -> {}", pack.display(), out.display());
         }
         Some("drafter") => {
             // the matrices of one part of the quantized drafter (the manifest names every tensor and its file)

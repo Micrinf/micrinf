@@ -23,6 +23,9 @@ use crate::{
 
 /// The layout version of the converted file.
 pub const FORMAT: &str = "micrinf-muse-vision-codes-v1";
+/// The same with matrices of other formats than 3INST (each says its format in the metadata `<base>.format`): older engines
+/// refuse it instead of reading N3F2 words as 3INST ones.
+pub const FORMAT_TCQ: &str = "micrinf-muse-vision-codes-v2";
 pub const FILE: &str = "vision-codes.safetensors";
 const BF16_FILE: &str = "bf16_tensors.safetensors";
 const PREFIX: &str = "model.vision_tower.";
@@ -162,4 +165,99 @@ pub fn convert_folder(dir: &Path, out: &Path, check: &dyn Fn(&Path) -> Result<()
         bufs.iter().map(|(n, d, s, b)| Out { name: n.clone(), dtype: d, shape: s.clone(), bytes: b }).collect();
     let meta: Vec<(&str, String)> = meta.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     write_safetensors(out, &outs, &meta)
+}
+
+/// The tower's matrices of a pack folder of the image part (`L<i>/<q_proj|k_proj|v_proj|proj|fc1|fc2>.n3f2_4.safetensors`: words
+/// u32 `[rows, segments, 16]`, row scales `rscale`, the metadata `step` and `blk`) put into the converted file `codes`, written to
+/// `out`. Every other tensor and metadata entry is copied as it is, and so are the signs of the replaced matrices (the pack was
+/// encoded with them). A replaced matrix's scale is `step * rscale / sqrt(blk)` (the code is its integer value), divided by
+/// `LAST_SCALE` for the last block's proj and fc2 as in `convert_folder`. Returns the number of matrices replaced.
+pub fn replace_from_pack(codes: &Path, pack: &Path, out: &Path) -> Result<usize> {
+    use std::collections::BTreeMap;
+    let st = SafeTensors::open(codes)?;
+    let read = |name: &str| -> Result<Vec<u8>> {
+        let t = st.info(name)?;
+        let mut b = vec![0u8; (t.end - t.begin) as usize];
+        st.file.read_exact_at(&mut b, t.begin)?;
+        Ok(b)
+    };
+    // the replaced matrices: base -> (words, scale)
+    let mut new: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+    for i in 0..DEPTH {
+        let parts: [(&str, &[&str]); 4] =
+            [("qkv", &["q_proj", "k_proj", "v_proj"]), ("proj", &["proj"]), ("fc1", &["fc1"]), ("fc2", &["fc2"])];
+        for (m, files) in parts {
+            let paths: Vec<_> = files.iter().map(|f| pack.join(format!("L{i}/{f}.n3f2_4.safetensors"))).collect();
+            if !paths.iter().any(|p| p.is_file()) {
+                continue;
+            }
+            let base = format!("b{i}.{m}");
+            let blk: f64 = st
+                .metadata
+                .get(&format!("{base}.blk"))
+                .and_then(|b| b.parse().ok())
+                .ok_or_else(|| Error(format!("{base}: no block size in {}", codes.display())))?;
+            let want = st.info(&format!("{base}.words"))?.shape.clone();
+            let (mut words, mut scale) = (vec![], vec![]);
+            for path in &paths {
+                let p = SafeTensors::open(path)?;
+                let meta =
+                    |k: &str| p.metadata.get(k).cloned().ok_or_else(|| Error(format!("{}: no {k}", path.display())));
+                if meta("fmt")? != "n3f2_4" || meta("blk")?.parse::<f64>().ok() != Some(blk) {
+                    return Err(Error(format!("{}: not N3F2 4.0 in blocks of {blk}", path.display())));
+                }
+                let step: f64 = meta("step")?.parse().map_err(|_| Error(format!("{}: step", path.display())))?;
+                let (w, r) = (p.info("words")?, p.info("rscale")?);
+                if w.dtype != "U32" || w.shape[1..] != [want[1], 16] || r.shape != [w.shape[0]] {
+                    return Err(Error(format!("{}: words {:?} for {base} {want:?}", path.display(), w.shape)));
+                }
+                let mut b = vec![0u8; (w.end - w.begin) as usize];
+                p.file.read_exact_at(&mut b, w.begin)?;
+                words.extend(b);
+                let mut b = vec![0u8; (r.end - r.begin) as usize];
+                p.file.read_exact_at(&mut b, r.begin)?;
+                // (only proj and fc2 of the last block are divided, as in `convert_folder`)
+                let last = if i == DEPTH - 1 && matches!(m, "proj" | "fc2") { LAST_SCALE as f64 } else { 1.0 };
+                for c in b.chunks_exact(4) {
+                    let rs = f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    scale.extend(((step * rs / blk.sqrt() / last) as f32).to_le_bytes());
+                }
+            }
+            if words.len() != want.iter().product::<usize>() * 4 {
+                return Err(Error(format!("{base}: the pack's rows are not the {want:?} of {}", codes.display())));
+            }
+            new.insert(base, (words, scale));
+        }
+    }
+    let mut bufs: Vec<(String, String, Vec<usize>, Vec<u8>)> = vec![];
+    for (name, t) in &st.tensors {
+        let bytes = match name.rsplit_once('.') {
+            Some((base, "words")) if new.contains_key(base) => new[base].0.clone(),
+            Some((base, "scale")) if new.contains_key(base) => new[base].1.clone(),
+            _ => read(name)?,
+        };
+        let shape = match name.rsplit_once('.') {
+            Some((base, "words")) if new.contains_key(base) => vec![t.shape[0], t.shape[1], 16],
+            _ => t.shape.clone(),
+        };
+        bufs.push((name.clone(), t.dtype.clone(), shape, bytes));
+    }
+    let mut meta: BTreeMap<String, String> = st.metadata.clone();
+    meta.insert("format".into(), FORMAT_TCQ.into());
+    for base in new.keys() {
+        meta.insert(format!("{base}.format"), "n3f2_4".into());
+    }
+    let dtypes: BTreeMap<&str, &'static str> = [("F16", "F16"), ("F32", "F32"), ("I8", "I8"), ("U32", "U32")].into();
+    let outs: Vec<Out> = bufs
+        .iter()
+        .map(|(n, d, sh, b)| Out {
+            name: n.clone(),
+            dtype: dtypes.get(d.as_str()).copied().unwrap_or("F16"),
+            shape: sh.clone(),
+            bytes: b,
+        })
+        .collect();
+    let meta: Vec<(&str, String)> = meta.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    write_safetensors(out, &outs, &meta)?;
+    Ok(new.len())
 }

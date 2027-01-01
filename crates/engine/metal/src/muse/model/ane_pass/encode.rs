@@ -125,7 +125,6 @@ impl Model {
             let p = decode.submit_between(&waits, Some((&runner.weights, last)), |enc| {
                 let mut to = 0;
                 for p in parts {
-                    let (words, _, _, nbits) = trellis(p.w)?;
                     let d = params.u32s(&[
                         p.row as u32,
                         (p.first / 128) as u32,
@@ -133,13 +132,13 @@ impl Model {
                         (take / 128) as u32,
                         width as u32,
                     ])?;
-                    let pipe =
-                        s.pipes.decode.get(&nbits).ok_or_else(|| Error(format!("no decoder for {nbits} bits")))?;
-                    enc.dispatch(
-                        pipe,
-                        &[words, at(&w.buf, if xw(s.rows) { to } else { to * take }), params.at(d)],
-                        [p.rows, take / 128, 1],
-                        [32, 4, 1],
+                    p.w.decode_int8(
+                        enc,
+                        &s.pipes.decode,
+                        at(&w.buf, if xw(s.rows) { to } else { to * take }),
+                        params.at(d),
+                        p.rows,
+                        take / 128,
                     )?;
                     to += p.rows;
                 }
@@ -204,8 +203,8 @@ impl Model {
                     for (j, up) in up.iter().enumerate() {
                         let signal = Some((&runner.inputs, first + 1 + j as u64));
                         let p = gpu.submit_between(&[(&runner.done, *up)], signal, |enc| {
-                            let (_, gs, _, _) = trellis(&l.ffn_gate)?;
-                            let (_, us, _, _) = trellis(&l.ffn_up)?;
+                            let (_, gs, _, _) = l.ffn_gate.quantized()?;
+                            let (_, us, _, _) = l.ffn_up.quantized()?;
                             let d = params.u32s(&[0, (j * HIDDEN) as u32, INNER as u32, HIDDEN as u32])?;
                             let (g, u) = (&ys[j], &ys[3 + j]);
                             let args = [

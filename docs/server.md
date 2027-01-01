@@ -165,8 +165,9 @@ Requests that start with the same text (Claude Code's subagents and side request
 share that part instead of holding a copy each. When the room is full, a new request waits, and an idle conversation
 is moved to the SSD ([below](#conversations-on-disk)); Muse Glimmer, without the SSD tier, lets it go instead. With Muse
 Glimmer, requests one after another stay on the first of its sequences (no memory for the others), and up to 4 answers
-being written share one pass with up to 3 drafts each (`MICRINF_MUSE_MERGED_DRAFTS=0`: one row each, to compare;
-`MICRINF_MERGED=0`: no shared passes, for both models).
+being written share one pass with up to 3 drafts each, as trees that share the pass's 16 rows (the answer whose drafts
+look surer gets more of them; `MICRINF_MUSE_MERGED_TREES=0`: a line of drafts each; `MICRINF_MUSE_MERGED_DRAFTS=0`: one
+row each, to compare; `MICRINF_MERGED=0`: no shared passes, for both models).
 
 The header `x-micrinf-priority` sets a request's place:
 

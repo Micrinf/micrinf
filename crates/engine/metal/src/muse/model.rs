@@ -93,8 +93,8 @@ pub struct Model {
     route: std::cell::Cell<Option<bool>>,
     /// the attention scratch of the second and later sequences of a merged pass (made at the first such pass)
     merged_parts: Vec<Buffer>,
-    // Declared last so Metal no-copy buffers drop and unpin before munmap.
-    weights: Weights,
+    // Held only to keep the mappings alive; declared last so Metal no-copy buffers drop and unpin before munmap.
+    _weights: Weights,
 }
 
 /// The stages [`Model::profile`] times one by one: every kernel of a pass belongs to one.
@@ -178,6 +178,12 @@ pub const TARGET_TAPS: usize = 5;
 
 fn f32_buffer(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     gpu.buffer_from(v).map_err(|e| Error(e.0))
+}
+
+/// MICRINF_MUSE_NO_FUSE set: the RMS norm and the rotation run as two kernels (read once per process).
+fn no_fuse() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("MICRINF_MUSE_NO_FUSE").is_some())
 }
 
 impl Model {
@@ -269,7 +275,7 @@ impl Model {
             params,
             layers,
             s,
-            weights,
+            _weights: weights,
             pipes,
             gpu,
             cfg,
@@ -283,10 +289,6 @@ impl Model {
             }
         }
         Ok(model)
-    }
-
-    pub fn weight_bytes(&self) -> usize {
-        self.weights.total_bytes()
     }
 
     /// How the global layers store their K / V rows: INT8 by default, BF16 for the 16-bit cache.
@@ -326,13 +328,18 @@ impl Model {
     /// After a pass over a tree from position `pos0`: the rows `path` (ascending, the first is row 0) stay, in consecutive slots, the others
     /// are forgotten; the captured features likewise.
     pub fn keep_path(&self, kv: &mut Kv, pos0: usize, path: &[usize]) {
+        self.keep_path_at(kv, pos0, path, 0);
+    }
+
+    /// [`Model::keep_path`] for a tree whose rows are the pass's from row `row0` on (its features likewise).
+    pub fn keep_path_at(&self, kv: &mut Kv, pos0: usize, path: &[usize], row0: usize) {
         kv.keep_path(pos0, path, self.cfg.kv_heads);
         if let Some((ids, f)) = &self.capture {
             // SAFETY: the pass has completed (`forward` waits); no other view of the buffer
             let b = unsafe { f.as_mut_slice::<u8>() };
             let w = ids.len() * self.cfg.hidden * 2;
             for (d, &r) in path.iter().enumerate().filter(|(d, r)| d != *r) {
-                b.copy_within(r * w..(r + 1) * w, d * w);
+                b.copy_within((row0 + r) * w..(row0 + r + 1) * w, (row0 + d) * w);
             }
         }
         kv.len = pos0 + path.len();
@@ -587,8 +594,11 @@ impl Model {
         let (h, ff) = (cfg.hidden, cfg.inter);
         let (qd, kd) = (cfg.heads * cfg.head_dim * 2, cfg.kv_heads * cfg.head_dim * 2);
         let (xn, hh): (Arg, Arg) = ((&s.xn).into(), (&s.h).into());
+        let t_rows = t;
         // the trellis format: the input is rotated once for the products that read it (`w`: the first of them)
         let quant = |x: &Buffer, k: usize, w: &Linear| -> Result<()> {
+            // a new group of products, also when the rotation is left out (a profile of one stage)
+            params.begin_group();
             if !self.on("quant") {
                 return Ok(());
             }
@@ -601,6 +611,14 @@ impl Model {
             }
             let _ = x;
             w.apply_rotated(enc, pipes, params, out.into(), t, false)
+        };
+        // products that read one rotated input, side by side (their joins after one barrier)
+        let group = |st: &str, ws: &[(&Linear, &Buffer)]| -> Result<()> {
+            if !self.on(st) {
+                return Ok(());
+            }
+            let ws: Vec<(&Linear, Arg)> = ws.iter().map(|(w, out)| (*w, Arg::from(*out))).collect();
+            Linear::apply_rotated_group(enc, pipes, params, &ws, t, false)
         };
         let e = |r: Result<()>| r;
         let norm = |w: &Buffer, x: Arg, out: Arg| {
@@ -625,17 +643,56 @@ impl Model {
                 [256, 1, 1],
             ))
         };
+        // the RMS norm joined with the rotation for an input of one piece (the bits of norm, then quant), unless switched off
+        let t_pipes = pipes.trellis.as_ref();
+        let joined = h == crate::muse::linear::PIECE && !no_fuse();
+        // `x` normalized with `w` (after `h += norm(add.0) * add.1` when `add` is given), rotated for `lin`
+        let norm_rotate = |add: Option<(&Buffer, &Buffer)>, w: &Buffer, lin: &Linear| -> Result<()> {
+            params.begin_group();
+            if !self.on("quant") {
+                return Ok(());
+            }
+            let t = t_pipes.ok_or_else(|| Error("missing rotation pipeline".into()))?;
+            let (_, _, signs, _) = lin.quantized()?;
+            let (codes, steps) = params.rotation()?;
+            match add {
+                None => e(enc.dispatch(
+                    &t.norm_rotate[0],
+                    &[hh, w.into(), signs, steps.into(), codes.into(), params.at(lp.dh), params.at(lp.eps)],
+                    [256, t_rows, 1],
+                    [256, 1, 1],
+                )),
+                Some((a, wa)) => e(enc.dispatch(
+                    &t.norm_rotate[1],
+                    &[
+                        a.into(),
+                        wa.into(),
+                        hh,
+                        w.into(),
+                        signs,
+                        steps.into(),
+                        codes.into(),
+                        params.at(lp.dh),
+                        params.at(lp.peps),
+                        params.at(lp.eps),
+                    ],
+                    [256, t_rows, 1],
+                    [256, 1, 1],
+                )),
+            }
+        };
         // the command buffers are encoded concurrent: a barrier before every kernel that reads what the one before it wrote;
         // independent products (q, k, v, gate; ffn gate, up) have none between them
         let bar = || enc.barrier();
-        norm(&l.input_norm, hh, xn)?;
+        if joined {
+            norm_rotate(None, &l.input_norm, &l.q)?;
+        } else {
+            norm(&l.input_norm, hh, xn)?;
+            bar();
+            quant(&s.xn, h, &l.q)?;
+        }
         bar();
-        quant(&s.xn, h, &l.q)?;
-        bar();
-        lin("qkvg", &l.q, &s.xn, &s.q)?;
-        lin("qkvg", &l.k, &s.xn, &s.k)?;
-        lin("qkvg", &l.v, &s.xn, &s.v)?;
-        lin("qkvg", &l.gate, &s.xn, &s.g)?;
+        group("qkvg", &[(&l.q, &s.q), (&l.k, &s.k), (&l.v, &s.v), (&l.gate, &s.g)])?;
         bar();
         if self.on("prep") {
             for sr in seqs {
@@ -692,14 +749,17 @@ impl Model {
         bar();
         lin("o", &l.o, &s.ao, &s.proj)?;
         bar();
-        norm_add(&l.post_attn_norm, &s.proj)?;
+        if joined {
+            norm_rotate(Some((&s.proj, &l.post_attn_norm)), &l.pre_ffn_norm, &l.ffn_gate)?;
+        } else {
+            norm_add(&l.post_attn_norm, &s.proj)?;
+            bar();
+            norm(&l.pre_ffn_norm, hh, xn)?;
+            bar();
+            quant(&s.xn, h, &l.ffn_gate)?;
+        }
         bar();
-        norm(&l.pre_ffn_norm, hh, xn)?;
-        bar();
-        quant(&s.xn, h, &l.ffn_gate)?;
-        bar();
-        lin("gate_up", &l.ffn_gate, &s.xn, &s.ff_g)?;
-        lin("gate_up", &l.ffn_up, &s.xn, &s.ff_u)?;
+        group("gate_up", &[(&l.ffn_gate, &s.ff_g), (&l.ffn_up, &s.ff_u)])?;
         bar();
         if self.on("silu") {
             e(enc.dispatch(

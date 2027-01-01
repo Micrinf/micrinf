@@ -15,7 +15,7 @@ struct DecDims {
     uint width;    // outputs in the whole graph
 };
 
-// rows row0.. and segments seg0.. of a trellis matrix as INT8 rows [rows][take * 128]. A lane takes a row.
+// rows row0.. and segments seg0.. of a trellis or BCQ matrix as INT8 rows [rows][take * 128]. A lane takes a row.
 // Grid (rows, take), threadgroup 32 wide.
 template <uint NB>
 kernel void ane_decode(
@@ -23,7 +23,7 @@ kernel void ane_decode(
     device uint4* out [[buffer(1)]],
     constant DecDims& d [[buffer(2)]],
     uint2 id [[thread_position_in_grid]]) {
-    uint w[NB / 32];
+    uint w[word_count<NB>()];
     load_segment<NB>(W, d.row0 + id.x, d.seg0 + id.y, d.segs, w);
 #if ANE_XW
     // Adjacent lanes write adjacent outputs of each input column.
@@ -41,16 +41,31 @@ kernel void ane_decode(
 #endif
 }
 
-#define ANE_DECODE(NB)                                           \
-    template [[host_name("muse_ane_decode_" #NB)]] kernel void ane_decode<NB>( \
+#define ANE_DECODE(NAME, NB)                                     \
+    template [[host_name("muse_ane_decode_" #NAME)]] kernel void ane_decode<NB>( \
         device const uint*, device uint4*, constant DecDims&, uint2);
-ANE_DECODE(192)
-ANE_DECODE(256)
-ANE_DECODE(320)
-ANE_DECODE(384)
-ANE_DECODE(448)
-ANE_DECODE(512)
-ANE_DECODE(640)
+ANE_DECODE(192, 192)
+ANE_DECODE(256, 256)
+ANE_DECODE(320, 320)
+ANE_DECODE(384, 384)
+ANE_DECODE(448, 448)
+ANE_DECODE(512, 512)
+ANE_DECODE(640, 640)
+// BCQ segments by their word count (muse_trellis.metal)
+ANE_DECODE(7, 7)
+ANE_DECODE(9, 9)
+ANE_DECODE(11, 11)
+ANE_DECODE(14, 14)
+// TCQ segments by format name
+ANE_DECODE(t4_1_5, 38)
+ANE_DECODE(t4_1_75, 39)
+ANE_DECODE(t4_2, 40)
+ANE_DECODE(t4_2_25, 41)
+ANE_DECODE(t4_2_5, 42)
+ANE_DECODE(t4_2_75, 43)
+ANE_DECODE(n3f_3, 44)
+ANE_DECODE(n3f2_3_5, 46)
+ANE_DECODE(n3f2_4, 48)
 
 struct RotDims {
     uint k;      // columns of x

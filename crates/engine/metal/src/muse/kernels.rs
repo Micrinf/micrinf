@@ -1,5 +1,6 @@
 //! The Metal pipelines of the model (the sources in `kernels/` are compiled when the engine starts).
 use crate::device::gpu::{Gpu, Pipeline};
+use crate::muse::weights::{BcqKind, TcqKind};
 use micrinf_engine_common::Result;
 
 pub const LINEAR_SRC: &str = include_str!("../../kernels/muse_linear.metal");
@@ -40,6 +41,9 @@ pub enum Product {
     Rows16,
     Rows32,
     Rows32Many,
+    /// 64 tokens a tile: each decoded segment serves two tiles of 32 tokens
+    Rows64,
+    Rows64Many,
 }
 
 /// The products of the trellis format (2.5-bit edition): one pipeline per segment size (bits) present in the model.
@@ -50,36 +54,73 @@ pub struct TrellisPipes {
     product: std::collections::HashMap<(usize, bool, Product), Pipeline>,
     /// `(bits, tokens per tile)`: one piece of 6656 columns, for matrices of several
     piece: std::collections::HashMap<(usize, usize), Pipeline>,
-    pub join_bf16: Pipeline,
-    pub join_f32: Pipeline,
+    pub join: Option<[Pipeline; 2]>,
+    /// the RMS norm of a row joined with its rotation (`muse_ane_norm_rotate`), and with the residual add before it
+    /// (`muse_ane_norm_add_rotate`): the bits of the kernels apart, for inputs of one piece
+    pub norm_rotate: [Pipeline; 2],
 }
 
 impl TrellisPipes {
     pub fn new(gpu: &Gpu, bits: &[usize]) -> Result<TrellisPipes> {
-        let lib = gpu.compile(TRELLIS_SRC)?;
+        let nax = crate::device::choose::matrix_units(gpu);
+        let products = if nax {
+            include_str!("../../kernels/muse_trellis_nax.metal")
+        } else {
+            include_str!("../../kernels/muse_bcq.metal")
+        };
+        let lib = gpu.compile(&format!("{TRELLIS_SRC}\n{products}"))?;
         let (mut product, mut piece) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for &nb in bits {
+        let keys = bits
+            .iter()
+            .copied()
+            .chain(BcqKind::ALL.map(|kind| kind as usize))
+            .chain(TcqKind::ALL.map(|kind| kind as usize));
+        for nb in keys {
+            let (family, label) = segment_name(nb);
             for (f32_out, t) in [(false, "bf16"), (true, "f32")] {
+                if !nax {
+                    let pipe = gpu.pipeline(&lib, &format!("muse_bcq_rows_{label}_{t}"))?;
+                    product.insert((nb, f32_out, Product::Rows16), pipe);
+                    continue;
+                }
                 for (tile, name) in [
                     (Product::Rows16, "product"),
                     (Product::Rows32, "product32"),
                     (Product::Rows32Many, "product32_many"),
+                    (Product::Rows64, "product64"),
+                    (Product::Rows64Many, "product64_many"),
                 ] {
-                    product
-                        .insert((nb, f32_out, tile), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_{t}_nax"))?);
+                    product.insert(
+                        (nb, f32_out, tile),
+                        gpu.pipeline(&lib, &format!("muse_{family}_{name}_{label}_{t}_nax"))?,
+                    );
                 }
             }
+            if !nax {
+                continue;
+            }
             for (rows, name) in [(16, "piece"), (32, "piece32")] {
-                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_trellis_{name}_{nb}_nax"))?);
+                piece.insert((nb, rows), gpu.pipeline(&lib, &format!("muse_{family}_{name}_{label}_nax"))?);
             }
         }
+        let joined = gpu.compile(&format!("#define ROWS 2048\n#define ANE_XW 0\n{TRELLIS_SRC}\n{ANE_SRC}"))?;
         Ok(TrellisPipes {
-            rotate: gpu.pipeline(&lib, "muse_trellis_rotate_nax")?,
-            embed: gpu.pipeline(&lib, "muse_trellis_embed_nax")?,
+            norm_rotate: [
+                gpu.pipeline(&joined, "muse_ane_norm_rotate")?,
+                gpu.pipeline(&joined, "muse_ane_norm_add_rotate")?,
+            ],
+            rotate: gpu.pipeline(&lib, "muse_trellis_rotate")?,
+            embed: gpu.pipeline(&lib, "muse_trellis_embed")?,
             product,
             piece,
-            join_bf16: gpu.pipeline(&lib, "muse_trellis_join_bf16_nax")?,
-            join_f32: gpu.pipeline(&lib, "muse_trellis_join_f32_nax")?,
+            join: if nax {
+                Some([
+                    gpu.pipeline(&lib, "muse_trellis_join_bf16_nax")?,
+                    gpu.pipeline(&lib, "muse_trellis_join_f32_nax")?,
+                ])
+            } else {
+                None
+            },
         })
     }
 
@@ -89,6 +130,16 @@ impl TrellisPipes {
 
     pub fn piece(&self, bits: usize, rows: usize) -> Result<&Pipeline> {
         self.piece.get(&(bits, rows)).ok_or_else(|| missing(bits))
+    }
+}
+
+/// The family and the name of the pipelines of segment key `key` in kernel names: trellis keys are bits, BCQ keys the
+/// words of a segment, TCQ keys 32 + words (named by format).
+pub fn segment_name(key: usize) -> (&'static str, String) {
+    match TcqKind::from_key(key) {
+        Some(kind) => ("tcq", kind.label()),
+        None if key < 32 => ("bcq", key.to_string()),
+        None => ("trellis", key.to_string()),
     }
 }
 
@@ -118,6 +169,8 @@ pub struct Pipes {
     pub inject_rows: Pipeline,
     pub grouped_conv: Pipeline,
     pub draft_qk: Pipeline,
+    /// the 16 best logits of every chunk of a drafted row (the draft's candidates, see `muse::draft::candidates`)
+    pub draft_top: Pipeline,
 }
 
 impl Pipes {
@@ -176,6 +229,7 @@ impl Pipes {
             inject_rows: gpu.pipeline(&ops, "muse_inject_rows")?,
             grouped_conv: gpu.pipeline(&ops, "muse_grouped_conv")?,
             draft_qk: gpu.pipeline(&ops, "muse_draft_qk")?,
+            draft_top: gpu.pipeline(&ops, "muse_draft_top_candidates")?,
         })
     }
 }

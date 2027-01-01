@@ -14,7 +14,7 @@ use crate::muse::ane::{xw, Graph, Runner, Shape, Surface, ATTENTION_WIDTH, HIDDE
 use crate::muse::attention::FEW_ROWS;
 use crate::muse::kv::{Kv, KvMode, CHUNK};
 use crate::muse::linear::Params;
-use crate::muse::weights::{Format, Linear};
+use crate::muse::weights::{BcqKind, Linear, TcqKind};
 
 /// How long a failed pass waits for the products it had queued.
 const PRODUCTS_END_MS: u64 = 60_000;
@@ -152,7 +152,11 @@ impl Starts {
 /// of its tokens adds, and of 16 tokens on the GPU. A Mac measures its own at the first start ([`Model::tune_ane`]); this is what
 /// a Mac that was not measured (pressed, or a table that was nonsense) plans with, the GPU's seconds scaled by the chip's name.
 pub(super) fn builtin_costs(chip: &str) -> Costs {
-    Costs::builtin(&ROWS, &[0.85, 1.35, 2.2, 3.9], 0.0006, 0.094, chip)
+    // GPU: 16 tokens 47 ms, from the M5 (fanless, v5-balanced) with the products of the 16-, 32- and 64-token loops as of
+    // the 64-bit window and half-swap decode: prompt passes of 256 / 320 / 384 / 448 / 512 tokens took 0.72 / 0.93 / 1.14 /
+    // 1.39 / 1.68 s on the GPU and 0.89 / 1.08 / 1.56 / 1.58 / 1.61 s on the Neural Engine (the crossover near 490 tokens);
+    // with GPU_MARGIN the first prompt read on the Neural Engine is then 481 tokens, in one pass (it was 129 with 94 ms)
+    Costs::builtin(&ROWS, &[0.85, 1.35, 2.2, 3.9], 0.0006, 0.047, chip)
 }
 
 struct Pipes {
@@ -239,8 +243,11 @@ impl Sized {
         );
         let lib = gpu.compile(&src)?;
         let mut decode = std::collections::HashMap::new();
-        for nb in [192, 256, 320, 384, 448, 512, 640] {
-            decode.insert(nb, gpu.pipeline(&lib, &format!("muse_ane_decode_{nb}"))?);
+        // trellis segment bits, then BCQ segment words, then TCQ formats
+        let keys = [192, 256, 320, 384, 448, 512, 640].into_iter().chain(BcqKind::ALL.map(|kind| kind as usize));
+        for key in keys.chain(TcqKind::ALL.map(|kind| kind as usize)) {
+            let name = crate::muse::kernels::segment_name(key).1;
+            decode.insert(key, gpu.pipeline(&lib, &format!("muse_ane_decode_{name}"))?);
         }
         let p = |n: &str| gpu.pipeline(&lib, n);
         let pipes = Pipes {
@@ -326,12 +333,19 @@ fn ane_wanted(costs: &Costs, route: Option<bool>, t: usize) -> bool {
     route.unwrap_or_else(|| t > MAX_ROWS && costs.one_pass(t).0.is_some())
 }
 
-fn trellis(w: &Linear) -> Result<(Arg<'_>, Arg<'_>, Arg<'_>, usize)> {
-    match &w.fmt {
-        Format::Trellis { words, scale, signs, nbits, rows1: false } => {
-            Ok((words.arg(), scale.arg(), signs.arg(), *nbits))
-        }
-        _ => Err(Error("the Neural Engine's pass needs trellis matrices".into())),
+impl Linear {
+    fn decode_int8(
+        &self,
+        enc: &Encoder,
+        decode: &std::collections::HashMap<usize, Pipeline>,
+        out: Arg,
+        dims: Arg,
+        rows: usize,
+        segments: usize,
+    ) -> Result<()> {
+        let (words, _, _, key) = self.quantized()?;
+        let pipe = decode.get(&key).ok_or_else(|| Error(format!("no decoder for format {key}")))?;
+        enc.dispatch(pipe, &[words, out, dims], [rows, segments, 1], [32, 4, 1])
     }
 }
 
@@ -376,7 +390,7 @@ impl<'a> Ctx<'a> {
 
     /// Input `i` (see [`Sized::x`]) into `to`: columns `first`.. of `x [t][k]`, rotated for `w`.
     fn rotate(&self, enc: &Encoder, x: &Buffer, w: &Linear, i: usize, first: usize, to: Arg) -> Result<()> {
-        let (_, _, signs, _) = trellis(w)?;
+        let (_, _, signs, _) = w.quantized()?;
         let width = if i == 1 { ATTENTION_WIDTH } else { HIDDEN };
         let d = self.params.u32s(&[w.k as u32, first as u32, width as u32])?;
         let args = [self.rows(x, w.k), signs, self.steps(i), to, self.params.at(d)];
@@ -396,7 +410,7 @@ impl<'a> Ctx<'a> {
         i: usize,
         to: Arg,
     ) -> Result<()> {
-        let (_, _, signs, _) = trellis(lin)?;
+        let (_, _, signs, _) = lin.quantized()?;
         let p = self.params;
         let args = [self.rows(x, HIDDEN), w.into(), signs, self.steps(i), to, p.at(lp.dh), p.at(lp.eps)];
         enc.dispatch(&self.s.pipes.norm_rotate, &args, [256, self.t, 1], [256, 1, 1])
@@ -415,7 +429,7 @@ impl<'a> Ctx<'a> {
         i: usize,
         to: Arg,
     ) -> Result<()> {
-        let (_, _, signs, _) = trellis(lin)?;
+        let (_, _, signs, _) = lin.quantized()?;
         let p = self.params;
         let args = [
             self.rows(a, HIDDEN),
@@ -438,7 +452,7 @@ impl<'a> Ctx<'a> {
 
     /// The whole result of `w` from the outputs `from`.. of a product with input `i`.
     fn store(&self, enc: &Encoder, y: &[Surface; 2], from: usize, i: usize, w: &Linear, out: &Buffer) -> Result<()> {
-        let (_, scale, _, _) = trellis(w)?;
+        let (_, scale, _, _) = w.quantized()?;
         let width = if i == 0 { QKVG_WIDTH } else { HIDDEN };
         let d = self.params.u32s(&[from as u32, 0, w.n as u32, width as u32])?;
         let args =
@@ -483,6 +497,13 @@ impl Model {
             return a.costs.cut(n, CHUNK);
         }
         (0..n).step_by(CHUNK).map(|i| CHUNK.min(n - i)).collect()
+    }
+
+    /// The shortest prompt of at least `from` tokens of which the plan reads a pass on the Neural Engine (as
+    /// [`Self::passes`] cuts it; None: no such prompt up to a chunk). For the tests: the route table decides which
+    /// lengths go to the Neural Engine, so a test asks for a length here instead of a fixed one.
+    pub fn first_ane_length(&self, from: usize) -> Option<usize> {
+        (from.max(MAX_ROWS + 1)..=CHUNK).find(|&n| self.passes(n).iter().any(|&t| self.ane_fits(t)))
     }
 
     /// Whether the pass over `t` tokens goes to the Neural Engine: not a decode or verify pass (at most [`MAX_ROWS`] rows: always the
@@ -541,7 +562,7 @@ impl Model {
         y: &[Surface; 2],
         own: bool,
     ) -> Result<()> {
-        let (_, scale, _, _) = trellis(&l.ffn_down)?;
+        let (_, scale, _, _) = l.ffn_down.quantized()?;
         let d = cx.params.u32s(&[[1, 0, 2][j], 0, HIDDEN as u32, HIDDEN as u32])?;
         let [y_at, xs_at, out_at, acc_at] = add_offsets(xw(cx.s.rows), cx.row0, HIDDEN);
         let y_at = if own { 0 } else { y_at };
@@ -672,3 +693,9 @@ impl Model {
 mod encode;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bcq;
+
+#[cfg(test)]
+mod tcq;

@@ -18,8 +18,12 @@
   // the Hadamard transform unnormalized (the scale holds 1 / sqrt(BLK)). A segment is 128 weights of NB bits (NB / 32 words), the
   // state of weight t is the 16 bits from bit t * NB / 128 of the (cyclic) segment, the codebook 3INST: ((s MUL + ADD) & MASK) ^ XOR read
   // as two fp16, added in fp16 (C5 for NB = 512, C8 for NB = 1024). words [row][segment][NB / 32]; prm = [segments per row].
+  // NB = 48 is N3F2 4.0 instead (the key of muse_trellis.metal's TCQ formats, 32 + 16 words): weight t is coordinate t % 4 of
+  // state t / 4, the 18 bits of the 8 trellis words' cyclic stream from bit 8 (t / 4) + 6; its code is the sum of three nibbles
+  // of h0 = s M0 + A0 and rotl(s M1 + A1, 16), minus 22, plus (2 r - 3) 2 with r its two bits of the free plane (word 8 + t / 16,
+  // bit 8 (t % 4) + 2 (t / 4 % 4)); the value is the code times the scale.
   // One threadgroup of 128 threads per (block of BLK columns, row); grid (128 * columns / BLK, rows, 1) tg (128, 1, 1)
-  constexpr uint NW = NB / 32;
+  constexpr uint NW = NB < 64 ? NB - 32 : NB / 32;
   constexpr uint MUL = NB == 1024 ? 293839371u : 936265119u;
   constexpr uint ADD = NB == 1024 ? 3955853116u : 888060807u;
   constexpr uint MASK = NB == 1024 ? 0x9FFF9FFFu : 0x8FFF9FFFu;
@@ -31,10 +35,19 @@
   const uint p = t * NB / 128, wi = p >> 5, sh = p & 31;
   for (uint g = 0; g < BLK / 128; g++) {
     device const uint* w = words + (size_t(row) * segs + blk * (BLK / 128) + g) * NW;
-    const uint lo = w[wi] >> sh;
-    const uint st = (sh <= 16 ? lo : (lo | (w[wi + 1 < NW ? wi + 1 : 0] << (32 - sh)))) & 0xFFFFu;
-    const half2 h = as_type<half2>(((st * MUL + ADD) & MASK) ^ XOR);
-    v[g * 128 + t] = float(half(h.x + h.y)) * sc;
+    if constexpr (NB == 48) {
+      const uint q = t / 4, j = t % 4, at = 8 * q + 6, qi = at >> 5, qs = at & 31;
+      const uint s = (qs == 0 ? w[qi] : (w[qi] >> qs) | (w[(qi + 1) & 7] << (32 - qs))) & 0x3FFFFu;
+      const uint h0 = s * 2654435761u + 0x7F4A7C15u, h1 = rotate(s * 2246822519u + 0x165667B1u, 16u);
+      const int code = int((h0 >> (8 * j)) & 15u) + int((h0 >> (8 * j + 4)) & 15u) + int((h1 >> (8 * j)) & 15u) - 22;
+      const int r = int((w[8 + q / 4] >> (8 * j + 2 * (q % 4))) & 3u);
+      v[g * 128 + t] = float(code + (2 * r - 3) * 2) * sc;
+    } else {
+      const uint lo = w[wi] >> sh;
+      const uint st = (sh <= 16 ? lo : (lo | (w[wi + 1 < NW ? wi + 1 : 0] << (32 - sh)))) & 0xFFFFu;
+      const half2 h = as_type<half2>(((st * MUL + ADD) & MASK) ^ XOR);
+      v[g * 128 + t] = float(half(h.x + h.y)) * sc;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint len = 1; len < BLK; len <<= 1) {

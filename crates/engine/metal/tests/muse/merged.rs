@@ -9,7 +9,7 @@ use micrinf_engine_metal::muse::sample::{SampleOpts, Sampler};
 use micrinf_engine_metal::muse::task::{Step, Task};
 use micrinf_engine_metal::muse::Model;
 
-use super::model::{lock, model_dir, prompt};
+use super::model::{argmax, cache_rows_that_differ, lock, model_dir, prompt};
 
 /// The prompts of three conversations of different lengths (their positions, and so their runs of keys, differ).
 fn prompts() -> Vec<Vec<u32>> {
@@ -96,8 +96,8 @@ fn decode_together(engine: &mut Engine, tasks: &mut [(usize, Task)], out: &mut [
     }
 }
 
-/// Three conversations decoded together (merged passes) give the greedy answers they give alone, without the draft and
-/// with lines of drafts in the merged passes.
+/// Three conversations decoded together (merged passes) give the greedy answers they give alone, without the draft, with
+/// trees of drafts (the adaptive count) and with lines (a fixed count) in the merged passes.
 #[test]
 fn conversations_decoded_together_get_their_own_answers() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
@@ -108,7 +108,7 @@ fn conversations_decoded_together_get_their_own_answers() {
     let mut engine = Engine::with_seqs(model, draft, 3 * 4096, 3).unwrap();
     let ps = prompts();
     let new = 48;
-    for drafts in if with_draft { vec![0, ADAPTIVE] } else { vec![0] } {
+    for drafts in if with_draft { vec![0, ADAPTIVE, 3] } else { vec![0] } {
         let mut alone = Vec::new();
         for p in &ps {
             engine.select(0).unwrap();
@@ -230,6 +230,114 @@ fn batched_draft_passes_have_the_bits_of_their_own() {
             anchor[j] = blocks[j][keep[j] - 1].wrapping_add(1 + round as u32) % 30000 + 2000;
             pos[j] += keep[j];
             kvs[j].len = pos[j];
+        }
+    }
+}
+
+/// Trees of three sequences in one merged pass against each tree's own pass (`forward_tree`), for a few cycles that follow
+/// the greedy answer: the same logits bit for bit, and once each keeps its path (`keep_path_at`, from its first row in the
+/// pass) the caches and the captured features hold the same rows as after its own pass.
+#[test]
+fn merged_trees_have_the_bits_of_their_own_passes() {
+    use micrinf_engine_metal::draft::tree::{build_with_shape, AcceptModel, Shape, TreeCost};
+    use micrinf_engine_metal::muse::draft::Context;
+    let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
+    let mut model = Model::load(&dir).unwrap();
+    if !dir.join("dflash2").join("config.json").is_file() || !model.trees() {
+        println!("skipped: no dflash2/ or no tree passes on this GPU");
+        return;
+    }
+    let mut draft = Draft::load(&dir.join("dflash2"), &model).unwrap();
+    model.enable_capture(&draft.cfg.target_layers).unwrap();
+    let width = model.feature_row_bytes();
+    let ps = prompts();
+    let (mut alone, mut merged, mut ctxs, mut pos, mut anchor) = (vec![], vec![], vec![], vec![], vec![]);
+    for p in &ps {
+        let (mut a, mut m) = (model.new_kv(4096).unwrap(), model.new_kv(4096).unwrap());
+        let mut c: Context = draft.new_context(&model).unwrap();
+        draft.swap_context(&mut c);
+        for chunk in p.chunks(256) {
+            let pos0 = a.len;
+            model.forward(&mut m, chunk, Want::Nothing, None).unwrap();
+            model.forward(&mut a, chunk, Want::Rows(1), None).unwrap();
+            let f = model.features().unwrap().clone();
+            draft.push_context(&mut model, &f, chunk.len(), pos0).unwrap();
+        }
+        draft.swap_context(&mut c);
+        anchor.push(argmax(&model.logits_vec(0)));
+        pos.push(p.len());
+        alone.push(a);
+        merged.push(m);
+        ctxs.push(c);
+    }
+    let cost = TreeCost::fixed(vec![1.0; 16], 0.2);
+    for (round, sizes) in [[6usize, 5, 5], [8, 4, 3], [1, 9, 6]].into_iter().enumerate() {
+        // each sequence's tree over its own proposal, of the round's size
+        let mut trees = Vec::new();
+        for j in 0..ps.len() {
+            draft.swap_context(&mut ctxs[j]);
+            draft.propose(&mut model, anchor[j], pos[j], 4).unwrap();
+            let lat = draft.lattice().clone();
+            let scores = |prev: u32, d: usize| {
+                Ok(lat.cands.get(d).map(|c| (c.iter().map(|x| x.1).collect(), draft.scores(&lat, d, prev).unwrap())))
+            };
+            let shape = Shape { kids: 4, sampled: None };
+            trees.push(
+                build_with_shape(scores, anchor[j], &AcceptModel::default(), sizes[j], &cost, &[], &shape).unwrap(),
+            );
+            draft.swap_context(&mut ctxs[j]);
+        }
+        let rows_of = |j: usize| -> Vec<[u32; 2]> {
+            let t = &trees[j];
+            let mut rows: Vec<[u32; 2]> = vec![];
+            for (i, &p) in t.parents.iter().enumerate() {
+                rows.push([(pos[j] + t.depth[i]) as u32, if p < 0 { 0 } else { rows[p as usize][1] } | 1 << i]);
+            }
+            rows
+        };
+        // alone: each tree's pass, its greedy path, the kept rows' features
+        let (mut want, mut paths, mut feats) = (vec![], vec![], vec![]);
+        for j in 0..ps.len() {
+            let t = &trees[j];
+            model.forward_tree(&mut alone[j], &t.ids, &rows_of(j)).unwrap();
+            let got: Vec<Vec<f32>> = (0..t.ids.len()).map(|r| model.logits_vec(r)).collect();
+            let (mut path, mut next) = (vec![0usize], argmax(&got[0]));
+            while let Some(c) = t.children(path[path.len() - 1]).find(|&c| t.ids[c] == next) {
+                path.push(c);
+                next = argmax(&got[c]);
+            }
+            model.keep_path(&mut alone[j], pos[j], &path);
+            feats.push(model.features().unwrap().to_vec::<u8>()[..path.len() * width].to_vec());
+            want.extend(got);
+            paths.push((path, next));
+        }
+        // together
+        let ids: Vec<&[u32]> = trees.iter().map(|t| &t.ids[..]).collect();
+        let shapes: Vec<Vec<[u32; 2]>> = (0..ps.len()).map(rows_of).collect();
+        let shape_refs: Vec<Option<&[[u32; 2]]>> = shapes.iter().map(|r| Some(&r[..])).collect();
+        let mut kvs: Vec<_> = merged.iter_mut().collect();
+        model.forward_merged_trees(&mut kvs, &ids, &shape_refs).unwrap();
+        for (r, w) in want.iter().enumerate() {
+            let differ = model.logits_vec(r).iter().zip(w).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "round {round}: row {r} of the merged pass differs in {differ} logits");
+        }
+        let mut row0 = 0;
+        for j in 0..ps.len() {
+            let (path, next) = &paths[j];
+            model.keep_path_at(&mut merged[j], pos[j], path, row0);
+            let f = model.features().unwrap().to_vec::<u8>();
+            assert!(f[row0 * width..(row0 + path.len()) * width] == feats[j][..], "round {round}: features of {j}");
+            let bad = cache_rows_that_differ(&alone[j], &merged[j], pos[j], path.len());
+            assert!(bad.is_empty(), "round {round}: sequence {j}'s cache rows {bad:?} differ");
+            assert_eq!(merged[j].len, alone[j].len);
+            // the draft's context takes the kept rows (the features as its own pass left them)
+            let fb = model.gpu.buffer_from(&feats[j]).unwrap();
+            draft.swap_context(&mut ctxs[j]);
+            draft.push_context(&mut model, &fb, path.len(), pos[j]).unwrap();
+            draft.swap_context(&mut ctxs[j]);
+            row0 += trees[j].ids.len();
+            pos[j] += path.len();
+            anchor[j] = *next;
         }
     }
 }

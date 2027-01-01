@@ -6,6 +6,7 @@
 //! `linear` (one linear layer, dispatched by its format), `kv` (the caches), `model` (the forward pass).
 pub mod ane;
 pub mod attention;
+pub mod bcq;
 pub mod codes;
 pub mod config;
 pub mod draft;
@@ -19,6 +20,7 @@ pub mod model;
 pub mod sample;
 pub mod seqs;
 pub mod task;
+pub mod tcq;
 pub mod vision;
 pub mod weights;
 pub mod worker;

@@ -76,7 +76,7 @@ impl Default for Shape {
 pub struct AcceptModel {
     tries: [[f64; QB]; DEPTH],
     accepts: [[f64; QB]; DEPTH],
-    /// prompt-lookup chain children (propose.rs), at any depth: decayed (tries, accepts)
+    /// prompt-lookup chain children (lookup.rs), at any depth: decayed (tries, accepts)
     chain: (f64, f64),
 }
 
@@ -533,7 +533,7 @@ pub fn chain_fills(acc: &AcceptModel, max_rows: usize, cost: &TreeCost, chain: &
 
 /// [`build`] over a scoring function: `scores(prev, depth)` = the candidates of position `depth` (0-based below the
 /// root) and their selector scores after the token `prev` (None: no such position). `chain`: tokens predicted after
-/// the anchor by prompt lookup (propose.rs): chain token i is offered as a child of the node that holds chain token
+/// the anchor by prompt lookup (lookup.rs): chain token i is offered as a child of the node that holds chain token
 /// i - 1 (the root for i = 0), estimated by [`AcceptModel::p_chain`]; a draft candidate with the same token takes the
 /// better of the two estimates and continues the chain.
 pub fn build_with(

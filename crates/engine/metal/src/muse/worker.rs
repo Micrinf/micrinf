@@ -291,9 +291,10 @@ fn end_of(reason: Reason, st: Stats, saved: Vec<(String, u64)>) -> End {
     if st.cycles > 0 {
         let n = st.cycles as f64;
         eprintln!(
-            "muse drafts: {} passes, {:.2} accepted per pass, per pass {:.1} ms draft, {:.1} ms verify, {:.1} ms context; {:.1} ms per token",
+            "muse drafts: {} passes, {:.2} accepted per pass, {} with a lookup chain, per pass {:.1} ms draft, {:.1} ms verify, {:.1} ms context; {:.1} ms per token",
             st.cycles,
             st.accepted as f64 / n,
+            st.chained,
             st.draft_s / n * 1e3,
             st.verify_s / n * 1e3,
             st.context_s / n * 1e3,
