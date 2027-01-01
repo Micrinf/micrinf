@@ -3,8 +3,8 @@
 //! Supported: generations whole (`generate`) or in work units (`start` / `run`: a prefill chunk, a decode step or a
 //! speculative cycle each) on one sequence, continuing the live state or the snapshot after the last prompt (`From::Snap`),
 //! named slots (host copies of the rings and the global rows), `reset`, cancel. Speculative decoding with the DFlash2 draft
-//! runs for greedy generations whose picks the GPU makes (bans included; no presence penalty, no repetition guard); the
-//! others decode plainly. Answered "not supported": several sequences, merged passes, light checkpoints, resizing;
+//! runs for every generation: greedy picks on the GPU when they can (bans included), else on the CPU from the rows'
+//! logits with their branch's history; sampled generations through speculative sampling's walk. Answered "not supported": several sequences, merged passes, light checkpoints, resizing;
 //! the SSD tier (swap, persist) answers "not done", so the server releases or prefills instead.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,7 +197,8 @@ impl Worker {
             )));
         }
         let sampler = Sampler::new(s, self.texts.clone());
-        let spec = self.e.draft.is_some() && sampler.on_gpu();
+        // (every generation speculates with the draft: greedy ones exactly, sampled ones with speculative sampling)
+        let spec = self.e.draft.is_some();
         let mut lookup = Lookup::new(crate::muse::tree::LOOKUP_MIN);
         if spec {
             for &t in self.e.tokens.iter().chain(&ids) {

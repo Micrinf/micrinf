@@ -195,6 +195,23 @@ impl Rows {
     pub fn is_empty(&self) -> bool {
         self.tok.is_empty()
     }
+    /// The tokens of row `row`'s branch below the root (the root's excluded), in order.
+    pub fn branch(&self, row: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut r = row;
+        while self.parent[r] >= 0 {
+            out.push(self.tok[r]);
+            r = self.parent[r] as usize;
+        }
+        out.reverse();
+        out
+    }
+
+    /// The children of `row`, in row order (the better first).
+    pub fn children(&self, row: usize) -> impl Iterator<Item = usize> + '_ {
+        (row + 1..self.len()).filter(move |&c| self.parent[c] == row as i32)
+    }
+
     /// Per row: [depth, ancestor row at depth 0 .. depth] (`width` ints).
     pub fn table(&self, width: usize) -> Vec<i32> {
         let mut t = vec![0i32; self.len() * width];
@@ -383,6 +400,79 @@ pub fn walk(r: &Rows, target: &[u32]) -> Vec<usize> {
     path
 }
 
+/// The walk of speculative sampling (multi-draft, recursive residual rejection; the Metal engine's
+/// `TreeDraft::walk_sampled`): at row r with the target's distribution `dist(r)` the children c1, c2, ... are tried in
+/// turn, c_i accepted with probability p(c_i) / (1 - p(c_1) - ... - p(c_(i-1))); when all are rejected the token is drawn
+/// from p without them and the walk ends; a row without children draws from p. Every emitted token is distributed as
+/// plain sampling would draw it. `u()`: uniform in [0, 1). Returns the path and the token after each of its rows.
+pub fn walk_sampled(
+    r: &Rows,
+    dist: &mut dyn FnMut(usize) -> Vec<(u32, f64)>,
+    u: &mut dyn FnMut() -> f64,
+) -> (Vec<usize>, Vec<u32>) {
+    let (mut path, mut out) = (vec![0usize], Vec::new());
+    let mut row = 0;
+    loop {
+        let p = dist(row);
+        let kids: Vec<usize> = r.children(row).collect();
+        let mut pk = vec![0.0f64; kids.len()];
+        for &(t, x) in &p {
+            if let Some(j) = kids.iter().position(|&c| r.tok[c] == t) {
+                pk[j] = x;
+            }
+        }
+        let (mut rem, mut next, mut last_tried) = (1.0f64, None, None);
+        for (j, &c) in kids.iter().enumerate() {
+            let pc = pk[j];
+            if pc <= 0.0 {
+                continue;
+            }
+            last_tried = Some(c);
+            if u() * rem < pc {
+                next = Some(c);
+                break;
+            }
+            rem -= pc;
+        }
+        let tok = match next {
+            Some(c) => r.tok[c],
+            None => {
+                // a token from p without the children (rem: its mass)
+                let excluded = |t: u32| kids.iter().any(|&c| r.tok[c] == t);
+                let mut x = u() * rem;
+                let mut pick = None;
+                for &(t, q) in &p {
+                    if q <= 0.0 || excluded(t) {
+                        continue;
+                    }
+                    pick = Some(t);
+                    if x < q {
+                        break;
+                    }
+                    x -= q;
+                }
+                match (pick, last_tried) {
+                    (Some(t), _) => t,
+                    // rounding: the children held all of p and each was rejected: the last one tried
+                    (None, Some(c)) => {
+                        next = Some(c);
+                        r.tok[c]
+                    }
+                    (None, None) => p.first().map_or(r.tok[row], |x| x.0),
+                }
+            }
+        };
+        out.push(tok);
+        match next {
+            Some(c) => {
+                path.push(c);
+                row = c;
+            }
+            None => return (path, out),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +520,23 @@ mod tests {
         assert_eq!(rows.tok[path[2]], 11);
         let chain = chain_rows(5, &[6, 7]);
         assert_eq!(walk(&chain, &[6, 7, 8]), vec![0, 1, 2]);
+    }
+
+    /// A certain target (probability 1 on one token) makes the sampled walk the greedy one.
+    #[test]
+    fn a_certain_target_walks_greedily() {
+        let rows = chain_rows(5, &[6, 7, 8]);
+        let target = [6u32, 7, 9, 1];
+        let mut dist = |r: usize| vec![(target[r], 1.0f64)];
+        let mut n = 0.25;
+        let mut u = || {
+            n = (n + 0.37) % 1.0;
+            n
+        };
+        let (path, out) = walk_sampled(&rows, &mut dist, &mut u);
+        assert_eq!(path, vec![0, 1, 2]);
+        assert_eq!(out, vec![6, 7, 9]);
+        assert_eq!(rows.branch(2), vec![6, 7]);
     }
 
     #[test]

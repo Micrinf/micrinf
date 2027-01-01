@@ -78,3 +78,17 @@ fn muse_work_units_equal_whole() {
     }
     assert_eq!(units, whole);
 }
+
+/// Sampled generations speculate too (speculative sampling's walk): they run to their length, and a seed repeats them.
+#[test]
+fn muse_sampled_speculation_is_seeded() {
+    let Some((_held, mut b)) = muse(true, 8192) else { return };
+    let s =
+        micrinf_engine_cuda::backend::Sampling { temperature: 1.0, top_p: 0.95, top_k: 64, seed: Some(42), ..greedy() };
+    let p = text_prompt();
+    let one = gen(&mut b, From::Live, &p, 96, &s).0;
+    b.reset().unwrap();
+    let two = gen(&mut b, From::Live, &p, 96, &s).0;
+    assert!(!one.is_empty());
+    assert_eq!(one, two, "the same seed gave different tokens");
+}

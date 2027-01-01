@@ -1,7 +1,8 @@
 //! Muse Glimmer on one NVIDIA GPU: opening (the memory fit decides the context), prefill in chunks, plain decode steps
 //! (one CUDA graph), and speculative cycles with the DFlash2 draft: a tree of up to 16 rows (and prompt lookup chains)
 //! verified in one pass (a CUDA graph per row count, within a memory budget), the greedy walk, the kept rows moved into
-//! place. The output is the target's own: greedy cycles emit exactly the tokens plain greedy decoding would.
+//! place. The output is the target's own: greedy cycles emit exactly the tokens plain greedy decoding would, sampled
+//! cycles (speculative sampling) tokens distributed as plain sampling draws them.
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -358,8 +359,59 @@ impl Engine {
             _ => tree::chain_rows(anchor, &chain),
         };
         let t1 = Instant::now();
-        let target = self.verify_pass(&rows, s)?;
-        let path = tree::walk(&rows, &target);
+        let greedy = self.verify_pass(&rows, s)?;
+        // the target's token after each row of the path: the GPU's argmax, or the sampler's from the rows' logits (their
+        // branch's history; sampled: speculative sampling's walk)
+        let (path, target) = if s.on_gpu() {
+            (tree::walk(&rows, &greedy), greedy)
+        } else {
+            let mut target = vec![u32::MAX; rows.len()];
+            let mut logits = vec![0f32; m::VOCAB];
+            let st = self.md.gpu.stream(0);
+            let base = self.md.b.logits;
+            let row_logits = |r: usize, l: &mut Vec<f32>| -> Result<()> {
+                st.d2h(l.as_mut_ptr() as *mut u8, base + (r * m::VOCAB * 4) as u64, m::VOCAB * 4)?;
+                st.sync()
+            };
+            let path = if s.greedy() {
+                let mut path = vec![0usize];
+                loop {
+                    let row = *path.last().expect("the root");
+                    row_logits(row, &mut logits)?;
+                    let tok = s.pick_after(&logits, &rows.branch(row));
+                    target[row] = tok;
+                    match rows.children(row).find(|&c| rows.tok[c] == tok) {
+                        Some(c) => path.push(c),
+                        None => break path,
+                    }
+                }
+            } else {
+                // (the walk takes one number per child tried and one for the last token: drawn first)
+                let us: Vec<f64> = (0..2 * HEAD_ROWS + 2).map(|_| s.uniform()).collect();
+                let mut err = None;
+                let sampler: &Sampler = s;
+                let mut dist = |r: usize| {
+                    if let Err(e) = row_logits(r, &mut logits) {
+                        err = Some(e);
+                    }
+                    sampler.dist_after(&logits, &rows.branch(r))
+                };
+                let mut k = 0;
+                let mut u = || {
+                    k += 1;
+                    us.get(k - 1).copied().unwrap_or(0.5)
+                };
+                let (path, out) = tree::walk_sampled(&rows, &mut dist, &mut u);
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                for (&r, &t) in path.iter().zip(&out) {
+                    target[r] = t;
+                }
+                path
+            };
+            (path, target)
+        };
         let a = path.len() - 1;
         let next = target[*path.last().expect("the root")];
         for &row in &path {
@@ -412,9 +464,10 @@ impl Engine {
         s.put(self)
     }
 
-    /// A fresh conversation: nothing in the cache.
+    /// A fresh conversation: nothing in the cache, the draft's acceptance learned anew.
     pub fn reset(&mut self) {
         self.tokens.clear();
+        self.acc = AcceptModel::default();
     }
 }
 

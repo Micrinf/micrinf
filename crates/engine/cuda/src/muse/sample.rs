@@ -1,9 +1,10 @@
 //! Sampling from the logits on the CPU: temperature, top-k, top-p, presence penalty, banned tokens, the repetition guard.
 //! The Metal engine's muse/sample.rs, without token masks (the CUDA engine has no constrained decoding).
 //!
-//! Greedy generations without a presence penalty or a repetition guard pick on the GPU ([`Sampler::on_gpu`]): the argmax
-//! of the logits after the banned tokens' are set to -inf, the same token the CPU would pick. They also run speculative
-//! decoding (a verify pass's rows are picked the same way).
+//! Greedy generations without a presence penalty or a DRY penalty pick on the GPU ([`Sampler::on_gpu`]): the argmax of
+//! the logits after the banned tokens' are set to -inf, the same token the CPU would pick. The others pick from the rows'
+//! logits on the CPU; with the draft, a verify pass's rows are judged with the history of their own branch
+//! ([`Sampler::pick_after`], [`Sampler::dist_after`]), so speculative decoding works for them too.
 use crate::backend::Sampling;
 use crate::run::repeat::{History, Repeat};
 use crate::run::TokenBytes;
@@ -52,9 +53,9 @@ impl Sampler {
         self.temperature <= 0.0
     }
 
-    /// Whether the GPU's argmax after the bans is this sampler's pick (and drafts can be verified on the GPU).
+    /// Whether the GPU's argmax after the bans is this sampler's pick (a loop stop alone does not change the logits).
     pub fn on_gpu(&self) -> bool {
-        self.greedy() && self.presence == 0.0 && self.history.is_none()
+        self.greedy() && self.presence == 0.0 && !self.repeat.dry()
     }
 
     /// The tokens banned now (the GPU's list).
@@ -90,22 +91,27 @@ impl Sampler {
         }
     }
 
-    fn adjusted(&self, logits: &[f32]) -> Vec<f32> {
+    /// The logits of a row after the response so far and the not yet generated tokens `path` of its branch: bans, the
+    /// presence penalty and the DRY penalty as plain decoding would apply them with those tokens generated.
+    fn adjusted(&self, logits: &[f32], path: &[u32]) -> Vec<f32> {
         let mut l = logits.to_vec();
-        if let Some(h) = &self.history {
-            for (t, p) in h.penalties(&self.repeat, &[]) {
+        if let (Some(h), true) = (&self.history, self.repeat.dry()) {
+            let drafts: Vec<(u32, &[u8])> = path.iter().map(|&t| (t, self.text(t))).collect();
+            for (t, p) in h.penalties(&self.repeat, &drafts) {
                 if let Some(x) = l.get_mut(t as usize) {
                     *x -= p;
                 }
             }
         }
-        for &b in &self.ban {
+        for &b in self.ban.iter().chain(self.ban_once.filter(|o| path.contains(o)).iter()) {
             if let Some(x) = l.get_mut(b as usize) {
                 *x = f32::NEG_INFINITY;
             }
         }
         if self.presence != 0.0 {
-            for &t in &self.seen {
+            let mut all = self.seen.clone();
+            all.extend(path);
+            for t in all {
                 l[t as usize] -= self.presence;
             }
         }
@@ -114,7 +120,12 @@ impl Sampler {
 
     /// The next token from a row of logits: the argmax (greedy) or a sample.
     pub fn pick(&mut self, logits: &[f32]) -> u32 {
-        let l = self.adjusted(logits);
+        self.pick_after(logits, &[])
+    }
+
+    /// The token of a row of a verify pass whose branch holds the not yet generated tokens `path` before it.
+    pub fn pick_after(&mut self, logits: &[f32], path: &[u32]) -> u32 {
+        let l = self.adjusted(logits, path);
         if self.greedy() {
             let mut best = 0;
             for (i, &x) in l.iter().enumerate() {
@@ -126,6 +137,16 @@ impl Sampler {
         }
         let d = self.dist(&l);
         self.draw(&d)
+    }
+
+    /// The sampling distribution of a row of a verify pass after the branch `path`.
+    pub fn dist_after(&self, logits: &[f32], path: &[u32]) -> Vec<(u32, f64)> {
+        self.dist(&self.adjusted(logits, path)).into_iter().map(|(t, p)| (t, p as f64)).collect()
+    }
+
+    /// A uniform number in [0, 1) of the sampler's stream.
+    pub fn uniform(&mut self) -> f64 {
+        self.next_f32() as f64
     }
 
     /// The sampling distribution of adjusted logits (temperature, top-k, then top-p).
