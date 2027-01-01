@@ -96,45 +96,16 @@ impl Engine {
         check_config(&o.dir)?;
         let sc = Scalars::load(&o.dir)?;
         let gpu = Gpu::open()?;
-        let draft = if o.draft { draft_dir(&o.dir) } else { None };
-        let map = o.dir.join(CUDA_DIR).join("draft");
-        let map = map.is_dir().then_some(map);
         let (free, total) = gpu.cuda.mem_info()?;
-        // rows of a prefill pass: 128 beside the draft on GPUs of less than 12 GiB (the activations and the rings), else 256
-        let chunk = if draft.is_some() && total < 12 << 30 { 128 } else { 256 };
-        let place = |ar: &mut Arena,
-                     cap: usize|
-         -> Result<(Weights, Bufs, Vec<crate::muse::model::KvLayer>, Option<Draft>, u64, u64)> {
-            let w = Weights::load(ar, &o.dir)?;
-            let (b, kv) = Bufs::place(ar, chunk, cap, draft.is_some(), &w)?;
-            let d = match &draft {
-                Some(dd) => Some(Draft::load(ar, dd, map.as_deref(), chunk)?),
-                None => None,
-            };
-            let ban = ar.zeroed(BANS * 4)?;
-            let ban_n = ar.zeroed(4)?;
-            Ok((w, b, kv, d, ban, ban_n))
-        };
-        let size = |cap: usize| -> Result<usize> {
-            let mut ar = Arena::counting();
-            place(&mut ar, cap)?;
-            Ok(ar.used)
-        };
-        let fixed = size(0)?;
-        let room = free.saturating_sub(MARGIN + fixed) / GLOBAL_TOKEN_BYTES / 256 * 256;
-        let cap = if o.capacity_auto { o.capacity.min(room) } else { o.capacity };
-        if cap < 256 || cap > room {
-            return Err(Error(format!(
-                "Muse Glimmer does not fit this GPU with a context of {} tokens: the weights and buffers take {:.2} GB of \
-                 {:.2} GB free, which leaves room for {room} tokens",
-                o.capacity,
-                fixed as f64 / 1e9,
-                free as f64 / 1e9
-            )));
+        let plan = Plan::new(&o.dir, o.draft, free, total)?;
+        let cap = if o.capacity_auto { o.capacity.min(plan.room) } else { o.capacity };
+        if cap < 256 || cap > plan.room {
+            return Err(Error(plan.short(o.capacity)));
         }
-        let used = size(cap)?;
+        let used = plan.size(cap)?;
         let mut ar = Arena::filling(used)?;
-        let (w, b, kv, mut draft, ban, ban_n) = place(&mut ar, cap)?;
+        let (w, b, kv, mut draft, ban, ban_n) = plan.place(&mut ar, cap)?;
+        let chunk = plan.chunk;
         eprintln!(
             "Muse Glimmer on {}: {} matrices from the CUDA pack, {} from the base model; context {cap} tokens; {:.2} GB on the \
              GPU ({:.2} GB free before); loaded in {:.1} s",
@@ -445,6 +416,98 @@ impl Engine {
     pub fn reset(&mut self) {
         self.tokens.clear();
     }
+}
+
+/// How the model fits a GPU: the rows of a prefill pass, the draft, the bytes without the global KV, the context the
+/// free memory leaves room for.
+pub struct Plan {
+    dir: PathBuf,
+    pub chunk: usize,
+    draft: Option<PathBuf>,
+    map: Option<PathBuf>,
+    pub fixed: usize,
+    pub room: usize,
+    free: usize,
+}
+
+type Placed = (Weights, Bufs, Vec<crate::muse::model::KvLayer>, Option<Draft>, u64, u64);
+
+impl Plan {
+    /// The plan for `dir` on a GPU with `free` of `total` bytes (`draft`: with the DFlash2 draft when the folder has one).
+    pub fn new(dir: &Path, draft: bool, free: usize, total: usize) -> Result<Plan> {
+        let draft = if draft { draft_dir(dir) } else { None };
+        let map = dir.join(CUDA_DIR).join("draft");
+        let map = map.is_dir().then_some(map);
+        // rows of a prefill pass: 128 beside the draft on GPUs of less than 12 GiB (the activations and the rings), else 256
+        let chunk = if draft.is_some() && total < 12 << 30 { 128 } else { 256 };
+        let mut p = Plan { dir: dir.to_path_buf(), chunk, draft, map, fixed: 0, room: 0, free };
+        p.fixed = p.size(0)?;
+        p.room = free.saturating_sub(MARGIN + p.fixed) / GLOBAL_TOKEN_BYTES / 256 * 256;
+        Ok(p)
+    }
+
+    /// Places everything for a context of `cap` tokens (a counting arena only sizes it).
+    fn place(&self, ar: &mut Arena, cap: usize) -> Result<Placed> {
+        let w = Weights::load(ar, &self.dir)?;
+        let (b, kv) = Bufs::place(ar, self.chunk, cap, self.draft.is_some(), &w)?;
+        let d = match &self.draft {
+            Some(dd) => Some(Draft::load(ar, dd, self.map.as_deref(), self.chunk)?),
+            None => None,
+        };
+        let ban = ar.zeroed(BANS * 4)?;
+        let ban_n = ar.zeroed(4)?;
+        Ok((w, b, kv, d, ban, ban_n))
+    }
+
+    /// Device bytes at a context of `cap` tokens.
+    pub fn size(&self, cap: usize) -> Result<usize> {
+        let mut ar = Arena::counting();
+        self.place(&mut ar, cap)?;
+        Ok(ar.used)
+    }
+
+    /// Why a context of `cap` tokens does not fit.
+    pub fn short(&self, cap: usize) -> String {
+        format!(
+            "Muse Glimmer does not fit this GPU with a context of {cap} tokens: the weights and buffers take {:.2} GB of {:.2} \
+             GB free, which leaves room for {} tokens{}",
+            self.fixed as f64 / 1e9,
+            self.free as f64 / 1e9,
+            self.room,
+            if self.draft.is_some() { " (with the DFlash2 draft; --speculate off frees its memory)" } else { "" }
+        )
+    }
+}
+
+/// The default context on this GPU (the server without --max-context): the family's default, or what fits.
+pub fn default_context(dir: &Path, default: usize) -> (usize, String) {
+    let Ok((free, total)) = crate::cuda::device_memory() else { return (default, "no CUDA device".into()) };
+    match Plan::new(dir, true, free, total) {
+        Ok(p) if p.room >= 256 => (
+            default.min(p.room),
+            format!(
+                "Muse Glimmer: {:.2} GB of weights and buffers, room for {} tokens of context",
+                p.fixed as f64 / 1e9,
+                p.room
+            ),
+        ),
+        Ok(p) => (default, p.short(default)),
+        Err(e) => (default, e.0),
+    }
+}
+
+/// The server's start-up check of a context of `cap` tokens: Err(why) when it does not fit.
+pub fn preflight(dir: &Path, cap: usize) -> std::result::Result<Option<String>, String> {
+    let Ok((free, total)) = crate::cuda::device_memory() else { return Ok(None) };
+    let p = Plan::new(dir, true, free, total).map_err(|e| e.0)?;
+    if cap > p.room {
+        return Err(p.short(cap));
+    }
+    Ok(Some(format!(
+        "Muse Glimmer: context {cap} of the {} that fit; {:.2} GB of weights and buffers",
+        p.room,
+        p.fixed as f64 / 1e9
+    )))
 }
 
 /// The folder of the draft the engine uses for `dir`, if it would load one.

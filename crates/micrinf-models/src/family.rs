@@ -181,7 +181,7 @@ pub fn muse_complete(dir: &Path) -> bool {
 
 /// Context of the Muse Glimmer server when nothing is said (tried up to 214,000 tokens). A token takes little memory: most layers
 /// see the last tokens only.
-pub const MUSE_DEFAULT_CONTEXT: usize = 262_144;
+pub const MUSE_DEFAULT_CONTEXT: usize = micrinf_engine_common::model::muse::DEFAULT_CONTEXT;
 /// The largest context of Muse Glimmer: the model's own (`max_position_embeddings`). Sizes above the default were not tried; the
 /// server says so when it starts with one.
 pub const MUSE_MAX_CONTEXT: usize = 1 << 20;

@@ -377,7 +377,8 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
                 micrinf_models::DRAFT_DIR
             ),
         },
-        "auto" if metal && cfg!(target_os = "macos") => {
+        // (the CUDA engine runs the draft of Muse Glimmer only)
+        "auto" if metal && (cfg!(target_os = "macos") || muse_draft(model_dir)) => {
             let d = found();
             if d.is_none() && a.mtp > 0 {
                 eprintln!(
@@ -410,6 +411,12 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
             }
         }
     })
+}
+
+/// Linux: whether the CUDA engine runs a DFlash2 draft for the model in `dir` (Muse Glimmer's; Qwen4 speculates with
+/// its MTP head there).
+fn muse_draft(dir: &Path) -> bool {
+    cfg!(not(target_os = "macos")) && micrinf_models::family_of(dir) == micrinf_models::Family::MuseGlimmer
 }
 
 pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
@@ -450,10 +457,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     if a.mtp > 3 {
         bail!("--mtp must be 0 (off) to 3");
     }
-    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) {
-        bail!("--speculate dflash2 is only implemented in the Metal engine");
-    }
     let paths = model::resolve(a.model.as_deref())?;
+    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) && !muse_draft(&paths.model_dir) {
+        bail!("--speculate dflash2 is only implemented in the Metal engine, and for Muse Glimmer in the CUDA engine");
+    }
     let profile = paths.family().profile();
     // (what the family has not: no MTP head; its most requests at once)
     if !profile.mtp {
@@ -557,6 +564,9 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             let spawn = {
                 opts.capacity_auto = a.max_context == 0;
+                if speculate == "dflash2" {
+                    opts.dflash = a.draft.clone();
+                }
                 // the stepwise engine with --max-concurrency sequences (0: by the strategy)
                 opts.seqs = a.max_concurrency as usize;
                 move || crate::scheduler::backend::NativeEngine::spawn(opts)

@@ -44,6 +44,7 @@ api! {
     cuCtxSetCurrent: fn(Handle);
     cuCtxSynchronize: fn();
     cuModuleLoadData: fn(*mut Handle, *const c_void);
+    cuModuleUnload: fn(Handle);
     cuModuleGetFunction: fn(*mut Handle, Handle, *const c_char);
     cuModuleGetGlobal_v2: fn(*mut CuDeviceptr, *mut usize, Handle, *const c_char);
     cuFuncSetAttribute: fn(Handle, c_int, c_int);
@@ -264,6 +265,31 @@ impl Cuda {
         cu!(cuMemGetInfo_v2(&mut f, &mut t))?;
         Ok((f, t))
     }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        // (a device opened for a check keeps no kernel code resident: on a small GPU the model needs that memory)
+        if lib().is_ok() {
+            // SAFETY: loaded by cuModuleLoadData in `with_kernels`; no kernel of it runs once its owner is dropped
+            unsafe { (api().cuModuleUnload)(self.module) };
+        }
+    }
+}
+
+/// (free, total) memory of device 0, through its primary context and without loading kernels (the engines share the
+/// context later).
+pub fn device_memory() -> Result<(usize, usize)> {
+    lib()?;
+    cu!(cuInit(0))?;
+    let mut dev = 0;
+    cu!(cuDeviceGet(&mut dev, 0))?;
+    let mut ctx: Handle = std::ptr::null_mut();
+    cu!(cuDevicePrimaryCtxRetain(&mut ctx, dev))?;
+    cu!(cuCtxSetCurrent(ctx))?;
+    let (mut f, mut t) = (0, 0);
+    cu!(cuMemGetInfo_v2(&mut f, &mut t))?;
+    Ok((f, t))
 }
 
 /// CUDA version the installed driver supports (major, minor), None without a driver.

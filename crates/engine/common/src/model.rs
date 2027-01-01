@@ -96,6 +96,8 @@ pub mod muse {
     pub const DRAFT_RANK: usize = 256;
     pub const DRAFT_MASK: u32 = 201818;
     pub const DRAFT_CONV_GROUP: usize = 16;
+    /// The context a server takes when nothing is chosen and the memory holds it (micrinf-models' profile).
+    pub const DEFAULT_CONTEXT: usize = 262_144;
 }
 
 #[derive(Clone, Debug)]

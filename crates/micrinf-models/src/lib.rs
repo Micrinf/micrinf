@@ -249,7 +249,6 @@ pub fn effective_mode(want: LangMode, dir: &Path) -> LangMode {
 /// The family of the published Qwen4 models.
 const FAMILY_QWEN4: &str = "Qwen4-35B-A3B";
 /// The family of the published Muse Glimmer model (its own engine and server path, see [`family`]).
-#[cfg(target_os = "macos")]
 const FAMILY_MUSE: &str = "Muse-Glimmer-1.5-30B";
 
 /// The published models; the first is the default and the recommended one. Lists show them by bits.
@@ -369,6 +368,23 @@ pub const MODELS: &[Model] = &[
         available: true,
         heads: BOTH_MODES,
         tag: None,
+    },
+    // the Mac edition's files plus `cuda/`: the v5 pack (smaller codes for most layer matrices) and the draft's re-encodes;
+    // resident on a 10 GB GPU with the DFlash2 draft (the size is an estimate until the package is published)
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda",
+        label: "2.5-bit",
+        memory_gb: 0.0,
+        note: (
+            "every token uses the whole model; fits a 10 GB GPU with its DFlash2 draft",
+            "토큰마다 모델 전체를 사용합니다. DFlash2 초안과 함께 10 GB GPU에 들어갑니다",
+        ),
+        bytes: 21_000_000_000,
+        experts: 0,
+        available: false,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
     },
 ];
 
@@ -621,6 +637,11 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
 
 /// Files that distinguish the current editions from older downloads in the same repositories.
 pub fn edition_files(model: &Model) -> &'static [&'static str] {
+    #[cfg(not(target_os = "macos"))]
+    if model.family == FAMILY_MUSE {
+        // (the CUDA edition: the Mac edition's files and its own folder)
+        return &["config.json", "head.safetensors", "cuda/manifest.json"];
+    }
     #[cfg(not(target_os = "macos"))]
     return match model.label {
         // the mul1-C editions of the CUDA engine
@@ -883,7 +904,7 @@ mod tests {
     fn legacy_cuda_folders() {
         let root = tmp("legacy-cuda");
         let none = std::collections::HashSet::new();
-        for m in MODELS {
+        for m in MODELS.iter().filter(|m| m.family == FAMILY_QWEN4) {
             let d = root.join(m.name());
             fake_model(&d);
             assert_ne!(download_state(&d), "legacy", "{}: no legacy marker yet", m.label);
@@ -1112,7 +1133,7 @@ mod tests {
         assert!(MODELS.iter().all(|m| m.label.ends_with("-bit")));
         let others: Vec<String> =
             MODELS.iter().filter(|m| m.family != "Qwen4-35B-A3B").map(|m| m.display_name()).collect();
-        assert_eq!(others, if cfg!(target_os = "macos") { vec!["Muse-Glimmer-1.5-30B-2.5bit"] } else { vec![] });
+        assert_eq!(others, vec!["Muse-Glimmer-1.5-30B-2.5bit"]);
         assert!(MODELS.iter().all(|m| !m.family.contains("bit")));
         assert_eq!(DEFAULT.display_name(), "Qwen4-35B-A3B-3.8bit");
     }
@@ -1140,7 +1161,13 @@ mod tests {
             );
         }
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit"]);
+        {
+            // (Muse Glimmer's CUDA edition is listed, not yet offered for download)
+            assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]);
+            let muse = by_bits().pop().unwrap();
+            assert_eq!((muse.family, muse.available), ("Muse-Glimmer-1.5-30B", false));
+            assert_eq!(edition_files(muse), ["config.json", "head.safetensors", "cuda/manifest.json"]);
+        }
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
@@ -1208,7 +1235,8 @@ mod tests {
         fake_edition(&models.join(cur.name()), cur);
         assert_eq!(choose_in(&models, Some(&six)), Some((models.join(cur.name()), true)));
         std::fs::remove_dir_all(models.join(cur.name())).unwrap();
-        let last = MODELS.last().unwrap();
+        // (the last one offered for download: a listed model that is not yet published is not installed by itself)
+        let last = MODELS.iter().rev().find(|m| m.available).unwrap();
         fake_model(&models.join(last.name()));
         fake_edition(&models.join(last.name()), last);
         std::fs::write(models.join(last.name()).join("d4p-rows4/experts.bin.part"), b"x").unwrap();
