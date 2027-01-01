@@ -44,6 +44,7 @@ api! {
     cuCtxSetCurrent: fn(Handle);
     cuCtxSynchronize: fn();
     cuModuleLoadData: fn(*mut Handle, *const c_void);
+    cuModuleUnload: fn(Handle);
     cuModuleGetFunction: fn(*mut Handle, Handle, *const c_char);
     cuModuleGetGlobal_v2: fn(*mut CuDeviceptr, *mut usize, Handle, *const c_char);
     cuFuncSetAttribute: fn(Handle, c_int, c_int);
@@ -153,7 +154,7 @@ pub struct Cuda {
     pub pci: Option<(i32, i32, i32)>,
     /// opt-in shared memory per block (bytes)
     pub max_smem: i32,
-    funcs: std::sync::Mutex<std::collections::HashMap<&'static str, usize>>,
+    funcs: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 // SAFETY: CUDA handles may be used from any thread once the context is current there (`Cuda::bind`)
 unsafe impl Send for Cuda {}
@@ -170,7 +171,13 @@ const ATTR_PCI_DOMAIN: c_int = 50;
 const FUNC_MAX_DYN_SMEM: c_int = 8;
 
 impl Cuda {
+    /// The device with Qwen4's kernels.
     pub fn new() -> Result<Cuda> {
+        Cuda::with_kernels(crate::device::kernels::fatbin())
+    }
+
+    /// The device with the kernels of fatbin `fb` (one of [`crate::device::kernels`]).
+    pub fn with_kernels(fb: &'static [u8]) -> Result<Cuda> {
         lib()?;
         cu!(cuInit(0))?;
         let mut dev = 0;
@@ -195,7 +202,6 @@ impl Cuda {
         cu!(cuDeviceGetName(name.as_mut_ptr(), 256, dev))?;
         // SAFETY: NUL-terminated by the driver
         let name = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
-        let fb = crate::device::kernels::fatbin();
         if fb.is_empty() {
             return Err(Error("this build has no CUDA kernels (built without nvcc)".into()));
         }
@@ -225,7 +231,7 @@ impl Cuda {
     }
 
     /// Kernel `name` of the module (cached).
-    pub fn func(&self, name: &'static str) -> Result<Func> {
+    pub fn func(&self, name: &str) -> Result<Func> {
         let mut m = self.funcs.lock().unwrap();
         if let Some(&f) = m.get(name) {
             return Ok(Func(f as Handle));
@@ -236,7 +242,7 @@ impl Cuda {
         // allow the device's opt-in maximum of dynamic shared memory (minus the kernel's static part, which the driver
         // checks at launch)
         cu!(cuFuncSetAttribute(f, FUNC_MAX_DYN_SMEM, self.max_smem - 8 * 1024)).ok();
-        m.insert(name, f as usize);
+        m.insert(name.to_string(), f as usize);
         Ok(Func(f))
     }
 
@@ -259,6 +265,31 @@ impl Cuda {
         cu!(cuMemGetInfo_v2(&mut f, &mut t))?;
         Ok((f, t))
     }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        // (a device opened for a check keeps no kernel code resident: on a small GPU the model needs that memory)
+        if lib().is_ok() {
+            // SAFETY: loaded by cuModuleLoadData in `with_kernels`; no kernel of it runs once its owner is dropped
+            unsafe { (api().cuModuleUnload)(self.module) };
+        }
+    }
+}
+
+/// (free, total) memory of device 0, through its primary context and without loading kernels (the engines share the
+/// context later).
+pub fn device_memory() -> Result<(usize, usize)> {
+    lib()?;
+    cu!(cuInit(0))?;
+    let mut dev = 0;
+    cu!(cuDeviceGet(&mut dev, 0))?;
+    let mut ctx: Handle = std::ptr::null_mut();
+    cu!(cuDevicePrimaryCtxRetain(&mut ctx, dev))?;
+    cu!(cuCtxSetCurrent(ctx))?;
+    let (mut f, mut t) = (0, 0);
+    cu!(cuMemGetInfo_v2(&mut f, &mut t))?;
+    Ok((f, t))
 }
 
 /// CUDA version the installed driver supports (major, minor), None without a driver.
@@ -328,9 +359,10 @@ const LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 static PDL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Programmatic dependent launch for the following kernel launches (SM 9.0+; every kernel waits on
-/// `griddepcontrol.wait` before reading its inputs, so a launch may overlap the tail of the previous kernel).
-pub fn set_pdl(on: bool) {
-    PDL.store(on, std::sync::atomic::Ordering::Relaxed);
+/// `griddepcontrol.wait` before reading its inputs, so a launch may overlap the tail of the previous kernel). Returns
+/// the setting before.
+pub fn set_pdl(on: bool) -> bool {
+    PDL.swap(on, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Launches `f` with one by-value parameter struct `p` (the kernels take a single struct argument).
@@ -444,6 +476,11 @@ pub fn copy_d2h(dst: &mut [u8], src: u64) -> Result<()> {
 
 pub fn copy_d2d(dst: u64, src: u64, n: usize) -> Result<()> {
     cu!(cuMemcpyDtoD_v2(dst, src, n))
+}
+
+/// Sets `n` bytes at a device address to zero (synchronous).
+pub fn zero_at(dst: u64, n: usize) -> Result<()> {
+    cu!(cuMemsetD8_v2(dst, 0, n))
 }
 
 /// Page-locked host memory (cuMemHostAlloc), freed on drop.
@@ -566,6 +603,12 @@ impl Event {
     pub fn new() -> Result<Event> {
         let mut e: Handle = std::ptr::null_mut();
         cu!(cuEventCreate(&mut e, 0))?;
+        Ok(Event(e))
+    }
+    /// An event for ordering streams only (no timing: cheaper to record and wait on).
+    pub fn ordering() -> Result<Event> {
+        let mut e: Handle = std::ptr::null_mut();
+        cu!(cuEventCreate(&mut e, 0x2))?; // CU_EVENT_DISABLE_TIMING
         Ok(Event(e))
     }
     pub fn record(&self, s: &Stream) -> Result<()> {

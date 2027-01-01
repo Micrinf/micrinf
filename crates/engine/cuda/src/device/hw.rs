@@ -498,7 +498,9 @@ pub fn system_check(model_dir: Option<&std::path::Path>, min_memory_gb: u64) -> 
         crate::device::kernels::CUDA_VERSION.1,
         blas.as_deref().unwrap_or("no cuBLAS")
     );
-    if let Err(e) = blas {
+    // (Muse Glimmer's kernels do not use cuBLAS)
+    let muse = model_dir.is_some_and(crate::muse::is_muse);
+    if let (Err(e), false) = (blas, muse) {
         let pip = if crate::device::kernels::CUDA_VERSION.0 >= 13 { "nvidia-cublas" } else { "nvidia-cublas-cu12" };
         warnings.push(format!(
             "cuBLAS not found ({e}): prompts are processed one token at a time (slow prefill). Install cuBLAS: the \

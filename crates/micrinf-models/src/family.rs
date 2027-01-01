@@ -73,6 +73,8 @@ pub struct Profile {
     pub model_id: Option<&'static str>,
     /// the app offers the choice of speculative decoding (MTP, the draft) for this family
     pub speculation_choice: bool,
+    /// the CUDA engine runs the model's DFlash2 draft (`--speculate auto | dflash2` on Linux)
+    pub cuda_draft: bool,
     /// the model has an MTP head (`--mtp`)
     pub mtp: bool,
     /// the model has the korean and global vocabulary heads (`--mode`)
@@ -107,6 +109,7 @@ impl Family {
                 shrinks_to_fit: true,
                 model_id: None,
                 speculation_choice: true,
+                cuda_draft: false,
                 mtp: true,
                 lang_modes: true,
                 max_sequences: u16::MAX,
@@ -127,6 +130,7 @@ impl Family {
                 shrinks_to_fit: true,
                 model_id: Some("muse-glimmer-1.5-30b"),
                 speculation_choice: false,
+                cuda_draft: true,
                 mtp: false,
                 lang_modes: false,
                 // (the engine's sequences share one pool of cache rows; the ones beyond the first are made when requests
@@ -181,7 +185,7 @@ pub fn muse_complete(dir: &Path) -> bool {
 
 /// Context of the Muse Glimmer server when nothing is said (tried up to 214,000 tokens). A token takes little memory: most layers
 /// see the last tokens only.
-pub const MUSE_DEFAULT_CONTEXT: usize = 262_144;
+pub const MUSE_DEFAULT_CONTEXT: usize = micrinf_engine_common::model::muse::DEFAULT_CONTEXT;
 /// The largest context of Muse Glimmer: the model's own (`max_position_embeddings`). Sizes above the default were not tried; the
 /// server says so when it starts with one.
 pub const MUSE_MAX_CONTEXT: usize = 1 << 20;
@@ -246,6 +250,7 @@ mod tests {
         let (q, m) = (Family::Qwen4.profile(), Family::MuseGlimmer.profile());
         assert_eq!((q.default_context, m.default_context), (65_536, 262_144));
         assert!(q.token_bytes.is_none() && m.token_bytes.is_some() && q.ssd_tier && !m.ssd_tier);
+        assert!(!q.cuda_draft && m.cuda_draft);
         assert_eq!(q.slot_ring, None);
         assert_eq!(m.slot_ring, Some((MUSE_RING_TOKEN_BYTES, MUSE_RING_SLOTS)));
         assert_eq!(MUSE_RING_TOKEN_BYTES * MUSE_RING_SLOTS as u64, 39 * 2 * 2 * 4096 * 128 * 2);

@@ -1,6 +1,6 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //! Micrinf CUDA engine: Qwen4-35B-A3B on NVIDIA GPUs through the CUDA driver API (Jetson Thor: every expert resident;
-//! RTX 30xx and later: the Offload strategy). Same model directory and the same layer order / numerics plan as the
+//! RTX 30xx and later: the Offload strategy), and Muse Glimmer 1.5 30B (`muse`: its own kernels, resident on a 10 GB GPU). Same model directory and the same layer order / numerics plan as the
 //! Metal engine (crates/engine/metal); CUDA kernels in kernels/. Layout as in the Metal engine: `device`, `weights`,
 //! `ops`, `run`, `context`, `offload`, `draft`, `backend`, `params` (the structs shared with the kernels).
 //!
@@ -44,6 +44,8 @@ mod ops {
     pub(crate) mod experts;
     pub(crate) mod head;
 }
+/// Muse Glimmer 1.5 30B: the second model of the engine (its own kernels, weights, forward pass and draft).
+pub mod muse;
 pub use micrinf_engine_common::format::npy;
 pub mod params;
 pub mod run;

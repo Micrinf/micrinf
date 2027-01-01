@@ -1,12 +1,19 @@
-//! The CUDA kernels of the engine (`kernels/*.cu`, `*.cuh`), compiled by build.rs into one fatbin with SASS (and
-//! optionally PTX) for each target architecture ([`ARCHS`]; default: sm_110a Jetson Thor on aarch64, sm_86 / 89 / 120
+//! The CUDA kernels of the engine (`kernels/*.cu`, `*.cuh`; Muse Glimmer's in `kernels/muse/`), compiled by build.rs into
+//! two fatbins (Qwen4's, Muse Glimmer's) with SASS (and optionally PTX) for each target architecture ([`ARCHS`]; default: sm_110a Jetson Thor on aarch64, sm_86 / 89 / 120
 //! and PTX on x86_64). Load with `cuModuleLoadData` (the driver picks the image of the current device).
 
-/// The fatbin bytes (8-byte aligned).
+#[repr(C, align(8))]
+struct Aligned<T: ?Sized>(T);
+
+/// The fatbin bytes of Qwen4's kernels (8-byte aligned).
 pub fn fatbin() -> &'static [u8] {
-    #[repr(C, align(8))]
-    struct Aligned<T: ?Sized>(T);
     static DATA: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin")));
+    &DATA.0
+}
+
+/// The fatbin bytes of Muse Glimmer's kernels (`kernels/muse/muse.cu`; 8-byte aligned).
+pub fn muse_fatbin() -> &'static [u8] {
+    static DATA: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/muse.fatbin")));
     &DATA.0
 }
 
@@ -28,6 +35,19 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("experts_prefill.cuh", include_str!("../../kernels/experts_prefill.cuh")),
     ("offload.cuh", include_str!("../../kernels/offload.cuh")),
     ("pages.cuh", include_str!("../../kernels/pages.cuh")),
+];
+
+/// Muse Glimmer's kernel sources (for diagnostics and tests).
+pub const MUSE_SOURCES: &[(&str, &str)] = &[
+    ("muse/muse.cu", include_str!("../../kernels/muse/muse.cu")),
+    ("muse/common.cuh", include_str!("../../kernels/muse/common.cuh")),
+    ("muse/codes.cuh", include_str!("../../kernels/muse/codes.cuh")),
+    ("muse/dense.cuh", include_str!("../../kernels/muse/dense.cuh")),
+    ("muse/fm.cuh", include_str!("../../kernels/muse/fm.cuh")),
+    ("muse/dense_prefill.cuh", include_str!("../../kernels/muse/dense_prefill.cuh")),
+    ("muse/norms.cuh", include_str!("../../kernels/muse/norms.cuh")),
+    ("muse/attention.cuh", include_str!("../../kernels/muse/attention.cuh")),
+    ("muse/draft.cuh", include_str!("../../kernels/muse/draft.cuh")),
 ];
 
 include!(concat!(env!("OUT_DIR"), "/kernels_meta.rs"));

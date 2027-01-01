@@ -109,6 +109,8 @@ pub struct EngineOpts {
     pub seqs: usize,
     /// KV pool of the sequences in tokens (0: sequences x capacity)
     pub kv_pool: usize,
+    /// Muse Glimmer: the DFlash2 draft's folder (speculative decoding; None: off). Qwen4 ignores it.
+    pub dflash: Option<PathBuf>,
     /// the full-vocabulary lm_head (`lm_head_full`, identity vocabulary map: the "global" language mode) instead of
     /// vocabulary A's (`lm_head`, the "korean" mode); models that carry both heads (MICRINF_LM_HEAD=full)
     pub lm_head_full: bool,
@@ -198,6 +200,7 @@ impl EngineOpts {
             token_bytes: None,
             seqs: 1,
             kv_pool: 0,
+            dflash: None,
             lm_head_full: lm_head_full_env(),
         }
     }

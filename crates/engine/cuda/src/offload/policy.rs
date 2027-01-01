@@ -420,9 +420,25 @@ fn too_small(s: &Sizes, r: &Request, free0: u64) -> String {
     )
 }
 
+/// The DFlash2 draft the engine will load beside the model (`EngineOpts::dflash`), for [`default_context`] and
+/// [`preflight`] of a model that runs one (set once at start by the server; None: no draft).
+static DRAFT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_draft(dir: Option<std::path::PathBuf>) {
+    *DRAFT.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+fn draft() -> Option<std::path::PathBuf> {
+    DRAFT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The default KV context for a model on this machine (`micrinf serve` / `micrinf` without --max-context): the plan's
 /// context, or the brand default when there is no GPU or the model cannot be sized.
 pub fn default_context(model_dir: &Path, kv: KvCache, mtp: usize) -> (usize, String) {
+    if crate::muse::is_muse(model_dir) {
+        let default = micrinf_engine_common::model::muse::DEFAULT_CONTEXT;
+        return crate::muse::engine::default_context(model_dir, draft().as_deref(), default);
+    }
     let Ok(c) = crate::device::cuda::Cuda::new() else { return (DEFAULT_CONTEXT, "no CUDA device".into()) };
     let g = Gpu::from_cuda(&c);
     let Ok(s) = Sizes::from_model(model_dir, None, crate::weights::dense::lm_head_full_env()) else {
@@ -439,6 +455,9 @@ pub fn default_context(model_dir: &Path, kv: KvCache, mtp: usize) -> (usize, Str
 /// load or there is no GPU / the model cannot be sized, Err(why not) when the VRAM is too small for the context or
 /// for the smallest slot pool.
 pub fn preflight(model_dir: &Path, capacity: usize, kv: KvCache, mtp: bool) -> Result<Option<String>, String> {
+    if crate::muse::is_muse(model_dir) {
+        return crate::muse::engine::preflight(model_dir, draft().as_deref(), capacity);
+    }
     let Ok(c) = crate::device::cuda::Cuda::new() else { return Ok(None) };
     let g = Gpu::from_cuda(&c);
     let Ok(s) = Sizes::from_model(model_dir, None, crate::weights::dense::lm_head_full_env()) else { return Ok(None) };

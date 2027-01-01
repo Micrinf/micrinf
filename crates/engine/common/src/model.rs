@@ -64,6 +64,42 @@ pub const VISION_START: u32 = 248053;
 pub const VISION_END: u32 = 248054;
 pub const IMAGE_PAD: u32 = 248056;
 
+/// Muse Glimmer 1.5 30B: the sizes the CUDA engine's Muse kernels are compiled for (the Metal engine reads them from
+/// `config.json` at run time; the CUDA engine checks `config.json` against these). Its own names: Qwen4's above are
+/// another model's.
+pub mod muse {
+    /// Layers; every `GLOBAL_EVERY`-th layer (3, 7, ...) attends to the whole context without rotary positions, the
+    /// others to the last `WINDOW` tokens.
+    pub const LAYERS: usize = 52;
+    pub const GLOBAL_EVERY: usize = 4;
+    pub const WINDOW: usize = 2048;
+    /// Hidden size, MLP width, query heads, KV heads, head dimension, vocabulary.
+    pub const H: usize = 6656;
+    pub const FF: usize = 19968;
+    pub const NH: usize = 32;
+    pub const NKV: usize = 2;
+    pub const HD: usize = 128;
+    pub const VOCAB: usize = 202048;
+    /// Columns of one activation piece: one INT8 step per piece and row (the products' unit; `H` is one piece).
+    pub const PIECE: usize = 6656;
+    /// Columns of a weight segment (one rotation block of the trellis codes is 512, four segments).
+    pub const SEG: usize = 128;
+    /// The DFlash2 draft: layers, the target layers whose rows it reads, its query and KV heads, the rows of a block
+    /// pass, the candidates it keeps per position, the selector's rank, the mask token of the block, the channels of
+    /// one group of its two-tap convolution.
+    pub const DRAFT_LAYERS: usize = 5;
+    pub const DRAFT_TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+    pub const DRAFT_NH: usize = 32;
+    pub const DRAFT_NKV: usize = 8;
+    pub const DRAFT_BLOCK: usize = 16;
+    pub const DRAFT_TOP: usize = 16;
+    pub const DRAFT_RANK: usize = 256;
+    pub const DRAFT_MASK: u32 = 201818;
+    pub const DRAFT_CONV_GROUP: usize = 16;
+    /// The context a server takes when nothing is chosen and the memory holds it (micrinf-models' profile).
+    pub const DEFAULT_CONTEXT: usize = 262_144;
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hidden: usize,

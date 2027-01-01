@@ -368,6 +368,9 @@ fn context_warning(context: usize, default: usize) -> Option<String> {
 
 fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'static str> {
     let found = || a.draft.clone().or_else(|| micrinf_models::draft_in(model_dir));
+    // `metal`: the real engine (Linux: the CUDA engine, `--engine metal` or `cuda`); on Linux it runs the draft of a model
+    // whose profile says so
+    let auto_draft = metal && (cfg!(target_os = "macos") || cuda_draft(model_dir));
     let dflash = match a.speculate.as_str() {
         "dflash2" => match found() {
             Some(d) => Some(d),
@@ -377,7 +380,7 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
                 micrinf_models::DRAFT_DIR
             ),
         },
-        "auto" if metal && cfg!(target_os = "macos") => {
+        "auto" if auto_draft => {
             let d = found();
             if d.is_none() && a.mtp > 0 {
                 eprintln!(
@@ -410,6 +413,12 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
             }
         }
     })
+}
+
+/// Linux: whether the CUDA engine runs a DFlash2 draft for the model in `dir` (its profile says; the others speculate
+/// with their MTP head there).
+fn cuda_draft(dir: &Path) -> bool {
+    cfg!(not(target_os = "macos")) && micrinf_models::family_of(dir).profile().cuda_draft
 }
 
 pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
@@ -450,10 +459,10 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     if a.mtp > 3 {
         bail!("--mtp must be 0 (off) to 3");
     }
-    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) {
-        bail!("--speculate dflash2 is only implemented in the Metal engine");
-    }
     let paths = model::resolve(a.model.as_deref())?;
+    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) && !cuda_draft(&paths.model_dir) {
+        bail!("--speculate dflash2 is only implemented in the Metal engine, and in the CUDA engine for a model that has it");
+    }
     let profile = paths.family().profile();
     // (what the family has not: no MTP head; its most requests at once)
     if !profile.mtp {
@@ -466,6 +475,9 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     let speculate = speculation(&mut a, &paths.model_dir, kind == "metal")?;
     #[cfg(target_os = "macos")]
     let dflash = speculate == "dflash2";
+    // (the CUDA engine's context default and memory check count the draft only when it loads)
+    #[cfg(not(target_os = "macos"))]
+    micrinf_engine::policy::set_draft(a.draft.clone().filter(|_| speculate == "dflash2"));
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;
     }
@@ -557,6 +569,9 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             let spawn = {
                 opts.capacity_auto = a.max_context == 0;
+                if speculate == "dflash2" {
+                    opts.dflash = a.draft.clone();
+                }
                 // the stepwise engine with --max-concurrency sequences (0: by the strategy)
                 opts.seqs = a.max_concurrency as usize;
                 move || crate::scheduler::backend::NativeEngine::spawn(opts)
@@ -993,6 +1008,15 @@ mod tests {
         assert_eq!(run(&["--speculate", "off"]).unwrap(), ("off", 0, false));
         assert_eq!(run(&["--speculate", "dflash2"]).unwrap(), ("dflash2", 0, true));
         assert_eq!(a(&[]).draft_tree, 16);
+        // a model whose draft both engines run (Muse Glimmer): auto takes it on the real engine, not on the fake one
+        std::fs::write(dir.join("config.json"), br#"{"model_type": "muse_glimmer"}"#).unwrap();
+        let mut x = a(&[]);
+        x.mtp = 0;
+        assert_eq!(speculation(&mut x, &dir, true).unwrap(), "dflash2");
+        assert_eq!(x.draft.as_deref(), Some(d.as_path()));
+        let mut x = a(&[]);
+        x.mtp = 0;
+        assert_eq!(speculation(&mut x, &dir, false).unwrap(), "off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

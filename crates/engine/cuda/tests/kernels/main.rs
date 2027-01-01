@@ -12,6 +12,7 @@ mod dense_tr;
 mod experts;
 mod head;
 mod mul1_vectors;
+mod muse;
 mod pages;
 
 use common::{cuda, Rng};
