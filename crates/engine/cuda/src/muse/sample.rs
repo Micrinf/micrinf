@@ -9,6 +9,9 @@ use crate::backend::Sampling;
 use crate::run::repeat::{History, Repeat};
 use crate::run::TokenBytes;
 
+/// Most banned tokens the GPU applies (more: the CPU picks).
+pub const BANS: usize = 1024;
+
 pub struct Sampler {
     temperature: f32,
     top_p: f32,
@@ -53,9 +56,17 @@ impl Sampler {
         self.temperature <= 0.0
     }
 
-    /// Whether the GPU's argmax after the bans is this sampler's pick (a loop stop alone does not change the logits).
+    /// Whether the GPU's argmax after the bans is this sampler's pick for the next token (a loop stop alone does not change
+    /// the logits; the GPU applies at most [`BANS`] banned tokens).
     pub fn on_gpu(&self) -> bool {
-        self.greedy() && self.presence == 0.0 && !self.repeat.dry()
+        self.greedy() && self.presence == 0.0 && !self.repeat.dry() && self.ban.len() <= BANS
+    }
+
+    /// Whether the GPU's picks are this sampler's for every row of a verify pass whose rows hold `drafted` below the
+    /// root: [`Sampler::on_gpu`], and the token banned once generated is not drafted (a row below it would ban it, the
+    /// GPU's list does not).
+    pub fn on_gpu_rows(&self, drafted: &[u32]) -> bool {
+        self.on_gpu() && self.ban_once.is_none_or(|o| !drafted.contains(&o))
     }
 
     /// The tokens banned now (the GPU's list).
@@ -239,6 +250,15 @@ mod tests {
         s.note(1);
         assert!(s.ban_changed && s.banned().contains(&1));
         assert_eq!(s.pick(&l), 3, "token 1 is banned once generated");
+    }
+
+    #[test]
+    fn the_gpu_picks_only_what_the_cpu_would() {
+        let s = Sampler::new(&sampling(0.0), None);
+        assert!(s.on_gpu_rows(&[5, 6]));
+        assert!(!s.on_gpu_rows(&[5, 1]), "a drafted once-banned token bans it below");
+        let many = Sampling { ban: Ban { ids: (0..BANS as u32 + 1).collect(), once: None }, ..sampling(0.0) };
+        assert!(!Sampler::new(&many, None).on_gpu(), "more bans than the GPU list holds");
     }
 
     #[test]

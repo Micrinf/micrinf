@@ -539,6 +539,48 @@ mod tests {
         assert_eq!(rows.branch(2), vec![6, 7]);
     }
 
+    /// Speculative sampling's walk emits tokens distributed as plain sampling: the first token as the root's p whatever
+    /// the drafted children, the next one after an accepted child as that child's distribution.
+    #[test]
+    fn the_sampled_walk_keeps_the_target_distribution() {
+        // root 0 with children 1, 2, 3 (the draft's guesses, best first); child 1 has the child 4
+        let rows = Rows {
+            tok: vec![9, 1, 4, 2, 3],
+            parent: vec![-1, 0, 1, 0, 0],
+            depth: vec![0, 1, 2, 1, 1],
+            chain_tok: vec![-1; 5],
+            kids: vec![Vec::new(); 5],
+        };
+        let p_root = [0.10, 0.30, 0.05, 0.25, 0.20, 0.10];
+        let p_after_1 = [0.40, 0.0, 0.10, 0.0, 0.30, 0.20];
+        let dist_of = |p: &[f64]| p.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(t, &q)| (t as u32, q)).collect();
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut u = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let n = 200_000;
+        let (mut first, mut second) = ([0usize; 6], [0usize; 6]);
+        for _ in 0..n {
+            let mut dist = |r: usize| if rows.tok[r] == 1 { dist_of(&p_after_1) } else { dist_of(&p_root) };
+            let (path, out) = walk_sampled(&rows, &mut dist, &mut u);
+            assert_eq!(path.len(), out.len());
+            first[out[0] as usize] += 1;
+            if out[0] == 1 {
+                second[out[1] as usize] += 1;
+            }
+        }
+        let l1 = |counts: &[usize; 6], p: &[f64; 6]| {
+            let total: usize = counts.iter().sum();
+            counts.iter().zip(p).map(|(&c, &q)| (c as f64 / total as f64 - q).abs()).sum::<f64>()
+        };
+        assert!(l1(&first, &p_root) < 0.01, "first token: {first:?}");
+        assert!(l1(&second, &p_after_1) < 0.015, "after child 1: {second:?}");
+    }
+
     #[test]
     fn rows_pay_for_their_time() {
         let nodes: Vec<Node> = (0..16)

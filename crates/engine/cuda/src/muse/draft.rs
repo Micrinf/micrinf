@@ -150,13 +150,16 @@ pub struct Draft {
     pub mapped: usize,
 }
 
-/// The draft folder inside a model folder, when it is complete.
-pub fn draft_dir(model: &Path) -> Option<PathBuf> {
-    let d = model.join("dflash2");
-    ["config.json", "bf16_tensors.safetensors", "fc.safetensors", "selector.safetensors"]
-        .iter()
-        .all(|f| d.join(f).is_file())
-        .then_some(d)
+/// Checks that `dir` holds a DFlash2 draft: its config, its bf16 tensors, fc, the selector and its layer files.
+pub fn check_dir(dir: &Path) -> Result<()> {
+    let mut files: Vec<String> = ["config.json", "bf16_tensors.safetensors", "fc.safetensors", "selector.safetensors"]
+        .map(String::from)
+        .to_vec();
+    files.extend((0..m::DRAFT_LAYERS).map(|i| format!("L{i}.safetensors")));
+    match files.iter().find(|f| !dir.join(f).is_file()) {
+        Some(f) => Err(Error(format!("{}: not a DFlash2 draft of Muse Glimmer ({f} missing)", dir.display()))),
+        None => Ok(()),
+    }
 }
 
 /// The re-encode of draft matrix `name` in `map` (`cuda/draft/`), and its pack format.

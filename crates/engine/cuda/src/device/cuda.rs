@@ -359,9 +359,10 @@ const LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 static PDL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Programmatic dependent launch for the following kernel launches (SM 9.0+; every kernel waits on
-/// `griddepcontrol.wait` before reading its inputs, so a launch may overlap the tail of the previous kernel).
-pub fn set_pdl(on: bool) {
-    PDL.store(on, std::sync::atomic::Ordering::Relaxed);
+/// `griddepcontrol.wait` before reading its inputs, so a launch may overlap the tail of the previous kernel). Returns
+/// the setting before.
+pub fn set_pdl(on: bool) -> bool {
+    PDL.swap(on, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Launches `f` with one by-value parameter struct `p` (the kernels take a single struct argument).

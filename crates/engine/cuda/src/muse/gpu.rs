@@ -6,6 +6,8 @@ use crate::util::Result;
 
 pub struct Gpu {
     pub cuda: Cuda,
+    /// programmatic dependent launch as it was before (restored on drop: Qwen4's kernels use it)
+    pdl: bool,
     /// side streams 1..3 (stream 0 is `cuda.stream`)
     side: [Stream; 3],
     forked: Event,
@@ -15,10 +17,11 @@ pub struct Gpu {
 impl Gpu {
     pub fn open() -> Result<Gpu> {
         let cuda = Cuda::with_kernels(crate::device::kernels::muse_fatbin())?;
-        // (the Muse kernels do not wait on griddepcontrol: no programmatic dependent launch)
-        crate::cuda::set_pdl(false);
+        // (the Muse kernels do not wait on griddepcontrol: no programmatic dependent launch while they run)
+        let pdl = crate::cuda::set_pdl(false);
         Ok(Gpu {
             cuda,
+            pdl,
             side: [Stream::new()?, Stream::new()?, Stream::new()?],
             forked: Event::ordering()?,
             joined: [Event::ordering()?, Event::ordering()?, Event::ordering()?],
@@ -65,5 +68,11 @@ impl Gpu {
     /// Streaming multiprocessors of the GPU.
     pub fn sms(&self) -> usize {
         self.cuda.sms.max(1) as usize
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        crate::cuda::set_pdl(self.pdl);
     }
 }

@@ -377,8 +377,8 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
                 micrinf_models::DRAFT_DIR
             ),
         },
-        // (the CUDA engine runs the draft of Muse Glimmer only)
-        "auto" if metal && (cfg!(target_os = "macos") || muse_draft(model_dir)) => {
+        // (the CUDA engine runs the draft of a model whose profile says so)
+        "auto" if metal && (cfg!(target_os = "macos") || cuda_draft(model_dir)) => {
             let d = found();
             if d.is_none() && a.mtp > 0 {
                 eprintln!(
@@ -413,10 +413,10 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
     })
 }
 
-/// Linux: whether the CUDA engine runs a DFlash2 draft for the model in `dir` (Muse Glimmer's; Qwen4 speculates with
-/// its MTP head there).
-fn muse_draft(dir: &Path) -> bool {
-    cfg!(not(target_os = "macos")) && micrinf_models::family_of(dir) == micrinf_models::Family::MuseGlimmer
+/// Linux: whether the CUDA engine runs a DFlash2 draft for the model in `dir` (its profile says; the others speculate
+/// with their MTP head there).
+fn cuda_draft(dir: &Path) -> bool {
+    cfg!(not(target_os = "macos")) && micrinf_models::family_of(dir).profile().cuda_draft
 }
 
 pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
@@ -458,8 +458,8 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
         bail!("--mtp must be 0 (off) to 3");
     }
     let paths = model::resolve(a.model.as_deref())?;
-    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) && !muse_draft(&paths.model_dir) {
-        bail!("--speculate dflash2 is only implemented in the Metal engine, and for Muse Glimmer in the CUDA engine");
+    if a.speculate == "dflash2" && cfg!(not(target_os = "macos")) && !cuda_draft(&paths.model_dir) {
+        bail!("--speculate dflash2 is only implemented in the Metal engine, and in the CUDA engine for a model that has it");
     }
     let profile = paths.family().profile();
     // (what the family has not: no MTP head; its most requests at once)
@@ -473,6 +473,9 @@ pub fn run(#[allow(unused_mut)] mut a: ServeArgs) -> Result<()> {
     let speculate = speculation(&mut a, &paths.model_dir, kind == "metal")?;
     #[cfg(target_os = "macos")]
     let dflash = speculate == "dflash2";
+    // (the CUDA engine's context default and memory check count the draft only when it loads)
+    #[cfg(not(target_os = "macos"))]
+    micrinf_engine::policy::set_draft(a.draft.clone().filter(|_| speculate == "dflash2"));
     if kind == "metal" && !a.skip_checks {
         model::check_all(&paths.model_dir)?;
     }

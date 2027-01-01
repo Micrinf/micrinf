@@ -59,7 +59,7 @@ pub(crate) fn run(
         dir: opts.model_dir.clone(),
         capacity: if opts.capacity == 0 { 32768 } else { opts.capacity },
         capacity_auto: opts.capacity_auto || opts.capacity == 0,
-        draft: opts.dflash.is_some(),
+        draft: opts.dflash.clone(),
     };
     match Engine::open(&o) {
         Ok(e) => {

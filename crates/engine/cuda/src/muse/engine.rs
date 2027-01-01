@@ -9,11 +9,11 @@ use std::time::Instant;
 use micrinf_engine_common::model::muse as m;
 
 use crate::cuda::{Graph, Stream};
-use crate::muse::draft::{draft_dir, Draft};
+use crate::muse::draft::{self, Draft};
 use crate::muse::gpu::Gpu;
 use crate::muse::model::{Bufs, Model, Scalars, GLOBAL_TOKEN_BYTES, HEAD_ROWS, TREE_W};
 use crate::muse::params::HeadP;
-use crate::muse::sample::Sampler;
+use crate::muse::sample::{Sampler, BANS};
 use crate::muse::state::Saved;
 use crate::muse::tree::{self, AcceptModel, Cost, Lookup, Rows};
 use crate::muse::weights::{check_config, Arena, Weights, CUDA_DIR};
@@ -23,8 +23,6 @@ use crate::util::{Error, Result};
 const MARGIN: usize = 64 << 20;
 /// Verify graphs are captured while this much device memory stays free after the capture.
 const GRAPH_SAFE: usize = 32 << 20;
-/// Most banned tokens the GPU applies.
-const BANS: usize = 1024;
 
 /// What to open.
 pub struct Opts {
@@ -33,8 +31,8 @@ pub struct Opts {
     pub capacity: usize,
     /// `capacity` is a default: take less when the GPU holds less
     pub capacity_auto: bool,
-    /// load the DFlash2 draft when the folder has one
-    pub draft: bool,
+    /// the DFlash2 draft's folder (speculative decoding; None: off)
+    pub draft: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +98,7 @@ impl Engine {
         let sc = Scalars::load(&o.dir)?;
         let gpu = Gpu::open()?;
         let (free, total) = gpu.cuda.mem_info()?;
-        let plan = Plan::new(&o.dir, o.draft, free, total)?;
+        let plan = Plan::new(&o.dir, o.draft.as_deref(), free, total)?;
         let cap = if o.capacity_auto { o.capacity.min(plan.room) } else { o.capacity };
         if cap < 256 || cap > plan.room {
             return Err(Error(plan.short(o.capacity)));
@@ -365,7 +363,7 @@ impl Engine {
         let greedy = self.verify_pass(&rows, s)?;
         // the target's token after each row of the path: the GPU's argmax, or the sampler's from the rows' logits (their
         // branch's history; sampled: speculative sampling's walk)
-        let (path, target) = if s.on_gpu() {
+        let (path, target) = if s.on_gpu_rows(&rows.tok[1..]) {
             (tree::walk(&rows, &greedy), greedy)
         } else {
             let mut target = vec![u32::MAX; rows.len()];
@@ -474,6 +472,17 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    /// The queued work ends first, then the graphs go (before the kernels' module with the device, `md`), the device
+    /// allocation last (`_arena`, declared last).
+    fn drop(&mut self) {
+        let _ = self.md.gpu.sync();
+        self.decode = None;
+        self.verify.clear();
+        self.draft = None;
+    }
+}
+
 /// How the model fits a GPU: the rows of a prefill pass, the draft, the bytes without the global KV, the context the
 /// free memory leaves room for.
 pub struct Plan {
@@ -489,11 +498,16 @@ pub struct Plan {
 type Placed = (Weights, Bufs, Vec<crate::muse::model::KvLayer>, Option<Draft>, u64, u64);
 
 impl Plan {
-    /// The plan for `dir` on a GPU with `free` of `total` bytes (`draft`: with the DFlash2 draft when the folder has one).
-    pub fn new(dir: &Path, draft: bool, free: usize, total: usize) -> Result<Plan> {
-        let draft = if draft { draft_dir(dir) } else { None };
+    /// The plan for `dir` on a GPU with `free` of `total` bytes, with the DFlash2 draft of folder `draft` (checked: an
+    /// unusable folder is an error). The CUDA edition's re-encodes (`cuda/draft/`) are those of the model's own draft.
+    pub fn new(dir: &Path, draft: Option<&Path>, free: usize, total: usize) -> Result<Plan> {
+        if let Some(d) = draft {
+            draft::check_dir(d)?;
+        }
+        let own = |d: &Path| d.canonicalize().ok().is_some_and(|c| Some(c) == dir.join("dflash2").canonicalize().ok());
         let map = dir.join(CUDA_DIR).join("draft");
-        let map = map.is_dir().then_some(map);
+        let map = (map.is_dir() && draft.is_some_and(own)).then_some(map);
+        let draft = draft.map(Path::to_path_buf);
         // rows of a prefill pass: 128 beside the draft on GPUs of less than 12 GiB (the activations and the rings), else 256
         let chunk = if draft.is_some() && total < 12 << 30 { 128 } else { 256 };
         let mut p = Plan { dir: dir.to_path_buf(), chunk, draft, map, fixed: 0, room: 0, free };
@@ -535,10 +549,11 @@ impl Plan {
     }
 }
 
-/// The default context on this GPU (the server without --max-context): the family's default, or what fits.
-pub fn default_context(dir: &Path, default: usize) -> (usize, String) {
+/// The default context on this GPU (the server without --max-context): the family's default, or what fits beside the
+/// draft of folder `draft` (None: no draft).
+pub fn default_context(dir: &Path, draft: Option<&Path>, default: usize) -> (usize, String) {
     let Ok((free, total)) = crate::cuda::device_memory() else { return (default, "no CUDA device".into()) };
-    match Plan::new(dir, true, free, total) {
+    match Plan::new(dir, draft, free, total) {
         Ok(p) if p.room >= 256 => (
             default.min(p.room),
             format!(
@@ -552,10 +567,11 @@ pub fn default_context(dir: &Path, default: usize) -> (usize, String) {
     }
 }
 
-/// The server's start-up check of a context of `cap` tokens: Err(why) when it does not fit.
-pub fn preflight(dir: &Path, cap: usize) -> std::result::Result<Option<String>, String> {
+/// The server's start-up check of a context of `cap` tokens beside the draft of folder `draft`: Err(why) when it does not
+/// fit (or the draft folder is unusable).
+pub fn preflight(dir: &Path, draft: Option<&Path>, cap: usize) -> std::result::Result<Option<String>, String> {
     let Ok((free, total)) = crate::cuda::device_memory() else { return Ok(None) };
-    let p = Plan::new(dir, true, free, total).map_err(|e| e.0)?;
+    let p = Plan::new(dir, draft, free, total).map_err(|e| e.0)?;
     if cap > p.room {
         return Err(p.short(cap));
     }
@@ -564,9 +580,4 @@ pub fn preflight(dir: &Path, cap: usize) -> std::result::Result<Option<String>, 
         p.room,
         p.fixed as f64 / 1e9
     )))
-}
-
-/// The folder of the draft the engine uses for `dir`, if it would load one.
-pub fn draft_of(dir: &Path) -> Option<PathBuf> {
-    draft_dir(dir)
 }
