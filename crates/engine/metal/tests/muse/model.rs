@@ -302,12 +302,12 @@ fn log_softmax(l: &[f32]) -> Vec<f64> {
 fn the_neural_engine_pass_follows_the_gpu_pass() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
     let mut model = Model::load(&dir).unwrap();
-    let Some(first) = model.first_ane_length() else {
+    // the first length of at least 400 tokens that the plan reads (in part) on the Neural Engine
+    let Some(first) = model.first_ane_length(400) else {
         println!("skipped: the Neural Engine is off");
         return;
     };
-    // (at least 400 tokens, and long enough for the plan to read it on the Neural Engine)
-    let ids = prompt(first.max(400));
+    let ids = prompt(first);
     let run = |model: &mut Model| -> Vec<Vec<f64>> {
         let mut kv = model.new_kv(ids.len() + 16).unwrap();
         model.forward(&mut kv, &ids, Want::Rows(16), None).unwrap();
@@ -334,11 +334,11 @@ const KL_ANE_VS_GPU: f64 = 0.005;
 fn a_failed_neural_engine_pass_does_not_disturb_the_next_one() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
     let mut model = Model::load(&dir).unwrap();
-    let Some(first) = model.first_ane_length() else {
+    let Some(first) = model.first_ane_length(400) else {
         println!("skipped: the Neural Engine is off");
         return;
     };
-    let ids = prompt(first.max(400));
+    let ids = prompt(first);
     let run = |model: &mut Model| -> Result<Vec<Vec<f64>>, String> {
         let mut kv = model.new_kv(ids.len() + 16).unwrap();
         model.forward(&mut kv, &ids, Want::Rows(16), None).map_err(|e| e.0)?;

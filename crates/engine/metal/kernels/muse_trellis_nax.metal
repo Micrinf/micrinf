@@ -164,6 +164,7 @@ inline void multiply32(
 
     for (uint index = first; index < end; index++) {
         const uint g = segment_index<NB>(index, first, end, n0 / 32);
+        // product64_many (TWO, several pieces) decodes T4 with SW = false: the same bytes, measured faster there
         unpack_segment<NB, 8, !(TWO && !SINGLE_PIECE)>(W, Ws, d, n0, g, lane);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto a = x.template slice<128, 32>(int(g * 128), 0);

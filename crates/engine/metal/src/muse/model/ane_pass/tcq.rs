@@ -10,7 +10,8 @@ use crate::muse::weights::{Format, Slice, Weights};
 
 const ONES: u32 = 0x0101_0101;
 
-/// The four codes of weights t..t + 3 exactly as `tcq_codes` of muse_trellis.metal computes them.
+/// The four codes of weights t..t + 3 that `tcq_codes` of muse_trellis.metal computes: the same bytes. This is the form
+/// of SW = false; the kernel's T4 form of SW = true (a subtract and a swap of halves) gives the same bytes.
 fn swar(kind: TcqKind, w: &[u32], t: usize) -> u32 {
     let (nwt, f, _) = kind.layout();
     let dsh: u32 = match kind {

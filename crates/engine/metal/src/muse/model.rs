@@ -93,8 +93,8 @@ pub struct Model {
     route: std::cell::Cell<Option<bool>>,
     /// the attention scratch of the second and later sequences of a merged pass (made at the first such pass)
     merged_parts: Vec<Buffer>,
-    // Declared last so Metal no-copy buffers drop and unpin before munmap.
-    weights: Weights,
+    // Held only to keep the mappings alive; declared last so Metal no-copy buffers drop and unpin before munmap.
+    _weights: Weights,
 }
 
 /// The stages [`Model::profile`] times one by one: every kernel of a pass belongs to one.
@@ -178,6 +178,12 @@ pub const TARGET_TAPS: usize = 5;
 
 fn f32_buffer(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     gpu.buffer_from(v).map_err(|e| Error(e.0))
+}
+
+/// MICRINF_MUSE_NO_FUSE set: the RMS norm and the rotation run as two kernels (read once per process).
+fn no_fuse() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("MICRINF_MUSE_NO_FUSE").is_some())
 }
 
 impl Model {
@@ -269,7 +275,7 @@ impl Model {
             params,
             layers,
             s,
-            weights,
+            _weights: weights,
             pipes,
             gpu,
             cfg,
@@ -283,10 +289,6 @@ impl Model {
             }
         }
         Ok(model)
-    }
-
-    pub fn weight_bytes(&self) -> usize {
-        self.weights.total_bytes()
     }
 
     /// How the global layers store their K / V rows: INT8 by default, BF16 for the 16-bit cache.
@@ -643,7 +645,7 @@ impl Model {
         };
         // the RMS norm joined with the rotation for an input of one piece (the bits of norm, then quant), unless switched off
         let t_pipes = pipes.trellis.as_ref();
-        let joined = h == crate::muse::linear::PIECE && std::env::var_os("MICRINF_MUSE_NO_FUSE").is_none();
+        let joined = h == crate::muse::linear::PIECE && !no_fuse();
         // `x` normalized with `w` (after `h += norm(add.0) * add.1` when `add` is given), rotated for `lin`
         let norm_rotate = |add: Option<(&Buffer, &Buffer)>, w: &Buffer, lin: &Linear| -> Result<()> {
             params.begin_group();
@@ -653,7 +655,6 @@ impl Model {
             let t = t_pipes.ok_or_else(|| Error("missing rotation pipeline".into()))?;
             let (_, _, signs, _) = lin.quantized()?;
             let (codes, steps) = params.rotation()?;
-            params.begin_group();
             match add {
                 None => e(enc.dispatch(
                     &t.norm_rotate[0],

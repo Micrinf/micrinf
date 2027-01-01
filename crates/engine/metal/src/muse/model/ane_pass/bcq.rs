@@ -217,7 +217,8 @@ pub(super) fn gpu_matches_cpu(
     for (i, &code) in cpu.iter().enumerate() {
         assert_eq!(decoded[i], code, "{what} weight {i}");
     }
-    for m in [1, 16, 32, 33] {
+    // 1 and 16: the 16-row kernels; 32 and 33: the 32-row ones; 64 and 128: the 64-row ones
+    for m in [1, 16, 32, 33, 64, 128] {
         let mut params = Params::new(gpu)?;
         params.enable_rotation(gpu, m, k)?;
         let (codes, steps) = params.rotation()?;

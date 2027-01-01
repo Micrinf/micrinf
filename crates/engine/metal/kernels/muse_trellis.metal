@@ -61,7 +61,7 @@ inline ushort biased(uint v) {
 // BCQ segments. Template keys below 32 are the words of a segment (NW), trellis keys are bit counts. A segment of 128
 // weights is the CW words of the coded low bit-planes (the core), then the free planes; weight i sits in byte lane i % 4
 // of output word i / 4, block b = i / 8. A weight's level is z = c0 + 2 c1 + 4 f (h8: z = c0 + 2 f) and its code
-// K + W0 c0 + W1 c1 + WF f - 128 (the radix map; a uniform map of spacing s is W0 = s, W1 = 2s, WF = 4s). Thor's packer
+// K + W0 c0 + W1 c1 + WF f - 128 (the radix map; a uniform map of spacing s is W0 = s, W1 = 2s, WF = 4s). The packer
 // encodes with the same tables.
 //   h8   (CW 2): c0 in [8,4,4], four information bits per block at bit 8j + b % 8 of word b / 8
 //   r16  (CW 3): c0 = one coset bit per 16 weights; c1 in RM(2,4) = (u | u ^ v), u in [8,7,2] (words 0..1), v in [8,4,4] (word 2)
@@ -161,6 +161,9 @@ inline uint bcq_codes(thread const uint* w, uint t) {
     return (B::K * ONES + c0 * B::W0 + c1 * B::W1 + f * B::WF) ^ 0x80808080u;
 }
 
+// SW (T4 only): true reads the T4 bytes as ((h0 | 0x80) - (127 - b)) with the rotation by 16 as a swap of halves; false
+// as (h0 & 0x7F) + (b & 0x7F) + 1 with a rotate. The bytes are the same. The 64-row kernel of several pieces
+// (product64_many) keeps SW = false: there the swap form was 9 to 13 % slower on the M5 (down, 64 rows).
 template <uint K, bool SW = true>
 inline uint tcq_codes(thread const uint* w, uint t) {
     using T = Tcq<K>;

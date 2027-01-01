@@ -499,10 +499,11 @@ impl Model {
         (0..n).step_by(CHUNK).map(|i| CHUNK.min(n - i)).collect()
     }
 
-    /// The shortest prompt of which the plan reads a pass on the Neural Engine (as [`Self::passes`] cuts it; None: every
-    /// prompt on the GPU).
-    pub fn first_ane_length(&self) -> Option<usize> {
-        (MAX_ROWS + 1..=CHUNK).find(|&n| self.passes(n).iter().any(|&t| self.ane_fits(t)))
+    /// The shortest prompt of at least `from` tokens of which the plan reads a pass on the Neural Engine (as
+    /// [`Self::passes`] cuts it; None: no such prompt up to a chunk). For the tests: the route table decides which
+    /// lengths go to the Neural Engine, so a test asks for a length here instead of a fixed one.
+    pub fn first_ane_length(&self, from: usize) -> Option<usize> {
+        (from.max(MAX_ROWS + 1)..=CHUNK).find(|&n| self.passes(n).iter().any(|&t| self.ane_fits(t)))
     }
 
     /// Whether the pass over `t` tokens goes to the Neural Engine: not a decode or verify pass (at most [`MAX_ROWS`] rows: always the
