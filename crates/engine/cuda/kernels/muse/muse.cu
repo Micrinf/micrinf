@@ -26,6 +26,7 @@ KERNEL void __launch_bounds__(256) muse_rotate_norm_split(MuseRotP p) { rotate_n
 KERNEL void __launch_bounds__(256) muse_rotate_split(MuseRotP p) { rotate_split(p); }
 KERNEL void __launch_bounds__(13 * 32) muse_rotate_warps(MuseRotP p) { rotate_warps(p); }
 KERNEL void __launch_bounds__(256) muse_head_softcap(MuseHeadP p) { head_softcap(p); }
+KERNEL void __launch_bounds__(256) muse_head_ban(MuseHeadP p) { head_ban(p); }
 KERNEL void __launch_bounds__(1024) muse_head_argmax(MuseHeadP p) { head_argmax(p); }
 KERNEL void __launch_bounds__(32) muse_count_set(MuseCountP p) { if (threadIdx.x == 0) *p.p = p.v; }
 KERNEL void __launch_bounds__(32) muse_count_add(MuseCountP p) { if (threadIdx.x == 0) *p.p += p.v; }

@@ -106,7 +106,7 @@ pub trait TokenMask: Send {
     fn push(&mut self, token: u32);
 }
 
-enum Cmd {
+pub(crate) enum Cmd {
     Gen {
         from: From,
         ids: Vec<u32>,
@@ -147,7 +147,7 @@ enum Cmd {
     LoadPersisted(std::path::PathBuf, Sender<Result<Option<crate::context::swap::Persisted>>>),
 }
 
-enum Ev {
+pub(crate) enum Ev {
     E(GenEvent),
     Done(Result<End>),
     Run(Result<RunOut>),
@@ -208,21 +208,29 @@ pub struct CudaBackend {
 
 impl CudaBackend {
     /// Loads the engine on its own thread; returns once it is ready (or failed to load). With `opts.seqs` > 1 the
-    /// engine holds that many sequences (fewer when the memory does not hold them: [`CudaBackend::seqs`]).
+    /// engine holds that many sequences (fewer when the memory does not hold them: [`CudaBackend::seqs`]). A Muse Glimmer
+    /// folder runs on [`crate::muse`] (one sequence; `opts.dflash` loads its DFlash2 draft).
     pub fn spawn(opts: EngineOpts) -> Result<CudaBackend> {
         let (tx, rx) = channel::<Cmd>();
         let (ready_tx, ready_rx) = channel::<Result<(usize, bool, bool)>>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cflag = cancel.clone();
+        // the model of the folder: Muse Glimmer (its own engine, crate::muse) or Qwen4
+        let muse = crate::muse::is_muse(&opts.model_dir);
         let thread = std::thread::Builder::new()
             .name("micrinf-cuda".into())
-            .spawn(move || match Engine::new(&opts).and_then(|mut e| e.seq_init(opts.seqs, opts.kv_pool).map(|_| e)) {
-                Ok(e) => {
-                    let _ = ready_tx.send(Ok((e.seqs(), merged_ok(&e), e.offload())));
-                    worker(e, rx, cflag);
+            .spawn(move || {
+                if muse {
+                    return crate::muse::worker::run(opts, rx, cflag, ready_tx);
                 }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+                match Engine::new(&opts).and_then(|mut e| e.seq_init(opts.seqs, opts.kv_pool).map(|_| e)) {
+                    Ok(e) => {
+                        let _ = ready_tx.send(Ok((e.seqs(), merged_ok(&e), e.offload())));
+                        worker(e, rx, cflag);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
                 }
             })
             .map_err(|e| Error(format!("engine thread: {e}")))?;

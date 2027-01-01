@@ -451,6 +451,11 @@ pub fn copy_d2d(dst: u64, src: u64, n: usize) -> Result<()> {
     cu!(cuMemcpyDtoD_v2(dst, src, n))
 }
 
+/// Sets `n` bytes at a device address to zero (synchronous).
+pub fn zero_at(dst: u64, n: usize) -> Result<()> {
+    cu!(cuMemsetD8_v2(dst, 0, n))
+}
+
 /// Page-locked host memory (cuMemHostAlloc), freed on drop.
 pub struct HostBuf {
     pub ptr: *mut u8,

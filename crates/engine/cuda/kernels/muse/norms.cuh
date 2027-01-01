@@ -305,6 +305,14 @@ __device__ __forceinline__ void head_softcap(const MuseHeadP& p) {
     if (i < (size_t)p.n) p.logits[i] = p.cap * tanhf(p.logits[i] * p.mult / p.cap);
 }
 
+// banned tokens: logits[row][ids[i]] = -inf for i < *count (ids = p.out, count = p.step: device data, so a captured pass
+// sees the list of the generation that replays it). Grid rows, 256 threads.
+__device__ __forceinline__ void head_ban(const MuseHeadP& p) {
+    float* x = p.logits + (size_t)blockIdx.x * p.vocab;
+    const int n = *p.step;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) x[p.out[i]] = -INFINITY;
+}
+
 // greedy: argmax of each row (first index of the maximum) -> out[row] and, when `hist`, hist[*step + row]
 __device__ __forceinline__ void head_argmax(const MuseHeadP& p) {
     __shared__ float bv[32];
