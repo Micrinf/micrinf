@@ -368,6 +368,9 @@ fn context_warning(context: usize, default: usize) -> Option<String> {
 
 fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'static str> {
     let found = || a.draft.clone().or_else(|| micrinf_models::draft_in(model_dir));
+    // `metal`: the real engine (Linux: the CUDA engine, `--engine metal` or `cuda`); on Linux it runs the draft of a model
+    // whose profile says so
+    let auto_draft = metal && (cfg!(target_os = "macos") || cuda_draft(model_dir));
     let dflash = match a.speculate.as_str() {
         "dflash2" => match found() {
             Some(d) => Some(d),
@@ -377,8 +380,7 @@ fn speculation(a: &mut ServeArgs, model_dir: &Path, metal: bool) -> Result<&'sta
                 micrinf_models::DRAFT_DIR
             ),
         },
-        // (the CUDA engine runs the draft of a model whose profile says so)
-        "auto" if metal && (cfg!(target_os = "macos") || cuda_draft(model_dir)) => {
+        "auto" if auto_draft => {
             let d = found();
             if d.is_none() && a.mtp > 0 {
                 eprintln!(
@@ -1006,6 +1008,15 @@ mod tests {
         assert_eq!(run(&["--speculate", "off"]).unwrap(), ("off", 0, false));
         assert_eq!(run(&["--speculate", "dflash2"]).unwrap(), ("dflash2", 0, true));
         assert_eq!(a(&[]).draft_tree, 16);
+        // a model whose draft both engines run (Muse Glimmer): auto takes it on the real engine, not on the fake one
+        std::fs::write(dir.join("config.json"), br#"{"model_type": "muse_glimmer"}"#).unwrap();
+        let mut x = a(&[]);
+        x.mtp = 0;
+        assert_eq!(speculation(&mut x, &dir, true).unwrap(), "dflash2");
+        assert_eq!(x.draft.as_deref(), Some(d.as_path()));
+        let mut x = a(&[]);
+        x.mtp = 0;
+        assert_eq!(speculation(&mut x, &dir, false).unwrap(), "off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -157,7 +157,9 @@ impl Engine {
     /// Uploads the sampler's banned tokens when they changed.
     fn bans(&self, s: &mut Sampler) -> Result<()> {
         if s.ban_changed {
-            let ids: Vec<i32> = s.banned().iter().take(BANS).map(|&t| t as i32).collect();
+            // (ids past the vocabulary are nothing to ban; the kernel writes at the ids it gets)
+            let ids: Vec<i32> =
+                s.banned().iter().filter(|&&t| (t as usize) < m::VOCAB).take(BANS).map(|&t| t as i32).collect();
             crate::cuda::copy_h2d(self.ban, crate::util::as_bytes(&ids))?;
             crate::cuda::copy_h2d(self.ban_n, &(ids.len() as i32).to_le_bytes())?;
             s.ban_changed = false;

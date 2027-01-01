@@ -1327,9 +1327,10 @@ mod tests {
             let both: Vec<&str> = MODELS.iter().filter(|m| m.heads.len() == 2).map(|m| m.label).collect();
             assert_eq!(both, ["3.8-bit", "2.5-bit", "1.9-bit", "5.2-bit"]);
         }
-        // Linux: the mul1-C editions carry both heads
+        // Linux: the mul1-C editions carry both heads (Muse Glimmer has no language modes)
         #[cfg(not(target_os = "macos"))]
-        assert!(MODELS.iter().all(|m| m.heads == BOTH_MODES));
+        assert!(MODELS.iter().filter(|m| m.family == DEFAULT.family).all(|m| m.heads == BOTH_MODES));
+        assert!(MODELS.iter().filter(|m| m.family != DEFAULT.family).all(|m| m.heads.is_empty()));
         let qwen = || MODELS.iter().filter(|m| m.family == DEFAULT.family);
         assert!(qwen().all(|m| m.heads.first() == Some(&LangMode::Korean)));
         for (s, m) in [

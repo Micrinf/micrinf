@@ -151,6 +151,8 @@ impl Worker {
                 let _ = tx.send(r);
             }
             Cmd::Load(n, tx) => {
+                // (the slot's global rows replace those the snapshot's rings belong to)
+                self.snap = None;
                 let r = match self.slots.get(&n) {
                     Some(s) => guard(|| s.put(&mut self.e)),
                     None => Err(Error(format!("no slot {n}"))),
@@ -258,12 +260,17 @@ impl Worker {
                 let _ = events.send(Ev::E(GenEvent::Progress(t.done, t.prompt.len())));
                 return Ok(());
             }
-            let tok = e.first_token(n, &mut t.sampler)?;
+            // (no token asked: the prompt is read, nothing is emitted)
+            let tok = if t.max_new > 0 { Some(e.first_token(n, &mut t.sampler)?) } else { None };
             t.prefill_s = t.t0.elapsed().as_secs_f64();
             t.t1 = Some(Instant::now());
             // (the old snapshot first: never two copies at once)
             self.snap = None;
             self.snap = Some(self.e.save(false)?);
+            let Some(tok) = tok else {
+                t.reason = Some(Reason::Length);
+                return Ok(());
+            };
             let (eos, cap, base) = (self.e.eos.clone(), self.e.capacity(), self.e.len());
             Self::emit(&eos, cap, base, t, &[tok], events);
             return Ok(());
