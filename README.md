@@ -81,7 +81,7 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 
    </details>
 
-2. **Get the model** — For Qwen4, choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. For Muse Glimmer 1.5 30B, choose 2.5-bit, 2.8-bit (default) or 3.1-bit instead (about 11–13 GB). [Compare Mac speeds](#mac-speeds-en)
+2. **Get the model** — For Qwen4, choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. For Muse Glimmer 1.5 30B, choose 2.5-bit (12.3 GB), 2.8-bit (default, 13.1 GB) or 3.1-bit (14.1 GB) instead. [Compare Mac speeds](#mac-speeds-en)
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 > Support for Apple silicon M4 and earlier is coming soon.
@@ -120,7 +120,7 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 
 Use `global` for the full vocabulary. The Korean edition favors Korean, English and code by restricting tokens from other languages, including Chinese and Japanese. Micrinf also discourages language switching and repetition and can stop or retry once if generation loops.
 
-**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac and on NVIDIA GPUs. Meta’s dense model comes in three editions: **2.8-bit** is the default, **2.5-bit** is the smallest and fastest, and **3.1-bit** is the closest to the original ([quality](#muse-quality)). Each takes 11–13 GB to download, including the DFlash 2 draft model; vision is a separate download of about 1 GB. On Mac it handles up to four requests at once (the answers being written share one pass), supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. On Linux it answers one request at a time, with text only. Select it in **Settings › Models** or run `micrinf download`.
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac and on NVIDIA GPUs. Meta’s dense model comes in three editions: **2.8-bit** is the default, **2.5-bit** is the smallest and fastest, and **3.1-bit** is the closest to the original ([quality](#muse-quality)). Each takes 12.3–14.1 GB on Mac (11.3–13.1 GB on Linux CUDA) to download, including the DFlash 2 draft model; vision is a separate download of about 1 GB. On Mac it handles up to four requests at once (the answers being written share one pass), supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. On Linux it answers one request at a time, with text only. Select it in **Settings › Models** or run `micrinf download`.
 
 ## Mac App and Integrations
 
