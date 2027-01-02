@@ -1,0 +1,91 @@
+name: Release (macOS / Homebrew)
+
+# On a version tag: builds target/Micrinf.dmg via tools/bundle-macos-app.sh --dmg, attaches it to the GitHub release
+# of the tag (creating a draft release if none exists yet, matching release-linux.yml), and updates Casks/micrinf.rb
+# in Micrinf/homebrew-tap when the HOMEBREW_TAP_TOKEN secret is configured.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.7.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  macos-dmg:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      # actions/checkout cannot fetch from a SHA-256 repository (see ci.yml)
+      - name: Checkout
+        run: |
+          git clone --no-tags --depth 1 "https://github.com/${{ github.repository }}" .
+          git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout --detach "$TAG"
+
+      - name: Version matches the tag
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          [ "v$v" = "$TAG" ] || { echo "Cargo.toml version $v does not match tag $TAG"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Micrinf.dmg
+        run: |
+          tools/bundle-macos-app.sh --dmg
+          sha=$(shasum -a 256 target/Micrinf.dmg | awk '{print $1}')
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "$sha  Micrinf.dmg" > target/Micrinf.dmg.sha256
+        id: dmg
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "${{ github.repository }}" --draft --title "Micrinf $TAG" --notes "See CHANGELOG.md."
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber target/Micrinf.dmg target/Micrinf.dmg.sha256
+
+      - name: Update Micrinf/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.dmg.outputs.version }}
+          SHA256: ${{ steps.dmg.outputs.sha256 }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic homebrew-tap update."
+            echo "To enable, add a fine-grained PAT with Contents: write on Micrinf/homebrew-tap as secret HOMEBREW_TAP_TOKEN."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/Micrinf/homebrew-tap.git" /tmp/homebrew-tap
+          cd /tmp/homebrew-tap
+          python3 - "$VERSION" "$SHA256" <<'PY'
+          import re, sys
+          ver, sha = sys.argv[1], sys.argv[2]
+          p = "Casks/micrinf.rb"
+          s = open(p).read()
+          s, n1 = re.subn(r'version "[^"]+"', f'version "{ver}"', s, count=1)
+          s, n2 = re.subn(r'sha256 "[^"]+"', f'sha256 "{sha}"', s, count=1)
+          assert n1 == 1 and n2 == 1, f"unexpected cask format (n1={n1}, n2={n2})"
+          open(p, "w").write(s)
+          PY
+          if git diff --quiet Casks/micrinf.rb; then
+            echo "Casks/micrinf.rb already at $VERSION ($SHA256)."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/micrinf.rb
+          git commit -m "micrinf $VERSION"
+          git push origin main
