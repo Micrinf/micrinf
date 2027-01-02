@@ -1,5 +1,7 @@
-//! A pack folder of Muse v5 as the overlay (`MICRINF_BCQ_OVERLAY_DIR`, and `MICRINF_DRAFT_OVERLAY_DIR` for the draft model):
-//! `L<ll>/<matrix>.<format>.safetensors` (`D<l>/` and `top/` for the draft model), one file per matrix it replaces.
+//! A pack folder of Muse v5 as the overlay: `L<ll>/<matrix>.<format>.safetensors` (`D<l>/` and `top/` for the draft
+//! model), one file per matrix it replaces, or folders of these (one per re-encode, as `t4_25/D<l>/` and `fc_n3f3/top/` of
+//! the CUDA edition's draft). The model folder's own pack is found by itself ([`pack_dir`], [`draft_pack_dir`]);
+//! `MICRINF_BCQ_OVERLAY_DIR` and `MICRINF_DRAFT_OVERLAY_DIR` name another one.
 //! - TCQ files ([`TcqKind`]) hold `words` u32 `[rows][segments][words]` (row-major), `rscale` f32 `[rows]` and the metadata
 //!   `step`: a weight's code times `step * rscale` is its value after the normalized blockwise H512 of the input rotation.
 //! - BCQ files (the `*_x1` exceptions, [`BcqKind`]) hold the level indices `z` u8 `[rows][cols]`, `rscale`, and the metadata
@@ -57,14 +59,60 @@ impl Part {
     }
 }
 
+/// The folders of a model folder that hold its v5 pack, in the order they are looked for: `pack/` (the Mac edition's), then
+/// `cuda/` (the CUDA edition's). Each has its `manifest.json`, and the draft model's re-encodes in `draft/`.
+pub const PACK_DIRS: [&str; 2] = ["pack", "cuda"];
+
+/// The pack of the model folder `dir`: the first of [`PACK_DIRS`] with a `manifest.json`. None for a folder without one
+/// (the 0.6 editions: every matrix in the `L<ll>.safetensors` files).
+pub fn pack_dir(dir: &Path) -> Option<PathBuf> {
+    PACK_DIRS.iter().map(|d| dir.join(d)).find(|p| p.join("manifest.json").is_file())
+}
+
+/// The re-encodes of the draft model of the folder `draft` (the model folder's `dflash2/`): `draft/` of the first of
+/// [`PACK_DIRS`] of the model folder that holds pack files. None when there are none.
+pub fn draft_pack_dir(draft: &Path) -> Result<Option<PathBuf>> {
+    let Some(model) = draft.parent() else { return Ok(None) };
+    for d in PACK_DIRS {
+        let p = model.join(d).join("draft");
+        if p.is_dir() && !files(&p)?.is_empty() {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// The part folder `sub` (`L<ll>`, `D<l>`, `top`), if it is one.
+fn part_of(sub: &Path) -> Option<Part> {
+    sub.file_name().and_then(|s| s.to_str()).and_then(Part::of).filter(|_| sub.is_dir())
+}
+
 /// The files of the pack folder `dir`, sorted: (path, the matrix's name, format). Empty when `dir` has no `L<ll>`, `D<l>`
-/// or `top` folders. The format is the end of the file name (`<matrix>.<format>.safetensors`; both may hold dots).
+/// or `top` folders, in itself or (when it has none itself) in its folders. The format is the end of the file name
+/// (`<matrix>.<format>.safetensors`; both may hold dots).
 pub(super) fn files(dir: &Path) -> Result<Vec<(PathBuf, String, String)>> {
     let mut out = Vec::new();
+    let (mut parts, mut others) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir)? {
         let sub = entry?.path();
-        let part = sub.file_name().and_then(|s| s.to_str()).and_then(Part::of);
-        let Some(part) = part.filter(|_| sub.is_dir()) else { continue };
+        match part_of(&sub) {
+            Some(part) => parts.push((sub, part)),
+            None if sub.is_dir() => others.push(sub),
+            None => {}
+        }
+    }
+    // (a pack's own `draft/` is never one of its folders of part folders: the pack has part folders itself)
+    if parts.is_empty() {
+        for sub in others {
+            for entry in std::fs::read_dir(&sub)? {
+                let sub = entry?.path();
+                if let Some(part) = part_of(&sub) {
+                    parts.push((sub, part));
+                }
+            }
+        }
+    }
+    for (sub, part) in parts {
         for file in std::fs::read_dir(&sub)? {
             let path = file?.path();
             let Some(stem) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".safetensors"))
@@ -228,6 +276,72 @@ mod tests {
         assert_eq!(got, want.map(|(n, f)| (n.to_string(), f.to_string())));
         std::fs::write(dir.path().join("top/fc.t4_9.safetensors"), b"")?;
         assert!(files(dir.path()).is_err(), "an unknown format must be refused");
+        Ok(())
+    }
+
+    fn touch(root: &Path, files: &[&str]) -> Result<()> {
+        for f in files {
+            std::fs::create_dir_all(root.join(f).parent().unwrap())?;
+            std::fs::write(root.join(f), b"")?;
+        }
+        Ok(())
+    }
+
+    /// The model folder's pack is found without a variable: `pack/`, else `cuda/`, each only with its manifest; the
+    /// variable's folder wins; a 0.6 folder (no pack) has none.
+    #[test]
+    fn the_folders_pack_is_found_by_itself() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = dir.path();
+        touch(model, &["L00.safetensors", "dflash2/L0.safetensors"])?;
+        assert_eq!(pack_dir(model), None);
+        assert_eq!(overlay_of(model, None), None);
+        assert_eq!(draft_pack_dir(&model.join("dflash2"))?, None);
+        // a folder without its manifest is no pack (a download that stopped, or another file)
+        touch(model, &["cuda/L00/q_proj.t4_2.5.safetensors"])?;
+        assert_eq!(pack_dir(model), None);
+        touch(model, &["cuda/manifest.json"])?;
+        assert_eq!(pack_dir(model), Some(model.join("cuda")));
+        touch(model, &["pack/manifest.json", "pack/L00/q_proj.n3f_3.safetensors"])?;
+        assert_eq!(pack_dir(model), Some(model.join("pack")));
+        assert_eq!(overlay_of(model, None), Some(model.join("pack")));
+        assert_eq!(overlay_of(model, Some(model.join("other"))), Some(model.join("other")));
+        // the target's pack does not take the draft's re-encodes in its own draft/
+        touch(model, &["pack/draft/D0/q_proj.t4_2.5.safetensors", "pack/draft/top/fc.n3f_3.safetensors"])?;
+        let names: Vec<String> = files(&model.join("pack"))?.into_iter().map(|(_, n, _)| n).collect();
+        assert_eq!(names, ["model.language_model.layers.0.self_attn.q_proj"]);
+        assert_eq!(draft_pack_dir(&model.join("dflash2"))?, Some(model.join("pack/draft")));
+        Ok(())
+    }
+
+    /// The CUDA edition's draft re-encodes (folders of part folders, one per re-encode) are found and read as well.
+    #[test]
+    fn the_cuda_editions_draft_re_encodes_are_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = dir.path();
+        touch(
+            model,
+            &[
+                "dflash2/L0.safetensors",
+                "cuda/manifest.json",
+                "cuda/draft/t4_25/D0/q_proj.t4_2.5.safetensors",
+                "cuda/draft/kp_n3f24/D0/mlp_conv.kernel_projection.n3f2_4.safetensors",
+                "cuda/draft/kp_n3f24/D0/DONE",
+                "cuda/draft/fc_n3f3/top/fc.n3f_3.safetensors",
+                "cuda/draft/fc_n3f3/DONE",
+            ],
+        )?;
+        // (an empty pack/draft/ is passed over)
+        std::fs::create_dir_all(model.join("pack/draft"))?;
+        let draft = draft_pack_dir(&model.join("dflash2"))?.expect("the re-encodes of cuda/draft/");
+        assert_eq!(draft, model.join("cuda/draft"));
+        let got: Vec<(String, String)> = files(&draft)?.into_iter().map(|(_, n, f)| (n, f)).collect();
+        let want = [
+            ("fc", "n3f_3"),
+            ("layers.0.mlp_conv.kernel_projection", "n3f2_4"),
+            ("layers.0.self_attn.q_proj", "t4_2.5"),
+        ];
+        assert_eq!(got, want.map(|(n, f)| (n.to_string(), f.to_string())));
         Ok(())
     }
 }

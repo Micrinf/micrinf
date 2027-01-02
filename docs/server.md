@@ -77,7 +77,8 @@ the status endpoint (`lang_mode`, `lang_modes`) show the mode.
 
 A Muse Glimmer 1.5 30B model folder (the Hugging Face `config.json` with `model_type` `muse_glimmer`, the quantized layers
 and the `dflash2/` draft) is served by the same command, API and app with `--model <dir>`; the server recognizes the
-family from the folder. What differs from Qwen4:
+family from the folder. The three editions (2.5-bit, 2.8-bit the default, 3.1-bit) are the same model with other
+weights: the server reads the edition from the folder's files. What differs from Qwen4:
 
 - **Context:** 256K (262,144 tokens) by default, up to 1M (1,048,576 tokens). Adjust it live with `micrinf context`.
 - The default `--kv-cache int8` uses 6,760 bytes per token for global layers. Use `--kv-cache f16` for BF16

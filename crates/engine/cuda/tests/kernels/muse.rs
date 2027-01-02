@@ -52,6 +52,15 @@ fn matrix(rng: &mut Rng, f: Format, n: usize, k: usize) -> Matrix {
             };
             Matrix { gpu_words: staged, code: Box::new(code) }
         }
+        Format::X1(nw) => {
+            // the pack stores the level indices z [n][k] (here those of random words); the loader packs and stages them
+            let w = words(rng, n * segs * nw);
+            let z: Vec<u8> =
+                (0..n * k).map(|i| codes::x1_index(nw, &w[(i / 128) * nw..][..nw], i % 128) as u8).collect();
+            let staged = codes::stage_x1(&z, n, k, nw);
+            let code = move |r: usize, c: usize| codes::x1_code(nw, &w[(r * segs + c / 128) * nw..][..nw], c % 128);
+            Matrix { gpu_words: staged, code: Box::new(code) }
+        }
         _ => {
             // the pack's layout [n][segs][nw]
             let w = words(rng, n * segs * nw);
@@ -65,7 +74,10 @@ fn matrix(rng: &mut Rng, f: Format, n: usize, k: usize) -> Matrix {
     }
 }
 
-const FORMATS: [Format; 9] = [
+const FORMATS: [Format; 13] = [
+    Format::X1(9),
+    Format::X1(11),
+    Format::X1(14),
     Format::Trellis(256),
     Format::Trellis(320),
     Format::Trellis(640),
@@ -74,6 +86,7 @@ const FORMATS: [Format; 9] = [
     Format::FmT4(8),
     Format::FmT4(10),
     Format::FmN3f,
+    Format::FmN3f2At35,
     Format::FmN3f2,
 ];
 
@@ -110,8 +123,18 @@ fn muse_products_are_exact_at_every_row_count() {
     let Some(g) = gpu() else { return };
     let mut rng = Rng(5);
     let ld = 128;
-    for f in [Format::Trellis(320), Format::C8, Format::FmT4(8), Format::FmT4(10), Format::FmN3f, Format::FmN3f2] {
-        for (n, k) in [(4096, 6656), (16384, 6656), (6656, 4096 * 3)] {
+    let formats = [
+        Format::X1(14),
+        Format::Trellis(320),
+        Format::C8,
+        Format::FmT4(8),
+        Format::FmT4(10),
+        Format::FmN3f,
+        Format::FmN3f2At35,
+        Format::FmN3f2,
+    ];
+    for f in formats {
+        for (si, (n, k)) in [(4096, 6656), (16384, 6656), (6656, 4096 * 3)].into_iter().enumerate() {
             let m = matrix(&mut rng, f, n, k);
             let w = DevBuf::from_slice(&m.gpu_words).unwrap();
             let scale: Vec<f32> = (0..n).map(|_| 0.01 + rng.f() * 0.02).collect();
@@ -144,7 +167,13 @@ fn muse_products_are_exact_at_every_row_count() {
                     assert_eq!(all[row * n + r], want, "{f:?} {n} x {k}: row {row}, weight row {r}");
                 }
             }
-            for rows in [1, 2, 3, 4, 5, 8, 9, 16, 17, 33, 64, 65, 100] {
+            // every row count for the formats of the 2.8- and 3.1-bit editions (one shape), the kernels' bounds for the rest
+            let counts: Vec<usize> = if si == 0 && matches!(f, Format::X1(14) | Format::FmN3f2At35) {
+                (1..128).collect()
+            } else {
+                vec![1, 2, 3, 4, 5, 8, 9, 16, 17, 33, 64, 65, 100]
+            };
+            for rows in counts {
                 let got = run(rows);
                 let bad = (0..rows * n).filter(|&i| got[i] != all[i]).count();
                 assert_eq!(bad, 0, "{f:?} {n} x {k}: {bad} outputs at {rows} rows differ from the 128-row pass");

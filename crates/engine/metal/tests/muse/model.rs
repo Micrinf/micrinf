@@ -517,32 +517,35 @@ fn the_trellis_products_match_the_cpu_decoder() {
     };
     let shard = dir.join("L00.safetensors");
     for name in ["model.language_model.layers.0.mlp.down_proj", "model.language_model.layers.0.self_attn.q_proj"] {
-        let t = read_converted(&shard, name).unwrap();
-        let lin = weights.linear(&gpu, name, t.rows, t.cols).unwrap();
-        let rows: Vec<usize> = (0..48).map(|i| (i * 7919 + i * i * 13) % t.rows).collect();
-        let dense: Vec<Vec<f64>> = match &lin.fmt {
-            _ if weights.pack_metadata(name).is_some() => {
+        // (a slim folder has no codes of a matrix its pack replaces: the sizes are those of the row scales and the signs)
+        let base = weights.pack_metadata(name).is_none().then(|| read_converted(&shard, name).unwrap());
+        let size = |t: &str| weights.shape(&format!("{name}.{t}")).unwrap()[0];
+        let (n, k) = base.as_ref().map_or_else(|| (size("pack_rscale"), size("weight_tsigns")), |t| (t.rows, t.cols));
+        let lin = weights.linear(&gpu, name, n, k).unwrap();
+        let rows: Vec<usize> = (0..48).map(|i| (i * 7919 + i * i * 13) % n).collect();
+        let dense: Vec<Vec<f64>> = match (&lin.fmt, &base) {
+            (_, None) => {
                 println!("{name}: {} (pack folder)", weights.pack_metadata(name).unwrap()["fmt"]);
                 pack_rows(&weights, &lin, name, &rows)
             }
-            Format::Bcq { kind, .. } => {
+            (Format::Bcq { kind, .. }, Some(_)) => {
                 let overlay = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map_or_else(|| dir.clone(), PathBuf::from);
                 let b = micrinf_engine_metal::muse::bcq::read(&overlay.join("bcq_L00.safetensors"), name)
                     .unwrap()
                     .unwrap_or_else(|| panic!("{name}: BCQ on the GPU, none in the overlay"));
-                assert_eq!((b.kind, b.rows, b.cols), (*kind, t.rows, t.cols), "{name}");
+                assert_eq!((b.kind, b.rows, b.cols), (*kind, n, k), "{name}");
                 println!("{name}: BCQ {} (overlay)", kind.name());
                 rows.iter().map(|&r| b.weight_row(r)).collect()
             }
-            _ => rows.iter().map(|&r| t.weight_row(r)).collect(),
+            (_, Some(t)) => rows.iter().map(|&r| t.weight_row(r)).collect(),
         };
         // every kernel variant: 1 to 64 tokens
         for m in [1usize, 2, 3, 4, 5, 8, 9, 16, 31, 33, 64] {
-            let x: Vec<u16> = (0..m * t.cols).map(|i| bf16(rnd() * if i % 97 == 0 { 40.0 } else { 1.0 })).collect();
+            let x: Vec<u16> = (0..m * k).map(|i| bf16(rnd() * if i % 97 == 0 { 40.0 } else { 1.0 })).collect();
             let xb = gpu.buffer_from(&x).unwrap();
             for f32_out in [false, true] {
                 params.reset();
-                let out = gpu.buffer(m * t.rows * 4).unwrap();
+                let out = gpu.buffer(m * n * 4).unwrap();
                 gpu.run(|enc| {
                     lin.apply(enc, &pipes, &params, (&xb).into(), (&out).into(), m, f32_out)
                         .map_err(|e| micrinf_engine_common::Error(e.0))
@@ -552,14 +555,14 @@ fn the_trellis_products_match_the_cpu_decoder() {
                 let got: Vec<f64> = if f32_out {
                     out.to_vec::<f32>().iter().map(|&v| v as f64).collect()
                 } else {
-                    out.to_vec::<u16>().iter().take(m * t.rows).map(|&h| unbf16(h) as f64).collect()
+                    out.to_vec::<u16>().iter().take(m * n).map(|&h| unbf16(h) as f64).collect()
                 };
                 let (mut worst, mut mx) = (0f64, 0f64);
                 for i in 0..m {
                     for (j, &r) in rows.iter().enumerate() {
-                        let want: f64 = (0..t.cols).map(|c| dense[j][c] * unbf16(x[i * t.cols + c]) as f64).sum();
+                        let want: f64 = (0..k).map(|c| dense[j][c] * unbf16(x[i * k + c]) as f64).sum();
                         mx = mx.max(want.abs());
-                        worst = worst.max((got[i * t.rows + r] - want).abs());
+                        worst = worst.max((got[i * n + r] - want).abs());
                     }
                 }
                 println!("{name} m={m:2} {}: max err {:.2e}", if f32_out { "f32" } else { "bf16" }, worst / mx);

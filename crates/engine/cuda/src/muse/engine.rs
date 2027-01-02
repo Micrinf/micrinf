@@ -16,7 +16,7 @@ use crate::muse::params::HeadP;
 use crate::muse::sample::{Sampler, BANS};
 use crate::muse::state::Saved;
 use crate::muse::tree::{self, AcceptModel, Cost, Lookup, Rows};
-use crate::muse::weights::{check_config, Arena, Weights, CUDA_DIR};
+use crate::muse::weights::{check_config, draft_map, Arena, Weights};
 use crate::util::{Error, Result};
 
 /// Device memory kept free beyond the arena (the driver, graphs, cuBLAS-free kernels' launches).
@@ -501,14 +501,14 @@ type Placed = (Weights, Bufs, Vec<crate::muse::model::KvLayer>, Option<Draft>, u
 
 impl Plan {
     /// The plan for `dir` on a GPU with `free` of `total` bytes, with the DFlash2 draft of folder `draft` (checked: an
-    /// unusable folder is an error). The CUDA edition's re-encodes (`cuda/draft/`) are those of the model's own draft.
+    /// unusable folder is an error). The pack's re-encodes (`cuda/draft/`, else `pack/draft/`) are those of the model's own
+    /// draft.
     pub fn new(dir: &Path, draft: Option<&Path>, free: usize, total: usize) -> Result<Plan> {
         if let Some(d) = draft {
             draft::check_dir(d)?;
         }
         let own = |d: &Path| d.canonicalize().ok().is_some_and(|c| Some(c) == dir.join("dflash2").canonicalize().ok());
-        let map = dir.join(CUDA_DIR).join("draft");
-        let map = (map.is_dir() && draft.is_some_and(own)).then_some(map);
+        let map = draft_map(dir).filter(|_| draft.is_some_and(own));
         let draft = draft.map(Path::to_path_buf);
         // rows of a prefill pass: 128 beside the draft on GPUs of less than 12 GiB (the activations and the rings), else 256
         let chunk = if draft.is_some() && total < 12 << 30 { 128 } else { 256 };

@@ -673,13 +673,23 @@ mod tests {
         }
         assert_eq!(c[1]["heads"], serde_json::json!(["korean", "global"]));
         assert_eq!(c[3]["available"], true);
-        assert_eq!(c.as_array().unwrap().len(), 5);
-        // Muse Glimmer: another family with the same bits as one of the first, no language modes, no images
-        let muse = &c[4];
-        assert_eq!((muse["family"].as_str(), muse["label"].as_str()), (Some("Muse-Glimmer-1.5-30B"), Some("2.5-bit")));
-        assert_eq!(muse["tag"], serde_json::json!(["Dense Model", "Dense Model"]));
-        assert_eq!((&muse["modes"], &muse["vision"]), (&serde_json::json!([]), &serde_json::json!("missing")));
-        assert_eq!((muse["available"].as_bool(), muse["recommended"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(c.as_array().unwrap().len(), 7);
+        // Muse Glimmer: another family in three editions, one with the same bits as one of the first, no language modes,
+        // no images; each its own row, folder, name and memory
+        for (i, (label, memory)) in [("2.8-bit", 16.5), ("2.5-bit", 15.5), ("3.1-bit", 17.5)].into_iter().enumerate() {
+            let muse = &c[4 + i];
+            assert_eq!((muse["family"].as_str(), muse["label"].as_str()), (Some("Muse-Glimmer-1.5-30B"), Some(label)));
+            assert_eq!(muse["memory_gb"].as_f64(), Some(memory));
+            assert_eq!(muse["tag"], serde_json::json!(["Dense Model", "Dense Model"]));
+            assert_eq!((&muse["modes"], &muse["vision"]), (&serde_json::json!([]), &serde_json::json!("missing")));
+            assert_eq!((muse["available"].as_bool(), muse["recommended"].as_bool()), (Some(true), Some(false)));
+            let bits = label.replace("-bit", "bit");
+            let dir = format!("/m/Muse-Glimmer-1.5-30B-Trellis-{bits}-Mac");
+            assert_eq!(muse["dir"].as_str(), Some(format!("/nonexistent/models/{}", &dir[3..]).as_str()));
+            assert_eq!(super::model_label(Some(&dir)).as_deref(), Some(label));
+            assert_eq!(super::model_name(Some(&dir)), Some(format!("Muse-Glimmer-1.5-30B-{bits}")));
+            assert_eq!(super::model_family(Some(&dir)), Some("Muse-Glimmer-1.5-30B"));
+        }
         assert_eq!(c[2]["heads"], serde_json::json!(["korean", "global"]));
         // a model folder: complete only without .part files
         let d = std::env::temp_dir().join(format!("micrinf-app-model-{}", std::process::id()));

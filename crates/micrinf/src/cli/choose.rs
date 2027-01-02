@@ -176,14 +176,20 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             // The recommended model is the third downloadable size.
-            assert_eq!((rows.len(), nums.len()), (5, 5));
+            assert_eq!((rows.len(), nums.len()), (7, 7));
             assert_eq!(text.matches("coming soon").count(), 0);
             for (i, bits) in ["1.9", "2.5", "3.8", "5.2"].iter().enumerate() {
                 assert!(text.contains(&format!("  {}  Qwen4-35B-A3B-{bits}bit ", i + 1)), "{text}");
             }
-            let muse = text.lines().find(|l| l.contains("  5  Muse-Glimmer-1.5-30B-2.5bit ")).unwrap();
-            assert!(muse.contains("Dense Model") && muse.contains("memory bandwidth"), "{muse}");
-            assert!(pick("6", &rows, models::DEFAULT).is_err());
+            // the three editions of Muse Glimmer after Qwen4's, by bits, each with a number of its own
+            for (i, bits) in ["2.5", "2.8", "3.1"].iter().enumerate() {
+                let line = format!("  {}  Muse-Glimmer-1.5-30B-{bits}bit ", i + 5);
+                let muse = text.lines().find(|l| l.contains(&line)).unwrap_or_else(|| panic!("{line}: {text}"));
+                assert!(muse.contains("Dense Model") && muse.contains("memory bandwidth"), "{muse}");
+                let m = pick(&(i + 5).to_string(), &rows, models::DEFAULT).unwrap();
+                assert_eq!((m.family, m.label), ("Muse-Glimmer-1.5-30B", format!("{bits}-bit").as_str()));
+            }
+            assert!(pick("8", &rows, models::DEFAULT).is_err());
         }
     }
 }

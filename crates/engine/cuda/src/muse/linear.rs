@@ -273,7 +273,8 @@ mod tests {
     fn every_pick_is_built() {
         let built = built();
         let mut formats: Vec<Format> = TRELLIS_BITS.iter().map(|&b| Format::Trellis(b)).collect();
-        formats.extend([Format::X1(9), Format::X1(11), Format::C8, Format::FmN3f, Format::FmN3f2]);
+        formats.extend([Format::X1(9), Format::X1(11), Format::X1(14), Format::C8]);
+        formats.extend([Format::FmN3f, Format::FmN3f2At35, Format::FmN3f2]);
         formats.extend((7..=11).map(Format::FmT4));
         // (n, k) of the target's and the draft's matrices
         let shapes = [

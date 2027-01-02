@@ -9,8 +9,9 @@
 //! - candidates: the target's head over the drafted rows (no multiplier, no soft cap) -> top 16 per row; the selector
 //!   (codebooks in host RAM, walked on the CPU) scores a candidate after its predecessor.
 //!
-//! Its matrices are the shipped 3INST ones, or the re-encodes of the CUDA edition (`cuda/draft/`: T4 2.5 for attention and
-//! MLP, N3F 3.0 for fc, N3F2 4.0 for the convolution projections); signs, selector and bf16 tensors are the shipped ones.
+//! Its matrices are the shipped 3INST ones, or the re-encodes of the pack (`cuda/draft/` or `pack/draft/`: T4 2.5 for
+//! attention and MLP, N3F 3.0 for fc, N3F2 4.0 for the convolution projections); signs, selector and bf16 tensors are the
+//! shipped ones.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -162,18 +163,29 @@ pub fn check_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// The re-encode of draft matrix `name` in `map` (`cuda/draft/`), and its pack format.
-fn mapped(map: &Path, name: &str) -> (PathBuf, &'static str) {
-    if name == "fc" {
-        return (map.join("fc_n3f3/top/fc.n3f_3.safetensors"), "n3f_3");
+/// The re-encode of draft matrix `name` in `map` (`cuda/draft/` or `pack/draft/`), and its pack format: in the CUDA
+/// edition's folders of one re-encode each (`t4_25/D<l>/`, `kp_n3f24/D<l>/`, `fc_n3f3/top/`), else in a part folder of
+/// the map itself (`D<l>/`, `top/`, as the Metal engine reads them) in any format.
+fn mapped(map: &Path, name: &str) -> Result<(PathBuf, String)> {
+    let (own, part, short) = if name == "fc" {
+        (map.join("fc_n3f3/top/fc.n3f_3.safetensors"), "top".to_string(), "fc")
+    } else {
+        let mut parts = name.splitn(3, '.');
+        let (_, layer, rest) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(""));
+        if rest.contains("kernel_projection") {
+            (map.join(format!("kp_n3f24/D{layer}/{rest}.n3f2_4.safetensors")), format!("D{layer}"), rest)
+        } else {
+            let short = rest.split_once('.').map_or(rest, |x| x.1);
+            (map.join(format!("t4_25/D{layer}/{short}.t4_2.5.safetensors")), format!("D{layer}"), short)
+        }
+    };
+    if own.is_file() {
+        let fmt = own.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_suffix(".safetensors"));
+        let fmt = fmt.and_then(|f| f.strip_prefix(&format!("{short}."))).unwrap_or_default().to_string();
+        return Ok((own, fmt));
     }
-    let mut parts = name.splitn(3, '.');
-    let (_, layer, rest) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(""));
-    if rest.contains("kernel_projection") {
-        return (map.join(format!("kp_n3f24/D{layer}/{rest}.n3f2_4.safetensors")), "n3f2_4");
-    }
-    let short = rest.split_once('.').map_or(rest, |x| x.1);
-    (map.join(format!("t4_25/D{layer}/{short}.t4_2.5.safetensors")), "t4_2.5")
+    weights::file_in(&map.join(part), short)?
+        .ok_or_else(|| Error(format!("draft re-encode of {name} missing in {}", map.display())))
 }
 
 impl Draft {
@@ -192,15 +204,14 @@ impl Draft {
         let mut lin = |ar: &mut Arena, st: &SafeTensors, name: &str| -> Result<Lin> {
             let mut l = match map {
                 Some(md) => {
-                    let (path, fmt) = mapped(md, name);
-                    if !path.is_file() {
-                        return Err(Error(format!("draft re-encode {} missing", path.display())));
-                    }
-                    let s = st.info(&format!("{name}.weight_trellis"))?.shape.clone();
-                    let (n, k) = (s[0] * 4, s[3] * 128);
-                    let signs = weights::raw(ar, st, &format!("{name}.weight_tsigns"))?;
+                    let (path, fmt) = mapped(md, name)?;
+                    // (the sizes from the signs and the row scales: a slim folder keeps no codes of a re-encoded matrix)
+                    let signs = format!("{name}.weight_tsigns");
+                    let k = st.info(&signs)?.shape.iter().product();
+                    let n = open(&path)?.info("rscale")?.shape.iter().product();
+                    let signs = weights::raw(ar, st, &signs)?;
                     n_mapped += 1;
-                    weights::pack_lin(ar, &path, fmt, n, k, signs)?
+                    weights::pack_lin(ar, &path, &fmt, n, k, signs)?
                 }
                 None => weights::base_lin(ar, st, name)?,
             };
@@ -540,3 +551,36 @@ impl Draft {
 
 /// The verify passes' rows: at most `HEAD_ROWS`, the drafted positions one less.
 pub const MAX_DRAFTS: usize = HEAD_ROWS - 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::muse::weights::tests::folder;
+
+    /// The CUDA edition's folders of one re-encode each, and the part folders of a pack's `draft/` (the Metal engine's).
+    #[test]
+    fn re_encodes_of_both_layouts() {
+        let d = folder(
+            "draft-map",
+            &[
+                "cuda/t4_25/D1/o_proj.t4_2.5.safetensors",
+                "cuda/kp_n3f24/D1/attention_conv.kernel_projection.n3f2_4.safetensors",
+                "cuda/fc_n3f3/top/fc.n3f_3.safetensors",
+                "pack/D1/o_proj.t4_2.25.safetensors",
+                "pack/D1/attention_conv.kernel_projection.n3f2_4.safetensors",
+                "pack/top/fc.n3f_3.safetensors",
+            ],
+        );
+        for (map, o_fmt) in [("cuda", "t4_2.5"), ("pack", "t4_2.25")] {
+            let got = |name: &str| mapped(&d.join(map), name).map(|(p, f)| (p.is_file(), f)).unwrap();
+            assert_eq!(got("layers.1.self_attn.o_proj"), (true, o_fmt.to_string()), "{map}");
+            assert_eq!(got("layers.1.attention_conv.kernel_projection"), (true, "n3f2_4".to_string()), "{map}");
+            assert_eq!(got("fc"), (true, "n3f_3".to_string()), "{map}");
+            assert!(
+                mapped(&d.join(map), "layers.2.self_attn.o_proj").is_err(),
+                "{map}: a missing re-encode is an error"
+            );
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

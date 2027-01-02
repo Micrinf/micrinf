@@ -8,7 +8,7 @@ use crate::util::{Error, Result};
 /// A matrix format as the kernels know it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
-    /// BCQ *x1 with 9 (bw16_1_x1) or 11 (r16_2_x1) words per segment
+    /// BCQ *x1 with 9 (bw16_1_x1), 11 (r16_2_x1) or 14 (h8_3_x1) words per segment
     X1(usize),
     /// 3INST trellis, codebook C5, `bits` per segment (192 .. 640)
     Trellis(usize),
@@ -18,6 +18,8 @@ pub enum Format {
     FmT4(usize),
     /// fragment-major N3F 3.0 (TF-L18: 8 trellis words and 4 plane words)
     FmN3f,
+    /// fragment-major N3F2 3.5 (TFG-L18: 6 trellis words and 8 plane words)
+    FmN3f2At35,
     /// fragment-major N3F2 4.0 (TFG-L18: 8 trellis words and 8 plane words)
     FmN3f2,
 }
@@ -34,6 +36,7 @@ impl Format {
             Format::C8 => "c8".into(),
             Format::FmT4(b) => format!("fm{b}"),
             Format::FmN3f => "fmn3f".into(),
+            Format::FmN3f2At35 => "fmn3f2_35".into(),
             Format::FmN3f2 => "fmn3f2".into(),
         }
     }
@@ -45,11 +48,12 @@ impl Format {
             Format::C8 => 32,
             Format::FmT4(b) => b,
             Format::FmN3f => 12,
+            Format::FmN3f2At35 => 14,
             Format::FmN3f2 => 16,
         }
     }
     pub fn fm(self) -> bool {
-        matches!(self, Format::FmT4(_) | Format::FmN3f | Format::FmN3f2)
+        matches!(self, Format::FmT4(_) | Format::FmN3f | Format::FmN3f2At35 | Format::FmN3f2)
     }
     /// T4 (the FM kernels' direct-window decode and their measured tables differ from the TF formats')
     pub fn t4(self) -> bool {
@@ -58,19 +62,21 @@ impl Format {
     /// Whether the kernels are built for it.
     pub fn built(self) -> bool {
         match self {
-            Format::X1(nw) => nw == 9 || nw == 11,
+            Format::X1(nw) => matches!(nw, 9 | 11 | 14),
             Format::Trellis(b) => TRELLIS_BITS.contains(&b),
             Format::FmT4(b) => (7..=11).contains(&b),
-            Format::C8 | Format::FmN3f | Format::FmN3f2 => true,
+            Format::C8 | Format::FmN3f | Format::FmN3f2At35 | Format::FmN3f2 => true,
         }
     }
     /// The format of a v5 pack file's name (`<matrix>.<fmt>.safetensors`) and its words per segment.
     pub fn of_pack(fmt: &str, words: usize) -> Result<Format> {
         let f = match fmt {
             "n3f_3" => Format::FmN3f,
+            "n3f2_3.5" => Format::FmN3f2At35,
             "n3f2_4" => Format::FmN3f2,
             "bw16_1_x1" => Format::X1(9),
             "r16_2_x1" => Format::X1(11),
+            "h8_3_x1" => Format::X1(14),
             t if t.starts_with("t4_") => {
                 let bits: f64 = t[3..].parse().map_err(|_| Error(format!("pack format {t}: not a T4 width")))?;
                 if (bits * 128.0).round() as usize != words * 32 {
@@ -92,7 +98,7 @@ impl Format {
     fn planes(self) -> usize {
         match self {
             Format::FmN3f => 1,
-            Format::FmN3f2 => 2,
+            Format::FmN3f2At35 | Format::FmN3f2 => 2,
             _ => 0,
         }
     }
@@ -100,6 +106,7 @@ impl Format {
     fn trellis_words(self) -> usize {
         match self {
             Format::FmT4(b) => b,
+            Format::FmN3f2At35 => 6,
             _ => 8,
         }
     }
@@ -228,14 +235,27 @@ pub fn fm_permute(w: &[u32], n: usize, segs: usize, f: Format) -> Vec<u32> {
 }
 
 /// The BCQ words of one segment from its 128 level indices `z` (the v5 pack's *x1 matrices store the indices): r16_2_x1
-/// (11 words) or bw16_1_x1 (9 words).
-pub fn pack_x1(nw: usize, z: &[u8]) -> [u32; 11] {
-    let mut w = [0u32; 11];
+/// (11 words), bw16_1_x1 (9 words) or h8_3_x1 (14 words; z = c0 + 2 f). The core takes the information bits of its codes
+/// (a level index whose c0 / c1 is no codeword of the core decodes to another index).
+pub fn pack_x1(nw: usize, z: &[u8]) -> [u32; 14] {
+    let mut w = [0u32; 14];
     let c0 = |i: usize| (z[i] & 1) as u32;
     let c1 = |i: usize| ((z[i] >> 1) & 1) as u32;
     let f = |i: usize| (z[i] >> 2) as u32;
     let mut put = |wi: usize, sh: usize, b: u32| w[wi] |= b << sh;
-    if nw == 11 {
+    if nw == 14 {
+        // c0 in [8,4,4]: the first four of each block of 8 at bit 8 l + b % 8 of word b / 8; f: F2 then F1 from word 10
+        for b in 0..16 {
+            for l in 0..4 {
+                put(b >> 3, 8 * l + (b & 7), c0(8 * b + l));
+            }
+        }
+        for i in 0..128 {
+            let (o, j, fv) = (i >> 2, i & 3, (z[i] >> 1) as u32);
+            put(2 + (o >> 2), 8 * j + 2 * (o & 3), fv & 3);
+            put(10 + (i >> 5), 8 * j + (o & 7), fv >> 2);
+        }
+    } else if nw == 11 {
         for k in 0..8 {
             for cc in 0..8 {
                 put(k >> 2, 8 * (cc & 3) + 2 * (k & 3) + (cc >> 2), if cc < 7 { c1(16 * k + cc) } else { c0(16 * k) });
@@ -289,6 +309,65 @@ pub fn stage_x1(z: &[u8], n: usize, k: usize, nw: usize) -> Vec<u32> {
 }
 
 // ------------------------------------------------------------------------------------------------ CPU references
+/// The levels of the *x1 formats by level index z = c0 + 2 c1 + 4 f (h8: c0 + 2 f), as the ladder's generator lists them.
+pub fn x1_levels(nw: usize) -> &'static [i32] {
+    match nw {
+        9 => &[-108, -73, -43, -8, 7, 42, 72, 107],
+        11 => &[-102, -78, -42, -18, -62, -38, -2, 22, -22, 2, 38, 62, 18, 42, 78, 102],
+        14 => &[-124, -59, -98, -33, -72, -7, -46, 19, -20, 45, 6, 71, 32, 97, 58, 123],
+        _ => unreachable!("x1_levels: 9, 11 or 14 words"),
+    }
+}
+
+/// The level index z of weight `i` of one row's *x1 segment `w` (`nw` words), one bit at a time (the Metal engine's
+/// `muse::bcq::index`): every bit of z is an XOR of bits of `w`.
+pub fn x1_index(nw: usize, w: &[u32], i: usize) -> usize {
+    let (b, c) = (i / 8, i % 8);
+    let (k, second) = (b / 2, b % 2 == 1);
+    // one bit per weight: weight m at bit 8 (m % 4) + (m / 4) % 8 of word m / 32
+    let p1 = |w: &[u32], m: usize| (w[m / 32] >> (8 * (m % 4) + m / 4 % 8)) & 1;
+    // [8,4,4]: information bits at 8 l + shift, the second four XOR their parity
+    let hamming = |word: u32, shift: usize| {
+        let bit = |l: usize| (word >> (8 * l + shift)) & 1;
+        bit(c % 4) ^ if c < 4 { 0 } else { (0..4).fold(0, |p, l| p ^ bit(l)) }
+    };
+    let (cw, f) = match nw {
+        9 => (5, 1),
+        11 => (3, 2),
+        14 => (2, 3),
+        _ => unreachable!("x1_index: 9, 11 or 14 words"),
+    };
+    let (c0, c1) = match nw {
+        14 => (hamming(w[b / 8], b % 8), 0),
+        11 => {
+            let bit = |j: usize| (w[k / 4] >> (8 * (j % 4) + 2 * (k % 4) + j / 4)) & 1;
+            let u = if c < 7 { bit(c) } else { (0..7).fold(0, |p, j| p ^ bit(j)) };
+            let v = if second { hamming(w[2], k) } else { 0 };
+            (bit(7), u ^ v)
+        }
+        _ => {
+            let raw = |m: usize| p1(w, 16 * k + m);
+            let last = (0..15).fold(0, |p, m| p ^ raw(m));
+            let c1 = if second && c == 7 { last } else { raw(8 * usize::from(second) + c) };
+            (hamming(w[4], k) ^ if second { raw(15) } else { 0 }, c1)
+        }
+    };
+    let free = &w[cw..];
+    let (o, j) = (i / 4, i % 4);
+    let two = |free: &[u32]| (free[o / 4] >> (8 * j + 2 * (o % 4))) & 3;
+    let fv = match f {
+        1 => p1(free, i),
+        2 => two(free),
+        _ => two(free) | (p1(&free[8..], i) << 2),
+    };
+    (if nw == 14 { c0 | (fv << 1) } else { c0 | (c1 << 1) | (fv << 2) }) as usize
+}
+
+/// The code of weight `i` of one row's *x1 segment `w` (`nw` words).
+pub fn x1_code(nw: usize, w: &[u32], i: usize) -> i8 {
+    x1_levels(nw)[x1_index(nw, w, i)] as i8
+}
+
 const TM0: u32 = 2654435761;
 const TM1: u32 = 2246822519;
 const TA0: u32 = 0x7F4A7C15;
@@ -304,7 +383,7 @@ fn l18_window(w: &[u32], nwt: usize, st: usize) -> u32 {
 }
 
 /// The four codes (bytes) of state `st` of one row's segment in the pack's own order (T4 with `nwt` words, or the TF
-/// formats: `planes` 1 = N3F 3.0, 2 = N3F2 4.0), byte by byte as the reference decoder computes them.
+/// formats N3F 3.0, N3F2 3.5 and N3F2 4.0), byte by byte as the reference decoder computes them.
 pub fn pack_codes(w: &[u32], f: Format, st: usize) -> [i8; 4] {
     let nwt = f.trellis_words();
     let s = l18_window(w, nwt, st);
@@ -319,9 +398,10 @@ pub fn pack_codes(w: &[u32], f: Format, st: usize) -> [i8; 4] {
                 let r = (w[nwt + st / 8] >> (8 * j + st % 8)) & 1;
                 (a & 15) as i32 + (a >> 4) as i32 + (b & 15) as i32 - 22 + if r == 1 { 4 } else { -4 }
             }
-            Format::FmN3f2 => {
+            Format::FmN3f2At35 | Format::FmN3f2 => {
                 let r = (w[nwt + st / 4] >> (8 * j + 2 * (st % 4))) & 3;
-                (a & 15) as i32 + (a >> 4) as i32 + (b & 15) as i32 - 22 + (2 * r as i32 - 3) * 2
+                let d = if f == Format::FmN3f2 { 2 } else { 4 };
+                (a & 15) as i32 + (a >> 4) as i32 + (b & 15) as i32 - 22 + (2 * r as i32 - 3) * d
             }
             _ => unreachable!("pack_codes: T4 and TF formats only"),
         };
@@ -361,7 +441,11 @@ mod tests {
         assert!(Format::of_pack("t4_2.5", 9).is_err());
         assert_eq!(Format::of_pack("n3f_3", 12).unwrap().tag(), "fmn3f");
         assert_eq!(Format::of_pack("r16_2_x1", 0).unwrap(), Format::X1(11));
-        assert!(Format::of_pack("h8_3_x1", 0).is_err());
+        assert_eq!(Format::of_pack("h8_3_x1", 0).unwrap().tag(), "x1w14");
+        assert_eq!(Format::of_pack("n3f2_3.5", 14).unwrap(), Format::FmN3f2At35);
+        assert_eq!(Format::FmN3f2At35.tag(), "fmn3f2_35");
+        assert!(Format::of_pack("n3f2_3.5", 16).is_err());
+        assert!(Format::of_pack("r16_1_u", 0).is_err(), "r16_1_u: no kernels");
         assert_eq!(Format::Trellis(320).tag(), "tr320");
         assert!(!Format::Trellis(576).built());
     }
@@ -376,7 +460,16 @@ mod tests {
             seed ^= seed << 17;
             seed as u32
         };
-        for f in [Format::FmT4(7), Format::FmT4(8), Format::FmT4(10), Format::FmT4(11), Format::FmN3f, Format::FmN3f2] {
+        let all = [
+            Format::FmT4(7),
+            Format::FmT4(8),
+            Format::FmT4(10),
+            Format::FmT4(11),
+            Format::FmN3f,
+            Format::FmN3f2At35,
+            Format::FmN3f2,
+        ];
+        for f in all {
             let (n, segs, nw) = (32, 2, f.words());
             let w: Vec<u32> = (0..n * segs * nw).map(|_| next()).collect();
             let fm = fm_permute(&w, n, segs, f);
@@ -435,6 +528,73 @@ mod tests {
         }
         let tr = stage_trellis(&w, n, segs, nw);
         assert_eq!(tr[((segs + 1) * nw + 2) * 32 + 7], w[((39 / 4 * nw + 2) * 4 + 39 % 4) * segs + 1]);
+    }
+
+    /// The Metal engine's LCG of its ladder-reference tests.
+    struct Lcg(u32);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.0
+        }
+    }
+
+    /// FNV-1a over the codes of 256 LCG(42) segments of `nw` words, and the number of different codes among them.
+    fn ladder_hash(nw: usize, code: impl Fn(&[u32], usize) -> i8) -> (u64, usize) {
+        let (mut rng, mut hash) = (Lcg(42), 0xcbf2_9ce4_8422_2325u64);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            let w: Vec<u32> = (0..nw).map(|_| rng.next()).collect();
+            for i in 0..128 {
+                let v = code(&w, i);
+                assert_ne!(v, -128);
+                seen.insert(v);
+                hash = (hash ^ u64::from(v as u8)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        (hash, seen.len())
+    }
+
+    /// The references give the bytes of the ladder's reference decoders (`ref2.h`) that the Metal engine's tests anchor to
+    /// (muse/model/ane_pass/tcq.rs and bcq.rs: the same hashes of the same segments), so the kernels that match them match
+    /// the Mac's bit for bit.
+    #[test]
+    fn references_match_the_ladder() {
+        let tcq = [
+            (Format::FmT4(6), 0x4b41_244f_5575_589du64, 254),
+            (Format::FmT4(7), 0xc50c_5bce_4bf4_a9bd, 255),
+            (Format::FmT4(8), 0x5d1f_8b58_cf25_2f29, 254),
+            (Format::FmT4(9), 0xc8d2_ce9f_865e_7fb5, 255),
+            (Format::FmT4(10), 0xaa6f_13f8_94bc_7332, 254),
+            (Format::FmT4(11), 0x62dd_8996_6f6a_419e, 254),
+            (Format::FmN3f, 0x4acf_b577_2f75_9caa, 54),
+            (Format::FmN3f2At35, 0x4861_3fa4_0bcc_6041, 70),
+            (Format::FmN3f2, 0xc12d_6438_8481_d5b1, 58),
+        ];
+        for (f, golden, levels) in tcq {
+            let got = ladder_hash(f.words(), |w, i| pack_codes(w, f, i / 4)[i % 4]);
+            assert_eq!(got, (golden, levels), "{f:?}: not the ladder reference's bytes");
+        }
+        for (nw, golden) in [(9, 0x3698_88bf_a65a_edcdu64), (11, 0x2c6f_f872_9d2a_4ac5), (14, 0x6268_60f5_d8bd_5d43)] {
+            let got = ladder_hash(nw, |w, i| x1_code(nw, w, i));
+            assert_eq!(got, (golden, x1_levels(nw).len()), "x1 of {nw} words: not the ladder reference's bytes");
+        }
+    }
+
+    /// The level indices of any segment packed again give the same indices (the packer inverts the decoder on codewords).
+    #[test]
+    fn x1_packing_keeps_every_index() {
+        let mut rng = Lcg(9);
+        for nw in [9, 11, 14] {
+            for _ in 0..64 {
+                let w: Vec<u32> = (0..nw).map(|_| rng.next()).collect();
+                let z: Vec<u8> = (0..128).map(|i| x1_index(nw, &w, i) as u8).collect();
+                let p = pack_x1(nw, &z);
+                for (i, &zi) in z.iter().enumerate() {
+                    assert_eq!(x1_index(nw, &p[..nw], i), zi as usize, "x1 of {nw} words: weight {i}");
+                }
+            }
+        }
     }
 
     #[test]

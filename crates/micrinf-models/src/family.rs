@@ -1,6 +1,6 @@
 //! The model families Micrinf can run, and how a model folder says which one it is. Each family has its own engine,
 //! its own chat format and its own output parser; the server picks them by the family of the folder it starts.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -149,7 +149,82 @@ impl Family {
     }
 }
 
-/// The original three text shards or the per-layer Trellis edition. Vision is optional.
+/// The folders of a Muse Glimmer folder that hold its v5 pack (smaller codes for most layer matrices, `manifest.json`, the
+/// draft's re-encodes in `draft/`), in the order this platform's engine looks for them: the Mac edition's `pack/` first on
+/// the Mac, the CUDA edition's `cuda/` first on Linux.
+#[cfg(target_os = "macos")]
+pub const MUSE_PACK_DIRS: [&str; 2] = ["pack", "cuda"];
+#[cfg(not(target_os = "macos"))]
+pub const MUSE_PACK_DIRS: [&str; 2] = ["cuda", "pack"];
+
+/// The v5 pack the engine reads in the Muse Glimmer folder `dir`: the first of [`MUSE_PACK_DIRS`] with a `manifest.json`.
+/// None for the 0.6 editions (every matrix in the `L<ll>.safetensors` files).
+pub fn muse_pack_dir(dir: &Path) -> Option<PathBuf> {
+    MUSE_PACK_DIRS.iter().map(|d| dir.join(d)).find(|p| p.join("manifest.json").is_file())
+}
+
+/// The draft's re-encodes the engine reads in the Muse Glimmer folder `dir`: `draft/` of the first of [`MUSE_PACK_DIRS`]
+/// that holds `.safetensors` files.
+pub fn muse_draft_pack_dir(dir: &Path) -> Option<PathBuf> {
+    MUSE_PACK_DIRS.iter().map(|d| dir.join(d).join("draft")).find(|p| tree_bytes(p).1 > 0)
+}
+
+/// The bytes of the `.safetensors` files in `dir` and in all its folders, and their number.
+fn tree_bytes(dir: &Path) -> (u64, usize) {
+    let (mut bytes, mut n) = (0, 0);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            match p.metadata() {
+                Ok(m) if m.is_dir() => stack.push(p),
+                Ok(m) if p.extension().is_some_and(|x| x == "safetensors") => {
+                    bytes += m.len();
+                    n += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (bytes, n)
+}
+
+/// The file of the pack `pack` that holds the matrix its `manifest.json` names `name`
+/// (`model.language_model.layers.<l>.<part>[.weight]`) in the format `fmt`: `L<ll>/<matrix>.<fmt>.safetensors`. None for
+/// a name of another form.
+fn pack_file(pack: &Path, name: &str, fmt: &str) -> Option<PathBuf> {
+    let rest = name.strip_prefix("model.language_model.layers.")?;
+    let rest = rest.strip_suffix(".weight").unwrap_or(rest);
+    let (layer, part) = rest.split_once('.')?;
+    let layer: usize = layer.parse().ok()?;
+    let matrix = match part {
+        "self_attn.gate_proj" => "agate",
+        p if p.starts_with("self_attn.") || p.starts_with("mlp.") => p.split_once('.')?.1,
+        _ => return None,
+    };
+    Some(pack.join(format!("L{layer:02}")).join(format!("{matrix}.{fmt}.safetensors")))
+}
+
+/// Every matrix the manifest of the pack `pack` lists has its file (a slim folder has no other codes of it). A manifest
+/// that cannot be read is not complete; one without a list of matrices has nothing to check.
+fn pack_complete(pack: &Path) -> bool {
+    let Some(manifest) = std::fs::read(pack.join("manifest.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+    else {
+        return false;
+    };
+    let Some(matrices) = manifest.get("matrices").and_then(|m| m.as_object()) else {
+        return true;
+    };
+    matrices.iter().all(|(name, m)| {
+        let file = m.get("fmt").and_then(|f| f.as_str()).and_then(|fmt| pack_file(pack, name, fmt));
+        file.is_none_or(|f| f.is_file())
+    })
+}
+
+/// The original three text shards or the per-layer Trellis edition, with its v5 pack when it has one (every matrix of its
+/// manifest). Vision is optional.
 pub fn muse_complete(dir: &Path) -> bool {
     let has = |files: &[&str]| files.iter().all(|f| dir.join(f).is_file());
     if !has(&["config.json", "tokenizer.json", "chat_template.jinja"]) || crate::pending(dir) {
@@ -177,6 +252,9 @@ pub fn muse_complete(dir: &Path) -> bool {
     {
         return false;
     }
+    if muse_pack_dir(dir).is_some_and(|pack| !pack_complete(&pack)) {
+        return false;
+    }
     let draft = dir.join(crate::DRAFT_DIR);
     !draft.exists()
         || (has(&["dflash2/bf16_tensors.safetensors", "dflash2/fc.safetensors", "dflash2/selector.safetensors"])
@@ -201,7 +279,9 @@ pub const MUSE_RING_SLOTS: usize = 2048 + 2048;
 /// Requests a Muse Glimmer server runs at once, at most (the default of `--max-concurrency`).
 pub const MUSE_SEQUENCES: usize = 4;
 
-/// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's too) and 4.6 GB for the passes, the
+/// Memory of a Muse Glimmer server without its context, about: the weights of the folder (the draft's, and the v5 pack the
+/// engine reads with the draft's re-encodes: the `L<ll>` files of a slim folder have none of the matrices the pack replaces,
+/// so the files' sum is what is loaded) and 4.6 GB for the passes, the
 /// sliding windows, the Neural Engine and the embedding pages in use (measured with the 2.5-bit edition and one sequence: 17.2 GB
 /// at 214,000 tokens), and [`MUSE_ANE_HALVES`]. The other [`MUSE_SEQUENCES`] are not counted, on purpose: they are made
 /// only when requests run at once (about 0.26 GB each with the draft: sliding rings, draft context, scratch), so one
@@ -220,7 +300,11 @@ pub fn muse_bytes(dir: &Path) -> u64 {
     // (the image part: its tower takes about 1.8 GB while a picture is computed including any retained weights, so the
     // estimate counts it as a peak when the folder has it)
     let picture = if micrinf_engine_common::vision::vision_in(dir).is_some() { MUSE_PICTURE_PEAK } else { 0 };
-    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + MUSE_PASSES_BYTES + MUSE_ANE_HALVES + picture
+    // (the pack's folder holds its draft re-encodes, when the engine reads those)
+    let pack = muse_pack_dir(dir);
+    let draft_pack = muse_draft_pack_dir(dir).filter(|d| pack.as_ref().is_none_or(|p| !d.starts_with(p)));
+    let packs: u64 = pack.iter().chain(draft_pack.iter()).map(|d| tree_bytes(d).0).sum();
+    weights(dir) + weights(&dir.join(crate::DRAFT_DIR)) + packs + MUSE_PASSES_BYTES + MUSE_ANE_HALVES + picture
 }
 
 /// The passes, the sliding windows, the Neural Engine and the embedding pages in use, as measured (2.5-bit edition: 17.2 GB at 214,000
@@ -266,6 +350,128 @@ mod tests {
         std::fs::write(dir.join("vision").join(micrinf_engine_common::vision::MUSE_FILE), b"x").unwrap();
         assert_eq!(muse_bytes(&dir), without + MUSE_PICTURE_PEAK);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A per-layer Muse folder of 2 layers with a draft of 1 layer (files of `bytes` bytes each): what
+    /// [`muse_complete`] looks for.
+    fn muse_folder(name: &str, bytes: usize) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("micrinf-muse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dflash2")).unwrap();
+        std::fs::write(
+            d.join("config.json"),
+            br#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":2}}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("dflash2/config.json"), br#"{"num_hidden_layers":1}"#).unwrap();
+        for f in ["tokenizer.json", "chat_template.jinja"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        for f in [
+            "head.safetensors",
+            "embed.safetensors",
+            "norms.safetensors",
+            "L00.safetensors",
+            "L01.safetensors",
+            "dflash2/bf16_tensors.safetensors",
+            "dflash2/fc.safetensors",
+            "dflash2/selector.safetensors",
+            "dflash2/L0.safetensors",
+        ] {
+            std::fs::write(d.join(f), vec![0u8; bytes]).unwrap();
+        }
+        d
+    }
+
+    fn write(d: &Path, files: &[(&str, usize)]) {
+        for (f, n) in files {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), vec![0u8; *n]).unwrap();
+        }
+    }
+
+    const MANIFEST: &str = r#"{"name": "v5", "counts": {"t4_2.5": 1, "n3f2_3.5": 1, "r16_2_x1": 1},
+        "matrices": {
+            "model.language_model.layers.0.self_attn.gate_proj.weight": {"fmt": "t4_2.5", "bytes": 10},
+            "model.language_model.layers.0.mlp.up_proj.weight": {"fmt": "n3f2_3.5", "bytes": 10},
+            "model.language_model.layers.1.self_attn.o_proj.weight": {"fmt": "r16_2_x1", "bytes": 10}
+        }}"#;
+
+    /// A 0.6 folder is complete as before; a folder with a pack only when every matrix of its manifest has its file.
+    #[test]
+    fn a_pack_is_complete_with_every_matrix_of_its_manifest() {
+        let d = muse_folder("pack-complete", 1);
+        assert!(muse_complete(&d) && muse_pack_dir(&d).is_none() && muse_draft_pack_dir(&d).is_none());
+        // the pack's files without their manifest: no pack yet (a download writes its marker, see `pending`)
+        let files = [
+            ("pack/L00/agate.t4_2.5.safetensors", 1),
+            ("pack/L00/up_proj.n3f2_3.5.safetensors", 1),
+            ("pack/L01/o_proj.r16_2_x1.safetensors", 1),
+        ];
+        write(&d, &files[..2]);
+        assert!(muse_complete(&d) && muse_pack_dir(&d).is_none());
+        std::fs::write(d.join("pack/manifest.json"), MANIFEST).unwrap();
+        assert_eq!(muse_pack_dir(&d), Some(d.join("pack")));
+        assert!(!muse_complete(&d), "L01/o_proj is missing");
+        write(&d, &files[2..]);
+        assert!(muse_complete(&d));
+        std::fs::write(d.join("pack/manifest.json"), b"{").unwrap();
+        assert!(!muse_complete(&d), "a manifest that cannot be read");
+        std::fs::write(d.join("pack/manifest.json"), MANIFEST).unwrap();
+        // the same pack as the CUDA edition's folder
+        std::fs::rename(d.join("pack"), d.join("cuda")).unwrap();
+        assert!(muse_complete(&d) && muse_pack_dir(&d) == Some(d.join("cuda")));
+        std::fs::remove_file(d.join("cuda/L00/agate.t4_2.5.safetensors")).unwrap();
+        assert!(!muse_complete(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The memory of the weights is the sum of the files the engine reads: the folder's, the draft's, the pack's and the
+    /// draft's re-encodes, each once; the pack of the other platform's folder beside it is not counted.
+    #[test]
+    fn the_weights_are_the_files_the_engine_reads() {
+        let d = muse_folder("pack-bytes", 100);
+        let (first, second) = (d.join(MUSE_PACK_DIRS[0]), d.join(MUSE_PACK_DIRS[1]));
+        let fixed = MUSE_PASSES_BYTES + MUSE_ANE_HALVES;
+        // 5 files of the folder, 4 of the draft
+        assert_eq!(muse_bytes(&d), 900 + fixed);
+        write(&first, &[("manifest.json", 1), ("L00/agate.t4_2.5.safetensors", 30)]);
+        assert_eq!(muse_bytes(&d), 930 + fixed);
+        write(&first, &[("draft/D0/q_proj.t4_2.5.safetensors", 7), ("draft/top/fc.n3f_3.safetensors", 3)]);
+        assert_eq!(muse_draft_pack_dir(&d), Some(first.join("draft")));
+        assert_eq!(muse_bytes(&d), 940 + fixed);
+        // the other platform's pack is not read; its draft re-encodes are when the first pack has none
+        write(&second, &[("manifest.json", 1), ("L00/agate.t4_2.safetensors", 500)]);
+        assert_eq!((muse_pack_dir(&d), muse_bytes(&d)), (Some(first.clone()), 940 + fixed));
+        write(&second, &[("draft/t4_25/D0/q_proj.t4_2.5.safetensors", 20)]);
+        assert_eq!(muse_bytes(&d), 940 + fixed);
+        std::fs::remove_dir_all(first.join("draft")).unwrap();
+        assert_eq!(muse_draft_pack_dir(&d), Some(second.join("draft")));
+        assert_eq!(muse_bytes(&d), 930 + 20 + fixed);
+        // only the other platform's pack: the engine reads it
+        std::fs::remove_dir_all(&first).unwrap();
+        assert_eq!(muse_pack_dir(&d), Some(second.clone()));
+        assert_eq!(muse_bytes(&d), 900 + 500 + 20 + fixed);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn manifest_names_give_the_packs_files() {
+        let p = Path::new("/p");
+        let file = |n: &str, f: &str| pack_file(p, n, f).map(|f| f.to_string_lossy().into_owned());
+        assert_eq!(
+            file("model.language_model.layers.7.self_attn.gate_proj.weight", "t4_2").as_deref(),
+            Some("/p/L07/agate.t4_2.safetensors")
+        );
+        assert_eq!(
+            file("model.language_model.layers.51.mlp.down_proj", "n3f_3").as_deref(),
+            Some("/p/L51/down_proj.n3f_3.safetensors")
+        );
+        assert_eq!(
+            file("model.language_model.layers.0.self_attn.k_proj.weight", "h8_3_x1").as_deref(),
+            Some("/p/L00/k_proj.h8_3_x1.safetensors")
+        );
+        assert_eq!(file("lm_head.weight", "t4_2"), None);
     }
 
     #[test]

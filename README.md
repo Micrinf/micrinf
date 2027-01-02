@@ -25,8 +25,8 @@
 
 <p align="center"><a href="#mac"><b>Install on Mac</b></a> · <a href="#linux"><b>Install on Linux</b></a> · <a href="docs/api.md">API</a> · <a href="#mac-speeds-en">Mac benchmarks</a> · <a href="#rtx-3080-speeds-en">CUDA benchmarks</a></p>
 
-<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 39.9 tok/s</strong><br>
-<sub>Python code generation on a 32 GB M5 MacBook Air · Qwen4 3.8-bit (thinking off) · Muse 2.5-bit (Low) · <a href="#mac-speeds-en">All workloads and settings</a></sub></p>
+<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 41.0 tok/s</strong><br>
+<sub>Python code generation on a 32 GB M5 MacBook Air · Qwen4 3.8-bit (thinking off) · Muse 2.8-bit (thinking off) · <a href="#mac-speeds-en">All workloads and settings</a></sub></p>
 
 ## See the Mac app in action
 
@@ -81,7 +81,7 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 
    </details>
 
-2. **Get the model** — For Qwen4, choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. For Muse Glimmer 1.5 30B, select its 2.5-bit edition instead. [Compare Mac speeds](#mac-speeds-en)
+2. **Get the model** — For Qwen4, choose 1.9-bit (24.6 GB), 2.5-bit (38.7 GB), 3.8-bit (default, 45.7 GB) or 5.2-bit (51.4 GB) and click **Download**. For Muse Glimmer 1.5 30B, choose 2.5-bit (12.3 GB), 2.8-bit (default, 13.1 GB) or 3.1-bit (14.1 GB) instead. [Compare Mac speeds](#mac-speeds-en)
 3. **Start** — chat right away, or connect Claude Code and Zed in the app's **Settings › Connect other apps**.
 
 > Support for Apple silicon M4 and earlier is coming soon.
@@ -100,6 +100,7 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
+- **Muse Glimmer 1.5 30B** runs on Linux as well: its 2.5-bit edition fits a 10 GB GPU with its draft model. Download it with `micrinf download --repo Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda`, or pick it at the first run.
 - Details: [docs/cuda.md](docs/cuda.md) · [Compare RTX 3080 speeds](#rtx-3080-speeds-en)
 
 <a id="choosing-a-model"></a>
@@ -110,7 +111,8 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 |---|---|---|---|---|
 | [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) | Apple M5+ · Metal | Text and images | 1.9, 2.5, **3.8** (default), 5.2 bits | 64K |
 | [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) | Linux · NVIDIA RTX (CUDA) | Text | 1.9, 2.5, **3.8** (default), 5.2 bits | 128K |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | Apple M5+ · Metal | Text and images | 2.5 bits | 256K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) | Apple M5+ · Metal | Text and images | 2.5, **2.8** (default), 3.1 bits | 256K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda) | Linux · NVIDIA RTX (CUDA) | Text | **2.5** (default), 2.8, 3.1 bits | What fits the GPU (32K on 10 GB) |
 
 **Document OCR on Mac** uses [PaddleOCR-VL 1.8 and PP-DocLayoutV4](https://huggingface.co/Micrinf/PaddleOCR-VL-1.8-Mac). Download them together in **Settings › Models** (about 1.2 GB).
 
@@ -118,11 +120,11 @@ Since v0.4.0, Micrinf can also start with less memory if a smaller model fits. T
 
 Use `global` for the full vocabulary. The Korean edition favors Korean, English and code by restricting tokens from other languages, including Chinese and Japanese. Micrinf also discourages language switching and repetition and can stop or retry once if generation loops.
 
-**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac. Our 2.5-bit edition of Meta’s dense model takes about 12 GB including vision and the DFlash 2 draft model. It handles up to four requests at once (the answers being written share one pass), supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. Select it in **Settings › Models** or run `micrinf download`.
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)** runs on Mac and on NVIDIA GPUs. Meta’s dense model comes in three editions: **2.8-bit** is the default, **2.5-bit** is the smallest and fastest, and **3.1-bit** is the closest to the original ([quality](#muse-quality)). Each takes 12.3–14.1 GB on Mac (11.3–13.1 GB on Linux CUDA) to download, including the DFlash 2 draft model; vision is a separate download of about 1 GB. On Mac it handles up to four requests at once (the answers being written share one pass), supports images and low to xhigh thinking effort, and defaults to 256K context with a 1M maximum. [PR #44](https://github.com/Micrinf/micrinf/pull/44) raised the limit, but contexts above 256K have not yet been tested on the real model. On Linux it answers one request at a time, with text only. Select it in **Settings › Models** or run `micrinf download`.
 
 ## Mac App and Integrations
 
-- **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
+- **Models and generation settings.** Choose the 1.9-, 2.5-, 3.8-, or 5.2-bit Qwen4 model, or the 2.5-, 2.8-, or 3.1-bit Muse Glimmer model in the app. Interrupted downloads resume from verified progress. Set context length, language mode, thinking effort, and greedy decoding in the app.
 - **Live status.** [Chat](assets/screenshots/chat.png) shows prompt-processing speed, cached tokens, and generation speed. The [menu bar](assets/screenshots/menubar.png) shows server status and active requests. By default, the server releases memory locks after ten idle minutes and resumes on demand.
 - **Select and ask.** Select text in any app and press ⌥⇧Space to translate, explain, rewrite or ask a question. Press Shift+Enter to follow up on the answer. Allow Accessibility access so Micrinf can read the selection.
 - **Capture and ask.** Press ⌥⇧4 and drag an area of the screen, then translate it, explain it, extract its text or ask your own question. The picture can be copied or saved, and the conversation opened as a chat. The shortcut and the buttons are set in Settings. macOS asks for Screen Recording permission at the first capture; reopen the app after allowing it.
@@ -184,11 +186,26 @@ Prefill measures prompt processing. The last three columns measure generation af
 
 ### Muse Glimmer 1.5 30B
 
+**2.8-bit** is the default. The figures below are tokens per second for a single request on a 32 GB M5 MacBook Air.
+
+| Model | Prefill 2K | Prefill 20K | Korean | English | Code | 4 at once |
+|:--|--:|--:|--:|--:|--:|--:|
+| **[2.8-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) · default** | 319 | 339 | 26.3 | 36.9 | **41.0** | 43.9 |
+
+The answers used DFlash 2, greedy decoding and 512 generated tokens, without reasoning, on the Korean and English hash map questions and the Python date parser of [the speed test](tools/test/speed.py). "4 at once" is the sum of four answers written together. Prefill measures prompt processing from the client.
+
+A pass of the 2.5-bit edition takes about 5 % less time than one of the 2.8-bit edition, and a pass of the 3.1-bit edition about 5 % more. All three are faster per pass than the 0.6 edition (9–18 %).
+
+<details>
+<summary>Earlier measurement (0.6 edition)</summary>
+
 | Model | Prefill 2K | Prefill 20K | Korean | English | Code |
 |:--|--:|--:|--:|--:|--:|
-| [2.5-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 419 | 375 | 19.8 | 28.6 | **39.9** |
+| 2.5-bit (0.6) | 419 | 375 | 19.8 | 28.6 | 39.9 |
 
-[PR #43](https://github.com/Micrinf/micrinf/pull/43) reports tokens per second on a cool Mac using the Korean and English hash map questions and Python date parser from [the speed test](tools/test/speed.py). Each run generated 512 tokens with greedy decoding. Muse always reasons, so it used **Low** while Qwen4 used **Off**.
+[PR #43](https://github.com/Micrinf/micrinf/pull/43) reports tokens per second on a cool Mac with the same prompts. Each run generated 512 tokens with greedy decoding and **Low** effort, so the answers include reasoning; these figures are not comparable with the table above.
+
+</details>
 
 In a separate 128-token test with the same client and Low effort, Micrinf generated answers **1.2–2.1× as fast** as Muse Inference 0.1.0rc6 running Meta’s ExecuTorch `metal-int4-text` edition. [Comparison details](https://github.com/Micrinf/micrinf/pull/43)
 
@@ -231,6 +248,16 @@ Prefill measures prompt processing: the prompt's tokens divided by the time from
 
 </details>
 
+### Muse Glimmer 1.5 30B on an RTX 3080
+
+The 2.5-bit edition, the default on Linux, fits the 10 GB of an RTX 3080 with its DFlash 2 draft model and a context of about 32K.
+
+| Model | Prefill 2K | Prefill 20K | Korean | English | Code |
+|:--|--:|--:|--:|--:|--:|
+| **[2.5-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda) · default** | 1,614 | 1,476 | 112.6 | 149.2 | **200.5** |
+
+The answers used DFlash 2, greedy decoding and 512 generated tokens at a 24K context, with the same prompts as above. With sampling (temperature 1.0, top-p 0.95, top-k 64) they run at 106 / 142 / 170 tok/s. Peak VRAM was 9,815 MiB.
+
 <a id="quantization-quality"></a>
 
 ### Quantization Quality · Micrinf Internal Evaluation
@@ -260,6 +287,21 @@ Top-1 agreement is the share of positions where the most likely next token match
 The vLLM BF16 row uses the earlier reference run on the same 500 questions per benchmark. The app settings below apply to Micrinf.
 
 Task scores are one run of 500 questions per benchmark in Micrinf v0.3.1 with `korean` mode, default app sampling and guards, thinking off, and no fixed seed. The 2.5bit-Mac and 3.8bit-Mac runs used 64K context. The 5.2bit-Mac run used an evaluation-only 36K context and 256-row prefill buffer. Dashes indicate missing task data under the same protocol.
+
+<a id="muse-quality"></a>
+
+#### Muse Glimmer 1.5 30B
+
+The same KLD-11 documents, against Muse Glimmer’s BF16 weights, measured with the Mac engine.
+
+| Model | Layer weights | KLD-11 ↓ | Top-1 agreement ↑ |
+|:--|--:|--:|--:|
+| [2.5-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 8.8 GB | 0.1084 | 87.6% |
+| **[2.8-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) · default** | **9.6 GB** | **0.0758** | **89.6%** |
+| [3.1-bit](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-3.1bit-Mac) | 10.7 GB | 0.0516 | 91.3% |
+| 2.5-bit of v0.6 (earlier edition) | 8.7 GB | 0.1050 | — |
+
+Layer weights are the 52 layers and the output head. The CUDA editions have the same weights.
 
 ## By Platform
 

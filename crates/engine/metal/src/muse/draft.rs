@@ -273,8 +273,12 @@ fn retained_start(start: usize, end: usize, pos: usize) -> usize {
 impl Draft {
     pub fn load(dir: &Path, model: &Model) -> Result<Draft> {
         let cfg = DraftConfig::load(dir)?;
-        // the draft model's own overlay (a pack folder with D<l>/ and top/), never the target's
-        let overlay = std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR").map(std::path::PathBuf::from);
+        // the draft model's own overlay (a pack folder with D<l>/ and top/), never the target's: the one
+        // MICRINF_DRAFT_OVERLAY_DIR names, else the re-encodes of the model folder's pack (`pack/draft/`, `cuda/draft/`)
+        let overlay = match std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR") {
+            Some(o) => Some(std::path::PathBuf::from(o)),
+            None => crate::muse::weights::draft_pack_dir(dir)?,
+        };
         let w = Weights::open_with_overlay(dir, overlay.as_deref())?;
         let (h, qd, kd) = (cfg.hidden, cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
         let groups = h / cfg.conv_group;

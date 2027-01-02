@@ -575,7 +575,15 @@ async fn download(mut a: DownloadArgs) -> Result<()> {
 /// The first file of the current edition of a published model that its repository's listing lacks.
 fn missing_edition_file(repo: &str, listing: &[RemoteFile]) -> Option<&'static str> {
     let m = micrinf_models::by_repo(repo)?;
-    micrinf_models::edition_files(m).iter().copied().find(|path| !listing.iter().any(|f| f.path == *path && f.size > 0))
+    let listed = |path: &str| listing.iter().any(|f| f.path == path && f.size > 0);
+    if let Some(path) = micrinf_models::edition_files(m).iter().copied().find(|path| !listed(path)) {
+        return Some(path);
+    }
+    // (a slim Muse edition: its pack, in either folder)
+    let packs = micrinf_models::family::MUSE_PACK_DIRS;
+    let pack = packs.iter().any(|d| listed(&format!("{d}/manifest.json")));
+    let first = if cfg!(target_os = "macos") { "pack/manifest.json" } else { "cuda/manifest.json" };
+    (micrinf_models::ships_pack(m) && !pack).then_some(first)
 }
 
 async fn download_into(hf: &Hf, dir: &Path, a: &DownloadArgs, prog: &Arc<Progress>) -> Result<()> {
@@ -821,6 +829,14 @@ mod tests {
             missing_edition_file("Micrinf/Qwen4-35B-A3B-Trellis-2.5bit-Mac", &listing),
             Some("ngram-c8b/format.json")
         );
+        // the slim editions need their pack (the Mac's 2.5-bit one has the layers' files of 0.6 as well)
+        for bits in ["2.8", "3.1"] {
+            let repo = format!("Micrinf/Muse-Glimmer-1.5-30B-Trellis-{bits}bit-Mac");
+            assert_eq!(missing_edition_file(&repo, &listing), Some("pack/manifest.json"), "{bits}");
+            let mut with = listing.iter().map(|f| file(&f.path)).collect::<Vec<_>>();
+            with.push(file("pack/manifest.json"));
+            assert_eq!(missing_edition_file(&repo, &with), None, "{bits}");
+        }
     }
 
     /// With `MICRINF_TEST_MUSE=<the Muse model folder>`: its own file list is the repository's listing, and the check

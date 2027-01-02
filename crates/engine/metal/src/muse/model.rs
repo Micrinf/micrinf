@@ -196,7 +196,8 @@ impl Model {
         let cfg = MuseConfig::load(dir)?;
         let gpu = Gpu::new()?;
         let weights = Weights::open(dir)?;
-        if weights.trellis_bits().is_empty() {
+        // (a slim folder of a v5 edition may keep few trellis matrices of its own: its pack has the others)
+        if weights.trellis_bits().is_empty() && weights.pack_matrices().is_empty() {
             return Err(Error(format!(
                 "{}: no trellis matrices: this is not a Muse Glimmer model of this engine",
                 dir.display()
