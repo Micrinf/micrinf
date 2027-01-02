@@ -2,7 +2,7 @@
 //! their weight format. The format is a property of each matrix (see [`Format`]).
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,6 +11,7 @@ use micrinf_engine_common::format::safetensors::SafeTensors;
 use micrinf_engine_common::{Error, Result};
 
 mod pack;
+pub use pack::{draft_pack_dir, pack_dir};
 
 const PAGE: usize = 16384;
 
@@ -219,9 +220,10 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// Maps the `model-*.safetensors` shards present in `dir` (a text-only download has no vision shard).
+    /// Maps the `.safetensors` shards present in `dir` (a text-only download has no vision shard), with the folder's own
+    /// pack ([`pack_dir`]) or the overlay `MICRINF_BCQ_OVERLAY_DIR` names instead.
     pub fn open(dir: &Path) -> Result<Weights> {
-        let overlay = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map(std::path::PathBuf::from);
+        let overlay = overlay_of(dir, std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map(PathBuf::from));
         Self::open_with_overlay(dir, overlay.as_deref())
     }
 
@@ -256,10 +258,11 @@ impl Weights {
             None => Vec::new(),
         };
         names.extend(pack_files.iter().map(|(path, _, _)| path.clone()));
-        if overlay.is_some() && names.len() == base {
-            return Err(Error(
-                "MICRINF_BCQ_OVERLAY_DIR has no bcq_L*.safetensors shards and no pack folders L<ll>/".into(),
-            ));
+        if let Some(o) = overlay.filter(|_| names.len() == base) {
+            return Err(Error(format!(
+                "{}: the overlay has no bcq_L*.safetensors shards and no pack folders (L<ll>/, D<l>/, top/)",
+                o.display()
+            )));
         }
         let (mut files, mut maps, mut tensors, mut fds) = (vec![], vec![], HashMap::new(), vec![]);
         let mut packs = HashMap::new();
@@ -493,6 +496,11 @@ impl Weights {
             k,
         })
     }
+}
+
+/// The overlay of the model folder `dir`: the folder `env` names (`MICRINF_BCQ_OVERLAY_DIR`), else the folder's own pack.
+fn overlay_of(dir: &Path, env: Option<PathBuf>) -> Option<PathBuf> {
+    env.or_else(|| pack_dir(dir))
 }
 
 fn f16_to_f32(h: u16) -> f32 {

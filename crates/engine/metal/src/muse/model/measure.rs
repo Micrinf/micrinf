@@ -111,15 +111,17 @@ impl Model {
     }
 }
 
-/// What a saved table holds for: the size and time of the model's config and head files.
+/// What a saved table holds for: the size and time of the model's config and head files, and of its pack's manifest.
 fn edition(dir: &Path) -> String {
-    ["config.json", "head.safetensors"]
-        .map(|f| {
-            let m = std::fs::metadata(dir.join(f)).ok();
-            let t = m.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
-            format!("{}:{}", m.map_or(0, |m| m.len()), t.map_or(0, |t| t.as_secs()))
-        })
-        .join(" ")
+    let mut files = vec![dir.join("config.json"), dir.join("head.safetensors")];
+    // (the pack changes the times of the passes: a folder with another pack is another edition)
+    files.extend(crate::muse::weights::pack_dir(dir).map(|p| p.join("manifest.json")));
+    let stamp = |f: &std::path::PathBuf| {
+        let m = std::fs::metadata(f).ok();
+        let t = m.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+        format!("{}:{}", m.map_or(0, |m| m.len()), t.map_or(0, |t| t.as_secs()))
+    };
+    files.iter().map(stamp).collect::<Vec<_>>().join(" ")
 }
 
 #[test]

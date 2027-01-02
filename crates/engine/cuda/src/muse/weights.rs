@@ -1,8 +1,8 @@
 //! Loading Muse Glimmer: the folder of the Mac edition (per-layer 3INST trellis files, head, embedding, norms, the DFlash2
-//! draft) plus, when present, the CUDA edition's `cuda/` folder: the v5 pack (`cuda/manifest.json`,
-//! `cuda/L<ll>/<matrix>.<fmt>.safetensors`, smaller codes for most layer matrices) and the draft's re-encodes
-//! (`cuda/draft/`, [`crate::muse::draft`]). A matrix the pack has replaces the base one; the rotation signs are always the
-//! base's.
+//! draft) plus, when present, its v5 pack: the CUDA edition's `cuda/` folder, else the Mac edition's `pack/` ([`pack_dir`];
+//! `manifest.json`, `L<ll>/<matrix>.<fmt>.safetensors`, smaller codes for most layer matrices) and the draft's re-encodes
+//! (`draft/` in it, [`crate::muse::draft`]). A matrix the pack has replaces the base one, whose codes a slim folder does not
+//! have; the rotation signs are always the base's.
 //!
 //! Everything on the GPU lives in one allocation ([`Arena`]): a first pass over the file headers counts it, a second
 //! fills it (separate allocations of ~1,500 tensors lose about 220 MiB to rounding, too much on a 10 GB GPU). The
@@ -17,8 +17,36 @@ use crate::muse::codes::{self, Format};
 use crate::safetensors::SafeTensors;
 use crate::util::{as_bytes, Error, Result};
 
-/// The CUDA edition's folder inside the model folder.
-pub const CUDA_DIR: &str = "cuda";
+/// The folders of a model folder that hold its v5 pack, in the order they are looked for: the CUDA edition's `cuda/`, then
+/// the Mac edition's `pack/`.
+pub const PACK_DIRS: [&str; 2] = ["cuda", "pack"];
+
+/// The formats of a v5 pack's files (`<matrix>.<fmt>.safetensors`), whether or not the kernels are built for them.
+const PACK_FORMATS: [&str; 13] = [
+    "t4_1.5",
+    "t4_1.75",
+    "t4_2",
+    "t4_2.25",
+    "t4_2.5",
+    "t4_2.75",
+    "n3f_3",
+    "n3f2_3.5",
+    "n3f2_4",
+    "r16_1_u",
+    "bw16_1_x1",
+    "r16_2_x1",
+    "h8_3_x1",
+];
+
+/// The pack of the model folder `dir`: the first of [`PACK_DIRS`] with a `manifest.json`, if any.
+pub fn pack_dir(dir: &Path) -> Option<PathBuf> {
+    PACK_DIRS.iter().map(|d| dir.join(d)).find(|p| p.join("manifest.json").is_file())
+}
+
+/// The draft's re-encodes in the model folder `dir`: `draft/` of the first of [`PACK_DIRS`] that has one.
+pub fn draft_map(dir: &Path) -> Option<PathBuf> {
+    PACK_DIRS.iter().map(|d| dir.join(d).join("draft")).find(|p| p.is_dir())
+}
 
 /// The single device allocation of the model: weights, KV, activations. `counting`: only sizes (no data is read).
 pub struct Arena {
@@ -199,13 +227,23 @@ pub fn pack_lin(ar: &mut Arena, path: &Path, fmt: &str, n: usize, k: usize, sign
 
 /// The pack's file of matrix `name` of layer `layer` (`L<ll>/<name>.<fmt>.safetensors`) and its format, if it has one.
 pub fn pack_file(pack: &Path, layer: usize, name: &str) -> Result<Option<(PathBuf, String)>> {
-    let dir = pack.join(format!("L{layer:02}"));
-    let rd = std::fs::read_dir(&dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    file_in(&pack.join(format!("L{layer:02}")), name)
+}
+
+/// The file `<name>.<fmt>.safetensors` of the folder `dir` and its format (one of [`PACK_FORMATS`]), if it has one (none
+/// without the folder). A format the kernels are not built for is refused when the file is read ([`Format::of_pack`]),
+/// never passed over: a slim folder has no other codes of the matrix.
+pub fn file_in(dir: &Path, name: &str) -> Result<Option<(PathBuf, String)>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error(format!("{}: {e}", dir.display()))),
+    };
     let pre = format!("{name}.");
     for e in rd.flatten() {
         let f = e.file_name().to_string_lossy().into_owned();
         if let Some(fmt) = f.strip_prefix(&pre).and_then(|r| r.strip_suffix(".safetensors")) {
-            if !fmt.contains('.') || fmt.starts_with("t4_") {
+            if PACK_FORMATS.contains(&fmt) {
                 return Ok(Some((e.path(), fmt.to_string())));
             }
         }
@@ -262,10 +300,9 @@ fn matrices() -> [(&'static str, &'static str, usize, usize); 8] {
 }
 
 impl Weights {
-    /// The target of the model folder `dir` (with its `cuda/` pack when present).
+    /// The target of the model folder `dir` (with its pack when present, [`pack_dir`]).
     pub fn load(ar: &mut Arena, dir: &Path) -> Result<Weights> {
-        let pack = dir.join(CUDA_DIR);
-        let pack = pack.join("manifest.json").is_file().then_some(pack);
+        let pack = pack_dir(dir);
         let norms = open(&dir.join("norms.safetensors"))?;
         let (mut from_pack, mut from_base) = (0, 0);
         let mut layers = Vec::with_capacity(m::LAYERS);
@@ -379,4 +416,62 @@ pub fn check_config(dir: &Path) -> Result<()> {
         return Err(Error(format!("{}: layer_types are not those the CUDA engine is built for", p.display())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// An empty folder of its own under the temporary folder, with the (empty) files `files`.
+    pub(crate) fn folder(name: &str, files: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("micrinf-cuda-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in files {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), b"").unwrap();
+        }
+        root
+    }
+
+    /// `cuda/` first, `pack/` when `cuda/` has no manifest; none for a folder without a pack (the 0.6 Mac edition).
+    #[test]
+    fn the_pack_is_cuda_then_pack() {
+        let d = folder("pack-dir", &["L00.safetensors", "pack/L00/q_proj.t4_2.5.safetensors"]);
+        assert_eq!((pack_dir(&d), draft_map(&d)), (None, None));
+        std::fs::write(d.join("pack/manifest.json"), b"{}").unwrap();
+        std::fs::create_dir_all(d.join("pack/draft/D0")).unwrap();
+        assert_eq!((pack_dir(&d), draft_map(&d)), (Some(d.join("pack")), Some(d.join("pack/draft"))));
+        for f in ["cuda/manifest.json", "cuda/draft/t4_25/D0/q_proj.t4_2.5.safetensors"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        assert_eq!((pack_dir(&d), draft_map(&d)), (Some(d.join("cuda")), Some(d.join("cuda/draft"))));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Every format of a pack is found by its file name (dots in it too), so a slim folder never falls back to codes it
+    /// does not have; a layer without a folder has no file.
+    #[test]
+    fn pack_files_of_every_format_are_found() {
+        let d = folder(
+            "pack-files",
+            &[
+                "L00/q_proj.n3f2_3.5.safetensors",
+                "L00/agate.t4_2.25.safetensors",
+                "L00/o_proj.h8_3_x1.safetensors",
+                "L00/gate_proj.t4_9.safetensors",
+                "L00/DONE",
+            ],
+        );
+        let fmt = |name: &str| pack_file(&d, 0, name).unwrap().map(|(_, f)| f);
+        assert_eq!(fmt("q_proj").as_deref(), Some("n3f2_3.5"));
+        assert_eq!(fmt("agate").as_deref(), Some("t4_2.25"));
+        assert_eq!(fmt("o_proj").as_deref(), Some("h8_3_x1"));
+        assert_eq!(fmt("gate_proj"), None, "not a format of a pack");
+        assert_eq!(fmt("k_proj"), None);
+        assert_eq!(pack_file(&d, 7, "q_proj").unwrap(), None);
+        // (the kernels are not built for every format: those are refused when the file is read)
+        assert!(Format::of_pack("n3f2_3.5", 6).is_err() && Format::of_pack("h8_3_x1", 14).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
