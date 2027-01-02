@@ -1,5 +1,5 @@
-//! A Muse v5 pack folder (`MICRINF_BCQ_OVERLAY_DIR` naming one, `L<ll>/<matrix>.<format>.safetensors`) on the real
-//! model: every matrix it replaces, as the engine loads it and the GPU decodes it to INT8 rows, against the pack's files:
+//! A Muse v5 pack folder (`MICRINF_BCQ_OVERLAY_DIR` naming one, else the model folder's own, `pack/` or `cuda/`;
+//! `L<ll>/<matrix>.<format>.safetensors`) on the real model: every matrix it replaces, as the engine loads it and the GPU decodes it to INT8 rows, against the pack's files:
 //! the CPU reference decoders (`muse::tcq`, and the levels of `muse::bcq` for the exceptions' level indices) and, where
 //! the encoder recorded it (`q_sha1`), the SHA-1 of the encoder's own codes. Without a model or a pack folder the check
 //! prints `skipped: ...` and passes.
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use micrinf_engine_metal::device::gpu::Gpu;
 use micrinf_engine_metal::muse::kernels::{segment_name, ANE_SRC, TRELLIS_SRC};
-use micrinf_engine_metal::muse::weights::{BcqKind, Format, TcqKind, Weights};
+use micrinf_engine_metal::muse::weights::{draft_pack_dir, pack_dir, BcqKind, Format, TcqKind, Weights};
 
 use crate::model::{lock, model_dir};
 
@@ -73,22 +73,25 @@ fn count_rows(rows: usize, f: impl Fn(usize) -> bool + Sync) -> usize {
 #[test]
 fn pack_matrices_decode_to_the_encoders_codes() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
-    let pack = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map(PathBuf::from).filter(|p| p.join("L00").is_dir());
-    let Some(pack) = pack else {
-        println!("skipped: MICRINF_BCQ_OVERLAY_DIR names no pack folder (L00/ ...)");
+    let pack = std::env::var_os("MICRINF_BCQ_OVERLAY_DIR").map(PathBuf::from).or_else(|| pack_dir(&dir));
+    let Some(pack) = pack.filter(|p| p.join("L00").is_dir()) else {
+        println!("skipped: MICRINF_BCQ_OVERLAY_DIR names no pack folder (L00/ ...) and the model folder has none");
         return;
     };
     let gpu = Gpu::new().unwrap();
     check_pack(&gpu, &Weights::open_with_overlay(&dir, Some(&pack)).unwrap(), &pack);
 }
 
-/// The same for the draft model's pack folder (`MICRINF_DRAFT_OVERLAY_DIR`, `D<l>/` and `top/`) over `dflash2/`.
+/// The same for the draft model's pack folder (`MICRINF_DRAFT_OVERLAY_DIR`, `D<l>/` and `top/`, else the re-encodes of
+/// the model folder's pack) over `dflash2/`.
 #[test]
 fn draft_pack_matrices_decode_to_the_encoders_codes() {
     let (_lock, Some(dir)) = (lock(), model_dir()) else { return };
-    let pack = std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR").map(PathBuf::from).filter(|p| p.join("D0").is_dir());
-    let Some(pack) = pack else {
-        println!("skipped: MICRINF_DRAFT_OVERLAY_DIR names no draft pack folder (D0/ ...)");
+    let env = std::env::var_os("MICRINF_DRAFT_OVERLAY_DIR").map(PathBuf::from).filter(|p| p.join("D0").is_dir());
+    let Some(pack) = env.or_else(|| draft_pack_dir(&dir.join("dflash2")).unwrap()) else {
+        println!(
+            "skipped: MICRINF_DRAFT_OVERLAY_DIR names no draft pack folder (D0/ ...) and the model folder has none"
+        );
         return;
     };
     let gpu = Gpu::new().unwrap();
