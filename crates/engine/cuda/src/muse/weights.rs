@@ -471,7 +471,9 @@ pub(crate) mod tests {
         assert_eq!(fmt("k_proj"), None);
         assert_eq!(pack_file(&d, 7, "q_proj").unwrap(), None);
         // (the kernels are not built for every format: those are refused when the file is read)
-        assert!(Format::of_pack("n3f2_3.5", 6).is_err() && Format::of_pack("h8_3_x1", 14).is_err());
+        assert_eq!(Format::of_pack("n3f2_3.5", 14).unwrap(), Format::FmN3f2At35);
+        assert_eq!(Format::of_pack("h8_3_x1", 0).unwrap(), Format::X1(14));
+        assert!(Format::of_pack("r16_1_u", 0).is_err() && Format::of_pack("t4_1.5", 6).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

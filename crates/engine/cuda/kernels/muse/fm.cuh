@@ -1,9 +1,9 @@
 // Copyright 2026 The Micrinf Authors. SPDX-License-Identifier: Apache-2.0
 //
-// Fragment-major (FM) T4-L18, N3F 3.0 and N3F2 4.0 matrices (ids 1100 + B, 7012, 7016): the pack's words of a matrix,
-// permuted at load (crates/engine/cuda/src/muse/codes.rs fm_permute) so that the mma.m16n8k32 A fragments decode straight
-// from a lane's own words. No re-encode, the same bytes, the same codes: the int sums of a piece are exact, so every row's
-// result has the bits of the staged decode.
+// Fragment-major (FM) T4-L18, N3F 3.0 and N3F2 3.5 / 4.0 matrices (ids 1100 + B, 7012, 7014, 7016): the pack's words of
+// a matrix, permuted at load (crates/engine/cuda/src/muse/codes.rs fm_permute) so that the mma.m16n8k32 A fragments decode
+// straight from a lane's own words. No re-encode, the same bytes, the same codes: the int sums of a piece are exact, so
+// every row's result has the bits of the staged decode.
 //
 // Layout of one segment block (32 rows, 32 B words): lane L = 4 gq + tig owns B words: uint4 slabs (128 words each) for its
 // words 0 .. 4 Q - 1 (Q = B / 4), then a uint2 slab (64 words) and / or a uint32 slab (32 words) for the rest. In T4 the run

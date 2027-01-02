@@ -6,8 +6,8 @@
 // KLD against the BF16 reference, speculative output equal to plain greedy output).
 //
 // Entry points: `muse_<operation>_<what>[_<step>]`; the products carry their format (codes.cuh):
-//   staged: x1w9 x1w11 (BCQ *x1), tr192 .. tr640 (3INST C5), c8 (3INST C8)
-//   fragment-major: fm7 .. fm11 (T4-L18, 7..11 words per segment), fmn3f (N3F 3.0), fmn3f2 (N3F2 4.0)
+//   staged: x1w9 x1w11 x1w14 (BCQ *x1), tr192 .. tr640 (3INST C5), c8 (3INST C8)
+//   fragment-major: fm7 .. fm11 (T4-L18, 7..11 words per segment), fmn3f (N3F 3.0), fmn3f2_35 (N3F2 3.5), fmn3f2 (N3F2 4.0)
 // crates/engine/cuda/src/muse/linear.rs picks them by the same names; a test checks that every name it can pick is here.
 #include "common.cuh"
 #include "codes.cuh"
@@ -50,8 +50,8 @@ KERNEL void __launch_bounds__(1024) muse_draft_top_merge(MuseTopP p) { draft_top
 
 // ------------------------------------------------------------------------------------------------ staged products
 // (bf16 outputs; the head's format also has the f32 kernels it runs: 1..4 rows on 4 warps, 5..16 rows on 1 or 2 tiles)
-#define MUSE_STAGED(X) X(x1w9, 9) X(x1w11, 11) X(tr192, 192) X(tr256, 256) X(tr320, 320) X(tr384, 384) X(tr448, 448) \
-    X(tr512, 512) X(tr640, 640) X(c8, 1024)
+#define MUSE_STAGED(X) X(x1w9, 9) X(x1w11, 11) X(x1w14, 14) X(tr192, 192) X(tr256, 256) X(tr320, 320) X(tr384, 384) \
+    X(tr448, 448) X(tr512, 512) X(tr640, 640) X(c8, 1024)
 
 #define MUSE_DENSE_ROWS(F, NB, M, W) \
     KERNEL void __launch_bounds__(W * 32) muse_dense_rows##M##_warps##W##_##F(MuseDenseP p) { dense_rows<NB, M, W, bf16>(p); }
@@ -116,7 +116,8 @@ MUSE_FM_T4(fm9, 1109, true, true)
 MUSE_FM_T4(fm10, 1110, false, true)
 MUSE_FM_T4(fm11, 1111, true, false)
 
-// TF (N3F 3.0, N3F2 4.0): 1 row: 16, 4 ahead; 2 rows: 16 ahead, 4 ahead; 3..4 rows: 8 ahead, 4 ahead
+// TF (N3F 3.0, N3F2 3.5, N3F2 4.0): 1 row: 16, 4 ahead; 2 rows: 16 ahead, 4 ahead; 3..4 rows: 8 ahead, 4 ahead (N3F2 3.5
+// takes the TF tables and N3F's prefill bound: not measured on its own)
 #define MUSE_FM_TF(F, NB, MINB)                                                                                       \
     MUSE_FM_ROWS(F, NB, 1, 16, false, false, ) MUSE_FM_ROWS(F, NB, 1, 4, true, false, _ahead)                        \
     MUSE_FM_ROWS(F, NB, 2, 16, true, false, _ahead) MUSE_FM_ROWS(F, NB, 2, 4, true, false, _ahead)                   \
@@ -128,4 +129,5 @@ MUSE_FM_T4(fm11, 1111, true, false)
     KERNEL void __launch_bounds__(256, MINB) muse_dense_fm_blocks_prefill_##F(MuseDenseP p) { dense_tile<NB, bf16, false>(p); } \
     KERNEL void __launch_bounds__(256, 3) muse_dense_fm_blocks3_prefill_##F(MuseDenseP p) { dense_tile3<NB, bf16, false, false>(p); }
 MUSE_FM_TF(fmn3f, 7012, 0)
+MUSE_FM_TF(fmn3f2_35, 7014, 0)
 MUSE_FM_TF(fmn3f2, 7016, 2)

@@ -313,7 +313,7 @@ pub const MODELS: &[Model] = &[
             "the default Muse, balanced; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 18 GB)",
             "Muse 기본 · 균형. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 18 GB)",
         ),
-        bytes: 12_110_000_000,
+        bytes: 13_123_412_776,
         experts: 0,
         available: true,
         heads: &[],
@@ -328,7 +328,7 @@ pub const MODELS: &[Model] = &[
             "smaller and faster; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 17 GB)",
             "작고 빠름. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 17 GB)",
         ),
-        bytes: 11_310_000_000,
+        bytes: 12_322_455_723,
         experts: 0,
         available: true,
         heads: &[],
@@ -343,7 +343,7 @@ pub const MODELS: &[Model] = &[
             "closest to the original; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 19 GB)",
             "원본에 가장 가까움. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 19 GB)",
         ),
-        bytes: 13_130_000_000,
+        bytes: 14_139_278_877,
         experts: 0,
         available: true,
         heads: &[],
@@ -413,7 +413,7 @@ pub const MODELS: &[Model] = &[
             "the default Muse; every token uses the whole model; fits a 10 GB GPU with its DFlash2 draft",
             "Muse 기본. 토큰마다 모델 전체를 사용합니다. DFlash2 초안과 함께 10 GB GPU에 들어갑니다",
         ),
-        bytes: 11_310_000_000,
+        bytes: 11_310_734_314,
         experts: 0,
         available: true,
         heads: &[],
@@ -428,7 +428,7 @@ pub const MODELS: &[Model] = &[
             "balanced; every token uses the whole model; for GPUs of 12 GB and more",
             "균형. 토큰마다 모델 전체를 사용합니다. 12 GB 이상 GPU",
         ),
-        bytes: 12_110_000_000,
+        bytes: 12_111_691_325,
         experts: 0,
         available: true,
         heads: &[],
@@ -443,7 +443,7 @@ pub const MODELS: &[Model] = &[
             "closest to the original; every token uses the whole model; for GPUs of 12 to 16 GB and more",
             "원본에 가장 가까움. 토큰마다 모델 전체를 사용합니다. 12–16 GB 이상 GPU",
         ),
-        bytes: 13_130_000_000,
+        bytes: 13_127_557_435,
         experts: 0,
         available: true,
         heads: &[],
@@ -1286,7 +1286,7 @@ mod tests {
         {
             assert_eq!(recommended_for(24 << 30).family, DEFAULT.family);
             assert!(
-                muse[0].about().starts_with("Muse-Glimmer-1.5-30B-2.5bit: about 11 GB on disk"),
+                muse[0].about().starts_with("Muse-Glimmer-1.5-30B-2.5bit: about 12 GB on disk"),
                 "{}",
                 muse[0].about()
             );
