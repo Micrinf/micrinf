@@ -302,16 +302,48 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
         tag: None,
     },
+    // Muse Glimmer: three editions of the same model (the sizes are estimates until the packages are published); the
+    // first is the one to choose without a reason for another
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac",
+        label: "2.8-bit",
+        memory_gb: 16.5,
+        note: (
+            "the default Muse, balanced; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 18 GB)",
+            "Muse 기본 · 균형. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 18 GB)",
+        ),
+        bytes: 12_110_000_000,
+        experts: 0,
+        available: true,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
+    },
     Model {
         family: FAMILY_MUSE,
         repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac",
         label: "2.5-bit",
-        memory_gb: 16.0,
+        memory_gb: 15.5,
         note: (
-            "every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 17.5 GB)",
-            "토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 17.5 GB)",
+            "smaller and faster; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 17 GB)",
+            "작고 빠름. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 17 GB)",
         ),
-        bytes: 11_132_000_000,
+        bytes: 11_310_000_000,
+        experts: 0,
+        available: true,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
+    },
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-3.1bit-Mac",
+        label: "3.1-bit",
+        memory_gb: 17.5,
+        note: (
+            "closest to the original; every token uses the whole model: needs much more computation and memory bandwidth than the Qwen4 models; starts with a 256K context (about 19 GB)",
+            "원본에 가장 가까움. 토큰마다 모델 전체를 사용합니다. Qwen4 모델보다 연산량과 메모리 대역폭이 훨씬 많이 필요합니다. 기본 문맥 256K (메모리 약 19 GB)",
+        ),
+        bytes: 13_130_000_000,
         experts: 0,
         available: true,
         heads: &[],
@@ -369,20 +401,51 @@ pub const MODELS: &[Model] = &[
         heads: BOTH_MODES,
         tag: None,
     },
-    // the Mac edition's files plus `cuda/`: the v5 pack (smaller codes for most layer matrices) and the draft's re-encodes;
-    // resident on a 10 GB GPU with the DFlash2 draft (the size is an estimate until the package is published)
+    // Muse Glimmer: three editions with their v5 pack (smaller codes for most layer matrices) and the draft's re-encodes,
+    // resident on the GPU with the DFlash2 draft (the sizes are estimates until the packages are published); the first
+    // fits a 10 GB GPU
     Model {
         family: FAMILY_MUSE,
         repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda",
         label: "2.5-bit",
         memory_gb: 0.0,
         note: (
-            "every token uses the whole model; fits a 10 GB GPU with its DFlash2 draft",
-            "토큰마다 모델 전체를 사용합니다. DFlash2 초안과 함께 10 GB GPU에 들어갑니다",
+            "the default Muse; every token uses the whole model; fits a 10 GB GPU with its DFlash2 draft",
+            "Muse 기본. 토큰마다 모델 전체를 사용합니다. DFlash2 초안과 함께 10 GB GPU에 들어갑니다",
         ),
-        bytes: 21_000_000_000,
+        bytes: 11_310_000_000,
         experts: 0,
-        available: false,
+        available: true,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
+    },
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Cuda",
+        label: "2.8-bit",
+        memory_gb: 0.0,
+        note: (
+            "balanced; every token uses the whole model; for GPUs of 12 GB and more",
+            "균형. 토큰마다 모델 전체를 사용합니다. 12 GB 이상 GPU",
+        ),
+        bytes: 12_110_000_000,
+        experts: 0,
+        available: true,
+        heads: &[],
+        tag: Some(("Dense Model", "Dense Model")),
+    },
+    Model {
+        family: FAMILY_MUSE,
+        repo: "Micrinf/Muse-Glimmer-1.5-30B-Trellis-3.1bit-Cuda",
+        label: "3.1-bit",
+        memory_gb: 0.0,
+        note: (
+            "closest to the original; every token uses the whole model; for GPUs of 12 to 16 GB and more",
+            "원본에 가장 가까움. 토큰마다 모델 전체를 사용합니다. 12–16 GB 이상 GPU",
+        ),
+        bytes: 13_130_000_000,
+        experts: 0,
+        available: true,
         heads: &[],
         tag: Some(("Dense Model", "Dense Model")),
     },
@@ -635,12 +698,19 @@ pub fn remember(dir: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, p)
 }
 
+/// A published Muse Glimmer edition whose `L<ll>.safetensors` files are slim: the matrices its v5 pack replaces are in the
+/// pack only (`pack/` or `cuda/`, [`family::muse_pack_dir`]), so the folder needs the pack. Not the Mac's 2.5-bit edition:
+/// its folders of 0.6 have every matrix and no pack, and stay complete.
+pub fn ships_pack(model: &Model) -> bool {
+    model.family == FAMILY_MUSE && (cfg!(not(target_os = "macos")) || model.label != "2.5-bit")
+}
+
 /// Files that distinguish the current editions from older downloads in the same repositories.
 pub fn edition_files(model: &Model) -> &'static [&'static str] {
     #[cfg(not(target_os = "macos"))]
     if model.family == FAMILY_MUSE {
-        // (the CUDA edition: the Mac edition's files and its own folder)
-        return &["config.json", "head.safetensors", "cuda/manifest.json"];
+        // (the CUDA edition: the Mac edition's files; its pack is `cuda/` or `pack/`, see `ships_pack`)
+        return &["config.json", "head.safetensors"];
     }
     #[cfg(not(target_os = "macos"))]
     return match model.label {
@@ -756,7 +826,8 @@ pub fn is_complete(dir: &Path) -> bool {
         }
     }
     if family_of(dir) == Family::MuseGlimmer {
-        return family::muse_complete(dir);
+        return family::muse_complete(dir)
+            && (!known(dir).is_some_and(ships_pack) || family::muse_pack_dir(dir).is_some());
     }
     let files = ["cpp-meta.txt", "dense-remote.safetensors", "d4p-rows4/experts.bin", "tokenizer/tokenizer.json"];
     files.iter().all(|f| dir.join(f).is_file()) && !needs_update(dir) && !pending(dir)
@@ -1127,13 +1198,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A published slim Muse edition is complete only with its pack (in either folder); the Mac's 2.5-bit folder of 0.6
+    /// (no pack) stays complete, and with a pack it is checked as well.
+    #[test]
+    fn slim_muse_editions_need_their_pack() {
+        let root = tmp("muse-slim");
+        let muse_files = |d: &Path| {
+            std::fs::create_dir_all(d.join("dflash2")).unwrap();
+            std::fs::write(
+                d.join("config.json"),
+                br#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":1}}"#,
+            )
+            .unwrap();
+            std::fs::write(d.join("dflash2/config.json"), br#"{"num_hidden_layers":1}"#).unwrap();
+            for f in [
+                "tokenizer.json",
+                "chat_template.jinja",
+                "head.safetensors",
+                "embed.safetensors",
+                "norms.safetensors",
+                "L00.safetensors",
+                "dflash2/bf16_tensors.safetensors",
+                "dflash2/fc.safetensors",
+                "dflash2/selector.safetensors",
+                "dflash2/L0.safetensors",
+            ] {
+                std::fs::write(d.join(f), b"x").unwrap();
+            }
+        };
+        let manifest = br#"{"matrices": {"model.language_model.layers.0.mlp.down_proj.weight": {"fmt": "t4_2"}}}"#;
+        for m in MODELS.iter().filter(|m| m.family == FAMILY_MUSE) {
+            let d = root.join(m.name());
+            muse_files(&d);
+            assert_eq!(is_complete(&d), !ships_pack(m), "{}: no pack", m.label);
+            let pack = d.join(family::MUSE_PACK_DIRS[1]);
+            std::fs::create_dir_all(pack.join("L00")).unwrap();
+            std::fs::write(pack.join("manifest.json"), manifest).unwrap();
+            assert!(!is_complete(&d), "{}: the pack's matrix is missing", m.label);
+            std::fs::write(pack.join("L00/down_proj.t4_2.safetensors"), b"x").unwrap();
+            assert!(is_complete(&d), "{}: with its pack", m.label);
+            assert_eq!(download_state(&d), "ready");
+            std::fs::write(d.join("L00.safetensors.part"), b"x").unwrap();
+            assert_eq!(download_state(&d), "partial");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The family is a field of its own: `label` stays the bits (the CLI, the server status and the app compare it).
     #[test]
     fn family_and_bits_are_separate_fields() {
         assert!(MODELS.iter().all(|m| m.label.ends_with("-bit")));
         let others: Vec<String> =
             MODELS.iter().filter(|m| m.family != "Qwen4-35B-A3B").map(|m| m.display_name()).collect();
-        assert_eq!(others, vec!["Muse-Glimmer-1.5-30B-2.5bit"]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            others,
+            ["Muse-Glimmer-1.5-30B-2.8bit", "Muse-Glimmer-1.5-30B-2.5bit", "Muse-Glimmer-1.5-30B-3.1bit"]
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            others,
+            ["Muse-Glimmer-1.5-30B-2.5bit", "Muse-Glimmer-1.5-30B-2.8bit", "Muse-Glimmer-1.5-30B-3.1bit"]
+        );
+        // every edition a folder name of its own
+        let names: std::collections::HashSet<&str> = MODELS.iter().map(|m| m.name()).collect();
+        assert_eq!(names.len(), MODELS.len());
         assert!(MODELS.iter().all(|m| !m.family.contains("bit")));
         assert_eq!(DEFAULT.display_name(), "Qwen4-35B-A3B-3.8bit");
     }
@@ -1149,25 +1278,36 @@ mod tests {
         }
         assert_eq!(by_repo(DEFAULT.repo), Some(DEFAULT));
         let labels: Vec<&str> = by_bits().iter().map(|m| m.label).collect();
+        // the second family after the first, though its bits are fewer; both by bits
+        assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit", "2.8-bit", "3.1-bit"]);
+        let muse: Vec<&Model> = by_bits().into_iter().filter(|m| m.family == FAMILY_MUSE).collect();
+        assert!(muse.iter().all(|m| m.available && m.about().contains("Dense Model") && m.heads.is_empty()));
         #[cfg(target_os = "macos")]
         {
-            // the second family after the first, though its bits are fewer
-            assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]);
-            let muse = by_bits().pop().unwrap();
             assert_eq!(recommended_for(24 << 30).family, DEFAULT.family);
-            assert!(muse.about().starts_with("Muse-Glimmer-1.5-30B-2.5bit: about 11 GB on disk"), "{}", muse.about());
             assert!(
-                muse.about().contains("Dense Model") && muse.about().contains("memory bandwidth") && muse.available
+                muse[0].about().starts_with("Muse-Glimmer-1.5-30B-2.5bit: about 11 GB on disk"),
+                "{}",
+                muse[0].about()
             );
+            assert!(muse.iter().all(|m| m.about().contains("memory bandwidth")));
+            assert_eq!(muse.iter().map(|m| m.memory_gb).collect::<Vec<_>>(), [15.5, 16.5, 17.5]);
+            // the default Muse is the first of its family in the table
+            assert_eq!(MODELS.iter().find(|m| m.family == FAMILY_MUSE).map(|m| m.label), Some("2.8-bit"));
+            assert_eq!(edition_files(muse[0]), ["config.json", "head.safetensors", "dflash2/config.json"]);
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // (Muse Glimmer's CUDA edition is listed, not yet offered for download)
-            assert_eq!(labels, ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]);
-            let muse = by_bits().pop().unwrap();
-            assert_eq!((muse.family, muse.available), ("Muse-Glimmer-1.5-30B", false));
-            assert_eq!(edition_files(muse), ["config.json", "head.safetensors", "cuda/manifest.json"]);
+            assert_eq!(MODELS.iter().find(|m| m.family == FAMILY_MUSE).map(|m| m.label), Some("2.5-bit"));
+            assert!(muse[0].about().contains("10 GB GPU"), "{}", muse[0].about());
+            assert!(muse.iter().all(|m| edition_files(m) == ["config.json", "head.safetensors"]));
         }
+        // the slim editions need their pack, the Mac's 2.5-bit one (a 0.6 folder) does not
+        let slim: Vec<&str> = muse.iter().filter(|m| ships_pack(m)).map(|m| m.label).collect();
+        let want: &[&str] =
+            if cfg!(target_os = "macos") { &["2.8-bit", "3.1-bit"] } else { &["2.5-bit", "2.8-bit", "3.1-bit"] };
+        assert_eq!(slim, want);
+        assert!(MODELS.iter().filter(|m| m.family == FAMILY_QWEN4).all(|m| !ships_pack(m)));
         assert_eq!(known(&Path::new("/x").join(DEFAULT.name())).map(|m| m.label), Some("3.8-bit"));
         assert_eq!((gb(15.5), gb(22.0)), ("15.5".into(), "22".into()));
         #[cfg(target_os = "macos")]
@@ -1178,7 +1318,7 @@ mod tests {
             assert!(MODELS[0].about().ends_with("the default, language modes korean and global"));
             assert_eq!(
                 by_bits().into_iter().filter(|m| m.available).map(|m| m.label).collect::<Vec<_>>(),
-                ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit"]
+                ["1.9-bit", "2.5-bit", "3.8-bit", "5.2-bit", "2.5-bit", "2.8-bit", "3.1-bit"]
             );
             assert!(by_repo("Micrinf/Qwen4-35B-A3B-Trellis-3bit-Mac").is_none());
         }
