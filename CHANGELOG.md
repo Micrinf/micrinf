@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.7.0 - 2027-01-02
+
+Muse Glimmer in three editions, on the Mac and on NVIDIA GPUs (Linux), and Qwen4 reads short prompts faster.
+
+Mac:
+
+- Muse Glimmer comes in three editions: 2.5-bit (the smallest and fastest), 2.8-bit (the default) and 3.1-bit (the
+  closest to the original). Their layers and output head take 8.8, 9.6 and 10.7 GB; their KLD-11 is 0.108, 0.076 and
+  0.052 (the 0.6 edition: 0.105). A pass of the model takes 9–18 % less time than with the 0.6 edition, and the DFlash 2
+  draft model has codes of its own. The edition of a folder is read from its files, without a setting: a 0.6 folder
+  runs as before. [PR #53](https://github.com/Micrinf/micrinf/pull/53)
+- Muse Glimmer answers 10–13 % faster on the M5 (faster decoding in the matrix units; the logits are the same, bit for
+  bit), and four requests at once about 20 % faster. Prompts shorter than 481 tokens are read on the GPU, 13–29 %
+  faster than on the Neural Engine. [PR #53](https://github.com/Micrinf/micrinf/pull/53)
+- Qwen4 reads short prompts faster: every edition's dense products of up to 512 rows run in the matrix units without a
+  16-bit copy of the weights (a 143-token prompt: 236 ms, was 279 ms). Answers to short prompts can differ slightly from
+  0.6.2. [PR #50](https://github.com/Micrinf/micrinf/pull/50)
+
+Linux (CUDA):
+
+- Model: Muse Glimmer 1.5 30B in the same three editions. The 2.5-bit edition fits a 10 GB GPU with its DFlash 2 draft
+  model (contexts up to about 32K); on an RTX 3080 it answers at 112 / 149 / 200 tok/s (Korean / English / code,
+  greedy; 106–180 tok/s sampled) and reads a 2K prompt at 1,614 tok/s. The 2.8-bit and 3.1-bit editions need a GPU of
+  12 GB or more. One request at a time; image input is not supported yet.
+  [PR #54](https://github.com/Micrinf/micrinf/pull/54)
+- Qwen4 reads short prompts faster: the grouped expert products of 128-row chunks are 2–3× as fast per layer, and the
+  dense products of short passes run on the tensor cores (a 16-token prompt: 1.28× as fast). Answers to short prompts
+  can differ slightly from 0.6.2. [PR #51](https://github.com/Micrinf/micrinf/pull/51)
+
+Both:
+
+- The model lists (the app, `micrinf download`, the first run) show the three Muse Glimmer editions beside Qwen4's; the
+  memory estimate and the check of a download count the edition's own files.
+
 ## 0.6.2 - 2026-12-22
 
 Muse Glimmer on the Mac reads prompts faster and answers up to four requests at once.

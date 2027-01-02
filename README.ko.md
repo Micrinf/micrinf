@@ -24,8 +24,8 @@
 
 <p align="center"><a href="#mac"><b>Mac에 설치</b></a> · <a href="#linux"><b>Linux에 설치</b></a> · <a href="docs/api.md">API</a> · <a href="#mac-speeds-ko">Mac 성능</a> · <a href="#rtx-3080-speeds-ko">CUDA 성능</a></p>
 
-<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 39.9 tok/s</strong><br>
-<sub>32 GB M5 MacBook Air에서 Python 코드 생성 · Qwen4 3.8비트(생각 끔) · Muse 2.5비트(Low) · <a href="#mac-speeds-ko">한국어·영어 성능과 측정 조건</a></sub></p>
+<p align="center"><strong>Qwen4-35B-A3B · 74.7 tok/s</strong> &nbsp; · &nbsp; <strong>Muse Glimmer 30B · 41.0 tok/s</strong><br>
+<sub>32 GB M5 MacBook Air에서 Python 코드 생성 · Qwen4 3.8비트(생각 끔) · Muse 2.8비트(생각 끔) · <a href="#mac-speeds-ko">한국어·영어 성능과 측정 조건</a></sub></p>
 
 ## Mac 앱으로 논문 읽기
 
@@ -82,7 +82,7 @@ v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행�
 
    </details>
 
-2. **모델 받기** — Qwen4는 1.9비트(24.6 GB), 2.5비트(38.7 GB), 3.8비트(기본, 45.7 GB), 5.2비트(51.4 GB) 중 하나를 골라 **다운로드**를 누릅니다. Muse Glimmer 1.5 30B는 2.5비트를 선택하세요. [모델별 속도 비교](#mac-speeds-ko)
+2. **모델 받기** — Qwen4는 1.9비트(24.6 GB), 2.5비트(38.7 GB), 3.8비트(기본, 45.7 GB), 5.2비트(51.4 GB) 중 하나를 골라 **다운로드**를 누릅니다. Muse Glimmer 1.5 30B는 2.5비트, 2.8비트(기본), 3.1비트 중에서 고르세요(약 11–13 GB). [모델별 속도 비교](#mac-speeds-ko)
 3. **사용 시작** — 바로 채팅하거나, 앱의 **설정 › 다른 앱 연결**에서 Claude Code·Zed를 연결합니다.
 
 > Apple Silicon M4 이하 지원은 곧 추가할 예정입니다.
@@ -101,6 +101,7 @@ v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행�
   ```sh
   curl -fsSL https://raw.githubusercontent.com/Micrinf/micrinf/main/install.sh | sh
   ```
+- **Muse Glimmer 1.5 30B**도 Linux에서 실행됩니다. 2.5비트판은 초안 모델과 함께 10 GB GPU에 들어갑니다. `micrinf download --repo Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda`로 받거나 처음 실행할 때 고르세요.
 - 자세한 내용: [docs/cuda.md](docs/cuda.md) · [RTX 3080 속도 비교](#rtx-3080-speeds-ko)
 
 <a id="모델-고르기"></a>
@@ -111,7 +112,8 @@ v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행�
 |---|---|---|---|---|
 | [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Mac) | Apple M5 이상 · Metal | 글, 이미지 | 1.9, 2.5, **3.8**(기본), 5.2비트 | 64K |
 | [Qwen4-35B-A3B](https://huggingface.co/Micrinf/Qwen4-35B-A3B-Trellis-3.8bit-Cuda) | Linux · NVIDIA RTX (CUDA) | 글 | 1.9, 2.5, **3.8**(기본), 5.2비트 | 128K |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | Apple M5 이상 · Metal | 글, 이미지 | 2.5비트 | 256K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) | Apple M5 이상 · Metal | 글, 이미지 | 2.5, **2.8**(기본), 3.1비트 | 256K |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda) | Linux · NVIDIA RTX (CUDA) | 글 | **2.5**(기본), 2.8, 3.1비트 | GPU에 맞는 만큼(10 GB에서 32K) |
 
 **Mac 문서 OCR**에는 [PaddleOCR-VL 1.8과 PP-DocLayoutV4](https://huggingface.co/Micrinf/PaddleOCR-VL-1.8-Mac)를 씁니다. **설정 › 모델**에서 두 모델을 한 번에 내려받을 수 있습니다(약 1.2 GB).
 
@@ -119,11 +121,11 @@ v0.4.0부터는 메모리가 더 적어도 작은 모델이 들어가면 실행�
 
 여러 언어를 쓴다면 전체 어휘를 지원하는 `global` 모드를 선택하세요. 한국어 버전은 중국어·일본어 등 다른 언어의 출력 토큰을 제한해 한국어·영어·코드에 집중합니다. 채팅 중에 언어가 바뀌거나 같은 구절이 반복되는 현상을 줄이고, 반복이 계속되면 생성을 멈추거나 한 번 더 시도합니다.
 
-**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)**는 Mac에서 쓸 수 있습니다. Meta의 Dense 모델을 2.5비트로 줄여 이미지 처리 모델과 DFlash 2 초안 모델을 합쳐 약 12 GB입니다. 요청을 최대 4개까지 동시에 처리하며(작성 중인 답변들이 한 번의 계산을 함께 씁니다) 이미지 입력을 지원합니다. 문맥은 기본 256K, 최대 1M 토큰이고 생각 강도는 low부터 xhigh까지입니다. [PR #44](https://github.com/Micrinf/micrinf/pull/44)에서 상한을 늘렸으며 256K를 넘는 문맥은 아직 실제 모델로 시험하지 않았습니다. **설정 › 모델**에서 고르거나 `micrinf download`를 실행하세요.
+**[Muse Glimmer 1.5 30B](docs/server.md#muse-glimmer)**는 Mac과 NVIDIA GPU에서 쓸 수 있습니다. Meta의 Dense 모델을 세 가지 판으로 제공합니다. **2.8비트**가 기본이고, **2.5비트**는 가장 작고 빠르며, **3.1비트**는 원본에 가장 가깝습니다([품질](#muse-quality)). DFlash 2 초안 모델을 포함해 각각 약 11–13 GB이며, 이미지 처리 모델(약 1 GB)은 따로 받습니다. Mac에서는 요청을 최대 4개까지 동시에 처리하며(작성 중인 답변들이 한 번의 계산을 함께 씁니다) 이미지 입력을 지원합니다. 문맥은 기본 256K, 최대 1M 토큰이고 생각 강도는 low부터 xhigh까지입니다. [PR #44](https://github.com/Micrinf/micrinf/pull/44)에서 상한을 늘렸으며 256K를 넘는 문맥은 아직 실제 모델로 시험하지 않았습니다. Linux에서는 한 번에 한 요청을 처리하며 글만 입력할 수 있습니다. **설정 › 모델**에서 고르거나 `micrinf download`를 실행하세요.
 
 ## Mac 앱과 개발 도구
 
-- **모델과 생성 설정.** 앱에서 1.9·2.5·3.8·5.2비트 모델을 고르고 다운로드합니다. 중단된 다운로드는 검증된 지점부터 이어집니다. 문맥 길이, 언어 모드, 생각 수준, 그리디 생성도 앱에서 설정합니다.
+- **모델과 생성 설정.** 앱에서 Qwen4 1.9·2.5·3.8·5.2비트 모델이나 Muse Glimmer 2.5·2.8·3.1비트 모델을 고르고 다운로드합니다. 중단된 다운로드는 검증된 지점부터 이어집니다. 문맥 길이, 언어 모드, 생각 수준, 그리디 생성도 앱에서 설정합니다.
 - **실행 상태.** [대화 화면](assets/screenshots/chat.png)에서 프롬프트 처리 속도, 캐시된 토큰, 생성 속도를 봅니다. [메뉴 막대](assets/screenshots/menubar.png)에서는 서버 상태와 진행 중인 요청을 확인합니다. 기본 설정에서는 10분간 요청이 없으면 메모리 잠금을 풀고, 새 요청이 들어오면 다시 실행합니다.
 - **선택하고 질문하기.** 어느 앱에서든 글을 선택하고 ⌥⇧Space를 누르면 번역, 추가 설명, 재작성을 요청하거나 직접 질문할 수 있습니다. 같은 대화에서 질문을 이어가려면 Shift+Enter를 누르세요. 선택한 글을 읽으려면 손쉬운 사용 권한이 필요합니다.
 - **캡처하고 질문하기.** ⌥⇧4를 누르고 화면 영역을 끌어 고른 뒤 번역, 설명, 글자 추출을 하거나 직접 질문합니다. 찍은 그림은 복사하거나 저장하고, 대화는 채팅으로 이어갈 수 있습니다. 단축키와 버튼은 설정에서 바꿉니다. 처음 캡처할 때 macOS가 화면 기록 권한을 묻고, 허용한 뒤에는 앱을 다시 열어야 합니다.
@@ -184,11 +186,26 @@ Rust로 만든 Micrinf 런타임은 모델 가중치를 제외하면 7~38 MB입�
 
 ### Muse Glimmer 1.5 30B
 
+기본 모델은 **2.8비트**입니다. 아래 수치는 32 GB M5 MacBook Air에서 요청 하나를 처리할 때의 초당 토큰 수입니다.
+
+| 모델 | 입력 2K | 입력 20K | 한국어 생성 | 영어 생성 | 코드 생성 | 4개 동시 |
+|:--|--:|--:|--:|--:|--:|--:|
+| **[2.8비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) · 기본** | 319 | 339 | 26.3 | 36.9 | **41.0** | 43.9 |
+
+[속도 테스트](tools/test/speed.py)의 한국어·영어 해시맵 설명과 Python 날짜 파서 작성 과제에서 DFlash 2와 그리디 방식으로, 추론 없이 각각 512토큰을 생성했습니다. "4개 동시"는 함께 작성한 답변 4개의 속도 합계입니다. 입력은 클라이언트에서 잰 프롬프트 처리 속도입니다.
+
+2.5비트판은 계산 한 번에 걸리는 시간이 2.8비트판보다 약 5 % 짧고, 3.1비트판은 약 5 % 깁니다. 세 판 모두 0.6판보다 계산 한 번이 빠릅니다(9–18 %).
+
+<details>
+<summary>이전 측정 (0.6판)</summary>
+
 | 모델 | 입력 2K | 입력 20K | 한국어 생성 | 영어 생성 | 코드 생성 |
 |:--|--:|--:|--:|--:|--:|
-| [2.5비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 419 | 375 | 19.8 | 28.6 | **39.9** |
+| 2.5비트 (0.6) | 419 | 375 | 19.8 | 28.6 | 39.9 |
 
-[PR #43](https://github.com/Micrinf/micrinf/pull/43)에서 Mac이 식은 상태로 측정한 초당 토큰 수입니다. [속도 테스트](tools/test/speed.py)의 한국어·영어 해시맵 설명과 Python 날짜 파서 작성 과제에서 그리디 방식으로 각각 512토큰을 생성했습니다. Muse는 항상 추론하므로 생각 강도를 **Low**로 설정했고, Qwen4는 생각을 **끔**으로 설정했습니다.
+[PR #43](https://github.com/Micrinf/micrinf/pull/43)에서 같은 과제로 Mac이 식은 상태로 측정한 초당 토큰 수입니다. 그리디 방식으로 각각 512토큰을 생성했고 생각 강도는 **Low**였으므로 답변에 추론이 들어 있어 위 표와 직접 비교할 수 없습니다.
+
+</details>
 
 별도로 같은 클라이언트에서 생각 강도를 Low로 맞춰 128토큰씩 생성했습니다. 이때 Micrinf의 생성 속도는 Meta의 ExecuTorch `metal-int4-text` 모델을 실행한 Muse Inference 0.1.0rc6의 **1.2~2.1배**였습니다. [비교 조건 보기](https://github.com/Micrinf/micrinf/pull/43)
 
@@ -231,6 +248,16 @@ Docker 이미지 크기는 Micrinf가 약 1 GB, vLLM이 약 38 GB입니다.
 
 </details>
 
+### RTX 3080에서 Muse Glimmer 1.5 30B
+
+Linux 기본인 2.5비트판은 DFlash 2 초안 모델, 약 32K 문맥과 함께 RTX 3080의 10 GB에 들어갑니다.
+
+| 모델 | 입력 2K | 입력 20K | 한국어 생성 | 영어 생성 | 코드 생성 |
+|:--|--:|--:|--:|--:|--:|
+| **[2.5비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Cuda) · 기본** | 1,614 | 1,476 | 112.6 | 149.2 | **200.5** |
+
+24K 문맥에서 위와 같은 과제로 DFlash 2와 그리디 방식으로 512토큰씩 생성했습니다. 샘플링(temperature 1.0, top-p 0.95, top-k 64)에서는 초당 106 / 142 / 170토큰입니다. 최대 VRAM 사용량은 9,815 MiB였습니다.
+
 <a id="quantization-quality"></a>
 
 ### 양자화 품질 · Micrinf 자체 평가
@@ -260,6 +287,21 @@ KLD-11은 11개 영역의 문서 382개에서 전체 어휘를 사용해 vLLM BF
 vLLM BF16은 기존 평가의 기준 점수입니다. Mac 3종과 과제별로 같은 500문항을 사용했습니다. 아래의 앱 설정은 Micrinf에 적용됩니다.
 
 과제 점수는 Micrinf v0.3.1의 `korean` 모드에서 앱 기본 자동 샘플링과 보호 기능을 유지하고, 생각 끔·시드 미고정으로 과제별 500문항을 한 번 평가한 결과입니다. 2.5·3.8bit-Mac은 64K 문맥, 5.2bit-Mac은 평가 전용 36K 문맥과 256행 프리필 버퍼를 사용했습니다. 동일 조건의 과제 점수가 없는 모델은 대시로 표시했습니다.
+
+<a id="muse-quality"></a>
+
+#### Muse Glimmer 1.5 30B
+
+같은 KLD-11 문서로 Muse Glimmer의 BF16 가중치와 비교했습니다(Mac 엔진에서 측정).
+
+| 모델 | 층 가중치 | KLD-11 ↓ | 1위 일치율 ↑ |
+|:--|--:|--:|--:|
+| [2.5비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.5bit-Mac) | 8.8 GB | 0.1084 | 87.6% |
+| **[2.8비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-2.8bit-Mac) · 기본** | **9.6 GB** | **0.0758** | **89.6%** |
+| [3.1비트](https://huggingface.co/Micrinf/Muse-Glimmer-1.5-30B-Trellis-3.1bit-Mac) | 10.7 GB | 0.0516 | 91.3% |
+| v0.6의 2.5비트(이전 판) | 8.7 GB | 0.1050 | — |
+
+층 가중치는 52개 층과 출력 헤드입니다. CUDA판의 가중치도 같습니다.
 
 ## 플랫폼별
 
